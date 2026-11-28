@@ -1,0 +1,8 @@
+(module p2)
+(decl pair-with : a -> [b] -> [Pair a b])
+(define (pair-with x ys)
+  (define (wrap [y : b]) (Pair x y))
+  (vec-map wrap ys))
+(define (main args)
+  (let [(Pair x y) (vec-get 0 (pair-with 40 [2]))]
+    (+ x y)))

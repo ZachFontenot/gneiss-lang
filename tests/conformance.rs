@@ -1,0 +1,310 @@
+use gneiss::{
+    core::{ir::DefId, verify},
+    resolve,
+    types::infer,
+    vm::{compile, vm::Vm},
+};
+use std::{
+    fs,
+    path::PathBuf,
+    sync::atomic::{AtomicUsize, Ordering},
+};
+fn checked(source: &str) -> gneiss::diag::Result<gneiss::core::ir::CoreProgram> {
+    let resolved = resolve::resolve_source(source)?;
+    let core = infer::infer(&resolved)?;
+    verify::verify(&core)?;
+    Ok(core)
+}
+fn run_vm(source: &str) -> (i64, Vm) {
+    let resolved = resolve::resolve_source(source).unwrap();
+    let core = infer::infer(&resolved).unwrap();
+    let mut vm = Vm::new(compile::compile(&core).unwrap());
+    let result = vm
+        .run(&DefId(format!("{}.main", resolved.entry)), &[])
+        .unwrap();
+    (result, vm)
+}
+fn run(source: &str) -> (i64, String) {
+    let (result, vm) = run_vm(source);
+    (result, vm.stdout)
+}
+#[test]
+fn p4_surface_tail_calls_have_bounded_stacks() {
+    let (result, vm) = run_vm(include_str!("fixtures/positive/p4.gneiss"));
+    assert_eq!(result, 0);
+    assert!(vm.max_frames <= 2, "frames: {}", vm.max_frames);
+    assert!(vm.max_stack <= 4, "operands: {}", vm.max_stack);
+}
+#[test]
+fn positive_conformance() {
+    for (name, source, expected) in [
+        ("P1", include_str!("fixtures/positive/p1.gneiss"), 11),
+        ("P2", include_str!("fixtures/positive/p2.gneiss"), 42),
+        ("P3", include_str!("fixtures/positive/p3.gneiss"), 31),
+        ("P5", include_str!("fixtures/positive/p5.gneiss"), 12),
+        ("P6", include_str!("fixtures/positive/p6.gneiss"), 8),
+    ] {
+        let (actual, out) = run(source);
+        assert_eq!(actual, expected, "{name}");
+        if name == "P1" {
+            assert_eq!(out, "1\n2\n")
+        }
+    }
+}
+#[test]
+fn negative_conformance_has_precise_reasons_and_spans() {
+    for (name, source, reason, offending) in [
+        (
+            "N1",
+            include_str!("fixtures/negative/n1.gneiss"),
+            "rigid type variable",
+            "(define (bad-id x) (+ x 1))",
+        ),
+        (
+            "N2",
+            include_str!("fixtures/negative/n2.gneiss"),
+            "non-function definition y",
+            "(define y (+ x 1))",
+        ),
+        (
+            "N3",
+            include_str!("fixtures/negative/n3.gneiss"),
+            "non-exhaustive patterns",
+            "(define-fn bad-unwrap\n  [((Some x)) x])",
+        ),
+        (
+            "N4",
+            include_str!("fixtures/negative/n4.gneiss"),
+            "refutable",
+            "(Some x)",
+        ),
+        (
+            "N5",
+            include_str!("fixtures/negative/n5.gneiss"),
+            "unreachable pattern clause",
+            "[1 1]",
+        ),
+        (
+            "N6",
+            include_str!("fixtures/negative/n6.gneiss"),
+            "Prim(Unit)",
+            "(+ x 1)",
+        ),
+        (
+            "N7",
+            include_str!("fixtures/negative/n7.gneiss"),
+            "uppercase letter",
+            "none",
+        ),
+        (
+            "N8",
+            include_str!("fixtures/negative/n8.gneiss"),
+            "duplicate pattern variable x",
+            "x",
+        ),
+    ] {
+        let err = checked(source).expect_err(name);
+        assert!(err.message.contains(reason), "{name}: {err}");
+        assert_eq!(err.span.file_id, 0);
+        let start = if name == "N8" {
+            source.find("(Pair x x)").unwrap() + "(Pair x ".len()
+        } else {
+            source.find(offending).unwrap()
+        };
+        assert_eq!(err.span.start as usize, start, "{name}: {err}");
+        assert_eq!(
+            err.span.end as usize,
+            start + offending.len(),
+            "{name}: {err}"
+        );
+        assert_eq!(&source[start..err.span.end as usize], offending);
+    }
+}
+#[test]
+fn sequential_polymorphism_and_short_circuit() {
+    assert_eq!(run("(module test) (define (main args) (let [id (fn [x] x) x (id true) y (id 42)] (if (and x (or true (panic \"not evaluated\"))) y 0)))").0,42);
+}
+#[test]
+fn nested_patterns_and_multiple_arguments() {
+    assert_eq!(run("(module test) (define-fn f [((Some (Some x)) true) x] [((Some (Some x)) false) 2] [((Some None) _) 3] [(None _) 4]) (define (main args) (+ (f (Some (Some 8)) true) (f (Some None) false)))").0,11);
+}
+struct Temp(PathBuf);
+impl Temp {
+    fn new() -> Self {
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let p = std::env::temp_dir().join(format!(
+            "gneiss-conformance-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&p).unwrap();
+        Self(p)
+    }
+    fn write(&self, path: &str, text: &str) {
+        let p = self.0.join(path);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, text).unwrap();
+    }
+}
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+#[test]
+fn modules_qualified_aliased_and_record_bundle() {
+    let dir = Temp::new();
+    dir.write("a/b.gneiss","(module a.b) (export Span answer) (define-record Span [start : Int] [end : Int]) (define answer 40)");
+    for import in [
+        "(import a.b)",
+        "(import a.b as b)",
+        "(import a.b [Span answer])",
+    ] {
+        let prefix = if import.contains(" as ") {
+            "b."
+        } else if import.contains('[') {
+            ""
+        } else {
+            "a.b."
+        };
+        dir.write("entry.gneiss",&format!("(module entry) {import} (define (main args) (+ {prefix}answer ({prefix}span-end ({prefix}span-with-end 2 ({prefix}Span 0 1)))))"));
+        let r = resolve::load(&dir.0.join("entry.gneiss")).unwrap();
+        let c = infer::infer(&r).unwrap();
+        let mut vm = Vm::new(compile::compile(&c).unwrap());
+        assert_eq!(vm.run(&DefId("entry.main".into()), &[]).unwrap(), 42);
+    }
+}
+#[test]
+fn mutually_recursive_types_and_records() {
+    assert_eq!(run("(module test) (define-type Tree Empty (Node Link)) (define-record Link [value : Int] [child : Tree]) (define (main args) (match (Node (Link 42 Empty)) [Empty 0] [(Node (Link n _)) n]))").0,42);
+}
+#[test]
+fn topological_initialization() {
+    assert_eq!(
+        run("(module test) (define y (+ x 1)) (define x 41) (define (main args) y)").0,
+        42
+    );
+}
+#[test]
+fn structured_runtime_traps() {
+    for (expression, reason) in [
+        ("(+ 9223372036854775807 1)", "Int overflow"),
+        ("(* 9223372036854775807 2)", "Int overflow"),
+        ("(/ -9223372036854775808 -1)", "Int overflow"),
+        ("(mod -9223372036854775808 -1)", "Int overflow"),
+        ("(/ 1 0)", "division by zero"),
+        ("(mod 1 0)", "division by zero"),
+        ("(neg -9223372036854775808)", "Int overflow"),
+        ("(vec-get 2 [1])", "vector index out of bounds"),
+        ("(vec-slice 1 0 [1])", "slice bounds out of range"),
+        ("(vec-from-fn -1 (fn [x] x))", "negative vec-from-fn length"),
+        ("(str-slice-bytes 0 1 \"é\")", "UTF-8 character boundary"),
+        ("(panic \"requested trap\")", "requested trap"),
+    ] {
+        let source = format!("(module test) (define (main args) (let [_ {expression}] 0))");
+        let r = resolve::resolve_source(&source).unwrap();
+        let c = infer::infer(&r).unwrap();
+        let mut vm = Vm::new(compile::compile(&c).unwrap());
+        let trap = vm
+            .run(&DefId("test.main".into()), &[])
+            .expect_err(expression);
+        assert!(trap.message.contains(reason), "{expression}: {trap}");
+        assert_eq!(trap.span.file_id, 0);
+        let start = source.find(expression).unwrap();
+        assert_eq!(trap.span.start as usize, start, "{trap}");
+        assert_eq!(trap.span.end as usize, start + expression.len(), "{trap}");
+        assert_eq!(
+            &source[trap.span.start as usize..trap.span.end as usize],
+            expression
+        );
+    }
+}
+
+#[test]
+fn pipeline_and_partial_clause_effect_order() {
+    let (n, output) = run(r#"(module effects)
+      (define-fn choose [(x y) (io-println "body") (+ x y)])
+      (define (main args)
+        (let [partial (choose 20)
+              _ (io-println "partial")]
+          (~> (let [_ (io-println "initial")] (partial 20))
+              (let [_ (io-println "stage1")] (fn [x] (+ x 1)))
+              (let [_ (io-println "stage2")] (fn [x] (+ x 1))))))"#);
+    assert_eq!(n, 42);
+    assert_eq!(output, "partial\ninitial\nbody\nstage1\nstage2\n");
+}
+
+#[test]
+fn record_updaters_preserve_type_parameters() {
+    let invalid = "(module record) (define-record (Box a) [value : a]) (define bad (box-with-value true (Box 1)))";
+    let err = checked(invalid).expect_err("type-changing updater");
+    assert!(
+        err.message
+            .contains("cannot unify Prim(Bool) with Prim(Int)"),
+        "{err}"
+    );
+    assert_eq!(err.span.file_id, 0);
+    assert_eq!(
+        &invalid[err.span.start as usize..err.span.end as usize],
+        "(box-with-value true (Box 1))"
+    );
+}
+
+#[test]
+fn literal_match_patterns_select_hit_and_fallback() {
+    for (literal, other) in [("7", "8"), (r"#\λ", r"#\a"), ("\"é\"", "\"no\"")] {
+        for (value, expected) in [(literal, 11), (other, 22)] {
+            let source = format!(
+                "(module literals) (define (main args) (match {value} [{literal} 11] [_ 22]))"
+            );
+            assert_eq!(run(&source).0, expected, "{source}");
+        }
+    }
+    assert_eq!(
+        run("(module literals) (define (main args) (match () [() 33]))").0,
+        33
+    );
+}
+
+#[test]
+fn literal_define_fn_patterns_select_hit_and_fallback() {
+    for (literal, other) in [("7", "8"), (r"#\λ", r"#\a"), ("\"é\"", "\"no\"")] {
+        for (value, expected) in [(literal, 11), (other, 22)] {
+            let source = format!("(module literals) (define-fn choose [({literal}) 11] [(_) 22]) (define (main args) (choose {value}))");
+            assert_eq!(run(&source).0, expected, "{source}");
+        }
+    }
+    assert_eq!(
+        run("(module literals) (define-fn choose [(()) 33]) (define (main args) (choose ()))").0,
+        33
+    );
+}
+
+#[test]
+fn qualified_operator_import_executes() {
+    let dir = Temp::new();
+    dir.write("math.gneiss", "(module math) (export /) (define (/ a b) (let [divide (fn [x y] (if (int< x y) 0 (+ 1 (/ (- x y) y))))] (divide a b)))");
+    dir.write(
+        "entry.gneiss",
+        "(module entry) (import math) (define (main args) (math./ 42 6))",
+    );
+    let r = resolve::load(&dir.0.join("entry.gneiss")).unwrap();
+    let core = infer::infer(&r).unwrap();
+    let mut vm = Vm::new(compile::compile(&core).unwrap());
+    assert_eq!(vm.run(&DefId("entry.main".into()), &[]).unwrap(), 7);
+}
+
+#[test]
+fn wrong_typed_main_is_rejected_at_definition() {
+    let source = "(module wrong) (define (main args) ())";
+    let err = checked(source).expect_err("Unit main");
+    assert!(
+        err.message.contains("Prim(Unit)") && err.message.contains("Prim(Int)"),
+        "{err}"
+    );
+    assert_eq!(err.span.file_id, 0);
+    assert_eq!(
+        &source[err.span.start as usize..err.span.end as usize],
+        "(define (main args) ())"
+    );
+}

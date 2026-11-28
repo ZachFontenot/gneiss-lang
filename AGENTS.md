@@ -1,0 +1,90 @@
+# AGENTS.md — Gneiss Project Guide & Workflow
+
+## 1. Project Outline & Goals
+
+**Gneiss** is a Scheme-shaped, eagerly evaluated, curried, data-last language with Hindley–Milner static type inference, algebraic data types, nominal records, and a live development environment. Ordinary source files and Git remain authoritative; the runtime enables inspecting live values, repairing incompatible edits, and publishing coherent generations without silently changing the types of retained values.
+
+### Authoritative Specs
+Read these before making architectural or language changes:
+- [docs/language-and-bootstrap.md](docs/language-and-bootstrap.md) — design philosophy, ownership boundaries, live-environment architecture, and bootstrap stages.
+- [docs/core-contract.md](docs/core-contract.md) — Stage 0 specification: lexical rules, grammar, static/dynamic semantics, implicit prelude (`Option`, `Result e a`, `Pair`), primitives, explicitly-typed Core IR schema, Rust verifier rules, live-state acceptance scenarios, and `P1`–`P6` / `N1`–`N9` conformance cases.
+
+### Bootstrap Roadmap
+| Stage | Deliverable | Status |
+| --- | --- | --- |
+| **Stage 0** | Core Contract (`docs/core-contract.md`) | Done |
+| **Stage 1** | Rust seed: reader, minimal HM front end, Core verifier, handle-indexed GC heap, tail-call bytecode VM, CLI | Done |
+| **Stage 2** | Early Gneiss tooling: stdlib, Gneiss reader/formatter running on the seed, canonical S-expr Core IR interchange | Next |
+| **Stage 3–4** | Self-hosted front end in Gneiss (Stage 1 builds Stage 2 identically; differential tests against Stage 0) | Planned |
+| **Stage 5–6** | Live environment: compatible `GenTable` updates, incompatible-change repair protocol, closure inspection, revision GC | Planned |
+| **Stage 7** | Programmable harness: REPL/inspection/update policy in Gneiss with Rust interrupt/rollback escape hatch | Planned |
+
+*(A narrow Stage 5 compatible-update vertical slice may be prototyped before Stage 3–4 if desired.)*
+
+---
+
+## 2. Architecture & Non-Negotiable Invariants
+
+### Ownership Boundary
+- **Temporary Rust front end (`src/syntax/`, `src/resolve.rs`, `src/types/`):** Intentionally minimal—just enough to bootstrap Gneiss tooling and the self-hosted compiler. Do not build macros, type classes, optimizers, or LSP features in Rust.
+- **Permanent Rust trust boundary (`src/core/`, `src/vm/`):**
+  - `src/core/ir.rs`: System F-style explicitly-typed Core IR (`TypeId`, `CtorId`, `DefId`, explicit `ty_args`, function-only `LetRec`, flat single-level `Case`).
+  - `src/core/verify.rs`: Independent syntax-directed Core verifier (**zero unification, zero generalization, zero pattern-matrix compilation**). Every `CoreProgram` must pass `core::verify` before bytecode compilation or live publication.
+  - `src/vm/`: Stack bytecode VM with explicit operand and call-frame stacks (proper tail calls in O(1) stack space), immutable `GenTable` global dispatch, and a non-moving slab heap indexed by `GcId(u32)` with safe mark-and-sweep GC.
+
+### Code Invariants
+- **`#![forbid(unsafe_code)]`** across the crate.
+- **Deterministic builds:** Use ordered collections (`BTreeMap`, `BTreeSet`) in compiler/resolver passes so artifacts and hashes are reproducible.
+- **Accurate `CoreDef.deps`:** Every definition must declare the exact minimal `TypeId`s and `DefId`s it depends on (load-bearing for live-update impact analysis).
+- **No silent spec drift:** Do not add deferred features (macros, type classes, structural/row-polymorphic records, built-in n-ary tuples, guards, or-patterns, mutable refs, concurrency) or alter surface/primitive semantics without updating `docs/core-contract.md`.
+- **Baseline file:** Leave `examples/basic.gneiss` untouched unless explicitly requested.
+
+### Repository Map
+- `docs/` — design doc and Stage 0 Core Contract.
+- `src/span.rs`, `src/diag.rs` — byte-offset spans and span-bearing diagnostics.
+- `src/syntax/` — delimiter-preserving S-expr lexer (`lexer.rs`), surface parser (`parser.rs`), AST (`ast.rs`).
+- `src/resolve.rs` — acyclic module loader (`a.b.c` -> `a/b/c.gneiss`), SCC-aware `TypeId` hashing, `define-record` desugaring, function-only cycle checks.
+- `src/types/` — rank-1 HM inference with rigid skolem scoped type variables (`infer.rs`), pattern-matrix exhaustiveness and flat decision-tree compilation (`exhaust.rs`), Core lowering helpers (`lower.rs`).
+- `src/core/` — Core IR (`ir.rs`) and independent verifier (`verify.rs`).
+- `src/vm/` — bytecode (`bytecode.rs`), compiler (`compile.rs`), GC heap (`heap.rs`), primitive signatures (`prims.rs`), primitive execution (`runtime_prims.rs`), VM loop (`vm.rs`).
+- `src/main.rs` — CLI (`gneiss check <file>`, `gneiss run <file> [-- args...]`); runs Gneiss's `main : [String] -> Int` and maps the returned `i64` cleanly to OS `ExitCode`.
+- `tests/` — end-to-end conformance (`conformance.rs`, `fixtures/`), trust-boundary verification (`core_verify.rs`), primitives (`primitives.rs`), GC (`gc.rs`), CLI (`cli.rs`).
+
+---
+
+## 3. Testing & Behavior-Checking Standards
+
+### Right Layer of Granularity
+- **End-to-end Gneiss tests (`tests/conformance.rs`, `tests/primitives.rs`, `tests/gc.rs`, `tests/cli.rs`):** Test language semantics, primitive behavior, runtime traps, file/stdio I/O, module loading, and end-to-end cyclic-closure GC through real Gneiss source. Do not duplicate these with hand-built Core IR or direct `Vm::primitive()` calls.
+- **Trust-boundary tests (`tests/core_verify.rs`):** Construct hostile or malformed Core IR directly and verify `core::verify` catches every soundness, scoping, exhaustiveness, layout, and dependency violation.
+- **Internal unit tests (`src/`):** Reserve for invariants that cannot be isolated cleanly from surface syntax (e.g., closure capture minimality, external-Core `LocalId` reuse, lexer byte spans, exact parsed AST trees, SCC `TypeId` hashing, `CoreDef.deps` minimality).
+
+### Strict Behavior Assertions
+- **No bare `.is_err()` checks:** Every negative compile test and runtime trap test must assert **both** the expected diagnostic/trap reason substring **and** the exact offending `Span` (or source slice).
+- **No brittle internal indices:** Look up types/defs by `TypeId` or `DefId`, not hardcoded vector positions.
+- **Clean temp resources:** Any filesystem test must use an RAII `Drop` guard with a unique `pid + atomic counter` path.
+- **Required verification before finishing any change:**
+  ```sh
+  cargo test
+  cargo clippy --all-targets -- -D warnings
+  ```
+
+---
+
+## 4. Multi-Agent & Rex Development Workflow
+
+This repository is developed with a **spec-first, coordinator/implementer workflow** using Rex panes:
+
+1. **Spec before code:** Before starting a new stage or feature slice, write or update a concise contract in `docs/` covering exact syntax/schemas, invariants, and concrete positive/negative acceptance cases.
+2. **Commit clean checkpoints:** Commit at the end of each verified milestone so every implementation run begins from a clean `git status` and produces a focused, reviewable diff.
+3. **Sized, single-goal worker runs:** Keep each dispatched implementation run scoped to one clear deliverable with explicit non-goals and acceptance tests. Start a fresh worker session for a new stage once context grows large.
+4. **Dispatching prompts via Rex:**
+   - Identify panes with `rex whoami --json` and `rex session inspect --json`; never send input to your own pane.
+   - For multi-line prompts into an interactive TUI (e.g., Codex/Astra), check `bracketed_paste` via `rex block call -b <target> modes` and wrap the payload in `\033[200~...\033[201~` when piping to `rex send -b <target>`, then submit with `rex send-key -b <target> enter`.
+5. **Completion callback ping:** Include the coordinator pane's full block ID in worker prompts so the worker pings back once checks pass:
+   ```sh
+   rex send -b <COORDINATOR_BLOCK_ID> "Done: <1-line summary>. Ready for review." && \
+     rex send-key -b <COORDINATOR_BLOCK_ID> enter
+   ```
+   *(Include a fallback instruction to skip the ping and finish normally if the worker's sandbox blocks the Rex socket.)*
+6. **Review loop:** After a worker finishes, the reviewer inspects the diff, runs `cargo test` and `cargo clippy --all-targets -- -D warnings`, checks test granularity and behavior assertions, and either commits or sends a targeted follow-up pass.

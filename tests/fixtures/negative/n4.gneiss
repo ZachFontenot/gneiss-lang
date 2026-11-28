@@ -1,0 +1,4 @@
+(module n4)
+(define (bad-let opt)
+  (let [(Some x) opt] x))
+; Error: pattern `(Some x)` is refutable; use `match`

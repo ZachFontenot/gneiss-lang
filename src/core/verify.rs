@@ -1,0 +1,470 @@
+//! Independent syntax-directed checking of explicit Core. No inference machinery is used here.
+use crate::{
+    core::ir::*,
+    diag::{Diagnostic, Result},
+    span::Span,
+    vm::prims,
+};
+use std::collections::{BTreeMap, BTreeSet};
+
+type Locals = BTreeMap<LocalId, TypeScheme>;
+type Vars = BTreeSet<TyVarId>;
+fn error<T>(span: Span, message: impl Into<String>) -> Result<T> {
+    Err(Diagnostic::new(span, message))
+}
+fn equal(actual: &CoreType, expected: &CoreType, span: Span) -> Result<()> {
+    if actual == expected {
+        Ok(())
+    } else {
+        error(
+            span,
+            format!("Core type mismatch: expected {expected:?}, got {actual:?}"),
+        )
+    }
+}
+/// Capture-free substitution: Core types contain no binders.
+pub fn substitute(ty: &CoreType, subst: &BTreeMap<TyVarId, CoreType>) -> CoreType {
+    use CoreType::*;
+    match ty {
+        Var(v) => subst.get(v).cloned().unwrap_or_else(|| ty.clone()),
+        Prim(_) => ty.clone(),
+        Vec(t) => Vec(Box::new(substitute(t, subst))),
+        IntMap(t) => IntMap(Box::new(substitute(t, subst))),
+        StrMap(t) => StrMap(Box::new(substitute(t, subst))),
+        Fun(a, b) => CoreType::fun(substitute(a, subst), substitute(b, subst)),
+        Adt(id, ts) => Adt(*id, ts.iter().map(|t| substitute(t, subst)).collect()),
+    }
+}
+struct Checker<'a> {
+    types: BTreeMap<TypeId, &'a CoreTypeDecl>,
+    defs: BTreeMap<DefId, &'a CoreDef>,
+    type_deps: BTreeSet<TypeId>,
+    def_deps: BTreeSet<DefId>,
+    check_deps: bool,
+}
+impl Checker<'_> {
+    fn ty(&self, ty: &CoreType, vars: &Vars, span: Span) -> Result<()> {
+        use CoreType::*;
+        match ty {
+            Var(v) if !vars.contains(v) => error(span, format!("unbound Core type variable {v:?}")),
+            Var(_) | Prim(_) => Ok(()),
+            Vec(t) | IntMap(t) | StrMap(t) => self.ty(t, vars, span),
+            Fun(a, b) => {
+                self.ty(a, vars, span)?;
+                self.ty(b, vars, span)
+            }
+            Adt(id, args) => {
+                let decl = self
+                    .types
+                    .get(id)
+                    .ok_or_else(|| Diagnostic::new(span, "unknown Core TypeId"))?;
+                if self.check_deps && !self.type_deps.contains(id) {
+                    return error(span, "undeclared Core type dependency");
+                }
+                if args.len() != decl.params.len() {
+                    return error(span, "Core type constructor arity mismatch");
+                }
+                for arg in args {
+                    self.ty(arg, vars, span)?;
+                }
+                Ok(())
+            }
+        }
+    }
+    fn extend_vars(&self, outer: &Vars, added: &[TyVarId], span: Span) -> Result<Vars> {
+        let mut vars = outer.clone();
+        for v in added {
+            if !vars.insert(*v) {
+                return error(span, "duplicate or shadowed Core type binder");
+            }
+        }
+        Ok(vars)
+    }
+    fn instantiate(
+        &self,
+        scheme: &TypeScheme,
+        args: &[CoreType],
+        vars: &Vars,
+        span: Span,
+    ) -> Result<CoreType> {
+        if scheme.vars.len() != args.len() {
+            return error(span, "Core type application arity mismatch");
+        }
+        for t in args {
+            self.ty(t, vars, span)?;
+        }
+        let ty = substitute(
+            &scheme.body,
+            &scheme
+                .vars
+                .iter()
+                .copied()
+                .zip(args.iter().cloned())
+                .collect(),
+        );
+        self.ty(&ty, vars, span)?;
+        Ok(ty)
+    }
+    fn bind(&self, locals: &mut Locals, id: LocalId, scheme: TypeScheme, span: Span) -> Result<()> {
+        if locals.insert(id, scheme).is_some() {
+            return error(span, "duplicate Core local identity");
+        }
+        Ok(())
+    }
+    fn expr(&self, e: &CoreExpr, locals: &Locals, vars: &Vars) -> Result<CoreType> {
+        use CoreExpr::*;
+        match e {
+            Lit { val, .. } => Ok(val.ty()),
+            Local { id, ty_args, span } => {
+                let scheme = locals
+                    .get(id)
+                    .ok_or_else(|| Diagnostic::new(*span, "unbound Core local"))?;
+                self.instantiate(scheme, ty_args, vars, *span)
+            }
+            Global { id, ty_args, span } => {
+                if !self.def_deps.contains(id) {
+                    return error(*span, "undeclared Core global dependency");
+                }
+                let def = self
+                    .defs
+                    .get(id)
+                    .ok_or_else(|| Diagnostic::new(*span, "unknown Core global"))?;
+                self.instantiate(&def.scheme, ty_args, vars, *span)
+            }
+            Ctor { id, ty_args, span } => {
+                let decl = self
+                    .types
+                    .get(&id.ty)
+                    .ok_or_else(|| Diagnostic::new(*span, "unknown constructor type"))?;
+                let ctor = decl
+                    .ctors
+                    .iter()
+                    .find(|c| c.id == *id)
+                    .ok_or_else(|| Diagnostic::new(*span, "unknown constructor tag"))?;
+                let mut body = CoreType::Adt(
+                    id.ty,
+                    decl.params.iter().map(|v| CoreType::Var(*v)).collect(),
+                );
+                for field in ctor.fields.iter().rev() {
+                    body = CoreType::fun(field.clone(), body)
+                }
+                self.instantiate(
+                    &TypeScheme {
+                        vars: decl.params.clone(),
+                        body,
+                    },
+                    ty_args,
+                    vars,
+                    *span,
+                )
+            }
+            Prim { op, ty_args, span } => {
+                let scheme = prims::signature(op)
+                    .ok_or_else(|| Diagnostic::new(*span, "unknown Core primitive"))?;
+                self.instantiate(&scheme, ty_args, vars, *span)
+            }
+            Lam {
+                param,
+                param_ty,
+                body,
+                span,
+            } => {
+                self.ty(param_ty, vars, *span)?;
+                let mut inner = locals.clone();
+                self.bind(
+                    &mut inner,
+                    *param,
+                    TypeScheme::mono(param_ty.clone()),
+                    *span,
+                )?;
+                Ok(CoreType::fun(
+                    param_ty.clone(),
+                    self.expr(body, &inner, vars)?,
+                ))
+            }
+            App { func, arg, span } => {
+                let f = self.expr(func, locals, vars)?;
+                let a = self.expr(arg, locals, vars)?;
+                if let CoreType::Fun(input, output) = f {
+                    equal(&a, &input, *span)?;
+                    Ok(*output)
+                } else {
+                    error(*span, "Core application of non-function")
+                }
+            }
+            Let {
+                id,
+                ty_params,
+                val_ty,
+                rhs,
+                body,
+                span,
+            } => {
+                let inner_vars = self.extend_vars(vars, ty_params, *span)?;
+                self.ty(val_ty, &inner_vars, *span)?;
+                equal(&self.expr(rhs, locals, &inner_vars)?, val_ty, *span)?;
+                let mut inner = locals.clone();
+                self.bind(
+                    &mut inner,
+                    *id,
+                    TypeScheme {
+                        vars: ty_params.clone(),
+                        body: val_ty.clone(),
+                    },
+                    *span,
+                )?;
+                let result = self.expr(body, &inner, vars).map_err(|err| {
+                    if ty_params
+                        .iter()
+                        .any(|v| err.message == format!("unbound Core type variable {v:?}"))
+                    {
+                        Diagnostic::new(err.span, "Core Let type parameter escapes its scope")
+                    } else {
+                        err
+                    }
+                })?;
+                self.ty(&result, vars, *span)?;
+                Ok(result)
+            }
+            LetRec {
+                ty_params,
+                bindings,
+                body,
+                span,
+            } => {
+                if bindings.is_empty() {
+                    return error(*span, "empty Core recursive group");
+                }
+                let inner_vars = self.extend_vars(vars, ty_params, *span)?;
+                let mut mono = locals.clone();
+                for binding in bindings {
+                    if !matches!(binding.ty, CoreType::Fun(..))
+                        || !matches!(binding.rhs, Lam { .. })
+                    {
+                        return error(
+                            *span,
+                            "Core LetRec requires a function type and syntactic Lam RHS",
+                        );
+                    }
+                    self.ty(&binding.ty, &inner_vars, *span)?;
+                    self.bind(
+                        &mut mono,
+                        binding.id,
+                        TypeScheme::mono(binding.ty.clone()),
+                        *span,
+                    )?;
+                }
+                for binding in bindings {
+                    equal(
+                        &self.expr(&binding.rhs, &mono, &inner_vars)?,
+                        &binding.ty,
+                        *span,
+                    )?;
+                }
+                let mut generalized = locals.clone();
+                for binding in bindings {
+                    self.bind(
+                        &mut generalized,
+                        binding.id,
+                        TypeScheme {
+                            vars: ty_params.clone(),
+                            body: binding.ty.clone(),
+                        },
+                        *span,
+                    )?;
+                }
+                let result = self.expr(body, &generalized, vars)?;
+                self.ty(&result, vars, *span)?;
+                Ok(result)
+            }
+            If {
+                cond,
+                then_br,
+                else_br,
+                span,
+            } => {
+                equal(
+                    &self.expr(cond, locals, vars)?,
+                    &CoreType::Prim(PrimType::Bool),
+                    *span,
+                )?;
+                let t = self.expr(then_br, locals, vars)?;
+                equal(&self.expr(else_br, locals, vars)?, &t, *span)?;
+                Ok(t)
+            }
+            VecLit {
+                elem_ty,
+                elems,
+                span,
+            } => {
+                self.ty(elem_ty, vars, *span)?;
+                for e in elems {
+                    equal(&self.expr(e, locals, vars)?, elem_ty, *span)?;
+                }
+                Ok(CoreType::vec(elem_ty.clone()))
+            }
+            Case {
+                scrutinee,
+                scrutinee_ty,
+                result_ty,
+                arms,
+                default,
+                span,
+            } => {
+                self.ty(scrutinee_ty, vars, *span)?;
+                self.ty(result_ty, vars, *span)?;
+                equal(&self.expr(scrutinee, locals, vars)?, scrutinee_ty, *span)?;
+                let mut ctors = BTreeSet::new();
+                let mut lits = BTreeSet::new();
+                for arm in arms {
+                    let mut inner = locals.clone();
+                    let body = match arm {
+                        CoreCaseArm::Ctor {
+                            ctor,
+                            binders,
+                            body,
+                        } => {
+                            let CoreType::Adt(id, args) = scrutinee_ty else {
+                                return error(*span, "constructor arm over non-ADT");
+                            };
+                            if *id != ctor.ty || !ctors.insert(*ctor) {
+                                return error(*span, "wrong or duplicate Core constructor arm");
+                            }
+                            let decl = self.types[id];
+                            let c = decl.ctors.iter().find(|c| c.id == *ctor).ok_or_else(|| {
+                                Diagnostic::new(*span, "unknown Core case constructor")
+                            })?;
+                            if binders.len() != c.fields.len() {
+                                return error(*span, "Core case field count mismatch");
+                            }
+                            let subst = decl
+                                .params
+                                .iter()
+                                .copied()
+                                .zip(args.iter().cloned())
+                                .collect();
+                            for ((local, ty), field) in binders.iter().zip(&c.fields) {
+                                self.ty(ty, vars, *span)?;
+                                equal(ty, &substitute(field, &subst), *span)?;
+                                self.bind(&mut inner, *local, TypeScheme::mono(ty.clone()), *span)?;
+                            }
+                            body
+                        }
+                        CoreCaseArm::Lit { lit, body } => {
+                            equal(&lit.ty(), scrutinee_ty, *span)?;
+                            if !lits.insert(lit.clone()) {
+                                return error(*span, "duplicate Core literal arm");
+                            }
+                            body
+                        }
+                    };
+                    equal(&self.expr(body, &inner, vars)?, result_ty, *span)?;
+                }
+                if let Some(body) = default {
+                    equal(&self.expr(body, locals, vars)?, result_ty, *span)?;
+                }
+                let exhaustive = match scrutinee_ty {
+                    CoreType::Adt(id, _) => ctors.len() == self.types[id].ctors.len(),
+                    CoreType::Prim(PrimType::Bool) => {
+                        lits.contains(&Literal::Bool(true)) && lits.contains(&Literal::Bool(false))
+                    }
+                    CoreType::Prim(PrimType::Unit) => lits.contains(&Literal::Unit),
+                    CoreType::Prim(PrimType::Int | PrimType::Char | PrimType::String) => false,
+                    _ => return error(*span, "Core Case requires an ADT or literal domain"),
+                };
+                if !exhaustive && default.is_none() {
+                    return error(*span, "non-exhaustive Core Case");
+                }
+                Ok(result_ty.clone())
+            }
+        }
+    }
+}
+/// Verify all declarations and bodies before bytecode compilation. Input may be hostile or buggy Core.
+pub fn verify(program: &CoreProgram) -> Result<()> {
+    let mut checker = Checker {
+        types: BTreeMap::new(),
+        defs: BTreeMap::new(),
+        type_deps: BTreeSet::new(),
+        def_deps: BTreeSet::new(),
+        check_deps: false,
+    };
+    for decl in &program.types {
+        if checker.types.insert(decl.id, decl).is_some() {
+            return error(decl.span, "duplicate Core TypeId");
+        }
+    }
+    for def in &program.defs {
+        if checker.defs.insert(def.id.clone(), def).is_some() {
+            return error(def.span, "duplicate Core DefId");
+        }
+    }
+    // Primitive implementations construct these tags directly. Their layout is
+    // part of the kernel ABI and cannot be redefined by a Core producer.
+    for canonical in prims::prelude_types() {
+        if let Some(decl) = checker.types.get(&canonical.id) {
+            if decl.params != canonical.params || decl.ctors != canonical.ctors {
+                return error(decl.span, "invalid canonical prelude type layout");
+            }
+        }
+    }
+    for decl in &program.types {
+        let vars = checker.extend_vars(&Vars::new(), &decl.params, decl.span)?;
+        if decl.ctors.is_empty() {
+            return error(decl.span, "Core ADT requires constructors");
+        }
+        let mut tags = BTreeSet::new();
+        for ctor in &decl.ctors {
+            if ctor.id.ty != decl.id || !tags.insert(ctor.id.tag) {
+                return error(decl.span, "invalid or duplicate constructor identity");
+            }
+            for field in &ctor.fields {
+                checker.ty(field, &vars, decl.span)?;
+            }
+        }
+    }
+    for def in &program.defs {
+        checker.type_deps.clear();
+        checker.def_deps.clear();
+        checker.check_deps = false;
+        for dep in &def.deps {
+            match dep {
+                DepRef::Type { id } => {
+                    if !checker.types.contains_key(id) || !checker.type_deps.insert(*id) {
+                        return error(def.span, "unknown or duplicate type dependency");
+                    }
+                }
+                DepRef::Def {
+                    id,
+                    expected_scheme,
+                } => {
+                    let target = checker
+                        .defs
+                        .get(id)
+                        .ok_or_else(|| Diagnostic::new(def.span, "unknown global dependency"))?;
+                    if target.scheme != *expected_scheme || !checker.def_deps.insert(id.clone()) {
+                        return error(def.span, "mismatched or duplicate global dependency");
+                    }
+                }
+            }
+        }
+        checker.check_deps = true;
+        for dep in &def.deps {
+            if let DepRef::Def {
+                expected_scheme, ..
+            } = dep
+            {
+                let vars = checker.extend_vars(&Vars::new(), &expected_scheme.vars, def.span)?;
+                checker.ty(&expected_scheme.body, &vars, def.span)?;
+            }
+        }
+        let vars = checker.extend_vars(&Vars::new(), &def.scheme.vars, def.span)?;
+        checker.ty(&def.scheme.body, &vars, def.span)?;
+        equal(
+            &checker.expr(&def.body, &Locals::new(), &vars)?,
+            &def.scheme.body,
+            def.span,
+        )?;
+    }
+    Ok(())
+}

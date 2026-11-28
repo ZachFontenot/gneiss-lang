@@ -1,0 +1,6 @@
+(module n2)
+(define (bad-cycle _)
+  (define x (+ y 1))
+  (define y (+ x 1))
+  x)
+; Error: recursive cycle contains non-function definition `x`

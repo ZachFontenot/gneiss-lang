@@ -1,0 +1,6 @@
+(module n8)
+(define (same-pair? p)
+  (match p
+    [(Pair x x) true]
+    [_ false]))
+; Error: duplicate pattern variable `x`

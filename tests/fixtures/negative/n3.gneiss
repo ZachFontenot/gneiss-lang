@@ -1,0 +1,4 @@
+(module n3)
+(define-fn bad-unwrap
+  [((Some x)) x])
+; Error: non-exhaustive patterns; missing `None`

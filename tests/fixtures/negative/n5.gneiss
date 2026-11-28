@@ -1,0 +1,6 @@
+(module n5)
+(define (bad-order x)
+  (match x
+    [_ 0]
+    [1 1]))
+; Error: unreachable match clause `[1 1]`

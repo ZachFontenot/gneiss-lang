@@ -1,0 +1,4 @@
+(module n1)
+(decl bad-id : a -> a)
+(define (bad-id x) (+ x 1))
+; Error: cannot unify rigid type variable `a` with `Int`

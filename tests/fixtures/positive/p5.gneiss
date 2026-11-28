@@ -1,0 +1,9 @@
+(module p5)
+(define-fn unwrap-or
+  [(fallback None) fallback]
+  [(_ (Some v)) v])
+(define (main args)
+  (unwrap-or 0 (Some
+    (~> [1 2 3]
+        (vec-map (fn [x] (* x 2)))
+        (vec-fold + 0)))))

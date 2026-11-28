@@ -1,0 +1,5 @@
+(module n6)
+(define (bad-body x)
+  (+ x 1)
+  x)
+; Error: non-final body expression has type `Int`, expected `Unit`

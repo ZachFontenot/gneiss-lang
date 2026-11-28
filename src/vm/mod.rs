@@ -1,0 +1,8 @@
+pub mod bytecode;
+pub mod compile;
+pub mod heap;
+pub mod prims;
+mod runtime_prims;
+// Preserve the module layout specified by the Stage 0 implementation contract.
+#[allow(clippy::module_inception)]
+pub mod vm;

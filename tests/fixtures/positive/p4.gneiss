@@ -1,0 +1,7 @@
+(module p4)
+(define (is-even n)
+  (define (even? k) (if (int= k 0) true (odd? (- k 1))))
+  (define (odd? k)  (if (int= k 0) false (even? (- k 1))))
+  (even? n))
+; (is-even 1000000) returns true without stack overflow
+(define (main args) (if (is-even 1000000) 0 1))

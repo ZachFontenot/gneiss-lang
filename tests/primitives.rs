@@ -1,0 +1,165 @@
+use gneiss::{
+    core::ir::DefId,
+    resolve,
+    types::infer,
+    vm::{compile, vm::Vm},
+};
+fn execute(expr: &str) -> (i64, String) {
+    let r = resolve::resolve_source(&format!("(module primitives) (define (main args) {expr})"))
+        .unwrap();
+    let c = infer::infer(&r).unwrap();
+    let mut vm = Vm::new(compile::compile(&c).unwrap());
+    let n = vm.run(&DefId("primitives.main".into()), &[]).unwrap();
+    (n, vm.stdout)
+}
+#[test]
+fn checked_integer_and_boolean_operations() {
+    for (expr,n) in [("(+ 20 22)",42),("(- 20 22)",-2),("(* 7 6)",42),("(/ -7 3)",-2),("(mod -7 3)",-1),("(neg 42)",-42),("(if (and (int<= 1 1) (and (int>= 2 1) (and (int> 3 2) (and (int< 1 2) (bool= (not false) true))))) 42 0)",42),("(match (str->int (int->str -42)) [None 0] [(Some n) n])",-42)] {assert_eq!(execute(expr).0,n,"{expr}")}
+}
+#[test]
+fn unicode_strings_and_characters() {
+    for (expr, n) in [
+        (r"(char->int #\u{1f600})", 128512),
+        (r"(if (char= #\space #\u{20}) 1 0)", 1),
+        ("(str-byte-len \"é😀\")", 6),
+        ("(str-byte-at 1 \"é\")", 169),
+        ("(if (str= (str-slice-bytes 2 6 \"é😀\") \"😀\") 1 0)", 1),
+        (
+            "(if (str= (chars->str (str->chars \"é😀\")) \"é😀\") 1 0)",
+            1,
+        ),
+        ("(match (int->char 55296) [None 1] [(Some _) 0])", 1),
+    ] {
+        assert_eq!(execute(expr).0, n, "{expr}")
+    }
+}
+#[test]
+fn vector_builders_and_slices() {
+    for (expr, n) in [
+        ("(vec-fold + 0 (vec-from-fn 10 (fn [x] x)))", 45),
+        ("(vec-len (vec-concat [1 2] (vec-push 3 [])))", 3),
+        ("(vec-fold + 0 (vec-slice 1 3 [1 2 3 4]))", 5),
+        ("(vec-len (vec-map (fn [x] (+ x 1)) []))", 0),
+    ] {
+        assert_eq!(execute(expr).0, n, "{expr}")
+    }
+}
+#[test]
+fn string_and_character_order_and_concatenation() {
+    for (expression, expected) in [
+        (r#"(if (str< "z" "é") 1 0)"#, 1),
+        (r#"(if (str< "é" "z") 1 0)"#, 0),
+        (r#"(if (str< "é" "é") 1 0)"#, 0),
+        (r"(if (char< #\a #\λ) 1 0)", 1),
+        (r"(if (char< #\λ #\a) 1 0)", 0),
+        (r#"(if (str= (str-concat "é" "😀") "é😀") 1 0)"#, 1),
+        (
+            r#"(let [chars (str->chars "aé🦀")] (if (and (int= (vec-len chars) 3) (and (char= (vec-get 0 chars) #\a) (and (char= (vec-get 1 chars) #\é) (char= (vec-get 2 chars) #\🦀)))) 1 0))"#,
+            1,
+        ),
+    ] {
+        assert_eq!(execute(expression).0, expected, "{expression}");
+    }
+}
+
+#[test]
+fn vector_get_and_optional_hits_and_misses() {
+    for (expression, expected) in [
+        ("(vec-get 1 [10 20 30])", 20),
+        ("(match (vec-get-opt 1 [10 20]) [(Some n) n] [None -1])", 20),
+        ("(match (vec-get-opt 2 [10 20]) [(Some _) -1] [None 1])", 1),
+        ("(match (vec-get-opt -1 [10 20]) [(Some _) -1] [None 1])", 1),
+    ] {
+        assert_eq!(execute(expression).0, expected, "{expression}");
+    }
+}
+
+#[test]
+fn vector_from_fn_preserves_index_order() {
+    let (_, out) = execute("(let [xs (vec-from-fn 4 (fn [i] i))] (vec-fold (fn [u x] (io-println (int->str x))) () xs) 0)");
+    assert_eq!(out, "0\n1\n2\n3\n");
+}
+
+#[test]
+fn int_map_persistence_lookup_and_order() {
+    let (n, out) = execute(
+        r#"(let [empty int-map-empty
+        one (int-map-insert 9 90 empty)
+        two (int-map-insert -1 10 one)
+        replaced (int-map-insert 9 99 two)
+        removed (int-map-remove 9 replaced)]
+        (io-println (int->str (vec-len (int-map-entries empty))))
+        (io-println (int->str (vec-len (int-map-entries one))))
+        (vec-fold (fn [u entry] (let [(Pair key value) entry]
+          (io-println (str-concat (int->str key) (str-concat ":" (int->str value)))))) () (int-map-entries two))
+        (io-println (int->str (match (int-map-get 9 two) [(Some n) n] [None -1])))
+        (io-println (int->str (match (int-map-get 9 replaced) [(Some n) n] [None -1])))
+        (io-println (int->str (match (int-map-get 9 removed) [(Some _) -1] [None 1])))
+        (io-println (int->str (vec-len (int-map-entries removed))))
+        (match (int-map-get -1 removed) [(Some n) n] [None -1]))"#,
+    );
+    assert_eq!(n, 10);
+    assert_eq!(out, "0\n1\n-1:10\n9:90\n90\n99\n1\n1\n");
+}
+
+#[test]
+fn str_map_unicode_order_lookup_removal_and_persistence() {
+    let (n, out) = execute(
+        r#"(let [empty str-map-empty
+        one (str-map-insert "z" 1 empty)
+        two (str-map-insert "a" 2 one)
+        three (str-map-insert "é" 3 two)
+        removed (str-map-remove "a" three)]
+        (io-println (int->str (vec-len (str-map-entries empty))))
+        (io-println (int->str (vec-len (str-map-entries one))))
+        (io-println (int->str (vec-len (str-map-entries two))))
+        (vec-fold (fn [u entry] (let [(Pair key value) entry] (io-println key))) () (str-map-entries three))
+        (io-println (int->str (match (str-map-get "a" three) [(Some n) n] [None -1])))
+        (io-println (int->str (match (str-map-get "a" removed) [(Some _) -1] [None 1])))
+        (io-println (int->str (vec-len (str-map-entries removed))))
+        (match (str-map-get "é" removed) [(Some n) n] [None -1]))"#,
+    );
+    assert_eq!(n, 3);
+    assert_eq!(out, "0\n1\n2\na\nz\né\n2\n1\n2\n");
+}
+
+#[test]
+fn file_io_ok_and_err_branches() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Dir(std::path::PathBuf);
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let dir = Dir(std::env::temp_dir().join(format!(
+        "gneiss-source-io-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let path = dir.0.join("data.txt");
+    let write = format!(
+        r#"(match (io-write-file {:?} "hello é\n") [(Ok ()) 1] [(Err message) (panic message)])"#,
+        path.to_str().unwrap()
+    );
+    assert_eq!(execute(&write).0, 1);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "hello é\n");
+    let read = format!(
+        r#"(match (io-read-file {:?}) [(Ok text) (io-println text) 2] [(Err message) (panic message)])"#,
+        path.to_str().unwrap()
+    );
+    assert_eq!(execute(&read), (2, "hello é\n\n".into()));
+    let missing = dir.0.join("absent").join("data.txt");
+    for call in [
+        format!("(io-read-file {:?})", missing.to_str().unwrap()),
+        format!("(io-write-file {:?} \"data\")", missing.to_str().unwrap()),
+    ] {
+        let source = format!(
+            "(match {call} [(Ok _) -1] [(Err message) (if (int> (str-byte-len message) 0) 3 -2)])"
+        );
+        assert_eq!(execute(&source).0, 3, "{call}");
+    }
+    assert!(!missing.exists());
+}

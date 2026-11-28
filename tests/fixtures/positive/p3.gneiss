@@ -1,0 +1,10 @@
+(module p3)
+(define-type (Pair a b) (Pair a b))
+
+(define (swap-and-inc p)
+  (let [(Pair a b) p
+        a          (+ a 1)]
+    (Pair b a)))
+(define (main args)
+  (let [(Pair x y) (swap-and-inc (Pair 10 20))]
+    (+ x y)))

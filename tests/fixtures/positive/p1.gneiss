@@ -1,0 +1,6 @@
+(module p1)
+(define (make-adder x)
+  (let [_ (io-println (int->str x))]
+    (fn [y] (+ x y))))
+(define (main args)
+  ((make-adder 1) (let [_ (io-println "2")] 10)))

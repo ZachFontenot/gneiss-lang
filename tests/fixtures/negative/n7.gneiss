@@ -1,0 +1,5 @@
+(module n7)
+(define-type (Option a)
+  none
+  (Some a))
+; Error: constructor name `none` must start with an uppercase letter

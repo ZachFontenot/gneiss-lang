@@ -1,0 +1,13 @@
+(module p6)
+(define-record Span
+  [start : Int]
+  [end   : Int])
+
+(define (extend-span delta s)
+  (~> s
+      (span-with-end (+ (span-end s) delta))))
+
+(define (span-len s)
+  (let [(Span start end) s]
+    (- end start)))
+(define (main args) (span-len (extend-span 3 (Span 2 7))))

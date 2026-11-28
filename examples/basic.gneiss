@@ -1,0 +1,10 @@
+(module basic)
+
+(decl map : (a -> b) -> [a] -> [b])
+(define (map fn lst)
+  (define (go [acc : Vectorof b] [xs : Vectorof b])
+    (if (empty-vec? xs) acc
+      (let [hd (head xs)
+            rst (rest xs)]
+        (go (push (fn hd) acc) rst))))
+  (go [] lst))
