@@ -1,4 +1,3 @@
-#![forbid(unsafe_code)]
 use gneiss::{
     core::{ir::DefId, sexp, verify},
     resolve,
