@@ -1,6 +1,7 @@
 pub mod bytecode;
 pub mod compile;
 pub mod heap;
+pub mod pmap;
 pub mod prims;
 mod runtime_prims;
 // Preserve the module layout specified by the Stage 0 implementation contract.

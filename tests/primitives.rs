@@ -212,3 +212,57 @@ fn thousands_of_lookups_on_large_maps() {
         assert_eq!(execute(&source).0, expected, "{kind}");
     }
 }
+
+#[test]
+fn persistent_maps_at_scale() {
+    // Fixed-width decimal string keys have the same ascending order as integers.
+    // Heap-allocated string values also exercise tracing through shared nodes.
+    for (prefix, key) in [("int", "i"), ("str", "(int->str (+ 10000 i))")] {
+        let source = r#"
+        (define (key i) KEY)
+        (define (build i end m)
+          (if (int= i end) m
+            (build (+ i 1) end (MAP-map-insert (key i) (int->str i) m))))
+        (define (remove-many i m)
+          (if (int= i 3000) m (remove-many (+ i 1) (MAP-map-remove (key i) m))))
+        (define (unwrap x)
+          (match x [(Some s) (match (str->int s) [(Some n) n] [None (panic "bad integer")])]
+                   [None (panic "missing key")]))
+        (define (sum-gets i end m acc)
+          (if (int= i end) acc
+            (sum-gets (+ i 1) end m (+ acc (unwrap (MAP-map-get (key i) m))))))
+        (define (check-missing i m)
+          (if (int= i 3000) ()
+            (match (MAP-map-get (key i) m)
+              [None (check-missing (+ i 1) m)]
+              [(Some _) (panic "removed key remains")])) )
+        (define (check-entries start end m)
+          (let [entries (MAP-map-entries m)
+                count (vec-fold (fn [i entry]
+                  (let [(Pair k v) entry]
+                    (if (KEYEQ k (key i))
+                      (if (int= (unwrap (Some v)) i) (+ i 1) (panic "entry value"))
+                      (panic "entry order")))) start entries)]
+            (if (and (int= count end) (int= (vec-len entries) (- end start)))
+              () (panic "entry count"))))
+        (let [snapshot (build 0 5000 MAP-map-empty)
+              full (build 5000 10000 snapshot)
+              changed (MAP-map-insert (key 4000) "-1" full)
+              removed (remove-many 0 changed)]
+          (check-missing 0 removed)
+          (check-entries 0 5000 snapshot)
+          (check-entries 0 10000 full)
+          (check-entries 3000 10000 (MAP-map-insert (key 4000) "4000" removed))
+          (if (and (int= (sum-gets 0 5000 snapshot 0) 12497500)
+              (and (int= (sum-gets 0 10000 full 0) 49995000)
+                   (int= (sum-gets 3000 10000 removed 0) 45492499)))
+            (match (MAP-map-get (key 5000) snapshot)
+              [None 1] [(Some _) (panic "snapshot grew")])
+            (panic "lookup sum")))
+        "#
+        .replace("KEYEQ", if prefix == "int" { "int=" } else { "str=" })
+        .replace("KEY", key)
+        .replace("MAP", prefix);
+        assert_eq!(execute(&source).0, 1, "{prefix} map");
+    }
+}

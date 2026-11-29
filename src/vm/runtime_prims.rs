@@ -1,14 +1,12 @@
 //! Primitive execution. Higher-order vector operations use VM continuation frames.
 use super::{
     heap::{Object, Value},
+    pmap::PersistentMap,
     prims::{PrimId, OPTION, PAIR, RESULT},
     vm::{RuntimeResult, Vm},
 };
 use crate::core::ir::CtorId;
-use std::{
-    collections::BTreeMap,
-    io::{self, Write},
-};
+use std::io::{self, Write};
 impl Vm {
     pub(crate) fn int_value(&self, v: &Value) -> RuntimeResult<i64> {
         if let Value::Int(n) = v {
@@ -53,7 +51,7 @@ impl Vm {
         }
         Err(self.trap("expected String"))
     }
-    fn int_map_ref(&self, v: &Value) -> RuntimeResult<&BTreeMap<i64, Value>> {
+    fn int_map_ref(&self, v: &Value) -> RuntimeResult<&PersistentMap<i64, Value>> {
         if let Value::Heap(id) = v {
             if let Object::IntMap(m) = self.heap.get(*id) {
                 return Ok(m);
@@ -61,7 +59,7 @@ impl Vm {
         }
         Err(self.trap("expected IntMap"))
     }
-    fn str_map_ref(&self, v: &Value) -> RuntimeResult<&BTreeMap<String, Value>> {
+    fn str_map_ref(&self, v: &Value) -> RuntimeResult<&PersistentMap<String, Value>> {
         if let Value::Heap(id) = v {
             if let Object::StrMap(m) = self.heap.get(*id) {
                 return Ok(m);
@@ -238,25 +236,23 @@ impl Vm {
                         self.option(v)
                     }
                     IntMapInsert => {
-                        let mut m = m.clone();
-                        m.insert(self.int_value(&a[0])?, a[1]);
+                        let m = m.insert(self.int_value(&a[0])?, a[1]);
                         self.heap.alloc(Object::IntMap(m))
                     }
                     IntMapRemove => {
-                        let mut m = m.clone();
-                        m.remove(&self.int_value(&a[0])?);
+                        let m = m.remove(&self.int_value(&a[0])?);
                         self.heap.alloc(Object::IntMap(m))
                     }
                     IntMapEntries => {
-                        // Release the heap borrow before allocating the result pairs.
-                        let entries: Vec<_> = m.iter().map(|(k, v)| (*k, *v)).collect();
-                        let mut xs = Vec::with_capacity(entries.len());
-                        for (k, v) in entries {
+                        // A root clone releases the heap borrow without copying entries.
+                        let m = m.clone();
+                        let mut xs = Vec::with_capacity(m.len());
+                        m.for_each(&mut |k, v| {
                             xs.push(self.heap.alloc(Object::Adt(
                                 CtorId { ty: PAIR, tag: 0 },
-                                vec![V::Int(k), v],
+                                vec![V::Int(*k), *v],
                             )))
-                        }
+                        });
                         self.vector(xs)
                     }
                     _ => return Err(self.trap("unknown IntMap primitive")),
@@ -275,26 +271,23 @@ impl Vm {
                         self.option(v)
                     }
                     StrMapInsert => {
-                        let mut m = m.clone();
-                        m.insert(self.str_ref(&a[0])?.to_owned(), a[1]);
+                        let m = m.insert(self.str_ref(&a[0])?.to_owned(), a[1]);
                         self.heap.alloc(Object::StrMap(m))
                     }
                     StrMapRemove => {
-                        let mut m = m.clone();
-                        m.remove(self.str_ref(&a[0])?);
+                        let m = m.remove(self.str_ref(&a[0])?);
                         self.heap.alloc(Object::StrMap(m))
                     }
                     StrMapEntries => {
-                        // Release the heap borrow before allocating the result pairs.
-                        let entries: Vec<_> = m.iter().map(|(k, v)| (k.clone(), *v)).collect();
-                        let mut xs = Vec::with_capacity(entries.len());
-                        for (k, v) in entries {
-                            let k = self.string(k);
+                        let m = m.clone();
+                        let mut xs = Vec::with_capacity(m.len());
+                        m.for_each(&mut |k, v| {
+                            let k = self.string(k.clone());
                             xs.push(
                                 self.heap
-                                    .alloc(Object::Adt(CtorId { ty: PAIR, tag: 0 }, vec![k, v])),
+                                    .alloc(Object::Adt(CtorId { ty: PAIR, tag: 0 }, vec![k, *v])),
                             )
-                        }
+                        });
                         self.vector(xs)
                     }
                     _ => return Err(self.trap("unknown StrMap primitive")),

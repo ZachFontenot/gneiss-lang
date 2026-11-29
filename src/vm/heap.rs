@@ -1,5 +1,5 @@
+use super::pmap::PersistentMap;
 use crate::{core::ir::*, vm::prims::PrimId};
-use std::collections::BTreeMap;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct GcId(pub u32);
 /// Stable handle into the generation's definition-name registry.
@@ -33,12 +33,12 @@ pub enum Object {
         op: PrimId,
         args: Vec<Value>,
     },
-    IntMap(BTreeMap<i64, Value>),
-    StrMap(BTreeMap<String, Value>),
+    IntMap(PersistentMap<i64, Value>),
+    StrMap(PersistentMap<String, Value>),
 }
 impl Object {
     fn trace(&self, todo: &mut Vec<GcId>) {
-        let mark = |v: &Value| {
+        let mut mark = |v: &Value| {
             if let Value::Heap(id) = v {
                 todo.push(*id);
             }
@@ -49,8 +49,8 @@ impl Object {
             | Self::Ctor { args: v, .. }
             | Self::Prim { args: v, .. }
             | Self::Closure { env: v, .. } => v.iter().for_each(mark),
-            Self::IntMap(m) => m.values().for_each(mark),
-            Self::StrMap(m) => m.values().for_each(mark),
+            Self::IntMap(m) => m.for_each_value(&mut mark),
+            Self::StrMap(m) => m.for_each_value(&mut mark),
             Self::String(_) => {}
         }
     }

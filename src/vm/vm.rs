@@ -1,6 +1,6 @@
-use super::{bytecode::*, heap::*, prims::PrimId};
+use super::{bytecode::*, heap::*, pmap::PersistentMap, prims::PrimId};
 use crate::{core::ir::*, span::Span};
-use std::{collections::BTreeMap, rc::Rc};
+use std::rc::Rc;
 #[derive(Clone, Debug, thiserror::Error)]
 #[error("runtime trap: {message} (file {file}:{start}..{end})",file=.span.file_id,start=.span.start,end=.span.end)]
 pub struct Trap {
@@ -244,8 +244,12 @@ impl Vm {
                 }
                 I::Prim(op) => {
                     let v = match op {
-                        PrimId::IntMapEmpty => self.heap.alloc(Object::IntMap(BTreeMap::new())),
-                        PrimId::StrMapEmpty => self.heap.alloc(Object::StrMap(BTreeMap::new())),
+                        PrimId::IntMapEmpty => {
+                            self.heap.alloc(Object::IntMap(PersistentMap::new()))
+                        }
+                        PrimId::StrMapEmpty => {
+                            self.heap.alloc(Object::StrMap(PersistentMap::new()))
+                        }
                         _ => self.heap.alloc(Object::Prim {
                             op: *op,
                             args: vec![],
