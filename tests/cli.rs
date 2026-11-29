@@ -73,8 +73,9 @@ fn errors_and_usage_fail_cleanly() {
         .output()
         .unwrap();
     assert_eq!(unknown.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&unknown.stderr)
-        .contains("unknown command \"unknown\"; expected check or run"));
+    assert!(String::from_utf8_lossy(&unknown.stderr).contains(
+        "unknown command \"unknown\"; expected check, run, emit-core, verify-core, or run-core"
+    ));
 }
 
 #[test]
@@ -311,7 +312,7 @@ fn check_and_run_accept_repeated_source_root_options() {
 
 #[test]
 fn root_options_require_paths_and_unknown_flags_fail_cleanly() {
-    for command in ["check", "run"] {
+    for command in ["check", "run", "emit-core"] {
         for option in ["--root", "-I"] {
             for suffix in [vec![], vec!["--root"], vec!["-I"], vec!["--"]] {
                 let output = Command::new(env!("CARGO_BIN_EXE_gneiss"))
@@ -340,4 +341,222 @@ fn root_options_require_paths_and_unknown_flags_fail_cleanly() {
             );
         }
     }
+}
+
+fn emit_file(source: &std::path::Path) -> File {
+    let emitted = Command::new(env!("CARGO_BIN_EXE_gneiss"))
+        .arg("emit-core")
+        .arg(source)
+        .output()
+        .unwrap();
+    assert_eq!(emitted.status.code(), Some(0), "{emitted:?}");
+    assert!(emitted.stderr.is_empty());
+    let text = String::from_utf8(emitted.stdout).unwrap();
+    let core = gneiss::core::sexp::parse_core(0, &text).unwrap();
+    assert_eq!(text, gneiss::core::sexp::format_core(&core));
+    File::new(&text)
+}
+
+#[test]
+fn stage_zero_fixtures_execute_identically_through_core_cli() {
+    for number in 1..=6 {
+        let source = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("tests/fixtures/positive/p{number}.gneiss"));
+        let core = emit_file(&source);
+        let verified = Command::new(env!("CARGO_BIN_EXE_gneiss"))
+            .arg("verify-core")
+            .arg(&core.0)
+            .output()
+            .unwrap();
+        assert_eq!(verified.status.code(), Some(0), "{verified:?}");
+        assert!(verified.stdout.is_empty() && verified.stderr.is_empty());
+        let source_output = Command::new(env!("CARGO_BIN_EXE_gneiss"))
+            .arg("run")
+            .arg(&source)
+            .output()
+            .unwrap();
+        let core_output = Command::new(env!("CARGO_BIN_EXE_gneiss"))
+            .arg("run-core")
+            .arg(&core.0)
+            .output()
+            .unwrap();
+        assert_eq!(core_output.status.code(), source_output.status.code());
+        assert_eq!(core_output.stdout, source_output.stdout);
+        assert_eq!(core_output.stderr, source_output.stderr);
+    }
+}
+
+#[test]
+fn emit_core_loads_roots_and_run_core_passes_program_arguments() {
+    struct Dir(std::path::PathBuf);
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let dir = Dir(std::env::temp_dir().join(format!(
+        "gneiss-cli-core-roots-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )));
+    fs::create_dir_all(dir.0.join("source")).unwrap();
+    fs::create_dir_all(dir.0.join("libs/shared")).unwrap();
+    fs::write(
+        dir.0.join("libs/shared/value.gneiss"),
+        "(module shared.value) (export answer) (define answer 40)",
+    )
+    .unwrap();
+    let source = dir.0.join("source/main.gneiss");
+    fs::write(&source, "(module app) (import shared.value [answer]) (define (main args) (io-println (vec-get 0 args)) (+ answer (vec-len args)))").unwrap();
+    for option in ["--root", "-I"] {
+        let emitted = Command::new(env!("CARGO_BIN_EXE_gneiss"))
+            .args(["emit-core", option])
+            .arg(dir.0.join("libs"))
+            .arg(&source)
+            .output()
+            .unwrap();
+        assert_eq!(emitted.status.code(), Some(0), "{emitted:?}");
+        assert!(emitted.stderr.is_empty());
+        let text = String::from_utf8(emitted.stdout).unwrap();
+        assert_eq!(
+            text,
+            gneiss::core::sexp::format_core(&gneiss::core::sexp::parse_core(0, &text).unwrap())
+        );
+        let core = File::new(&text);
+        let verified = Command::new(env!("CARGO_BIN_EXE_gneiss"))
+            .arg("verify-core")
+            .arg(&core.0)
+            .output()
+            .unwrap();
+        assert_eq!(verified.status.code(), Some(0), "{verified:?}");
+        let direct = Command::new(env!("CARGO_BIN_EXE_gneiss"))
+            .args(["run", option])
+            .arg(dir.0.join("libs"))
+            .arg(&source)
+            .args(["--", "--entry", "hello"])
+            .output()
+            .unwrap();
+        let indirect = Command::new(env!("CARGO_BIN_EXE_gneiss"))
+            .arg("run-core")
+            .arg(&core.0)
+            .args(["--", "--entry", "hello"])
+            .output()
+            .unwrap();
+        assert_eq!(direct.status.code(), Some(42), "{direct:?}");
+        assert_eq!(direct.stdout, b"--entry\n");
+        assert_eq!(indirect.status.code(), direct.status.code());
+        assert_eq!(indirect.stdout, direct.stdout);
+        assert_eq!(indirect.stderr, direct.stderr);
+    }
+}
+
+#[test]
+fn hostile_core_is_verified_before_execution() {
+    let cases = [
+        ("(case [7 10 20] (lit [7 11 12] true) (prim \"Bool\") (prim \"Int\") [(lit-arm true (lit [7 13 14] 1))] (none))", "non-exhaustive Core Case"),
+        ("(let-rec [7 10 20] [] [(rec 0 (fun (prim \"Int\") (prim \"Int\")) (lit [7 11 12] 0))] (lit [7 13 14] 1))", "Core LetRec requires a function type and syntactic Lam RHS"),
+        ("(global [7 10 20] \"test.value\" [])", "undeclared Core global dependency"),
+    ];
+    for (body, reason) in cases {
+        let text = format!("(core-program (version 1) (types) (defs (def \"test.value\" (scheme [] (prim \"Int\")) (deps) [7 1 2] (lit [7 1 2] 5)) (def \"test.main\" (scheme [] (prim \"Int\")) (deps) [7 3 4] {body})))");
+        gneiss::core::sexp::parse_core(0, &text).unwrap();
+        let file = File::new(&text);
+        for command in ["verify-core", "run-core"] {
+            let output = Command::new(env!("CARGO_BIN_EXE_gneiss"))
+                .arg(command)
+                .arg(&file.0)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(1));
+            assert!(output.stdout.is_empty());
+            assert_eq!(
+                String::from_utf8_lossy(&output.stderr),
+                format!("{reason} (file 7:10..20)\n")
+            );
+        }
+    }
+}
+
+#[test]
+fn run_core_validates_and_disambiguates_entries() {
+    for suffix in [vec![], vec!["--"], vec!["--entry"]] {
+        let output = Command::new(env!("CARGO_BIN_EXE_gneiss"))
+            .args(["run-core", "--entry"])
+            .args(suffix)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(output.stderr, b"missing value for --entry\n");
+        assert!(output.stdout.is_empty());
+    }
+    let empty = File::new("(core-program (version 1) (types) (defs))");
+    for suffix in [vec![], vec!["--"], vec!["--entry"]] {
+        let output = Command::new(env!("CARGO_BIN_EXE_gneiss"))
+            .arg("run-core")
+            .arg(&empty.0)
+            .arg("--entry")
+            .args(suffix)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(output.stderr, b"missing value for --entry\n");
+        assert!(output.stdout.is_empty());
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_gneiss"))
+        .arg("run-core")
+        .arg(&empty.0)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        output.stderr,
+        b"no *.main definition; specify --entry <def-id>\n"
+    );
+    assert!(output.stdout.is_empty());
+
+    let first = File::new("(module first) (define (main args) (io-println (vec-get 0 args)) 17)");
+    let second = File::new("(module second) (define (main args) 23)");
+    let first_core = emit_file(&first.0);
+    let second_core = emit_file(&second.0);
+    let mut core =
+        gneiss::core::sexp::parse_core(0, &fs::read_to_string(&first_core.0).unwrap()).unwrap();
+    let other =
+        gneiss::core::sexp::parse_core(0, &fs::read_to_string(&second_core.0).unwrap()).unwrap();
+    core.defs.extend(other.defs);
+    let combined = File::new(&gneiss::core::sexp::format_core(&core));
+    let output = Command::new(env!("CARGO_BIN_EXE_gneiss"))
+        .arg("run-core")
+        .arg(&combined.0)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        output.stderr,
+        b"multiple *.main definitions; specify --entry <def-id>\n"
+    );
+    assert!(output.stdout.is_empty());
+    for before_file in [false, true] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_gneiss"));
+        command.arg("run-core");
+        if before_file {
+            command.args(["--entry", "first.main"]);
+        }
+        command.arg(&combined.0);
+        if !before_file {
+            command.args(["--entry", "first.main"]);
+        }
+        let output = command.args(["--", "chosen"]).output().unwrap();
+        assert_eq!(output.status.code(), Some(17), "{output:?}");
+        assert_eq!(output.stdout, b"chosen\n");
+        assert!(output.stderr.is_empty());
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_gneiss"))
+        .arg("run-core")
+        .arg(&combined.0)
+        .args(["--entry", "second.main"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(23), "{output:?}");
+    assert!(output.stdout.is_empty() && output.stderr.is_empty());
 }
