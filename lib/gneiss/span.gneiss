@@ -1,0 +1,108 @@
+(module gneiss.span)
+(import gneiss.vec as vec)
+(import gneiss.str as str)
+(export Span Pos Diagnostic LineIndex SourceFile build-line-index source-file
+        offset->pos format-diagnostic format-diagnostic-in)
+
+(define-record Span [file-id : Int] [start : Int] [end : Int])
+(define-record Pos [line : Int] [col : Int])
+(define-record Diagnostic [span : Span] [message : String])
+(define-record LineIndex [text : String] [starts : [Int]])
+(define-record SourceFile
+  [id : Int] [path : String] [text : String] [lines : LineIndex])
+
+; One byte scan, with O(L log L) immutable-vector assembly for L lines.
+(decl build-line-index : String -> LineIndex)
+(define (build-line-index text)
+  (define (scan i starts)
+    (if (int= i (str-byte-len text))
+        (LineIndex text (vec.builder-finish starts))
+        (scan (+ i 1)
+          (if (int= (str-byte-at i text) 10)
+              (vec.builder-push (+ i 1) starts)
+              starts))))
+  (scan 0 (vec.builder-push 0 vec.builder-empty)))
+
+(decl source-file : Int -> String -> String -> SourceFile)
+(define (source-file id path text)
+  (SourceFile id path text (build-line-index text)))
+
+(define (clamp low high n)
+  (if (int< n low) low (if (int> n high) high n)))
+
+; Return the greatest line-start index at or before the clamped byte offset.
+(define (line-at starts offset)
+  (define (search low high)
+    (if (int<= (- high low) 1)
+        low
+        (let [mid (+ low (/ (- high low) 2))]
+          (if (int<= (vec-get mid starts) offset)
+              (search mid high)
+              (search low mid)))))
+  (search 0 (vec-len starts)))
+
+; Counting leading UTF-8 bytes counts scalars without allocating a substring.
+; An offset inside a scalar is treated as that scalar's starting boundary.
+(define (scalar-count text start end)
+  (define (scan i count)
+    (if (int>= i end)
+        count
+        (let [byte (str-byte-at i text)
+              width (if (int< byte 128) 1
+                        (if (int< byte 224) 2
+                            (if (int< byte 240) 3 4)))
+              next (+ i width)]
+          (if (int> next end) count (scan next (+ count 1))))))
+  (scan start 0))
+
+(decl offset->pos : LineIndex -> Int -> Pos)
+(define (offset->pos index offset)
+  (let [text (line-index-text index)
+        starts (line-index-starts index)
+        offset (clamp 0 (str-byte-len text) offset)
+        line (line-at starts offset)
+        start (vec-get line starts)]
+    (Pos (+ line 1) (+ 1 (scalar-count text start offset)))))
+
+; Strip LF and an optional preceding CR, leaving safe UTF-8 boundaries.
+(define (line-end text start end)
+  (let [end (if (and (int> end start)
+                     (int= (str-byte-at (- end 1) text) 10))
+                 (- end 1) end)]
+    (if (and (int> end start)
+             (int= (str-byte-at (- end 1) text) 13))
+        (- end 1) end)))
+
+(decl format-diagnostic : SourceFile -> Diagnostic -> String)
+(define (format-diagnostic file diag)
+  (let [span (diagnostic-span diag)
+        text (source-file-text file)
+        index (source-file-lines file)
+        starts (line-index-starts index)
+        start (clamp 0 (str-byte-len text) (span-start span))
+        line (line-at starts start)
+        line-start (vec-get line starts)
+        next-start (if (int< (+ line 1) (vec-len starts))
+                       (vec-get (+ line 1) starts) (str-byte-len text))
+        end (line-end text line-start next-start)
+        start (clamp line-start end start)
+        end-span (clamp start end (span-end span))
+        col (scalar-count text line-start start)
+        width (- (scalar-count text line-start end-span) col)
+        width (if (int< width 1) 1 width)]
+    (str.join ""
+      [(source-file-path file) ":" (int->str (+ line 1)) ":"
+       (int->str (+ col 1)) ": " (diagnostic-message diag) "\n"
+       (str-slice-bytes line-start end text) "\n"
+       (str.repeat col " ") (str.repeat width "^")])))
+
+(decl format-diagnostic-in : IntMap SourceFile -> Diagnostic -> String)
+(define (format-diagnostic-in files diag)
+  (let [span (diagnostic-span diag)]
+    (match (int-map-get (span-file-id span) files)
+      [(Some file) (format-diagnostic file diag)]
+      [None
+        (str.join ""
+          ["file " (int->str (span-file-id span)) ":"
+           (int->str (span-start span)) ".." (int->str (span-end span))
+           ": " (diagnostic-message diag)])])))

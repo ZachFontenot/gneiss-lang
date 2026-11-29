@@ -156,7 +156,7 @@ All stdlib APIs follow Gneiss conventions: **curried**, **data-last**, explicit 
 
 1. **No quadratic builders:** `gneiss.vec` and `gneiss.str` MUST provide incremental builders (`VecBuilder`, `StrBuilder`) backed by a power-of-two merge-bucket stack over `vec-concat` / `str-concat` so accumulating $N$ elements or chunks runs in $O(N \log N)$ time (never $O(N^2)$ repeated `vec-push` / `str-concat`).
 2. **Tail-recursive loops:** All recursive traversals over vectors, strings, and lists must be tail-recursive (constant stack frames on the seed VM) or use `vec-fold` / `vec-map` / `vec-from-fn`.
-3. **Logarithmic line/column lookup:** `gneiss.span`'s `LineIndex` builds a sorted `[Int]` of line-start byte offsets in $O(N)$ and resolves any byte offset to 1-based `(Pos line col)` via binary search in $O(\log L)$.
+3. **Logarithmic line/column lookup:** `gneiss.span`'s `LineIndex` builds a sorted `[Int]` of line-start byte offsets in a single byte scan ($O(N + L \log L)$ with immutable `VecBuilder`) and resolves any byte offset to 1-based `(Pos line col)` via binary search in $O(\log L)$ plus scalar counting along the target line.
 
 ### 4.2 Module Contracts
 

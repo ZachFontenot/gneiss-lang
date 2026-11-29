@@ -1,0 +1,118 @@
+(module gneiss.vec)
+(import gneiss.list as list)
+(export empty is-empty? singleton len get get-opt first last map map-indexed
+  fold fold-indexed filter filter-map flat-map any? all? find rev slice concat
+  concat-all range zip from-list to-list VecBuilder builder-empty builder-push
+  builder-push-all builder-finish)
+
+; Buckets are newest first, with strictly increasing power-of-two sizes.
+; Each carry merges an older bucket before the newer one. An element is
+; copied at most once per level, giving O(N log N) total construction work.
+(define-type (VecBuilder a) (VecBuilder (list.List (Pair Int [a]))))
+(decl builder-empty : VecBuilder a)
+(define builder-empty (VecBuilder list.Nil))
+(define (carry size chunk buckets)
+  (match buckets
+    [list.Nil (list.Cons (Pair size chunk) list.Nil)]
+    [(list.Cons (Pair old-size old) rest)
+      (if (int= size old-size)
+        (carry (+ size size) (vec-concat old chunk) rest)
+        (list.Cons (Pair size chunk) buckets))]))
+(decl builder-push : a -> VecBuilder a -> VecBuilder a)
+(define (builder-push x builder)
+  (let [(VecBuilder buckets) builder]
+    (VecBuilder (carry 1 [x] buckets))))
+(decl builder-push-all : [a] -> VecBuilder a -> VecBuilder a)
+(define (builder-push-all xs builder)
+  (vec-fold (fn [b x] (builder-push x b)) builder xs))
+(decl builder-finish : VecBuilder a -> [a])
+(define (builder-finish builder)
+  (let [(VecBuilder buckets) builder]
+    (list.foldl (fn [acc bucket]
+      (let [(Pair _ chunk) bucket] (vec-concat chunk acc))) [] buckets)))
+
+(decl empty : [a])
+(define empty [])
+(decl is-empty? : [a] -> Bool)
+(define (is-empty? xs) (int= (vec-len xs) 0))
+(decl singleton : a -> [a])
+(define (singleton x) [x])
+(decl len : [a] -> Int)
+(define len vec-len)
+(decl get : Int -> [a] -> a)
+(define get vec-get)
+(decl get-opt : Int -> [a] -> Option a)
+(define get-opt vec-get-opt)
+(decl first : [a] -> Option a)
+(define (first xs) (vec-get-opt 0 xs))
+(decl last : [a] -> Option a)
+(define (last xs) (vec-get-opt (- (vec-len xs) 1) xs))
+(decl map : (a -> b) -> [a] -> [b])
+(define map vec-map)
+; Indexed callbacks receive the index before the element.
+(decl map-indexed : (Int -> a -> b) -> [a] -> [b])
+(define (map-indexed f xs)
+  (vec-from-fn (vec-len xs) (fn [i] (f i (vec-get i xs)))))
+(decl fold : (b -> a -> b) -> b -> [a] -> b)
+(define fold vec-fold)
+(decl fold-indexed : (b -> Int -> a -> b) -> b -> [a] -> b)
+(define (fold-indexed f initial xs)
+  (define (loop i acc)
+    (if (int= i (vec-len xs)) acc
+      (loop (+ i 1) (f acc i (vec-get i xs)))))
+  (loop 0 initial))
+(decl filter : (a -> Bool) -> [a] -> [a])
+(define (filter pred xs)
+  (builder-finish (vec-fold
+    (fn [b x] (if (pred x) (builder-push x b) b)) builder-empty xs)))
+(decl filter-map : (a -> Option b) -> [a] -> [b])
+(define (filter-map f xs)
+  (builder-finish (vec-fold (fn [b x]
+    (match (f x) [None b] [(Some y) (builder-push y b)])) builder-empty xs)))
+(decl flat-map : (a -> [b]) -> [a] -> [b])
+(define (flat-map f xs)
+  (builder-finish (vec-fold
+    (fn [b x] (builder-push-all (f x) b)) builder-empty xs)))
+(decl any? : (a -> Bool) -> [a] -> Bool)
+(define (any? pred xs)
+  (define (loop i)
+    (if (int= i (vec-len xs)) false
+      (if (pred (vec-get i xs)) true (loop (+ i 1)))))
+  (loop 0))
+(decl all? : (a -> Bool) -> [a] -> Bool)
+(define (all? pred xs) (not (any? (fn [x] (not (pred x))) xs)))
+(decl find : (a -> Bool) -> [a] -> Option a)
+(define (find pred xs)
+  (define (loop i)
+    (if (int= i (vec-len xs)) None
+      (let [x (vec-get i xs)]
+        (if (pred x) (Some x) (loop (+ i 1))))))
+  (loop 0))
+(decl rev : [a] -> [a])
+(define (rev xs)
+  (vec-from-fn (vec-len xs) (fn [i] (vec-get (- (- (vec-len xs) 1) i) xs))))
+(decl slice : Int -> Int -> [a] -> [a])
+(define slice vec-slice)
+(decl concat : [a] -> [a] -> [a])
+(define concat vec-concat)
+(decl concat-all : [[a]] -> [a])
+(define (concat-all chunks)
+  (builder-finish (vec-fold
+    (fn [b xs] (builder-push-all xs b)) builder-empty chunks)))
+; Half-open ascending range; reversed bounds produce an empty vector.
+(decl range : Int -> Int -> [Int])
+(define (range start end)
+  (if (int<= end start) [] (vec-from-fn (- end start) (fn [i] (+ start i)))))
+; Zip truncates to the shorter input.
+(decl zip : [a] -> [b] -> [Pair a b])
+(define (zip xs ys)
+  (vec-from-fn (if (int< (vec-len xs) (vec-len ys)) (vec-len xs) (vec-len ys))
+    (fn [i] (Pair (vec-get i xs) (vec-get i ys)))))
+(decl from-list : list.List a -> [a])
+(define (from-list xs)
+  (builder-finish (list.foldl (fn [b x] (builder-push x b)) builder-empty xs)))
+(decl to-list : [a] -> list.List a)
+(define (to-list xs)
+  (define (loop i acc)
+    (if (int< i 0) acc (loop (- i 1) (list.Cons (vec-get i xs) acc))))
+  (loop (- (vec-len xs) 1) list.Nil))
