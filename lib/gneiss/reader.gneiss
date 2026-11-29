@@ -1,0 +1,373 @@
+(module gneiss.reader)
+(import gneiss.option as option)
+(import gneiss.result as result)
+(import gneiss.char as char)
+(import gneiss.vec as vec)
+(import gneiss.str as str)
+(import gneiss.span as span)
+(export
+  Delimiter
+  Literal
+  SexpKind
+  Sexp
+  CstKind
+  CstNode
+  CstFile
+  read-cst
+  cst->sexps
+  read)
+
+(define-type Delimiter Paren Bracket)
+(define-type Literal
+  (LitInt Int)
+  (LitBool Bool)
+  (LitChar Char)
+  (LitString String))
+(define-type SexpKind
+  (SexpAtom String)
+  (SexpLit Literal)
+  (SexpList Delimiter [Sexp]))
+(define-record Sexp [kind : SexpKind] [span : span.Span])
+; Trivia lives in the same ordered sequence as syntax, including inside empty lists.
+; Comment text includes its semicolon; the Bool records same-line attachment.
+(define-type CstKind
+  (CstAtom String)
+  (CstLit Literal)
+  (CstList Delimiter [CstNode])
+  (CstComment String Bool)
+  CstBlank)
+(define-record CstNode [kind : CstKind] [span : span.Span])
+(define-record CstFile [nodes : [CstNode]])
+(define-type Frames
+  NoFrames
+  (Frame Delimiter Int (vec.VecBuilder CstNode) Frames))
+(define-type Projections
+  NoProjections
+  (Projection
+    Delimiter
+    span.Span
+    [CstNode]
+    Int
+    (vec.VecBuilder Sexp)
+    Projections))
+
+; All positions are byte offsets. Fast-path ASCII bytes; decode multi-byte UTF-8 on demand.
+(define (width b) (if (int< b 128) 1 (if (int< b 224) 2 (if (int< b 240) 3 4))))
+(define (advance s i)
+  (if (int= i (str-byte-len s)) i (+ i (width (str-byte-at i s)))))
+(define (scalar s i)
+  (let [b (str-byte-at i s)]
+    (if (int< b 128)
+      (match (int->char b) [(Some c) c] [None #\u{0}])
+      (vec-get 0 (str->chars (str-slice-bytes i (+ i (width b)) s))))))
+(define (byte s i) (if (int< i (str-byte-len s)) (str-byte-at i s) -1))
+(define (error file start end message)
+  (Err (span.Diagnostic (span.Span file start end) message)))
+(define (unicode-space? c)
+  (let [n (char->int c)]
+    (or
+      (and (int>= n 9) (int<= n 13))
+      (or
+        (int= n 32)
+        (or
+          (int= n 133)
+          (or
+            (int= n 160)
+            (or
+              (int= n 5760)
+              (or
+                (and (int>= n 8192) (int<= n 8202))
+                (or
+                  (int= n 8232)
+                  (or
+                    (int= n 8233)
+                    (or (int= n 8239) (or (int= n 8287) (int= n 12288)))))))))))))
+(define (ascii-token-stop? b string-stop)
+  (or
+    (int= b 32)
+    (or
+      (and (int>= b 9) (int<= b 13))
+      (or
+        (int= b 40)
+        (or
+          (int= b 41)
+          (or
+            (int= b 91)
+            (or (int= b 93) (or (int= b 59) (and string-stop (int= b 34))))))))))
+(define (token-end s i string-stop)
+  (if (int= i (str-byte-len s))
+    i
+    (let [b (str-byte-at i s)]
+      (if (int< b 128)
+        (if (ascii-token-stop? b string-stop)
+          i
+          (token-end s (+ i 1) string-stop))
+        (if (unicode-space? (scalar s i))
+          i
+          (token-end s (+ i (width b)) string-stop))))))
+
+; Clamp accumulation above the Unicode range, avoiding overflow even for huge escapes.
+(define (unicode file s start i)
+  (if (not (int= (byte s i) 123))
+    (error file start (advance s i) "expected { in Unicode escape")
+    (let [begin (+ i 1)]
+      (define (scan p value)
+        (if (int= p (str-byte-len s))
+          (error file start p "invalid Unicode escape")
+          (match (char.hex-digit-value (scalar s p))
+            [(Some digit)
+              (scan
+                (+ p 1)
+                (if (int> value 1114111) 1114112 (+ (* value 16) digit)))]
+            [None
+              (let [end (advance s p)]
+                (if (or (not (int= (byte s p) 125)) (int= p begin))
+                  (error file start end "invalid Unicode escape")
+                  (result.map
+                    (fn [c] (Pair end c))
+                    (option.ok-or
+                      (span.Diagnostic
+                        (span.Span file start end)
+                        "invalid Unicode scalar")
+                      (int->char value)))))])))
+      (scan begin 0))))
+
+(define (string-literal file s start)
+  (define (scan i out)
+    (if (int= i (str-byte-len s))
+      (error file start i "unterminated string")
+      (let [c (scalar s i) next (advance s i)]
+        (if (char= c #\u{22})
+          (Ok (Pair next (LitString (str.builder-finish out))))
+          (if (char= c #\\)
+            (if (int= next (str-byte-len s))
+              (error file start next "invalid string escape")
+              (let [e (scalar s next) end (advance s next)]
+                (if (char= e #\u)
+                  (match (unicode file s start end)
+                    [(Err diag) (Err diag)]
+                    [(Ok (Pair after decoded))
+                      (scan after (str.builder-push-char decoded out))])
+                  (match e
+                    [#\n (scan end (str.builder-push "\n" out))]
+                    [#\r (scan end (str.builder-push "\r" out))]
+                    [#\t (scan end (str.builder-push "\t" out))]
+                    [#\0 (scan end (str.builder-push "\0" out))]
+                    [#\u{22} (scan end (str.builder-push "\"" out))]
+                    [#\\ (scan end (str.builder-push "\\" out))]
+                    [_ (error file start end "invalid string escape")]))))
+            (scan next (str.builder-push-char c out)))))))
+  (scan (+ start 1) str.builder-empty))
+
+(define (char-literal file s start)
+  (let [slash (+ start 1) begin (advance s slash)]
+    (if (not (int= (byte s slash) 92))
+      (error file start begin "expected character literal")
+      (if (int= begin (str-byte-len s))
+        (error file start begin "empty character literal")
+        (let [first (scalar s begin) next (advance s begin)]
+          (if (and (char= first #\u) (int= (byte s next) 123))
+            (result.map
+              (fn [pair] (let [(Pair end c) pair] (Pair end (LitChar c))))
+              (unicode file s start next))
+            (let [end (token-end s next false)
+                  name (str-slice-bytes begin end s)]
+              (match name
+                ["space" (Ok (Pair end (LitChar #\space)))]
+                ["newline" (Ok (Pair end (LitChar #\newline)))]
+                ["tab" (Ok (Pair end (LitChar #\tab)))]
+                ["return" (Ok (Pair end (LitChar #\return)))]
+                [_
+                  (if (int= end next)
+                    (Ok (Pair end (LitChar first)))
+                    (error file start end "invalid character literal"))]))))))))
+
+(define (valid-ident? s)
+  (define (segment i first upper)
+    (if (int= i (str-byte-len s))
+      (not first)
+      (let [c (scalar s i)]
+        (if (char= c #\.)
+          (and (not first) (and (not upper) (segment (+ i 1) true false)))
+          (if first
+            (if (char.is-ascii-upper? c)
+              (segment (+ i 1) false true)
+              (and (char.is-ident-start-lower? c) (segment (+ i 1) false false)))
+            (and
+              (if upper
+                (char.is-ident-cont-upper? c)
+                (char.is-ident-cont-lower? c))
+              (segment (advance s i) false upper)))))))
+  (or (str= s "_") (or (str= s ":") (or (str= s "->") (segment 0 true false)))))
+(define (digit? b) (and (int>= b 48) (int<= b 57)))
+(define (integer file s start end)
+  (define (scan i previous-underscore out)
+    (if (int= i end)
+      (if previous-underscore
+        (error file start end "invalid integer literal")
+        (result.map
+          LitInt
+          (option.ok-or
+            (span.Diagnostic
+              (span.Span file start end)
+              "integer does not fit i64")
+            (str->int (str.builder-finish out)))))
+      (let [b (byte s i)]
+        (if (int= b 95)
+          (if previous-underscore
+            (error file start end "invalid integer literal")
+            (scan (+ i 1) true out))
+          (if (digit? b)
+            (scan
+              (+ i 1)
+              false
+              (str.builder-push (str-slice-bytes i (+ i 1) s) out))
+            (error file start end "invalid integer literal"))))))
+  (if (int= (byte s start) 45)
+    (scan (+ start 1) true (str.builder-push "-" str.builder-empty))
+    (scan start true str.builder-empty)))
+(define (atom file s start)
+  (let [end (token-end s (advance s start) true)
+        name (str-slice-bytes start end s)]
+    (result.map
+      (fn [kind] (Pair end kind))
+      (if (str= name "true")
+        (Ok (CstLit (LitBool true)))
+        (if (str= name "false")
+          (Ok (CstLit (LitBool false)))
+          (if (or
+                (digit? (byte s start))
+                (and (int= (byte s start) 45) (digit? (byte s (+ start 1)))))
+            (result.map CstLit (integer file s start end))
+            (if (valid-ident? name)
+              (Ok (CstAtom name))
+              (error file start end "invalid identifier"))))))))
+
+(decl read-cst : Int -> String -> Result span.Diagnostic CstFile)
+(define (read-cst file s)
+  (define (comment-end i)
+    (if (or (int= i (str-byte-len s)) (int= (byte s i) 10))
+      i
+      (comment-end (+ i 1))))
+  (define (scan i out frames line-has newlines)
+    (let [b (byte s i)]
+      (if (or (int= b 32) (or (int= b 9) (or (int= b 13) (int= b 10))))
+        (scan
+          (+ i 1)
+          out
+          frames
+          (if (int= b 10) false line-has)
+          (if (int= b 10) (+ newlines 1) newlines))
+        (let [out (if (int>= newlines 2)
+                    (vec.builder-push
+                      (CstNode CstBlank (span.Span file i i))
+                      out)
+                    out)]
+          (if (int= b -1)
+            (match frames
+              [NoFrames (Ok (CstFile (vec.builder-finish out)))]
+              [(Frame _ _ _ _) (error file i i "unclosed delimiter")])
+            (if (int= b 59)
+              (let [end (comment-end i)]
+                (scan
+                  end
+                  (vec.builder-push
+                    (CstNode
+                      (CstComment (str-slice-bytes i end s) line-has)
+                      (span.Span file i end))
+                    out)
+                  frames
+                  true
+                  0))
+              (if (or (int= b 40) (int= b 91))
+                (scan
+                  (+ i 1)
+                  vec.builder-empty
+                  (Frame (if (int= b 40) Paren Bracket) i out frames)
+                  true
+                  0)
+                (if (or (int= b 41) (int= b 93))
+                  (match frames
+                    [NoFrames
+                      (error file i (+ i 1) "mismatched closing delimiter")]
+                    [(Frame delim start parent rest)
+                      (if (match delim
+                            [Paren (int= b 41)]
+                            [Bracket (int= b 93)])
+                        (scan
+                          (+ i 1)
+                          (vec.builder-push
+                            (CstNode
+                              (CstList delim (vec.builder-finish out))
+                              (span.Span file start (+ i 1)))
+                            parent)
+                          rest
+                          true
+                          0)
+                        (error file i (+ i 1) "mismatched closing delimiter"))])
+                  (if (or (int= b 44) (or (int= b 123) (int= b 125)))
+                    (error file i (+ i 1) "reserved punctuation")
+                    (match (if (int= b 34)
+                             (result.map
+                               (fn [pair]
+                                 (let [(Pair end lit) pair]
+                                   (Pair end (CstLit lit))))
+                               (string-literal file s i))
+                             (if (int= b 35)
+                               (result.map
+                                 (fn [pair]
+                                   (let [(Pair end lit) pair]
+                                     (Pair end (CstLit lit))))
+                                 (char-literal file s i))
+                               (atom file s i)))
+                      [(Err diag) (Err diag)]
+                      [(Ok (Pair end kind))
+                        (scan
+                          end
+                          (vec.builder-push
+                            (CstNode kind (span.Span file i end))
+                            out)
+                          frames
+                          true
+                          0)]))))))))))
+  (scan 0 vec.builder-empty NoFrames false 0))
+
+; An explicit continuation stack keeps deeply nested Core input off the VM call stack.
+(decl cst->sexps : CstFile -> [Sexp])
+(define (cst->sexps file)
+  (define (walk nodes i out stack)
+    (if (int= i (vec-len nodes))
+      (let [children (vec.builder-finish out)]
+        (match stack
+          [NoProjections children]
+          [(Projection delim location parent next prior rest)
+            (walk
+              parent
+              next
+              (vec.builder-push (Sexp (SexpList delim children) location) prior)
+              rest)]))
+      (let [node (vec-get i nodes) location (cst-node-span node)]
+        (match (cst-node-kind node)
+          [(CstAtom name)
+            (walk
+              nodes
+              (+ i 1)
+              (vec.builder-push (Sexp (SexpAtom name) location) out)
+              stack)]
+          [(CstLit lit)
+            (walk
+              nodes
+              (+ i 1)
+              (vec.builder-push (Sexp (SexpLit lit) location) out)
+              stack)]
+          [(CstList delim children)
+            (walk
+              children
+              0
+              vec.builder-empty
+              (Projection delim location nodes (+ i 1) out stack))]
+          [(CstComment _ _) (walk nodes (+ i 1) out stack)]
+          [CstBlank (walk nodes (+ i 1) out stack)]))))
+  (walk (cst-file-nodes file) 0 vec.builder-empty NoProjections))
+(decl read : Int -> String -> Result span.Diagnostic [Sexp])
+(define (read file s) (result.map cst->sexps (read-cst file s)))

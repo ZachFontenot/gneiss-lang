@@ -7,9 +7,7 @@
 (decl is-empty? : List a -> Bool)
 (define-fn is-empty? [(Nil) true] [((Cons _ _)) false])
 (decl foldl : (b -> a -> b) -> b -> List a -> b)
-(define-fn foldl
-  [(_ acc Nil) acc]
-  [(f acc (Cons x xs)) (foldl f (f acc x) xs)])
+(define-fn foldl [(_ acc Nil) acc] [(f acc (Cons x xs)) (foldl f (f acc x) xs)])
 (decl len : List a -> Int)
 (define (len xs) (foldl (fn [n _] (+ n 1)) 0 xs))
 (decl rev : List a -> List a)
@@ -18,8 +16,7 @@
 (decl append : List a -> List a -> List a)
 (define (append xs ys) (foldl (fn [acc x] (Cons x acc)) ys (rev xs)))
 (decl map : (a -> b) -> List a -> List b)
-(define (map f xs)
-  (rev (foldl (fn [acc x] (Cons (f x) acc)) Nil xs)))
+(define (map f xs) (rev (foldl (fn [acc x] (Cons (f x) acc)) Nil xs)))
 (decl filter : (a -> Bool) -> List a -> List a)
 (define (filter pred xs)
   (rev (foldl (fn [acc x] (if (pred x) (Cons x acc) acc)) Nil xs)))

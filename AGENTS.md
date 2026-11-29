@@ -8,14 +8,15 @@
 Read these before making architectural or language changes:
 - [docs/language-and-bootstrap.md](docs/language-and-bootstrap.md) — design philosophy, ownership boundaries, live-environment architecture, and bootstrap stages.
 - [docs/core-contract.md](docs/core-contract.md) — Stage 0 specification: lexical rules, grammar, static/dynamic semantics, implicit prelude (`Option`, `Result e a`, `Pair`), primitives, explicitly-typed Core IR schema, Rust verifier rules, live-state acceptance scenarios, and `P1`–`P6` / `N1`–`N9` conformance cases.
+- [docs/stage2-contract.md](docs/stage2-contract.md) — Stage 2 specification: canonical S-expr Core IR interchange (`emit-core`/`verify-core`/`run-core`), `lib/gneiss/*` stdlib contracts, Gneiss reader/CST, and deterministic formatter.
 
 ### Bootstrap Roadmap
 | Stage | Deliverable | Status |
 | --- | --- | --- |
 | **Stage 0** | Core Contract (`docs/core-contract.md`) | Done |
 | **Stage 1** | Rust seed: reader, minimal HM front end, Core verifier, handle-indexed GC heap, tail-call bytecode VM, CLI | Done |
-| **Stage 2** | Early Gneiss tooling: stdlib, Gneiss reader/formatter running on the seed, canonical S-expr Core IR interchange | Next |
-| **Stage 3–4** | Self-hosted front end in Gneiss (Stage 1 builds Stage 2 identically; differential tests against Stage 0) | Planned |
+| **Stage 2** | Early Gneiss tooling: stdlib, Gneiss reader/formatter running on the seed, canonical S-expr Core IR interchange | Done |
+| **Stage 3–4** | Self-hosted front end in Gneiss (Stage 1 builds Stage 2 identically; differential tests against Stage 0) | Next |
 | **Stage 5–6** | Live environment: compatible `GenTable` updates, incompatible-change repair protocol, closure inspection, revision GC | Planned |
 | **Stage 7** | Programmable harness: REPL/inspection/update policy in Gneiss with Rust interrupt/rollback escape hatch | Planned |
 

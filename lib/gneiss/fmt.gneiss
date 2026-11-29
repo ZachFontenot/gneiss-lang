@@ -1,0 +1,258 @@
+(module gneiss.fmt)
+(import gneiss.reader as reader)
+(import gneiss.span as span)
+(import gneiss.str as str)
+(export format-cst format-source)
+
+; Both the fitting pass and rendering pass use explicit work stacks. Nesting
+; therefore consumes heap tasks rather than VM call frames.
+(define-type FlatWork
+  FlatDone
+  (FlatNode reader.CstNode FlatWork)
+  (FlatText String FlatWork)
+  (FlatSeq [reader.CstNode] Int FlatWork))
+
+(define (literal-text value)
+  (match value
+    [(reader.LitInt n) (int->str n)]
+    [(reader.LitBool b) (if b "true" "false")]
+    [(reader.LitChar c) (str.escape-char c)]
+    [(reader.LitString s) (str.escape-string s)]))
+(define (opening delimiter)
+  (match delimiter [reader.Paren "("] [reader.Bracket "["]))
+(define (closing delimiter)
+  (match delimiter [reader.Paren ")"] [reader.Bracket "]"]))
+(define (columns text) (vec-len (str->chars text)))
+
+; Stop at the soft width: there is no need to flatten a large subtree merely
+; to discover that it does not fit on the current line.
+(define (flat node)
+  (define (go work width acc)
+    (if (int> width 80)
+      None
+      (match work
+        [FlatDone (Some (str.builder-finish acc))]
+        [(FlatText text rest)
+          (go rest (+ width (columns text)) (str.builder-push text acc))]
+        [(FlatSeq nodes i rest)
+          (if (int= i (vec-len nodes))
+            (go rest width acc)
+            (go
+              (FlatText
+                (if (int= i 0) "" " ")
+                (FlatNode (vec-get i nodes) (FlatSeq nodes (+ i 1) rest)))
+              width
+              acc))]
+        [(FlatNode item rest)
+          (match (reader.cst-node-kind item)
+            [(reader.CstAtom text) (go (FlatText text rest) width acc)]
+            [(reader.CstLit value)
+              (go (FlatText (literal-text value) rest) width acc)]
+            [(reader.CstList delimiter nodes)
+              (go
+                (FlatText
+                  (opening delimiter)
+                  (FlatSeq nodes 0 (FlatText (closing delimiter) rest)))
+                width
+                acc)]
+            [(reader.CstComment _ _) None]
+            [reader.CstBlank None])])))
+  (go (FlatNode node FlatDone) 0 str.builder-empty))
+
+(define-record Output [chunks : str.StrBuilder] [column : Int] [breaks : Int])
+(define (put text out)
+  (if (str= text "")
+    out
+    (Output
+      (str.builder-push text (output-chunks out))
+      (+ (output-column out) (columns text))
+      0)))
+(define (line out)
+  (if (int> (output-breaks out) 0)
+    out
+    (Output (str.builder-push "\n" (output-chunks out)) 0 1)))
+(define (blank out)
+  (let [out (line out)]
+    (if (int>= (output-breaks out) 2)
+      out
+      (Output (str.builder-push "\n" (output-chunks out)) 0 2))))
+(define (indent amount out)
+  (if (int= (output-column out) 0) (put (str.repeat amount " ") out) out))
+
+(define (semantic-at wanted nodes)
+  (define (go i count)
+    (if (int= i (vec-len nodes))
+      None
+      (let [node (vec-get i nodes)]
+        (match (reader.cst-node-kind node)
+          [reader.CstBlank (go (+ i 1) count)]
+          [(reader.CstComment _ _) (go (+ i 1) count)]
+          [_ (if (int= count wanted) (Some node) (go (+ i 1) (+ count 1)))]))))
+  (go 0 0))
+(define (head-name nodes)
+  (match (semantic-at 0 nodes)
+    [(Some node)
+      (match (reader.cst-node-kind node) [(reader.CstAtom name) name] [_ ""])]
+    [None ""]))
+(define (body-column start nodes)
+  (if (str= (head-name nodes) "~>")
+    (match (semantic-at 1 nodes)
+      [(Some initial)
+        (match (flat initial)
+          [(Some text)
+            (if (int<= (+ (+ start 4) (columns text)) 80)
+              (+ start 4)
+              (+ start 2))]
+          [None (+ start 2)])]
+      [None (+ start 2)])
+    (+ start 2)))
+(define (body-form? head)
+  (or
+    (str= head "define")
+    (or
+      (str= head "define-fn")
+      (or
+        (str= head "define-type")
+        (or
+          (str= head "define-record")
+          (or
+            (str= head "fn")
+            (or
+              (str= head "let")
+              (or (str= head "match") (or (str= head "if") (str= head "~>"))))))))))
+
+(define-type Work
+  Done
+  (Node Int Bool reader.CstNode Work)
+  (Sequence Int Int String Bool [reader.CstNode] Int Int Work)
+  (Close Int String Work))
+
+; Sequence carries opening column, body column, head, binding-pair mode,
+; child index, and semantic child count (trivia never counts as an argument).
+(decl format-cst : reader.CstFile -> String)
+(define (format-cst file)
+  (define (go work out)
+    (match work
+      [Done
+        (let [text (str.builder-finish (output-chunks out))]
+          (define (trim-end end)
+            (if (and (int> end 0) (int= (str-byte-at (- end 1) text) 10))
+              (trim-end (- end 1))
+              end))
+          (let [end (trim-end (str-byte-len text))]
+            (if (int= end 0) "" (str-concat (str-slice-bytes 0 end text) "\n"))))]
+      [(Close start text rest) (go rest (put text (indent start out)))]
+      [(Node start bindings node rest)
+        (match (reader.cst-node-kind node)
+          [(reader.CstAtom text) (go rest (put text out))]
+          [(reader.CstLit value) (go rest (put (literal-text value) out))]
+          [(reader.CstComment text inline)
+            (go
+              rest
+              (line
+                (put
+                  text
+                  (if (and inline (int> (output-column out) 0))
+                    (put " " out)
+                    (indent start (line out))))))]
+          [reader.CstBlank (go rest (blank out))]
+          [(reader.CstList delimiter nodes)
+            (let [candidate (flat node)]
+              (match candidate
+                [(Some text)
+                  (if (int<= (+ (output-column out) (columns text)) 80)
+                    (go rest (put text out))
+                    (go
+                      (Sequence
+                        start
+                        (body-column start nodes)
+                        (head-name nodes)
+                        bindings
+                        nodes
+                        0
+                        0
+                        (Close start (closing delimiter) rest))
+                      (put (opening delimiter) out)))]
+                [None
+                  (go
+                    (Sequence
+                      start
+                      (body-column start nodes)
+                      (head-name nodes)
+                      bindings
+                      nodes
+                      0
+                      0
+                      (Close start (closing delimiter) rest))
+                    (put (opening delimiter) out))]))])]
+      [(Sequence start body head bindings nodes i count rest)
+        (if (int= i (vec-len nodes))
+          (go rest out)
+          (let [node (vec-get i nodes)
+                next (Sequence
+                       start
+                       body
+                       head
+                       bindings
+                       nodes
+                       (+ i 1)
+                       count
+                       rest)]
+            (match (reader.cst-node-kind node)
+              [reader.CstBlank (go next (blank out))]
+              [(reader.CstComment text inline)
+                (go
+                  next
+                  (line
+                    (put
+                      text
+                      (if (and inline (int> (output-column out) 0))
+                        (put " " out)
+                        (indent body (line out))))))]
+              [_
+                (let [top (int< start 0)
+                      pair-space (and bindings (int= (mod count 2) 1))
+                      header-space (and
+                                     (not bindings)
+                                     (and (int= count 1) (body-form? head)))
+                      same-line (or pair-space header-space)
+                      target (if top 0 (if bindings (+ start 1) body))
+                      out (if (int= count 0)
+                            (indent
+                              (if top
+                                0
+                                (if (int> (output-breaks out) 0)
+                                  target
+                                  (+ start 1)))
+                              out)
+                            (if same-line
+                              (if (int> (output-breaks out) 0)
+                                (indent target out)
+                                (put " " out))
+                              (indent target (line out))))
+                      child-start (output-column out)
+                      let-bindings (and (str= head "let") (int= count 1))]
+                  (go
+                    (Node
+                      child-start
+                      let-bindings
+                      node
+                      (Sequence
+                        start
+                        body
+                        head
+                        bindings
+                        nodes
+                        (+ i 1)
+                        (+ count 1)
+                        rest))
+                    out))])))]))
+  (go
+    (Sequence -1 0 "" false (reader.cst-file-nodes file) 0 0 Done)
+    (Output str.builder-empty 0 2)))
+
+(decl format-source : Int -> String -> Result span.Diagnostic String)
+(define (format-source file-id source)
+  (match (reader.read-cst file-id source)
+    [(Err diagnostic) (Err diagnostic)]
+    [(Ok file) (Ok (format-cst file))]))

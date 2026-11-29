@@ -1,0 +1,58 @@
+(module gneiss.fmt-cli)
+(import gneiss.fmt as fmt)
+(import gneiss.span as span)
+(import gneiss.str as str)
+(export main)
+
+(define (report path source message)
+  (io-eprintln
+    (span.format-diagnostic
+      (span.source-file 0 path source)
+      (span.Diagnostic (span.Span 0 0 0) message)))
+  1)
+
+(define (process mode path)
+  (match (io-read-file path)
+    [(Err message) (report path "" message)]
+    [(Ok source)
+      (match (fmt.format-source 0 source)
+        [(Err diagnostic)
+          (io-eprintln
+            (span.format-diagnostic (span.source-file 0 path source) diagnostic))
+          1]
+        [(Ok formatted)
+          (if (str= mode "stdout")
+            (let [_ (io-print formatted)] 0)
+            (if (str= source formatted)
+              0
+              (if (str= mode "check")
+                (let [_ (io-eprintln (str-concat "unformatted: " path))] 1)
+                (match (io-write-file path formatted)
+                  [(Ok _) 0]
+                  [(Err message) (report path source message)]))))])]))
+
+(define (usage _)
+  (io-eprintln "usage: fmt-cli <file> | --check <file>... | --write <file>...")
+  1)
+
+(decl main : [String] -> Int)
+(define (main args)
+  (define (many mode i status)
+    (if (int= i (vec-len args))
+      status
+      (let [path (vec-get i args)
+            result (if (str.starts-with? "-" path)
+                     (let [_ (io-eprintln (str-concat "unknown flag: " path))]
+                       1)
+                     (process mode path))]
+        (many mode (+ i 1) (if (int= result 0) status 1)))))
+  (if (int= (vec-len args) 0)
+    (usage ())
+    (let [first (vec-get 0 args)]
+      (if (or (str= first "--check") (str= first "--write"))
+        (if (int= (vec-len args) 1)
+          (usage ())
+          (many (if (str= first "--check") "check" "write") 1 0))
+        (if (str.starts-with? "-" first)
+          (let [_ (io-eprintln (str-concat "unknown flag: " first))] 1)
+          (if (int= (vec-len args) 1) (process "stdout" first) (usage ())))))))

@@ -1,9 +1,28 @@
 (module gneiss.str)
 (import gneiss.char as char)
 (import gneiss.vec as vec)
-(export empty is-empty? byte-len byte-at slice-bytes starts-with? ends-with?
-  contains-char? index-of-byte split-lines join repeat trim escape-string escape-char
-  StrBuilder builder-empty builder-push builder-push-char builder-push-line builder-finish)
+(export
+  empty
+  is-empty?
+  byte-len
+  byte-at
+  slice-bytes
+  starts-with?
+  ends-with?
+  contains-char?
+  index-of-byte
+  split-lines
+  join
+  repeat
+  trim
+  escape-string
+  escape-char
+  StrBuilder
+  builder-empty
+  builder-push
+  builder-push-char
+  builder-push-line
+  builder-finish)
 
 ; Buckets are newest-first with strictly increasing power-of-two chunk counts.
 ; Each chunk participates in at most log N merges, preserving insertion order.
@@ -51,32 +70,38 @@
 ; Compare bytes rather than slicing: a mismatched prefix may end mid-scalar.
 (define (matches-at offset needle text)
   (define (go i)
-    (if (int= i (str-byte-len needle)) true
+    (if (int= i (str-byte-len needle))
+      true
       (if (int= (str-byte-at i needle) (str-byte-at (+ offset i) text))
-        (go (+ i 1)) false)))
+        (go (+ i 1))
+        false)))
   (go 0))
 
 (decl starts-with? : String -> String -> Bool)
 (define (starts-with? prefix text)
-  (and (int<= (str-byte-len prefix) (str-byte-len text))
+  (and
+    (int<= (str-byte-len prefix) (str-byte-len text))
     (matches-at 0 prefix text)))
 (decl ends-with? : String -> String -> Bool)
 (define (ends-with? suffix text)
-  (and (int<= (str-byte-len suffix) (str-byte-len text))
+  (and
+    (int<= (str-byte-len suffix) (str-byte-len text))
     (matches-at (- (str-byte-len text) (str-byte-len suffix)) suffix text)))
 
 (decl contains-char? : Char -> String -> Bool)
 (define (contains-char? needle text)
   (let [chars (str->chars text)]
     (define (go i)
-      (if (int= i (vec-len chars)) false
+      (if (int= i (vec-len chars))
+        false
         (if (char= needle (vec-get i chars)) true (go (+ i 1)))))
     (go 0)))
 
 (decl index-of-byte : Int -> String -> Option Int)
 (define (index-of-byte byte text)
   (define (go i)
-    (if (int= i (str-byte-len text)) None
+    (if (int= i (str-byte-len text))
+      None
       (if (int= byte (str-byte-at i text)) (Some i) (go (+ i 1)))))
   (go 0))
 
@@ -87,40 +112,54 @@
   (define (go start i acc)
     (if (int= i (str-byte-len text))
       (vec.builder-finish
-        (if (int< start i) (vec.builder-push (str-slice-bytes start i text) acc) acc))
+        (if (int< start i)
+          (vec.builder-push (str-slice-bytes start i text) acc)
+          acc))
       (if (int= 10 (str-byte-at i text))
-        (let [end (if (and (int> i start) (int= 13 (str-byte-at (- i 1) text))) (- i 1) i)]
-          (go (+ i 1) (+ i 1) (vec.builder-push (str-slice-bytes start end text) acc)))
+        (let [end (if (and (int> i start) (int= 13 (str-byte-at (- i 1) text)))
+                    (- i 1)
+                    i)]
+          (go
+            (+ i 1)
+            (+ i 1)
+            (vec.builder-push (str-slice-bytes start end text) acc)))
         (go start (+ i 1) acc))))
   (go 0 0 vec.builder-empty))
 
 (decl join : String -> [String] -> String)
 (define (join separator parts)
   (define (go i acc)
-    (if (int= i (vec-len parts)) (builder-finish acc)
-      (go (+ i 1) (builder-push (vec-get i parts)
-        (if (int= i 0) acc (builder-push separator acc))))))
+    (if (int= i (vec-len parts))
+      (builder-finish acc)
+      (go
+        (+ i 1)
+        (builder-push
+          (vec-get i parts)
+          (if (int= i 0) acc (builder-push separator acc))))))
   (go 0 builder-empty))
 
 ; Nonpositive counts produce the empty string.
 (decl repeat : Int -> String -> String)
 (define (repeat count text)
   (define (go n acc)
-    (if (int<= n 0) (builder-finish acc)
-      (go (- n 1) (builder-push text acc))))
+    (if (int<= n 0) (builder-finish acc) (go (- n 1) (builder-push text acc))))
   (go count builder-empty))
 
 (decl trim : String -> String)
 (define (trim text)
   (let [chars (str->chars text) n (vec-len chars)]
     (define (left i)
-      (if (and (int< i n) (char.is-whitespace? (vec-get i chars))) (left (+ i 1)) i))
+      (if (and (int< i n) (char.is-whitespace? (vec-get i chars)))
+        (left (+ i 1))
+        i))
     (define (right start end)
       (if (and (int> end start) (char.is-whitespace? (vec-get (- end 1) chars)))
-        (right start (- end 1)) end))
+        (right start (- end 1))
+        end))
     (let [start (left 0)] (chars->str (vec-slice start (right start n) chars)))))
 
-(define (control? code) (or (int< code 32) (and (int>= code 127) (int<= code 159))))
+(define (control? code)
+  (or (int< code 32) (and (int>= code 127) (int<= code 159))))
 (define (hex code)
   (define (go n acc)
     (let [digit (str-slice-bytes (mod n 16) (+ (mod n 16) 1) "0123456789abcdef")
@@ -145,17 +184,30 @@
 (define (escape-string text)
   (let [parts (str->chars text)]
     (define (go i acc)
-      (if (int= i (vec-len parts)) (builder-finish (builder-push "\"" acc))
+      (if (int= i (vec-len parts))
+        (builder-finish (builder-push "\"" acc))
         (go (+ i 1) (builder-push (escape-string-part (vec-get i parts)) acc))))
     (go 0 (builder-push "\"" builder-empty))))
 
 ; Rust char::is_whitespace uses Unicode White_Space, not the lexer's ASCII class.
 (define (unicode-space? n)
-  (or (and (int>= n 9) (int<= n 13))
-    (or (int= n 32) (or (int= n 133) (or (int= n 160)
-      (or (int= n 5760) (or (and (int>= n 8192) (int<= n 8202))
-        (or (int= n 8232) (or (int= n 8233) (or (int= n 8239)
-          (or (int= n 8287) (int= n 12288))))))))))))
+  (or
+    (and (int>= n 9) (int<= n 13))
+    (or
+      (int= n 32)
+      (or
+        (int= n 133)
+        (or
+          (int= n 160)
+          (or
+            (int= n 5760)
+            (or
+              (and (int>= n 8192) (int<= n 8202))
+              (or
+                (int= n 8232)
+                (or
+                  (int= n 8233)
+                  (or (int= n 8239) (or (int= n 8287) (int= n 12288))))))))))))
 
 (decl escape-char : Char -> String)
 (define (escape-char c)
@@ -164,7 +216,9 @@
     [#\newline "#\\newline"]
     [#\tab "#\\tab"]
     [#\return "#\\return"]
-    [_ (if (or (control? (char->int c))
-          (or (unicode-space? (char->int c)) (contains-char? c "()[];\"{}")))
+    [_
+      (if (or
+            (control? (char->int c))
+            (or (unicode-space? (char->int c)) (contains-char? c "()[];\"{}")))
         (str-concat "#" (unicode-escape c))
         (str-concat "#\\" (chars->str [c])))]))
