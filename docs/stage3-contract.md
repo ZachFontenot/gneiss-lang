@@ -84,8 +84,14 @@ All `lib/gneiss/compiler/*.gneiss` files must also stay canonically formatted un
 - Within a single top-level SCC, `next_ty` and `next_local` remain strictly monotonic so `TyVarId`s and `LocalId`s never collide or shadow inside a `CoreDef` (as required by `src/core/verify.rs`).
 - **Split `Env` for self-hosting performance:** `infer` should separate `globals : StrMap Binding` (top-level `Global`s, `Ctor`s, and `Prim`s, whose schemes are always closed) from `locals : StrMap Binding` (`Local` bindings) so `env-free` scans only `locals` during `let` generalization rather than walking hundreds of closed top-level/primitive bindings on every `let`.
 
-### 2.3 Determinism & Minimal `CoreDef.deps`
+### 2.3 Determinism, Complexity Budgets & Minimal `CoreDef.deps`
 
+- All `lib/gneiss/compiler/*.gneiss` passes must follow the **Gneiss Implementation Standards** in `AGENTS.md` (no `vec-slice`/`vec-concat` in recursive loops, no repeated per-node subtree traversals, no per-call constant lookup allocations, `StrMap`/`IntMap` instead of linear scans, carried indents/accumulators). Expected pass budgets:
+  - `parser`: $O(N \log N)$ single-pass AST construction (index-sliced `parse-type` without `vec-slice`, single-boundary `check-linear` rather than per-node, `match` for reserved words, zero-slice identifier casing).
+  - `sexp`: $O(N \log N)$ formatting via explicit work stack, carried `indent : String`, and `str.StrBuilder`.
+  - `resolve`: $O((V + E) \log V)$ symbol resolution, free-name collection, and Tarjan SCCs over `StrMap`/`IntMap` tables.
+  - `exhaust`: linear row specialization per column without quadratic matrix copying.
+  - `infer`: single-pass `Uf` unification over persistent `IntMap`, single per-SCC zonk + `Uf` reset, split `globals`/`locals` `Env`, and $O(|E| \log |E|)$ `deps` collection.
 - All ordered maps (`IntMap`, `StrMap`), SCC sorting, `TyVarId`/`LocalId` allocation, and dependency lists must be 100% deterministic so Stage 2 and Stage 3 emit **byte-for-byte identical** Core S-exprs.
 - `CoreDef.deps` is ordered canonically: all `DepRef::Type` entries first, sorted ascending by 16-char lowercase hex `TypeId` (which matches unsigned `u64` numeric order), followed by all `DepRef::Def` entries sorted lexicographically by `DefId` (deduplicated).
 - Every `CoreDef.deps` must contain the exact minimal set of `TypeId`s and `DefId`s required by `src/core/verify.rs`, including:

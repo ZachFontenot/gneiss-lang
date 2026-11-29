@@ -1,0 +1,185 @@
+(module gneiss.compiler.prims)
+(import gneiss.compiler.core as core)
+(import gneiss.str as str)
+(import gneiss.vec as vec)
+(export
+  option-type-id
+  result-type-id
+  pair-type-id
+  prelude-types
+  prim-names
+  prim-signature)
+(decl option-type-id : String)
+(define option-type-id "0000000000000001")
+(decl result-type-id : String)
+(define result-type-id "0000000000000002")
+(decl pair-type-id : String)
+(define pair-type-id "0000000000000003")
+(decl prelude-types : [core.CoreTypeDecl])
+(define prelude-types
+  [(core.CoreTypeDecl
+     option-type-id
+     "Option"
+     [0]
+     [(core.CoreCtorDecl (core.CtorId option-type-id 0) "None" [])
+       (core.CoreCtorDecl
+         (core.CtorId option-type-id 1)
+         "Some"
+         [(core.TyVar 0)])]
+     core.empty-span)
+    (core.CoreTypeDecl
+      result-type-id
+      "Result"
+      [0 1]
+      [(core.CoreCtorDecl (core.CtorId result-type-id 0) "Err" [(core.TyVar 0)])
+        (core.CoreCtorDecl (core.CtorId result-type-id 1) "Ok" [(core.TyVar 1)])]
+      core.empty-span)
+    (core.CoreTypeDecl
+      pair-type-id
+      "Pair"
+      [0 1]
+      [(core.CoreCtorDecl
+         (core.CtorId pair-type-id 0)
+         "Pair"
+         [(core.TyVar 0) (core.TyVar 1)])]
+      core.empty-span)])
+(decl prim-names : [String])
+(define prim-names
+  ["+"
+    "-"
+    "*"
+    "/"
+    "mod"
+    "neg"
+    "int="
+    "int<"
+    "int<="
+    "int>"
+    "int>="
+    "int->str"
+    "str->int"
+    "not"
+    "bool="
+    "char="
+    "char<"
+    "char->int"
+    "int->char"
+    "str="
+    "str<"
+    "str-concat"
+    "str-byte-len"
+    "str-byte-at"
+    "str-slice-bytes"
+    "str->chars"
+    "chars->str"
+    "vec-len"
+    "vec-get"
+    "vec-get-opt"
+    "vec-push"
+    "vec-concat"
+    "vec-slice"
+    "vec-map"
+    "vec-fold"
+    "vec-from-fn"
+    "int-map-empty"
+    "int-map-get"
+    "int-map-insert"
+    "int-map-remove"
+    "int-map-entries"
+    "str-map-empty"
+    "str-map-get"
+    "str-map-insert"
+    "str-map-remove"
+    "str-map-entries"
+    "panic"
+    "io-read-file"
+    "io-write-file"
+    "io-is-file?"
+    "io-print"
+    "io-println"
+    "io-eprintln"
+    "io-read-line"])
+
+; The vector lists argument types followed by the result, just as the seed table.
+(define (signature vars types)
+  (define (loop index body)
+    (if (int< index 0)
+      (core.TypeScheme vars body)
+      (loop (- index 1) (core.TyFun (vec-get index types) body))))
+  (Some (loop (- (vec-len types) 2) (vec-get (- (vec-len types) 1) types))))
+(decl prim-signature : String -> Option core.TypeScheme)
+(define (prim-signature name)
+  (let [i (core.TyPrim core.PrimInt)
+        b (core.TyPrim core.PrimBool)
+        c (core.TyPrim core.PrimChar)
+        s (core.TyPrim core.PrimString)
+        u (core.TyPrim core.PrimUnit)
+        a (core.TyVar 0)
+        z (core.TyVar 1)
+        v (core.TyVec a)
+        opt (fn [t] (core.TyAdt option-type-id [t]))
+        res (fn [t] (core.TyAdt result-type-id [s t]))]
+    (match name
+      ["+" (signature [] [i i i])]
+      ["-" (signature [] [i i i])]
+      ["*" (signature [] [i i i])]
+      ["/" (signature [] [i i i])]
+      ["mod" (signature [] [i i i])]
+      ["neg" (signature [] [i i])]
+      ["int=" (signature [] [i i b])]
+      ["int<" (signature [] [i i b])]
+      ["int<=" (signature [] [i i b])]
+      ["int>" (signature [] [i i b])]
+      ["int>=" (signature [] [i i b])]
+      ["int->str" (signature [] [i s])]
+      ["str->int" (signature [] [s (opt i)])]
+      ["not" (signature [] [b b])]
+      ["bool=" (signature [] [b b b])]
+      ["char=" (signature [] [c c b])]
+      ["char<" (signature [] [c c b])]
+      ["char->int" (signature [] [c i])]
+      ["int->char" (signature [] [i (opt c)])]
+      ["str=" (signature [] [s s b])]
+      ["str<" (signature [] [s s b])]
+      ["str-concat" (signature [] [s s s])]
+      ["str-byte-len" (signature [] [s i])]
+      ["str-byte-at" (signature [] [i s i])]
+      ["str-slice-bytes" (signature [] [i i s s])]
+      ["str->chars" (signature [] [s (core.TyVec c)])]
+      ["chars->str" (signature [] [(core.TyVec c) s])]
+      ["vec-len" (signature [0] [v i])]
+      ["vec-get" (signature [0] [i v a])]
+      ["vec-get-opt" (signature [0] [i v (opt a)])]
+      ["vec-push" (signature [0] [a v v])]
+      ["vec-concat" (signature [0] [v v v])]
+      ["vec-slice" (signature [0] [i i v v])]
+      ["vec-map" (signature [0 1] [(core.TyFun a z) v (core.TyVec z)])]
+      ["vec-fold" (signature [0 1] [(core.TyFun z (core.TyFun a z)) z v z])]
+      ["vec-from-fn" (signature [0] [i (core.TyFun i a) v])]
+      ["int-map-empty" (signature [0] [(core.TyIntMap a)])]
+      ["int-map-get" (signature [0] [i (core.TyIntMap a) (opt a)])]
+      ["int-map-insert"
+        (signature [0] [i a (core.TyIntMap a) (core.TyIntMap a)])]
+      ["int-map-remove" (signature [0] [i (core.TyIntMap a) (core.TyIntMap a)])]
+      ["int-map-entries"
+        (signature
+          [0]
+          [(core.TyIntMap a) (core.TyVec (core.TyAdt pair-type-id [i a]))])]
+      ["str-map-empty" (signature [0] [(core.TyStrMap a)])]
+      ["str-map-get" (signature [0] [s (core.TyStrMap a) (opt a)])]
+      ["str-map-insert"
+        (signature [0] [s a (core.TyStrMap a) (core.TyStrMap a)])]
+      ["str-map-remove" (signature [0] [s (core.TyStrMap a) (core.TyStrMap a)])]
+      ["str-map-entries"
+        (signature
+          [0]
+          [(core.TyStrMap a) (core.TyVec (core.TyAdt pair-type-id [s a]))])]
+      ["panic" (signature [0] [s a])]
+      ["io-read-file" (signature [] [s (res s)])]
+      ["io-write-file" (signature [] [s s (res u)])]
+      ["io-is-file?" (signature [] [s b])]
+      ["io-print" (signature [] [s u])]
+      ["io-println" (signature [] [s u])]
+      ["io-eprintln" (signature [] [s u])]
+      ["io-read-line" (signature [] [u (opt s)])]
+      [_ None])))

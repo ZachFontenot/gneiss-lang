@@ -2,7 +2,7 @@
 
 ## 1. Project Outline & Goals
 
-**Gneiss** is a Scheme-shaped, eagerly evaluated, curried, data-last language with Hindley–Milner static type inference, algebraic data types, nominal records, and a live development environment. Ordinary source files and Git remain authoritative; the runtime enables inspecting live values, repairing incompatible edits, and publishing coherent generations without silently changing the types of retained values.
+**Gneiss** is a Scheme-shaped, eagerly evaluated, curried, data-last language with Hindley–Milner static type inference, algebraic data types, nominal records, and a live development environment. The runtime enables inspecting live values, repairing incompatible edits, and publishing coherent generations without silently changing the types of retained values.
 
 ### Authoritative Specs
 Read these before making architectural or language changes:
@@ -40,6 +40,18 @@ Read these before making architectural or language changes:
 - **Accurate `CoreDef.deps`:** Every definition must declare the exact minimal `TypeId`s and `DefId`s it depends on (load-bearing for live-update impact analysis).
 - **No silent spec drift:** Do not add deferred features (macros, type classes, structural/row-polymorphic records, built-in n-ary tuples, guards, or-patterns, mutable refs, concurrency) or alter surface/primitive semantics without updating `docs/core-contract.md`.
 - **Baseline file:** Leave `examples/basic.gneiss` untouched unless explicitly requested.
+
+### Gneiss Implementation Standards (`lib/gneiss/**`)
+Gneiss runs on an unoptimized bytecode VM with no constant hoisting, allocation elision, or slice fusion. Every Gneiss module in `lib/gneiss/` must respect the VM cost model:
+- **No hidden $O(N^2)$ sequence or tree traps:**
+  - Never call `vec-slice`, `vec-concat`, or `str-slice-bytes` inside a loop or recursion to shrink/grow a sequence — pass `(vec, start, end)` indices or accumulate with `vec.VecBuilder` / `str.StrBuilder` / `list.List`.
+  - Never run a whole-subtree validation or traversal pass (`check-linear`, `free-vars`, `zonk`, `deps`) inside every recursive AST/IR node — run it once at the boundary or thread an accumulator single-pass.
+  - Never recompute derived prefixes/indents (`str.repeat depth ...`) inside per-node loops — carry the accumulated value down.
+- **No hot-path constant allocations:**
+  - Never construct constant lookup vectors/maps inside a called function (e.g. `["module" "import" ...]`) — use a flat `match` or top-level `define`.
+  - On hot identifier/token checks, prefer ASCII byte scanning (`str-byte-at`) or direct indexing over `str->chars` + `vec-slice`.
+- **Use $O(\log N)$ maps, not linear scans:** Symbol, type, definition, and SCC tables must use `StrMap` / `IntMap` rather than linear vector scans inside loops.
+- **Readable, maintainable code:** Use descriptive binding names in compiler passes, extract shared helpers instead of duplicating >15-line branches, and prefer explicit work stacks or threaded accumulators over deeply nested CPS where clearer.
 
 ### Repository Map
 - `docs/` — design doc and Stage 0 Core Contract.
@@ -101,4 +113,6 @@ This repository is developed with a **spec-first, coordinator/implementer workfl
      rex send-key -b <COORDINATOR_BLOCK_ID> enter
    ```
    *(Include a fallback instruction to skip the ping and finish normally if the worker's sandbox blocks the Rex socket.)*
-6. **Review loop:** After a worker finishes, the reviewer inspects the diff, runs `cargo test` and `cargo clippy --all-targets -- -D warnings`, checks test granularity and behavior assertions, and either commits or sends a targeted follow-up pass.
+6. **Pre-Done self-audit & review loop:**
+   - Before pinging "Done", the worker must inspect per-test elapsed times (**any single test taking >2s in debug or >0.25s in release is a red flag** to profile and fix, or explicitly justify) and audit the diff for: (a) `vec-slice`/`vec-concat` inside loops/recursion, (b) repeated subtree traversals, (c) per-call constant allocations, and (d) duplicated branches.
+   - After a worker finishes, the reviewer inspects the diff, runs `cargo test` and `cargo clippy --all-targets -- -D warnings`, checks test granularity, timings, and behavior assertions, and either commits or sends a targeted follow-up pass.

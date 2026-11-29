@@ -1,0 +1,263 @@
+(module gneiss.compiler.core)
+(import gneiss.span as span)
+(import gneiss.vec as vec)
+(import gneiss.list as list)
+(export
+  Literal
+  CtorId
+  PrimType
+  CoreType
+  TypeScheme
+  CoreCtorDecl
+  CoreTypeDecl
+  DepRef
+  CoreRecBinding
+  CoreCaseArm
+  CoreExpr
+  CoreDef
+  CoreProgram
+  literal-ty
+  ty-fun
+  ty-vec
+  scheme-mono
+  substitute
+  free-ty-vars
+  map-expr-types
+  empty-span)
+
+(define-type Literal
+  (LitInt Int)
+  (LitBool Bool)
+  LitUnit
+  (LitChar Char)
+  (LitString String))
+(define-record CtorId [ty : String] [tag : Int])
+(define-type PrimType PrimInt PrimBool PrimUnit PrimChar PrimString)
+(define-type CoreType
+  (TyVar Int)
+  (TyPrim PrimType)
+  (TyVec CoreType)
+  (TyIntMap CoreType)
+  (TyStrMap CoreType)
+  (TyAdt String [CoreType])
+  (TyFun CoreType CoreType))
+(define-record TypeScheme [vars : [Int]] [body : CoreType])
+(define-record CoreCtorDecl [id : CtorId] [name : String] [fields : [CoreType]])
+(define-record CoreTypeDecl
+  [id : String]
+  [name : String]
+  [params : [Int]]
+  [ctors : [CoreCtorDecl]]
+  [span : span.Span])
+(define-type DepRef (DepDef String TypeScheme) (DepType String))
+(define-record CoreRecBinding [id : Int] [ty : CoreType] [rhs : CoreExpr])
+(define-type CoreCaseArm
+  (ArmCtor CtorId [Pair Int CoreType] CoreExpr)
+  (ArmLit Literal CoreExpr))
+(define-type CoreExpr
+  (Lit Literal span.Span)
+  (Local Int [CoreType] span.Span)
+  (Global String [CoreType] span.Span)
+  (Ctor CtorId [CoreType] span.Span)
+  (Prim String [CoreType] span.Span)
+  (Lam Int CoreType CoreExpr span.Span)
+  (App CoreExpr CoreExpr span.Span)
+  (Let Int [Int] CoreType CoreExpr CoreExpr span.Span)
+  (LetRec [Int] [CoreRecBinding] CoreExpr span.Span)
+  (If CoreExpr CoreExpr CoreExpr span.Span)
+  (Case CoreExpr CoreType CoreType [CoreCaseArm] (Option CoreExpr) span.Span)
+  (VecLit CoreType [CoreExpr] span.Span))
+(define-record CoreDef
+  [id : String]
+  [scheme : TypeScheme]
+  [body : CoreExpr]
+  [deps : [DepRef]]
+  [span : span.Span])
+(define-record CoreProgram [types : [CoreTypeDecl]] [defs : [CoreDef]])
+(decl literal-ty : Literal -> CoreType)
+(define (literal-ty lit)
+  (TyPrim
+    (match lit
+      [(LitInt _) PrimInt]
+      [(LitBool _) PrimBool]
+      [LitUnit PrimUnit]
+      [(LitChar _) PrimChar]
+      [(LitString _) PrimString])))
+(decl ty-fun : CoreType -> CoreType -> CoreType)
+(define ty-fun TyFun)
+(decl ty-vec : CoreType -> CoreType)
+(define ty-vec TyVec)
+(decl scheme-mono : CoreType -> TypeScheme)
+(define (scheme-mono ty) (TypeScheme [] ty))
+
+; Work and result stacks keep every tree traversal independent of VM depth.
+(define-type TypeWork (TypeVisit CoreType) (TypeBuild CoreType Int))
+(define (type-children ty)
+  (match ty
+    [(TyVec a) [a]]
+    [(TyIntMap a) [a]]
+    [(TyStrMap a) [a]]
+    [(TyAdt _ args) args]
+    [(TyFun a b) [a b]]
+    [_ []]))
+(define (take-results n results acc)
+  (if (int= n 0)
+    (Pair (vec.from-list acc) results)
+    (match results
+      [(list.Cons x xs) (take-results (- n 1) xs (list.Cons x acc))]
+      [list.Nil (panic "empty traversal stack")])))
+(define (rebuild-type ty children)
+  (match ty
+    [(TyVec _) (TyVec (vec-get 0 children))]
+    [(TyIntMap _) (TyIntMap (vec-get 0 children))]
+    [(TyStrMap _) (TyStrMap (vec-get 0 children))]
+    [(TyAdt id _) (TyAdt id children)]
+    [(TyFun _ _) (TyFun (vec-get 0 children) (vec-get 1 children))]
+    [_ ty]))
+(decl substitute : IntMap CoreType -> CoreType -> CoreType)
+(define (substitute substitutions ty)
+  (define (loop work results)
+    (match work
+      [list.Nil
+        (match results
+          [(list.Cons value _) value]
+          [_ (panic "empty type result")])]
+      [(list.Cons job rest)
+        (match job
+          [(TypeVisit node)
+            (match node
+              [(TyVar id)
+                (loop
+                  rest
+                  (list.Cons
+                    (match (int-map-get id substitutions)
+                      [(Some replacement) replacement]
+                      [None node])
+                    results))]
+              [_
+                (let [children (type-children node)]
+                  (loop
+                    (vec-fold
+                      (fn [stack child] (list.Cons (TypeVisit child) stack))
+                      (list.Cons (TypeBuild node (vec-len children)) rest)
+                      (vec.rev children))
+                    results))])]
+          [(TypeBuild node count)
+            (let [(Pair children remaining) (take-results
+                                              count
+                                              results
+                                              list.Nil)]
+              (loop rest (list.Cons (rebuild-type node children) remaining)))])]))
+  (loop (list.Cons (TypeVisit ty) list.Nil) list.Nil))
+(decl free-ty-vars : CoreType -> IntMap Bool -> IntMap Bool)
+(define (free-ty-vars ty initial)
+  (define (loop work found)
+    (match work
+      [list.Nil found]
+      [(list.Cons node rest)
+        (match node
+          [(TyVar id) (loop rest (int-map-insert id true found))]
+          [_
+            (loop
+              (vec-fold
+                (fn [stack child] (list.Cons child stack))
+                rest
+                (type-children node))
+              found)])]))
+  (loop (list.Cons ty list.Nil) initial))
+
+(define-type ExprWork (ExprVisit CoreExpr) (ExprBuild CoreExpr Int))
+(define (arm-body arm)
+  (match arm [(ArmCtor _ _ body) body] [(ArmLit _ body) body]))
+(define (expr-children expr)
+  (match expr
+    [(Lam _ _ body _) [body]]
+    [(App f a _) [f a]]
+    [(Let _ _ _ rhs body _) [rhs body]]
+    [(LetRec _ bindings body _)
+      (vec-concat (vec-map core-rec-binding-rhs bindings) [body])]
+    [(If c t e _) [c t e]]
+    [(Case scrutinee _ _ arms default _)
+      (vec-concat
+        [scrutinee]
+        (vec-concat
+          (vec-map arm-body arms)
+          (match default [None []] [(Some e) [e]])))]
+    [(VecLit _ elems _) elems]
+    [_ []]))
+(define (rebuild-expr f expr children)
+  (match expr
+    [(Lit _ _) expr]
+    [(Local id args sp) (Local id (vec-map f args) sp)]
+    [(Global id args sp) (Global id (vec-map f args) sp)]
+    [(Ctor id args sp) (Ctor id (vec-map f args) sp)]
+    [(Prim op args sp) (Prim op (vec-map f args) sp)]
+    [(Lam id ty _ sp) (Lam id (f ty) (vec-get 0 children) sp)]
+    [(App _ _ sp) (App (vec-get 0 children) (vec-get 1 children) sp)]
+    [(Let id vars ty _ _ sp)
+      (Let id vars (f ty) (vec-get 0 children) (vec-get 1 children) sp)]
+    [(LetRec vars bindings _ sp)
+      (LetRec
+        vars
+        (vec.map-indexed
+          (fn [i binding]
+            (CoreRecBinding
+              (core-rec-binding-id binding)
+              (f (core-rec-binding-ty binding))
+              (vec-get i children)))
+          bindings)
+        (vec-get (vec-len bindings) children)
+        sp)]
+    [(If _ _ _ sp)
+      (If (vec-get 0 children) (vec-get 1 children) (vec-get 2 children) sp)]
+    [(Case _ scrutinee-ty result-ty arms default sp)
+      (Case
+        (vec-get 0 children)
+        (f scrutinee-ty)
+        (f result-ty)
+        (vec.map-indexed
+          (fn [i arm]
+            (let [body (vec-get (+ i 1) children)]
+              (match arm
+                [(ArmCtor id binders _)
+                  (ArmCtor
+                    id
+                    (vec-map
+                      (fn [binder] (let [(Pair id ty) binder] (Pair id (f ty))))
+                      binders)
+                    body)]
+                [(ArmLit lit _) (ArmLit lit body)])))
+          arms)
+        (match default
+          [None None]
+          [(Some _) (Some (vec-get (+ 1 (vec-len arms)) children))])
+        sp)]
+    [(VecLit ty _ sp) (VecLit (f ty) children sp)]))
+(decl map-expr-types : (CoreType -> CoreType) -> CoreExpr -> CoreExpr)
+(define (map-expr-types f expr)
+  (define (loop work results)
+    (match work
+      [list.Nil
+        (match results
+          [(list.Cons value _) value]
+          [_ (panic "empty expression result")])]
+      [(list.Cons job rest)
+        (match job
+          [(ExprVisit node)
+            (let [children (expr-children node)]
+              (loop
+                (vec-fold
+                  (fn [stack child] (list.Cons (ExprVisit child) stack))
+                  (list.Cons (ExprBuild node (vec-len children)) rest)
+                  (vec.rev children))
+                results))]
+          [(ExprBuild node count)
+            (let [(Pair children remaining) (take-results
+                                              count
+                                              results
+                                              list.Nil)]
+              (loop rest (list.Cons (rebuild-expr f node children) remaining)))])]))
+  (loop (list.Cons (ExprVisit expr) list.Nil) list.Nil))
+
+(decl empty-span : span.Span)
+(define empty-span (span.Span 0 0 0))

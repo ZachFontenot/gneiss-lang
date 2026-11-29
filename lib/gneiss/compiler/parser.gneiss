@@ -1,0 +1,885 @@
+(module gneiss.compiler.parser)
+(import gneiss.reader as reader)
+(import gneiss.compiler.ast as ast)
+(import gneiss.compiler.core as core)
+(import gneiss.span as span)
+(import gneiss.vec as vec)
+(import gneiss.str as str)
+(import gneiss.list as list)
+(export parse parse-forms)
+; Parsing uses continuation-passing style: recursive descent and every
+; continuation call are tail calls. Tree depth consumes heap closures, never
+; VM call frames. Ordered collection loops preserve the seed diagnostic order.
+(define (collect-from start f xs continuation)
+  (define (go i out continuation)
+    (if (int= i (vec-len xs))
+      (continuation (vec.builder-finish out))
+      (f
+        (vec-get i xs)
+        (fn [x] (go (+ i 1) (vec.builder-push x out) continuation)))))
+  (go start vec.builder-empty continuation))
+(define (collect f xs continuation) (collect-from 0 f xs continuation))
+(define (tail n xs) (vec-slice n (vec-len xs) xs))
+(define (error s m) (Err (span.Diagnostic (reader.sexp-span s) m)))
+(define (atom-text s)
+  (match (reader.sexp-kind s) [(reader.SexpAtom n) n] [_ ""]))
+(define (atom s continuation)
+  (match (reader.sexp-kind s)
+    [(reader.SexpAtom n) (continuation n)]
+    [_ (error s "expected identifier")]))
+(define (items paren s continuation)
+  (match (reader.sexp-kind s)
+    [(reader.SexpList d xs)
+      (if (match d [reader.Paren paren] [reader.Bracket (not paren)])
+        (continuation xs)
+        (error s "unexpected delimiter or atom"))]
+    [_ (error s "unexpected delimiter or atom")]))
+(define (head s)
+  (match (reader.sexp-kind s)
+    [(reader.SexpList reader.Paren xs)
+      (if (int= 0 (vec-len xs)) "" (atom-text (vec-get 0 xs)))]
+    [_ ""]))
+(define (reserved n)
+  (match n
+    ["module" true]
+    ["import" true]
+    ["as" true]
+    ["export" true]
+    ["define-type" true]
+    ["define-record" true]
+    ["decl" true]
+    ["define" true]
+    ["define-fn" true]
+    ["fn" true]
+    ["let" true]
+    ["if" true]
+    ["match" true]
+    ["and" true]
+    ["or" true]
+    ["~>" true]
+    ["->" true]
+    [_ false]))
+(define (byte-upper? b) (and (int>= b 65) (int<= b 90)))
+(define (byte-lower? b) (and (int>= b 97) (int<= b 122)))
+(define (byte-alnum? b)
+  (or (byte-lower? b) (or (byte-upper? b) (and (int>= b 48) (int<= b 57)))))
+(define (byte-cont-upper? b)
+  (or
+    (byte-alnum? b)
+    (match b [45 true] [95 true] [63 true] [33 true] [_ false])))
+(define (byte-start-lower? b)
+  (or
+    (byte-lower? b)
+    (match b
+      [43 true]
+      [45 true]
+      [42 true]
+      [47 true]
+      [60 true]
+      [62 true]
+      [61 true]
+      [126 true]
+      [36 true]
+      [38 true]
+      [124 true]
+      [94 true]
+      [37 true]
+      [_ false])))
+(define (byte-cont-lower? b)
+  (or
+    (byte-alnum? b)
+    (match b
+      [45 true]
+      [95 true]
+      [63 true]
+      [33 true]
+      [39 true]
+      [47 true]
+      [60 true]
+      [62 true]
+      [61 true]
+      [43 true]
+      [42 true]
+      [126 true]
+      [36 true]
+      [38 true]
+      [124 true]
+      [94 true]
+      [37 true]
+      [_ false])))
+(define (cased first rest n)
+  (let [len (str-byte-len n)]
+    (define (go i)
+      (if (int= i len) true (if (rest (str-byte-at i n)) (go (+ i 1)) false)))
+    (and (int> len 0) (and (first (str-byte-at 0 n)) (go 1)))))
+(define (upper n) (cased byte-upper? byte-cont-upper? n))
+(define (lower n) (cased byte-start-lower? byte-cont-lower? n))
+(define (named up s continuation)
+  (atom
+    s
+    (fn [n]
+      (if (if up (upper n) (and (lower n) (not (reserved n))))
+        (continuation n)
+        (error
+          s
+          (if up
+            "name must start with an uppercase letter"
+            "expected lowercase binding name"))))))
+(define (segments n)
+  (define (go i start out)
+    (if (int= i (str-byte-len n))
+      (vec.builder-finish (vec.builder-push (str-slice-bytes start i n) out))
+      (if (int= 46 (str-byte-at i n))
+        (go (+ i 1) (+ i 1) (vec.builder-push (str-slice-bytes start i n) out))
+        (go (+ i 1) start out))))
+  (go 0 0 vec.builder-empty))
+(define (ctor-name n)
+  (let [ss (segments n)] (upper (vec-get (- (vec-len ss) 1) ss))))
+(define (module-path s continuation)
+  (atom
+    s
+    (fn [n]
+      (if (vec.all? (fn [p] (and (lower p) (not (reserved p)))) (segments n))
+        (continuation n)
+        (error s "invalid module path")))))
+(define (export-item s continuation)
+  (atom
+    s
+    (fn [n]
+      (if (and (or (upper n) (lower n)) (not (reserved n)))
+        (continuation n)
+        (error s "expected unqualified nonreserved import/export item")))))
+(define (literal v)
+  (match v
+    [(reader.LitInt x) (core.LitInt x)]
+    [(reader.LitBool x) (core.LitBool x)]
+    [(reader.LitChar x) (core.LitChar x)]
+    [(reader.LitString x) (core.LitString x)]))
+(define (type-atom s continuation)
+  (match (reader.sexp-kind s)
+    [(reader.SexpAtom n)
+      (if (or (reserved n) (or (str= n "_") (str= n ":")))
+        (error s "expected type")
+        (continuation (ast.Type (ast.TypeName n) (reader.sexp-span s))))]
+    [(reader.SexpList reader.Paren xs) (parse-type xs continuation)]
+    [(reader.SexpList reader.Bracket xs)
+      (parse-type
+        xs
+        (fn [t]
+          (continuation
+            (ast.Type
+              (ast.TypeApp
+                (ast.Type (ast.TypeName "Vec") (reader.sexp-span s))
+                t)
+              (reader.sexp-span s)))))]
+    [_ (error s "expected type")]))
+(define (parse-type-range xs start end continuation)
+  (define (arrow i)
+    (if (int= i end)
+      i
+      (if (str= "->" (atom-text (vec-get i xs))) i (arrow (+ i 1)))))
+  (define (apps i t sp continuation)
+    (if (int= i end)
+      (continuation t)
+      (type-atom
+        (vec-get i xs)
+        (fn [a] (apps (+ i 1) (ast.Type (ast.TypeApp t a) sp) sp continuation)))))
+  (if (int= start end)
+    (Err (span.Diagnostic (span.Span 0 0 0) "empty type"))
+    (let [i (arrow start) sp (reader.sexp-span (vec-get start xs))]
+      (if (int< i end)
+        (if (or (int= i start) (int= (+ i 1) end))
+          (error (vec-get i xs) "missing arrow operand")
+          (parse-type-range
+            xs
+            start
+            i
+            (fn [a]
+              (parse-type-range
+                xs
+                (+ i 1)
+                end
+                (fn [b] (continuation (ast.Type (ast.TypeFun a b) sp)))))))
+        (type-atom
+          (vec-get start xs)
+          (fn [a] (apps (+ start 1) a sp continuation)))))))
+(define (parse-type xs continuation)
+  (parse-type-range xs 0 (vec-len xs) continuation))
+(define (param s continuation)
+  (if (str= "_" (atom-text s))
+    (continuation (ast.Param "_" None (reader.sexp-span s)))
+    (match (reader.sexp-kind s)
+      [(reader.SexpList reader.Bracket xs)
+        (if (or
+              (int< (vec-len xs) 3)
+              (not (str= ":" (atom-text (vec-get 1 xs)))))
+          (error s "expected [name : Type]")
+          (named
+            false
+            (vec-get 0 xs)
+            (fn [n]
+              (parse-type-range
+                xs
+                2
+                (vec-len xs)
+                (fn [t]
+                  (continuation (ast.Param n (Some t) (reader.sexp-span s))))))))]
+      [_
+        (named
+          false
+          s
+          (fn [n] (continuation (ast.Param n None (reader.sexp-span s)))))])))
+(define (check-linear ps continuation)
+  (define (push i xs rest)
+    (if (int< i 0) rest (push (- i 1) xs (list.Cons (vec-get i xs) rest))))
+  (define (go todo names continuation)
+    (match todo
+      [list.Nil (continuation ())]
+      [(list.Cons p rest)
+        (match (ast.pattern-kind p)
+          [(ast.PatBind n _)
+            (match (str-map-get n names)
+              [(Some _)
+                (Err
+                  (span.Diagnostic
+                    (ast.pattern-span p)
+                    (str-concat "duplicate pattern variable " n)))]
+              [None (go rest (str-map-insert n true names) continuation)])]
+          [(ast.PatCtor _ xs)
+            (go (push (- (vec-len xs) 1) xs rest) names continuation)]
+          [_ (go rest names continuation)])]))
+  (go (push (- (vec-len ps) 1) ps list.Nil) str-map-empty continuation))
+(define (pattern-inner s is-let continuation)
+  (define (finish k continuation)
+    (continuation (ast.Pattern k (reader.sexp-span s))))
+  (match (reader.sexp-kind s)
+    [(reader.SexpAtom n)
+      (if (str= n "_")
+        (finish ast.PatWild continuation)
+        (if (ctor-name n)
+          (if is-let
+            (error s "let requires a binding or constructor destructuring")
+            (finish (ast.PatCtor n []) continuation))
+          (named
+            false
+            s
+            (fn [name] (finish (ast.PatBind name None) continuation)))))]
+    [(reader.SexpLit v)
+      (if is-let
+        (error s "invalid pattern")
+        (finish (ast.PatLit (literal v)) continuation))]
+    [(reader.SexpList reader.Paren xs)
+      (if (and (int= 0 (vec-len xs)) (not is-let))
+        (finish (ast.PatLit core.LitUnit) continuation)
+        (if (int> (vec-len xs) 1)
+          (atom
+            (vec-get 0 xs)
+            (fn [n]
+              (if (ctor-name n)
+                (collect-from
+                  1
+                  (fn [x continuation] (pattern-inner x is-let continuation))
+                  xs
+                  (fn [ps] (finish (ast.PatCtor n ps) continuation)))
+                (error s "constructor pattern requires uppercase name"))))
+          (error s "invalid pattern")))]
+    [(reader.SexpList reader.Bracket _)
+      (if is-let
+        (param
+          s
+          (fn [p]
+            (finish
+              (ast.PatBind (ast.param-name p) (ast.param-annotation p))
+              continuation)))
+        (error s "invalid pattern"))]))
+(define (pattern s is-let continuation)
+  (pattern-inner s is-let (fn [p] (check-linear [p] (fn [_] (continuation p))))))
+(define (body xs sp continuation)
+  (define (count i)
+    (if (int= i (vec-len xs))
+      i
+      (if (definition-head (head (vec-get i xs))) (count (+ i 1)) i)))
+  (let [n (count 0)]
+    (if (int= n (vec-len xs))
+      (Err (span.Diagnostic sp "body requires an expression"))
+      (definitions
+        (vec-slice 0 n xs)
+        (fn [ds]
+          (collect
+            expr
+            (tail n xs)
+            (fn [es] (continuation (ast.Body ds es sp)))))))))
+(define (definition-head h)
+  (or (str= h "define") (or (str= h "define-fn") (str= h "decl"))))
+(define (expr s continuation)
+  (define (finish k continuation)
+    (continuation (ast.Expr k (reader.sexp-span s))))
+  (match (reader.sexp-kind s)
+    [(reader.SexpLit v) (finish (ast.ExprLit (literal v)) continuation)]
+    [(reader.SexpAtom n)
+      (if (or (reserved n) (or (str= n "_") (str= n ":")))
+        (error s "expected expression")
+        (finish (ast.ExprVar n) continuation))]
+    [(reader.SexpList reader.Bracket xs)
+      (collect expr xs (fn [es] (finish (ast.ExprVec es) continuation)))]
+    [(reader.SexpList reader.Paren xs)
+      (if (int= 0 (vec-len xs))
+        (finish (ast.ExprLit core.LitUnit) continuation)
+        (let [h (atom-text (vec-get 0 xs))
+              n (vec-len xs)
+              sp (reader.sexp-span s)]
+          (if (and (str= h "fn") (int>= n 3))
+            (items
+              false
+              (vec-get 1 xs)
+              (fn [ps]
+                (if (int= 0 (vec-len ps))
+                  (error s "fn requires a parameter")
+                  (collect
+                    param
+                    ps
+                    (fn [ps]
+                      (body
+                        (tail 2 xs)
+                        sp
+                        (fn [b] (finish (ast.ExprFn ps b) continuation))))))))
+            (if (and (str= h "let") (int>= n 3))
+              (items
+                false
+                (vec-get 1 xs)
+                (fn [bs]
+                  (if (not (int= 0 (mod (vec-len bs) 2)))
+                    (error
+                      (vec-get (- (vec-len bs) 1) bs)
+                      "unmatched let binding")
+                    (collect
+                      (fn [i continuation]
+                        (pattern
+                          (vec-get i bs)
+                          true
+                          (fn [p]
+                            (expr
+                              (vec-get (+ i 1) bs)
+                              (fn [e] (continuation (Pair p e)))))))
+                      (vec.map
+                        (fn [i] (* 2 i))
+                        (vec.range 0 (/ (vec-len bs) 2)))
+                      (fn [bs]
+                        (body
+                          (tail 2 xs)
+                          sp
+                          (fn [b] (finish (ast.ExprLet bs b) continuation))))))))
+              (if (and (str= h "if") (int= n 4))
+                (expr
+                  (vec-get 1 xs)
+                  (fn [a]
+                    (expr
+                      (vec-get 2 xs)
+                      (fn [b]
+                        (expr
+                          (vec-get 3 xs)
+                          (fn [c] (finish (ast.ExprIf a b c) continuation)))))))
+                (if (and (or (str= h "and") (str= h "or")) (int= n 3))
+                  (expr
+                    (vec-get 2 xs)
+                    (fn [right]
+                      (expr
+                        (vec-get 1 xs)
+                        (fn [left]
+                          (let [is-and (str= h "and")
+                                lit (ast.Expr
+                                      (ast.ExprLit (core.LitBool (not is-and)))
+                                      sp)]
+                            (finish
+                              (ast.ExprIf
+                                left
+                                (if is-and right lit)
+                                (if is-and lit right))
+                              continuation))))))
+                  (if (and (str= h "match") (int>= n 3))
+                    (collect
+                      clause
+                      (tail 2 xs)
+                      (fn [cs]
+                        (expr
+                          (vec-get 1 xs)
+                          (fn [e] (finish (ast.ExprMatch e cs) continuation)))))
+                    (if (and (str= h "~>") (int>= n 3))
+                      (collect
+                        expr
+                        (tail 1 xs)
+                        (fn [es] (finish (ast.ExprPipeline es) continuation)))
+                      (if (and (str= h ":") (int>= n 3))
+                        (expr
+                          (vec-get 1 xs)
+                          (fn [e]
+                            (parse-type-range
+                              xs
+                              2
+                              n
+                              (fn [t]
+                                (finish (ast.ExprAscribe e t) continuation)))))
+                        (if (or (reserved h) (str= h ":"))
+                          (error s "malformed special form")
+                          (if (int< n 2)
+                            (error
+                              s
+                              "zero-argument application is not supported")
+                            (let []
+                              (define (apps i f continuation)
+                                (if (int= i n)
+                                  (continuation f)
+                                  (expr
+                                    (vec-get i xs)
+                                    (fn [a]
+                                      (apps
+                                        (+ i 1)
+                                        (ast.Expr (ast.ExprApp f a) sp)
+                                        continuation)))))
+                              (expr
+                                (vec-get 0 xs)
+                                (fn [f] (apps 1 f continuation)))))))))))))))]))
+(define (clause c continuation)
+  (items
+    false
+    c
+    (fn [xs]
+      (if (int< (vec-len xs) 2)
+        (error c "match clause needs body")
+        (pattern
+          (vec-get 0 xs)
+          false
+          (fn [p]
+            (body
+              (tail 1 xs)
+              (reader.sexp-span c)
+              (fn [b] (continuation (ast.Clause p b (reader.sexp-span c)))))))))))
+(define (fn-clauses cs continuation)
+  (define (go i arity out continuation)
+    (if (int= i (vec-len cs))
+      (continuation (vec.builder-finish out))
+      (let [c (vec-get i cs)]
+        (items
+          false
+          c
+          (fn [a]
+            (if (int< (vec-len a) 2)
+              (error c "clause needs body")
+              (items
+                true
+                (vec-get 0 a)
+                (fn [ps]
+                  (if (or
+                        (int= 0 (vec-len ps))
+                        (and (int>= arity 0) (not (int= arity (vec-len ps)))))
+                    (error c "function clauses must have equal positive arity")
+                    (collect
+                      (fn [p continuation] (pattern-inner p false continuation))
+                      ps
+                      (fn [ps]
+                        (check-linear
+                          ps
+                          (fn [_]
+                            (body
+                              (tail 1 a)
+                              (reader.sexp-span c)
+                              (fn [b]
+                                (go
+                                  (+ i 1)
+                                  (vec-len ps)
+                                  (vec.builder-push
+                                    (ast.FnClause ps b (reader.sexp-span c))
+                                    out)
+                                  continuation))))))))))))))))
+  (go 0 -1 vec.builder-empty continuation))
+(define (definition s xs continuation)
+  (let [sp (reader.sexp-span s)]
+    (if (str= "define-fn" (atom-text (vec-get 0 xs)))
+      (named
+        false
+        (vec-get 1 xs)
+        (fn [n]
+          (fn-clauses
+            (tail 2 xs)
+            (fn [cs]
+              (continuation
+                (ast.Definition n None (ast.Expr (ast.ExprMatchFn cs) sp) sp))))))
+      (match (reader.sexp-kind (vec-get 1 xs))
+        [(reader.SexpList reader.Paren h)
+          (if (int< (vec-len h) 2)
+            (error (vec-get 1 xs) "function requires parameters")
+            (named
+              false
+              (vec-get 0 h)
+              (fn [n]
+                (collect
+                  param
+                  (tail 1 h)
+                  (fn [ps]
+                    (body
+                      (tail 2 xs)
+                      sp
+                      (fn [b]
+                        (continuation
+                          (ast.Definition
+                            n
+                            None
+                            (ast.Expr (ast.ExprFn ps b) sp)
+                            sp)))))))))]
+        [_
+          (if (not (int= (vec-len xs) 3))
+            (error s "value definition requires one expression")
+            (param
+              (vec-get 1 xs)
+              (fn [p]
+                (if (str= "_" (ast.param-name p))
+                  (error s "definition cannot bind wildcard")
+                  (expr
+                    (vec-get 2 xs)
+                    (fn [e]
+                      (continuation
+                        (ast.Definition
+                          (ast.param-name p)
+                          (ast.param-annotation p)
+                          e
+                          sp))))))))]))))
+(define (definitions xs continuation)
+  (define (attach i ds decls out continuation)
+    (if (int= i (vec-len ds))
+      (let [entries (str-map-entries decls)]
+        (if (int= 0 (vec-len entries))
+          (continuation (vec.builder-finish out))
+          (let [(Pair n t) (vec-get 0 entries)]
+            (Err
+              (span.Diagnostic
+                (ast.type-span t)
+                (str-concat "orphaned decl " n))))))
+      (let [d (vec-get i ds) n (ast.definition-name d)]
+        (match (str-map-get n decls)
+          [None (attach (+ i 1) ds decls (vec.builder-push d out) continuation)]
+          [(Some t)
+            (match (ast.definition-annotation d)
+              [(Some _)
+                (Err
+                  (span.Diagnostic
+                    (ast.definition-span d)
+                    "both decl and inline annotation"))]
+              [None
+                (attach
+                  (+ i 1)
+                  ds
+                  (str-map-remove n decls)
+                  (vec.builder-push
+                    (ast.Definition
+                      n
+                      (Some t)
+                      (ast.definition-value d)
+                      (ast.definition-span d))
+                    out)
+                  continuation)])]))))
+  (define (go i decls names out continuation)
+    (if (int= i (vec-len xs))
+      (attach 0 (vec.builder-finish out) decls vec.builder-empty continuation)
+      (let [s (vec-get i xs)]
+        (items
+          true
+          s
+          (fn [x]
+            (if (int< (vec-len x) 3)
+              (error s "incomplete definition")
+              (if (str= "decl" (atom-text (vec-get 0 x)))
+                (if (or
+                      (int< (vec-len x) 4)
+                      (not (str= ":" (atom-text (vec-get 2 x)))))
+                  (error s "expected (decl name : Type)")
+                  (named
+                    false
+                    (vec-get 1 x)
+                    (fn [n]
+                      (parse-type-range
+                        x
+                        3
+                        (vec-len x)
+                        (fn [t]
+                          (match (str-map-get n decls)
+                            [(Some _) (error s "duplicate decl")]
+                            [None
+                              (go
+                                (+ i 1)
+                                (str-map-insert n t decls)
+                                names
+                                out
+                                continuation)]))))))
+                (definition
+                  s
+                  x
+                  (fn [d]
+                    (let [n (ast.definition-name d)]
+                      (match (str-map-get n names)
+                        [(Some _) (error s "duplicate definition")]
+                        [None
+                          (go
+                            (+ i 1)
+                            decls
+                            (str-map-insert n true names)
+                            (vec.builder-push d out)
+                            continuation)])))))))))))
+  (go 0 str-map-empty str-map-empty vec.builder-empty continuation))
+(define (unique xs)
+  (int=
+    (vec-len xs)
+    (vec-len
+      (str-map-entries
+        (vec-fold (fn [m n] (str-map-insert n true m)) str-map-empty xs)))))
+(define (type-decl-body s xs n ps continuation)
+  (if (not (unique ps))
+    (error s "duplicate type parameter")
+    (if (str= "define-record" (atom-text (vec-get 0 xs)))
+      (collect
+        (fn [c continuation]
+          (items
+            false
+            c
+            (fn [f]
+              (if (or
+                    (int< (vec-len f) 3)
+                    (not (str= ":" (atom-text (vec-get 1 f)))))
+                (error c "expected [field : Type]")
+                (named
+                  false
+                  (vec-get 0 f)
+                  (fn [name]
+                    (parse-type-range
+                      f
+                      2
+                      (vec-len f)
+                      (fn [t] (continuation (Pair name t))))))))))
+        (tail 2 xs)
+        (fn [fs]
+          (let [names (vec.map (fn [p] (let [(Pair n _) p] n)) fs)
+                fields (vec.map (fn [p] (let [(Pair _ t) p] t)) fs)]
+            (if (unique names)
+              (continuation
+                (ast.TypeDecl
+                  n
+                  ps
+                  [(ast.CtorDecl n fields (reader.sexp-span s))]
+                  (Some names)
+                  (reader.sexp-span s)))
+              (error s "duplicate record field")))))
+      (collect
+        (fn [c continuation]
+          (match (reader.sexp-kind c)
+            [(reader.SexpList reader.Paren a)
+              (if (int> (vec-len a) 1)
+                (named
+                  true
+                  (vec-get 0 a)
+                  (fn [n]
+                    (collect
+                      type-atom
+                      (tail 1 a)
+                      (fn [fs]
+                        (continuation (ast.CtorDecl n fs (reader.sexp-span c)))))))
+                (named
+                  true
+                  c
+                  (fn [n]
+                    (continuation (ast.CtorDecl n [] (reader.sexp-span c))))))]
+            [_
+              (named
+                true
+                c
+                (fn [n] (continuation (ast.CtorDecl n [] (reader.sexp-span c)))))]))
+        (tail 2 xs)
+        (fn [cs]
+          (continuation (ast.TypeDecl n ps cs None (reader.sexp-span s))))))))
+(define (type-decl s continuation)
+  (items
+    true
+    s
+    (fn [xs]
+      (if (int< (vec-len xs) 3)
+        (error s "type requires constructors or fields")
+        (match (reader.sexp-kind (vec-get 1 xs))
+          [(reader.SexpList reader.Paren h)
+            (if (int< (vec-len h) 2)
+              (error (vec-get 1 xs) "parameterized type needs parameters")
+              (named
+                true
+                (vec-get 0 h)
+                (fn [n]
+                  (collect
+                    (named false)
+                    (tail 1 h)
+                    (fn [ps] (type-decl-body s xs n ps continuation))))))]
+          [_
+            (named
+              true
+              (vec-get 1 xs)
+              (fn [n] (type-decl-body s xs n [] continuation)))])))))
+(define (parse-import s continuation)
+  (items
+    true
+    s
+    (fn [xs]
+      (if (int< (vec-len xs) 2)
+        (error s "missing import module")
+        (module-path
+          (vec-get 1 xs)
+          (fn [n]
+            (if (int= (vec-len xs) 2)
+              ((fn [mode]
+                 (continuation (ast.Import n mode (reader.sexp-span s))))
+                (ast.Qualified None))
+              (if (int= (vec-len xs) 3)
+                (items
+                  false
+                  (vec-get 2 xs)
+                  (fn [a]
+                    (if (int= 0 (vec-len a))
+                      (error s "empty selective import")
+                      (collect
+                        export-item
+                        a
+                        (fn [ns]
+                          ((fn [mode]
+                             (continuation
+                               (ast.Import n mode (reader.sexp-span s))))
+                            (ast.Selective ns)))))))
+                (if (and
+                      (int= (vec-len xs) 4)
+                      (str= "as" (atom-text (vec-get 2 xs))))
+                  (named
+                    false
+                    (vec-get 3 xs)
+                    (fn [alias]
+                      ((fn [mode]
+                         (continuation (ast.Import n mode (reader.sexp-span s))))
+                        (ast.Qualified (Some alias)))))
+                  (error s "malformed import"))))))))))
+(define (parse-forms-cps file forms continuation)
+  (define (go i phase name imports exports types defs sp continuation)
+    (if (int= i (vec-len forms))
+      (definitions
+        (vec.builder-finish defs)
+        (fn [ds]
+          (continuation
+            (ast.Module
+              name
+              (vec.builder-finish imports)
+              exports
+              (vec.builder-finish types)
+              ds
+              sp))))
+      (let [s (vec-get i forms) h (head s)]
+        (if (str= h "module")
+          (items
+            true
+            s
+            (fn [xs]
+              (if (or (not (int= i 0)) (not (int= (vec-len xs) 2)))
+                (error s "module declaration must be first")
+                (module-path
+                  (vec-get 1 xs)
+                  (fn [n]
+                    (go
+                      (+ i 1)
+                      phase
+                      n
+                      imports
+                      exports
+                      types
+                      defs
+                      sp
+                      continuation))))))
+          (if (str= h "import")
+            (if (not (int= phase 0))
+              (error s "imports must precede exports and declarations")
+              (parse-import
+                s
+                (fn [im]
+                  (go
+                    (+ i 1)
+                    phase
+                    name
+                    (vec.builder-push im imports)
+                    exports
+                    types
+                    defs
+                    sp
+                    continuation))))
+            (if (str= h "export")
+              (if (or
+                    (int> phase 0)
+                    (match exports [None false] [(Some _) true]))
+                (error s "export must precede declarations")
+                (items
+                  true
+                  s
+                  (fn [xs]
+                    (collect
+                      export-item
+                      (tail 1 xs)
+                      (fn [ns]
+                        (go
+                          (+ i 1)
+                          1
+                          name
+                          imports
+                          (Some ns)
+                          types
+                          defs
+                          sp
+                          continuation))))))
+              (if (or (str= h "define-type") (str= h "define-record"))
+                (type-decl
+                  s
+                  (fn [t]
+                    (go
+                      (+ i 1)
+                      2
+                      name
+                      imports
+                      exports
+                      (vec.builder-push t types)
+                      defs
+                      sp
+                      continuation)))
+                (if (definition-head h)
+                  (go
+                    (+ i 1)
+                    2
+                    name
+                    imports
+                    exports
+                    types
+                    (vec.builder-push s defs)
+                    sp
+                    continuation)
+                  (error s "expected top-level declaration")))))))))
+  (let [sp (if (int= 0 (vec-len forms))
+             (span.Span 0 0 0)
+             (reader.sexp-span (vec-get 0 forms)))]
+    (if (or
+          (int= 0 (vec-len forms))
+          (not (str= "module" (head (vec-get 0 forms)))))
+      (Err (span.Diagnostic sp "source must begin with (module path)"))
+      (go
+        0
+        0
+        "main"
+        vec.builder-empty
+        None
+        vec.builder-empty
+        vec.builder-empty
+        sp
+        continuation))))
+(decl parse : Int -> String -> Result span.Diagnostic ast.Module)
+(define (parse file source)
+  (match (reader.read file source)
+    [(Ok forms) (parse-forms file forms)]
+    [(Err diagnostic) (Err diagnostic)]))
+(decl parse-forms : Int -> [reader.Sexp] -> Result span.Diagnostic ast.Module)
+(define (parse-forms file forms)
+  (parse-forms-cps file forms (fn [value] (Ok value))))

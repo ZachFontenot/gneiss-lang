@@ -1,0 +1,208 @@
+(module gneiss.compiler.sexp)
+(import gneiss.compiler.core as core)
+(import gneiss.span as span)
+(import gneiss.str as str)
+(import gneiss.vec as vec)
+(import gneiss.list as list)
+(export format-core)
+
+; Deferred Core nodes expand only one level. Both conversion and rendering use
+; the same explicit work stack, so neither consumes frames proportional to depth.
+(define-type Doc
+  (Atom String)
+  (Group Bool [Doc])
+  (TypeDoc core.CoreType)
+  (ExprDoc core.CoreExpr)
+  (ArmDoc core.CoreCaseArm)
+  (RecDoc core.CoreRecBinding)
+  (SchemeDoc core.TypeScheme)
+  (DepDoc core.DepRef)
+  (CtorDoc core.CoreCtorDecl)
+  (DeclDoc core.CoreTypeDecl)
+  (DefDoc core.CoreDef))
+(define-type Work (Visit Doc String) (Items [Doc] Int String Bool String))
+
+(define (tag name fields) (Group false (vec-concat [(Atom name)] fields)))
+(define (number n) (Atom (int->str n)))
+(define (string text) (Atom (str.escape-string text)))
+(define (numbers xs) (Group true (vec.map number xs)))
+(define (types xs) (Group true (vec.map TypeDoc xs)))
+(define (source-span s)
+  (let [(span.Span file start end) s] (numbers [file start end])))
+(define (literal value)
+  (match value
+    [(core.LitInt n) (number n)]
+    [(core.LitBool b) (Atom (if b "true" "false"))]
+    [core.LitUnit (Atom "()")]
+    [(core.LitChar c) (Atom (str.escape-char c))]
+    [(core.LitString s) (string s)]))
+(define (primitive p)
+  (match p
+    [core.PrimInt "Int"]
+    [core.PrimBool "Bool"]
+    [core.PrimUnit "Unit"]
+    [core.PrimChar "Char"]
+    [core.PrimString "String"]))
+(define (binder pair)
+  (let [(Pair id ty) pair] (Group true [(number id) (TypeDoc ty)])))
+(define (default-doc default)
+  (match default
+    [None (tag "none" [])]
+    [(Some expr) (tag "some" [(ExprDoc expr)])]))
+
+(define (type-doc ty)
+  (match ty
+    [(core.TyVar id) (tag "var" [(number id)])]
+    [(core.TyPrim p) (tag "prim" [(string (primitive p))])]
+    [(core.TyVec item) (tag "vec" [(TypeDoc item)])]
+    [(core.TyIntMap item) (tag "int-map" [(TypeDoc item)])]
+    [(core.TyStrMap item) (tag "str-map" [(TypeDoc item)])]
+    [(core.TyAdt id args) (tag "adt" [(string id) (types args)])]
+    [(core.TyFun from to) (tag "fun" [(TypeDoc from) (TypeDoc to)])]))
+(define (expr-doc expr)
+  (match expr
+    [(core.Lit value s) (tag "lit" [(source-span s) (literal value)])]
+    [(core.Local id args s)
+      (tag "local" [(source-span s) (number id) (types args)])]
+    [(core.Global id args s)
+      (tag "global" [(source-span s) (string id) (types args)])]
+    [(core.Ctor (core.CtorId ty id) args s)
+      (tag "ctor" [(source-span s) (string ty) (number id) (types args)])]
+    [(core.Prim op args s)
+      (tag "prim" [(source-span s) (string op) (types args)])]
+    [(core.Lam param ty body s)
+      (tag "lam" [(source-span s) (number param) (TypeDoc ty) (ExprDoc body)])]
+    [(core.App func arg s)
+      (tag "app" [(source-span s) (ExprDoc func) (ExprDoc arg)])]
+    [(core.Let id params ty rhs body s)
+      (tag
+        "let"
+        [(source-span s)
+          (number id)
+          (numbers params)
+          (TypeDoc ty)
+          (ExprDoc rhs)
+          (ExprDoc body)])]
+    [(core.LetRec params bindings body s)
+      (tag
+        "let-rec"
+        [(source-span s)
+          (numbers params)
+          (Group true (vec.map RecDoc bindings))
+          (ExprDoc body)])]
+    [(core.If cond yes no s)
+      (tag "if" [(source-span s) (ExprDoc cond) (ExprDoc yes) (ExprDoc no)])]
+    [(core.Case value input output arms default s)
+      (tag
+        "case"
+        [(source-span s)
+          (ExprDoc value)
+          (TypeDoc input)
+          (TypeDoc output)
+          (Group true (vec.map ArmDoc arms))
+          (default-doc default)])]
+    [(core.VecLit ty elems s)
+      (tag
+        "vec-lit"
+        [(source-span s) (TypeDoc ty) (Group true (vec.map ExprDoc elems))])]))
+(define (expand doc)
+  (match doc
+    [(TypeDoc ty) (type-doc ty)]
+    [(ExprDoc expr) (expr-doc expr)]
+    [(ArmDoc arm)
+      (match arm
+        [(core.ArmCtor (core.CtorId ty id) binders body)
+          (tag
+            "ctor-arm"
+            [(string ty)
+              (number id)
+              (Group true (vec.map binder binders))
+              (ExprDoc body)])]
+        [(core.ArmLit value body)
+          (tag "lit-arm" [(literal value) (ExprDoc body)])])]
+    [(RecDoc (core.CoreRecBinding id ty rhs))
+      (tag "rec" [(number id) (TypeDoc ty) (ExprDoc rhs)])]
+    [(SchemeDoc (core.TypeScheme vars body))
+      (tag "scheme" [(numbers vars) (TypeDoc body)])]
+    [(DepDoc dep)
+      (match dep
+        [(core.DepType id) (tag "type-dep" [(string id)])]
+        [(core.DepDef id scheme)
+          (tag "def-dep" [(string id) (SchemeDoc scheme)])])]
+    [(CtorDoc (core.CoreCtorDecl (core.CtorId _ id) name fields))
+      (tag "ctor" [(number id) (string name) (types fields)])]
+    [(DeclDoc (core.CoreTypeDecl id name params ctors s))
+      (tag
+        "type"
+        (vec-concat
+          [(string id) (string name) (numbers params) (source-span s)]
+          (vec.map CtorDoc ctors)))]
+    [(DefDoc (core.CoreDef id scheme body deps s))
+      (tag
+        "def"
+        [(string id)
+          (SchemeDoc scheme)
+          (tag "deps" (vec.map DepDoc deps))
+          (source-span s)
+          (ExprDoc body)])]
+    [_ doc]))
+
+; All deferred nodes expand into nonempty lists, without examining descendants.
+; Unit is an atom for this predicate, just like Rust's literal Doc::Atom("()").
+(define (nonempty-list? doc)
+  (match doc
+    [(Atom _) false]
+    [(Group _ children) (int> (vec-len children) 0)]
+    [_ true]))
+(define (render stack out)
+  (match stack
+    [list.Nil (str.builder-finish (str.builder-push "\n" out))]
+    [(list.Cons work rest)
+      (match work
+        [(Visit doc indent)
+          (match (expand doc)
+            [(Atom text) (render rest (str.builder-push text out))]
+            [(Group bracket children)
+              (let [multiline (vec.any? nonempty-list? children)
+                    child-indent (if multiline (str-concat indent "  ") indent)]
+                (render
+                  (list.Cons
+                    (Items
+                      children
+                      0
+                      child-indent
+                      multiline
+                      (if bracket "]" ")"))
+                    rest)
+                  (str.builder-push (if bracket "[" "(") out)))]
+            [other (render (list.Cons (Visit other indent) rest) out)])]
+        [(Items children index indent multiline close)
+          (if (int= index (vec-len children))
+            (render rest (str.builder-push close out))
+            (let [out (if (int= index 0)
+                        out
+                        (if multiline
+                          (str.builder-push indent (str.builder-push "\n" out))
+                          (str.builder-push " " out)))]
+              (render
+                (list.Cons
+                  (Visit (vec-get index children) indent)
+                  (list.Cons
+                    (Items children (+ index 1) indent multiline close)
+                    rest))
+                out)))])]))
+
+(decl format-core : core.CoreProgram -> String)
+(define (format-core program)
+  (let [(core.CoreProgram types defs) program]
+    (render
+      (list.Cons
+        (Visit
+          (tag
+            "core-program"
+            [(tag "version" [(number 1)])
+              (tag "types" (vec.map DeclDoc types))
+              (tag "defs" (vec.map DefDoc defs))])
+          "")
+        list.Nil)
+      str.builder-empty)))

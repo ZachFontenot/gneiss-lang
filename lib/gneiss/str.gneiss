@@ -141,9 +141,13 @@
 ; Nonpositive counts produce the empty string.
 (decl repeat : Int -> String -> String)
 (define (repeat count text)
-  (define (go n acc)
-    (if (int<= n 0) (builder-finish acc) (go (- n 1) (builder-push text acc))))
-  (go count builder-empty))
+  (define (go n chunk acc)
+    (if (int<= n 0)
+      acc
+      (let [next-acc (if (int= (mod n 2) 1) (str-concat acc chunk) acc)
+            half (/ n 2)]
+        (if (int= half 0) next-acc (go half (str-concat chunk chunk) next-acc)))))
+  (if (or (int<= count 0) (int= 0 (str-byte-len text))) "" (go count text "")))
 
 (decl trim : String -> String)
 (define (trim text)

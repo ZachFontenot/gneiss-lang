@@ -1,0 +1,70 @@
+(module gneiss.compiler.ast)
+(import gneiss.compiler.core as core)
+(import gneiss.span as span)
+(export
+  Type
+  TypeKind
+  Expr
+  ExprKind
+  Param
+  Pattern
+  PatternKind
+  Body
+  Definition
+  Clause
+  FnClause
+  TypeDecl
+  CtorDecl
+  Import
+  ImportMode
+  Module)
+(define-record Type [kind : TypeKind] [span : span.Span])
+(define-type TypeKind (TypeName String) (TypeApp Type Type) (TypeFun Type Type))
+(define-record Expr [kind : ExprKind] [span : span.Span])
+(define-type ExprKind
+  (ExprLit core.Literal)
+  (ExprVar String)
+  (ExprVec [Expr])
+  (ExprFn [Param] Body)
+  (ExprMatchFn [FnClause])
+  (ExprApp Expr Expr)
+  (ExprLet [Pair Pattern Expr] Body)
+  (ExprIf Expr Expr Expr)
+  (ExprMatch Expr [Clause])
+  (ExprPipeline [Expr])
+  (ExprAscribe Expr Type))
+(define-record Param
+  [name : String]
+  [annotation : Option Type]
+  [span : span.Span])
+(define-record Pattern [kind : PatternKind] [span : span.Span])
+(define-type PatternKind
+  PatWild
+  (PatBind String (Option Type))
+  (PatLit core.Literal)
+  (PatCtor String [Pattern]))
+(define-record Body [defs : [Definition]] [exprs : [Expr]] [span : span.Span])
+(define-record Definition
+  [name : String]
+  [annotation : Option Type]
+  [value : Expr]
+  [span : span.Span])
+(define-record Clause [pattern : Pattern] [body : Body] [span : span.Span])
+(define-record FnClause [patterns : [Pattern]] [body : Body] [span : span.Span])
+(define-record TypeDecl
+  [name : String]
+  [params : [String]]
+  [ctors : [CtorDecl]]
+  [record-fields : Option [String]]
+  [span : span.Span])
+(define-record CtorDecl [name : String] [fields : [Type]] [span : span.Span])
+; The Rust field `module` is named `path` because module is reserved syntax.
+(define-record Import [path : String] [mode : ImportMode] [span : span.Span])
+(define-type ImportMode (Qualified (Option String)) (Selective [String]))
+(define-record Module
+  [name : String]
+  [imports : [Import]]
+  [exports : Option [String]]
+  [types : [TypeDecl]]
+  [defs : [Definition]]
+  [span : span.Span])
