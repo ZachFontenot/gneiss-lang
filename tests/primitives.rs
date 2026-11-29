@@ -146,11 +146,22 @@ fn file_io_ok_and_err_branches() {
     );
     assert_eq!(execute(&write).0, 1);
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "hello é\n");
+    let is_file = format!(
+        r#"(if (and (io-is-file? {:?})
+                   (and (not (io-is-file? {:?}))
+                        (not (io-is-file? {:?}))))
+              10
+              -1)"#,
+        path.to_str().unwrap(),
+        dir.0.to_str().unwrap(),
+        dir.0.join("missing.txt").to_str().unwrap()
+    );
+    assert_eq!(execute(&is_file).0, 10);
     let read = format!(
-        r#"(match (io-read-file {:?}) [(Ok text) (io-println text) 2] [(Err message) (panic message)])"#,
+        r#"(match (io-read-file {:?}) [(Ok text) (io-print text) 2] [(Err message) (panic message)])"#,
         path.to_str().unwrap()
     );
-    assert_eq!(execute(&read), (2, "hello é\n\n".into()));
+    assert_eq!(execute(&read), (2, "hello é\n".into()));
     let missing = dir.0.join("absent").join("data.txt");
     for call in [
         format!("(io-read-file {:?})", missing.to_str().unwrap()),
@@ -162,4 +173,42 @@ fn file_io_ok_and_err_branches() {
         assert_eq!(execute(&source).0, 3, "{call}");
     }
     assert!(!missing.exists());
+}
+
+#[test]
+fn large_string_tail_recursive_byte_scan() {
+    let text = "aé".repeat(16_667);
+    let expected: i64 = text.bytes().map(i64::from).sum();
+    let source = format!(
+        r#"(define (scan s i total)
+            (if (int= i (str-byte-len s)) total
+                (scan s (+ i 1) (+ total (str-byte-at i s)))))
+           (scan "{text}" 0 0)"#
+    );
+    assert_eq!(execute(&source).0, expected);
+}
+
+#[test]
+fn thousands_of_lookups_on_large_maps() {
+    for (kind, key) in [("int", "i"), ("str", "(int->str i)")] {
+        let lookup_key = if kind == "int" {
+            "(mod i 2000)"
+        } else {
+            "(int->str (mod i 2000))"
+        };
+        let source = format!(
+            r#"(define (build i m)
+                 (if (int= i 2000) m
+                     (build (+ i 1) ({kind}-map-insert {key} (* i 2) m))))
+               (define (scan i total m)
+                 (if (int= i 5000) total
+                     (match ({kind}-map-get {lookup_key} m)
+                       [None (panic "missing map key")]
+                       [(Some value) (scan (+ i 1) (+ total value) m)])))
+               (let [m (build 0 {kind}-map-empty)]
+                 (+ (scan 0 0 m) (vec-len ({kind}-map-entries m))))"#
+        );
+        let expected: i64 = (0..5000).map(|i| (i % 2000) * 2).sum::<i64>() + 2000;
+        assert_eq!(execute(&source).0, expected, "{kind}");
+    }
 }

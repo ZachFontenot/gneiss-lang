@@ -216,7 +216,7 @@ impl TypeScheme {
         Self { vars: vec![], body }
     }
 }
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CoreProgram {
     pub types: Vec<CoreTypeDecl>,
     pub defs: Vec<CoreDef>,

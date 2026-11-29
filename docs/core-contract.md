@@ -246,7 +246,7 @@ All arithmetic and equality primitives are **monomorphic**. Overflow on `Int` (i
 | **Vec** (`[a]`, data-last) | `vec-len` : `[a] -> Int`; `vec-get` : `Int -> [a] -> a`; `vec-get-opt` : `Int -> [a] -> Option a`; `vec-push` : `a -> [a] -> [a]` (appends to end); `vec-concat` : `[a] -> [a] -> [a]`; `vec-slice` : `Int -> Int -> [a] -> [a]`; `vec-map` : `(a -> b) -> [a] -> [b]`; `vec-fold` : `(b -> a -> b) -> b -> [a] -> b`; `vec-from-fn` : `Int -> (Int -> a) -> [a]` |
 | **Deterministic Maps** | `int-map-empty` : `IntMap v`; `int-map-get` : `Int -> IntMap v -> Option v`; `int-map-insert` : `Int -> v -> IntMap v -> IntMap v`; `int-map-remove` : `Int -> IntMap v -> IntMap v`; `int-map-entries` : `IntMap v -> [Pair Int v]` (sorted ascending by key). Identical set for `StrMap v` (`str-map-*`, sorted lexicographically). |
 | **Errors & Debug** | `panic` : `String -> a` |
-| **Host I/O (seed)** | `io-read-file` : `String -> Result String String`; `io-write-file` : `String -> String -> Result String Unit`; `io-println` : `String -> Unit`; `io-eprintln` : `String -> Unit`; `io-read-line` : `Unit -> Option String` |
+| **Host I/O (seed)** | `io-read-file` : `String -> Result String String`; `io-write-file` : `String -> String -> Result String Unit`; `io-is-file?` : `String -> Bool`; `io-print` : `String -> Unit`; `io-println` : `String -> Unit`; `io-eprintln` : `String -> Unit`; `io-read-line` : `Unit -> Option String` |
 
 ---
 

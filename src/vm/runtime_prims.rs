@@ -5,7 +5,10 @@ use super::{
     vm::{RuntimeResult, Vm},
 };
 use crate::core::ir::CtorId;
-use std::io::{self, Write};
+use std::{
+    collections::BTreeMap,
+    io::{self, Write},
+};
 impl Vm {
     pub(crate) fn int_value(&self, v: &Value) -> RuntimeResult<i64> {
         if let Value::Int(n) = v {
@@ -40,19 +43,31 @@ impl Vm {
         Ok(self.vec_ref(v)?.clone())
     }
     pub fn string_value(&self, v: &Value) -> RuntimeResult<String> {
+        Ok(self.str_ref(v)?.to_owned())
+    }
+    fn str_ref(&self, v: &Value) -> RuntimeResult<&str> {
         if let Value::Heap(id) = v {
             if let Object::String(s) = self.heap.get(*id) {
-                return Ok(s.clone());
+                return Ok(s);
             }
         }
         Err(self.trap("expected String"))
     }
-    fn object(&self, v: &Value) -> RuntimeResult<Object> {
+    fn int_map_ref(&self, v: &Value) -> RuntimeResult<&BTreeMap<i64, Value>> {
         if let Value::Heap(id) = v {
-            Ok(self.heap.get(*id).clone())
-        } else {
-            Err(self.trap("expected heap value"))
+            if let Object::IntMap(m) = self.heap.get(*id) {
+                return Ok(m);
+            }
         }
+        Err(self.trap("expected IntMap"))
+    }
+    fn str_map_ref(&self, v: &Value) -> RuntimeResult<&BTreeMap<String, Value>> {
+        if let Value::Heap(id) = v {
+            if let Object::StrMap(m) = self.heap.get(*id) {
+                return Ok(m);
+            }
+        }
+        Err(self.trap("expected StrMap"))
     }
     fn option(&mut self, v: Option<Value>) -> Value {
         self.heap.alloc(Object::Adt(
@@ -120,7 +135,7 @@ impl Vm {
                 self.string(s)
             }
             "str->int" => {
-                let n = self.string_value(&a[0])?.parse::<i64>().ok().map(V::Int);
+                let n = self.str_ref(&a[0])?.parse::<i64>().ok().map(V::Int);
                 self.option(n)
             }
             "not" => V::Bool(!self.bool_value(&a[0])?),
@@ -135,16 +150,20 @@ impl Vm {
                     .map(V::Char);
                 self.option(c)
             }
-            "str=" => V::Bool(self.string_value(&a[0])? == self.string_value(&a[1])?),
-            "str<" => V::Bool(self.string_value(&a[0])? < self.string_value(&a[1])?),
+            "str=" => V::Bool(self.str_ref(&a[0])? == self.str_ref(&a[1])?),
+            "str<" => V::Bool(self.str_ref(&a[0])? < self.str_ref(&a[1])?),
             "str-concat" => {
-                let s = self.string_value(&a[0])? + &self.string_value(&a[1])?;
+                let left = self.str_ref(&a[0])?;
+                let right = self.str_ref(&a[1])?;
+                let mut s = String::with_capacity(left.len() + right.len());
+                s.push_str(left);
+                s.push_str(right);
                 self.string(s)
             }
-            "str-byte-len" => V::Int(self.string_value(&a[0])?.len() as i64),
+            "str-byte-len" => V::Int(self.str_ref(&a[0])?.len() as i64),
             "str-byte-at" => {
                 let i = self.int_value(&a[0])?;
-                let s = self.string_value(&a[1])?;
+                let s = self.str_ref(&a[1])?;
                 V::Int(
                     *s.as_bytes()
                         .get(usize::try_from(i).unwrap_or(usize::MAX))
@@ -153,7 +172,7 @@ impl Vm {
                 )
             }
             "str-slice-bytes" => {
-                let s = self.string_value(&a[2])?;
+                let s = self.str_ref(&a[2])?;
                 let (i, j) =
                     self.bounds(self.int_value(&a[0])?, self.int_value(&a[1])?, s.len())?;
                 let s = s
@@ -163,11 +182,11 @@ impl Vm {
                 self.string(s)
             }
             "str->chars" => {
-                let xs = self.string_value(&a[0])?.chars().map(V::Char).collect();
+                let xs = self.str_ref(&a[0])?.chars().map(V::Char).collect();
                 self.vector(xs)
             }
             "chars->str" => {
-                let xs = self.vec_value(&a[0])?;
+                let xs = self.vec_ref(&a[0])?;
                 let s = xs
                     .iter()
                     .map(|v| self.char_value(v))
@@ -185,17 +204,22 @@ impl Vm {
                 }
             }
             "vec-push" => {
-                let mut xs = self.vec_value(&a[1])?;
+                let source = self.vec_ref(&a[1])?;
+                let mut xs = Vec::with_capacity(source.len() + 1);
+                xs.extend_from_slice(source);
                 xs.push(a[0].clone());
                 self.vector(xs)
             }
             "vec-concat" => {
-                let mut xs = self.vec_value(&a[0])?;
-                xs.extend(self.vec_value(&a[1])?);
+                let left = self.vec_ref(&a[0])?;
+                let right = self.vec_ref(&a[1])?;
+                let mut xs = Vec::with_capacity(left.len() + right.len());
+                xs.extend_from_slice(left);
+                xs.extend_from_slice(right);
                 self.vector(xs)
             }
             "vec-slice" => {
-                let xs = self.vec_value(&a[2])?;
+                let xs = self.vec_ref(&a[2])?;
                 let (i, j) =
                     self.bounds(self.int_value(&a[0])?, self.int_value(&a[1])?, xs.len())?;
                 self.vector(xs[i..j].to_vec())
@@ -207,25 +231,27 @@ impl Vm {
                     "insert" => 2,
                     _ => 0,
                 };
-                let Object::IntMap(mut m) = self.object(&a[maparg])? else {
-                    return Err(self.trap("expected IntMap"));
-                };
+                let m = self.int_map_ref(&a[maparg])?;
                 match method {
                     "get" => {
                         let v = m.get(&self.int_value(&a[0])?).cloned();
                         self.option(v)
                     }
                     "insert" => {
+                        let mut m = m.clone();
                         m.insert(self.int_value(&a[0])?, a[1].clone());
                         self.heap.alloc(Object::IntMap(m))
                     }
                     "remove" => {
+                        let mut m = m.clone();
                         m.remove(&self.int_value(&a[0])?);
                         self.heap.alloc(Object::IntMap(m))
                     }
                     "entries" => {
-                        let mut xs = vec![];
-                        for (k, v) in m {
+                        // Release the heap borrow before allocating the result pairs.
+                        let entries: Vec<_> = m.iter().map(|(k, v)| (*k, v.clone())).collect();
+                        let mut xs = Vec::with_capacity(entries.len());
+                        for (k, v) in entries {
                             xs.push(self.heap.alloc(Object::Adt(
                                 CtorId { ty: PAIR, tag: 0 },
                                 vec![V::Int(k), v],
@@ -243,25 +269,28 @@ impl Vm {
                     "insert" => 2,
                     _ => 0,
                 };
-                let Object::StrMap(mut m) = self.object(&a[maparg])? else {
-                    return Err(self.trap("expected StrMap"));
-                };
+                let m = self.str_map_ref(&a[maparg])?;
                 match method {
                     "get" => {
-                        let v = m.get(&self.string_value(&a[0])?).cloned();
+                        let v = m.get(self.str_ref(&a[0])?).cloned();
                         self.option(v)
                     }
                     "insert" => {
-                        m.insert(self.string_value(&a[0])?, a[1].clone());
+                        let mut m = m.clone();
+                        m.insert(self.str_ref(&a[0])?.to_owned(), a[1].clone());
                         self.heap.alloc(Object::StrMap(m))
                     }
                     "remove" => {
-                        m.remove(&self.string_value(&a[0])?);
+                        let mut m = m.clone();
+                        m.remove(self.str_ref(&a[0])?);
                         self.heap.alloc(Object::StrMap(m))
                     }
                     "entries" => {
-                        let mut xs = vec![];
-                        for (k, v) in m {
+                        // Release the heap borrow before allocating the result pairs.
+                        let entries: Vec<_> =
+                            m.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                        let mut xs = Vec::with_capacity(entries.len());
+                        for (k, v) in entries {
                             let k = self.string(k);
                             xs.push(
                                 self.heap
@@ -289,6 +318,18 @@ impl Vm {
                         .map(|_| V::Unit)
                         .map_err(|e| e.to_string()),
                 )
+            }
+            "io-is-file?" => V::Bool(std::path::Path::new(self.str_ref(&a[0])?).is_file()),
+            "io-print" => {
+                let s = self.string_value(&a[0])?;
+                self.stdout.push_str(&s);
+                if self.live_io {
+                    let mut out = io::stdout().lock();
+                    write!(out, "{s}")
+                        .and_then(|()| out.flush())
+                        .map_err(|e| self.trap(e.to_string()))?;
+                }
+                V::Unit
             }
             "io-println" | "io-eprintln" => {
                 let s = self.string_value(&a[0])?;

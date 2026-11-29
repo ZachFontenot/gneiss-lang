@@ -55,6 +55,8 @@ pub const NAMES: &[&str] = &[
     "panic",
     "io-read-file",
     "io-write-file",
+    "io-is-file?",
+    "io-print",
     "io-println",
     "io-eprintln",
     "io-read-line",
@@ -133,7 +135,8 @@ pub fn signature(op: &PrimOp) -> Option<TypeScheme> {
         }
         "io-read-file" => vec![s.clone(), res(s.clone())],
         "io-write-file" => vec![s.clone(), s.clone(), res(u)],
-        "io-println" | "io-eprintln" => vec![s, u],
+        "io-is-file?" => vec![s, b],
+        "io-print" | "io-println" | "io-eprintln" => vec![s, u],
         "io-read-line" => vec![u, opt(s)],
         name if name.starts_with("int-map-") || name.starts_with("str-map-") => {
             n = 1;

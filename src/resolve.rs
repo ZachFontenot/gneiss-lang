@@ -60,6 +60,10 @@ pub fn resolve_source(source: &str) -> Result<Program> {
     )
 }
 pub fn load(path: &Path) -> Result<Program> {
+    load_with_roots(path, &[])
+}
+/// Load modules using entry-derived roots first, then distinct extra roots in order.
+pub fn load_with_roots(path: &Path, extra_roots: &[PathBuf]) -> Result<Program> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| Diagnostic::new(Span::default(), format!("{}: {e}", path.display())))?;
     let entry = parser::parse(0, &text)?;
@@ -72,6 +76,11 @@ pub fn load(path: &Path) -> Result<Program> {
     }
     if !roots.contains(&root) {
         roots.push(root)
+    }
+    for root in extra_roots {
+        if !roots.contains(root) {
+            roots.push(root.clone());
+        }
     }
     let mut sources = vec![SourceFile {
         path: path.into(),

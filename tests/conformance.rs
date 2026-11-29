@@ -308,3 +308,73 @@ fn wrong_typed_main_is_rejected_at_definition() {
         "(define (main args) ())"
     );
 }
+
+#[test]
+fn external_source_roots_preserve_precedence() {
+    let dir = Temp::new();
+    dir.write(
+        "app/pkg/main.gneiss",
+        "(module pkg.main) (import shared.value [answer]) (define (main args) answer)",
+    );
+    for (root, answer) in [("first", 11), ("second", 22)] {
+        dir.write(
+            &format!("{root}/shared/value.gneiss"),
+            &format!("(module shared.value) (export answer) (define answer {answer})"),
+        );
+    }
+    let entry = dir.0.join("app/pkg/main.gneiss");
+    let first = dir.0.join("first");
+    let second = dir.0.join("second");
+    let check = |roots: &[PathBuf], expected| {
+        let resolved = resolve::load_with_roots(&entry, roots).unwrap();
+        let core = infer::infer(&resolved).unwrap();
+        let mut vm = Vm::new(compile::compile(&core).unwrap());
+        assert_eq!(
+            vm.run(&DefId("pkg.main.main".into()), &[]).unwrap(),
+            expected
+        );
+    };
+    check(&[first.clone(), second.clone(), first.clone()], 11);
+    check(&[second.clone(), first.clone()], 22);
+    // The module-name-derived root beats every extra root.
+    dir.write(
+        "app/shared/value.gneiss",
+        "(module shared.value) (export answer) (define answer 33)",
+    );
+    check(&[first.clone(), second.clone()], 33);
+    // The entry's immediate parent still has the highest priority.
+    dir.write(
+        "app/pkg/shared/value.gneiss",
+        "(module shared.value) (export answer) (define answer 44)",
+    );
+    check(&[first, second], 44);
+    let resolved = resolve::load(&entry).unwrap();
+    let core = infer::infer(&resolved).unwrap();
+    let mut vm = Vm::new(compile::compile(&core).unwrap());
+    assert_eq!(vm.run(&DefId("pkg.main.main".into()), &[]).unwrap(), 44);
+}
+
+#[test]
+fn missing_module_with_extra_roots_has_exact_import_span() {
+    let dir = Temp::new();
+    let source = "(module entry)\n(import absent.library [answer])\n(define (main args) answer)";
+    dir.write("app/entry.gneiss", source);
+    let external = Temp::new();
+    let error = resolve::load_with_roots(
+        &dir.0.join("app/entry.gneiss"),
+        std::slice::from_ref(&external.0),
+    )
+    .unwrap_err();
+    let import = "(import absent.library [answer])";
+    let start = source.find(import).unwrap();
+    assert_eq!(
+        error.span,
+        gneiss::span::Span::new(0, start, start + import.len())
+    );
+    assert!(
+        error
+            .message
+            .contains("module file not found: absent/library.gneiss"),
+        "{error}"
+    );
+}
