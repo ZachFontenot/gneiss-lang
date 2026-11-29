@@ -1,7 +1,7 @@
 //! Primitive execution. Higher-order vector operations use VM continuation frames.
 use super::{
     heap::{Object, Value},
-    prims::{PrimOp, OPTION, PAIR, RESULT},
+    prims::{PrimId, OPTION, PAIR, RESULT},
     vm::{RuntimeResult, Vm},
 };
 use crate::core::ir::CtorId;
@@ -93,66 +93,67 @@ impl Vm {
             Ok((a as usize, b as usize))
         }
     }
-    pub(crate) fn primitive(&mut self, op: &PrimOp, a: &[Value]) -> RuntimeResult<Value> {
+    pub(crate) fn primitive(&mut self, op: PrimId, a: &[Value]) -> RuntimeResult<Value> {
+        use PrimId::*;
         use Value as V;
-        Ok(match op.0.as_str() {
-            "+" | "-" | "*" | "/" | "mod" => {
+        Ok(match op {
+            Add | Sub | Mul | Div | Mod => {
                 let x = self.int_value(&a[0])?;
                 let y = self.int_value(&a[1])?;
-                let n = match op.0.as_str() {
-                    "+" => x.checked_add(y),
-                    "-" => x.checked_sub(y),
-                    "*" => x.checked_mul(y),
-                    "/" => x.checked_div(y),
+                let n = match op {
+                    Add => x.checked_add(y),
+                    Sub => x.checked_sub(y),
+                    Mul => x.checked_mul(y),
+                    Div => x.checked_div(y),
                     _ => x.checked_rem(y),
                 };
                 V::Int(n.ok_or_else(|| {
-                    self.trap(if y == 0 && matches!(op.0.as_str(), "/" | "mod") {
+                    self.trap(if y == 0 && matches!(op, Div | Mod) {
                         "division by zero"
                     } else {
                         "Int overflow"
                     })
                 })?)
             }
-            "neg" => V::Int(
+            Neg => V::Int(
                 self.int_value(&a[0])?
                     .checked_neg()
                     .ok_or_else(|| self.trap("Int overflow"))?,
             ),
-            "int=" | "int<" | "int<=" | "int>" | "int>=" => {
+            IntEq | IntLt | IntLe | IntGt | IntGe => {
                 let x = self.int_value(&a[0])?;
                 let y = self.int_value(&a[1])?;
-                V::Bool(match op.0.as_str() {
-                    "int=" => x == y,
-                    "int<" => x < y,
-                    "int<=" => x <= y,
-                    "int>" => x > y,
+                V::Bool(match op {
+                    IntEq => x == y,
+                    IntLt => x < y,
+                    IntLe => x <= y,
+                    IntGt => x > y,
                     _ => x >= y,
                 })
             }
-            "int->str" => {
+            IntToStr => {
                 let s = self.int_value(&a[0])?.to_string();
                 self.string(s)
             }
-            "str->int" => {
+            StrToInt => {
                 let n = self.str_ref(&a[0])?.parse::<i64>().ok().map(V::Int);
                 self.option(n)
             }
-            "not" => V::Bool(!self.bool_value(&a[0])?),
-            "bool=" => V::Bool(self.bool_value(&a[0])? == self.bool_value(&a[1])?),
-            "char=" => V::Bool(self.char_value(&a[0])? == self.char_value(&a[1])?),
-            "char<" => V::Bool(self.char_value(&a[0])? < self.char_value(&a[1])?),
-            "char->int" => V::Int(self.char_value(&a[0])? as i64),
-            "int->char" => {
+            Not => V::Bool(!self.bool_value(&a[0])?),
+            BoolEq => V::Bool(self.bool_value(&a[0])? == self.bool_value(&a[1])?),
+            CharEq => V::Bool(self.char_value(&a[0])? == self.char_value(&a[1])?),
+            CharLt => V::Bool(self.char_value(&a[0])? < self.char_value(&a[1])?),
+            CharToInt => V::Int(self.char_value(&a[0])? as i64),
+            IntToChar => {
                 let c = u32::try_from(self.int_value(&a[0])?)
                     .ok()
                     .and_then(char::from_u32)
                     .map(V::Char);
                 self.option(c)
             }
-            "str=" => V::Bool(self.str_ref(&a[0])? == self.str_ref(&a[1])?),
-            "str<" => V::Bool(self.str_ref(&a[0])? < self.str_ref(&a[1])?),
-            "str-concat" => {
+            StrEq => V::Bool(self.str_ref(&a[0])? == self.str_ref(&a[1])?),
+            StrLt => V::Bool(self.str_ref(&a[0])? < self.str_ref(&a[1])?),
+            StrConcat => {
                 let left = self.str_ref(&a[0])?;
                 let right = self.str_ref(&a[1])?;
                 let mut s = String::with_capacity(left.len() + right.len());
@@ -160,8 +161,8 @@ impl Vm {
                 s.push_str(right);
                 self.string(s)
             }
-            "str-byte-len" => V::Int(self.str_ref(&a[0])?.len() as i64),
-            "str-byte-at" => {
+            StrByteLen => V::Int(self.str_ref(&a[0])?.len() as i64),
+            StrByteAt => {
                 let i = self.int_value(&a[0])?;
                 let s = self.str_ref(&a[1])?;
                 V::Int(
@@ -171,7 +172,7 @@ impl Vm {
                         as i64,
                 )
             }
-            "str-slice-bytes" => {
+            StrSliceBytes => {
                 let s = self.str_ref(&a[2])?;
                 let (i, j) =
                     self.bounds(self.int_value(&a[0])?, self.int_value(&a[1])?, s.len())?;
@@ -181,11 +182,11 @@ impl Vm {
                     .to_string();
                 self.string(s)
             }
-            "str->chars" => {
+            StrToChars => {
                 let xs = self.str_ref(&a[0])?.chars().map(V::Char).collect();
                 self.vector(xs)
             }
-            "chars->str" => {
+            CharsToStr => {
                 let xs = self.vec_ref(&a[0])?;
                 let s = xs
                     .iter()
@@ -193,24 +194,24 @@ impl Vm {
                     .collect::<RuntimeResult<String>>()?;
                 self.string(s)
             }
-            "vec-len" => V::Int(self.vec_ref(&a[0])?.len() as i64),
-            "vec-get" | "vec-get-opt" => {
+            VecLen => V::Int(self.vec_ref(&a[0])?.len() as i64),
+            VecGet | VecGetOpt => {
                 let i = usize::try_from(self.int_value(&a[0])?).unwrap_or(usize::MAX);
-                let v = self.vec_ref(&a[1])?.get(i).cloned();
-                if op.0 == "vec-get-opt" {
+                let v = self.vec_ref(&a[1])?.get(i).copied();
+                if op == VecGetOpt {
                     self.option(v)
                 } else {
                     v.ok_or_else(|| self.trap("vector index out of bounds"))?
                 }
             }
-            "vec-push" => {
+            VecPush => {
                 let source = self.vec_ref(&a[1])?;
                 let mut xs = Vec::with_capacity(source.len() + 1);
                 xs.extend_from_slice(source);
-                xs.push(a[0].clone());
+                xs.push(a[0]);
                 self.vector(xs)
             }
-            "vec-concat" => {
+            VecConcat => {
                 let left = self.vec_ref(&a[0])?;
                 let right = self.vec_ref(&a[1])?;
                 let mut xs = Vec::with_capacity(left.len() + right.len());
@@ -218,38 +219,37 @@ impl Vm {
                 xs.extend_from_slice(right);
                 self.vector(xs)
             }
-            "vec-slice" => {
+            VecSlice => {
                 let xs = self.vec_ref(&a[2])?;
                 let (i, j) =
                     self.bounds(self.int_value(&a[0])?, self.int_value(&a[1])?, xs.len())?;
                 self.vector(xs[i..j].to_vec())
             }
-            name if name.starts_with("int-map-") => {
-                let method = &name[8..];
-                let maparg = match method {
-                    "get" | "remove" => 1,
-                    "insert" => 2,
+            IntMapGet | IntMapInsert | IntMapRemove | IntMapEntries => {
+                let maparg = match op {
+                    IntMapGet | IntMapRemove => 1,
+                    IntMapInsert => 2,
                     _ => 0,
                 };
                 let m = self.int_map_ref(&a[maparg])?;
-                match method {
-                    "get" => {
-                        let v = m.get(&self.int_value(&a[0])?).cloned();
+                match op {
+                    IntMapGet => {
+                        let v = m.get(&self.int_value(&a[0])?).copied();
                         self.option(v)
                     }
-                    "insert" => {
+                    IntMapInsert => {
                         let mut m = m.clone();
-                        m.insert(self.int_value(&a[0])?, a[1].clone());
+                        m.insert(self.int_value(&a[0])?, a[1]);
                         self.heap.alloc(Object::IntMap(m))
                     }
-                    "remove" => {
+                    IntMapRemove => {
                         let mut m = m.clone();
                         m.remove(&self.int_value(&a[0])?);
                         self.heap.alloc(Object::IntMap(m))
                     }
-                    "entries" => {
+                    IntMapEntries => {
                         // Release the heap borrow before allocating the result pairs.
-                        let entries: Vec<_> = m.iter().map(|(k, v)| (*k, v.clone())).collect();
+                        let entries: Vec<_> = m.iter().map(|(k, v)| (*k, *v)).collect();
                         let mut xs = Vec::with_capacity(entries.len());
                         for (k, v) in entries {
                             xs.push(self.heap.alloc(Object::Adt(
@@ -262,33 +262,31 @@ impl Vm {
                     _ => return Err(self.trap("unknown IntMap primitive")),
                 }
             }
-            name if name.starts_with("str-map-") => {
-                let method = &name[8..];
-                let maparg = match method {
-                    "get" | "remove" => 1,
-                    "insert" => 2,
+            StrMapGet | StrMapInsert | StrMapRemove | StrMapEntries => {
+                let maparg = match op {
+                    StrMapGet | StrMapRemove => 1,
+                    StrMapInsert => 2,
                     _ => 0,
                 };
                 let m = self.str_map_ref(&a[maparg])?;
-                match method {
-                    "get" => {
-                        let v = m.get(self.str_ref(&a[0])?).cloned();
+                match op {
+                    StrMapGet => {
+                        let v = m.get(self.str_ref(&a[0])?).copied();
                         self.option(v)
                     }
-                    "insert" => {
+                    StrMapInsert => {
                         let mut m = m.clone();
-                        m.insert(self.str_ref(&a[0])?.to_owned(), a[1].clone());
+                        m.insert(self.str_ref(&a[0])?.to_owned(), a[1]);
                         self.heap.alloc(Object::StrMap(m))
                     }
-                    "remove" => {
+                    StrMapRemove => {
                         let mut m = m.clone();
                         m.remove(self.str_ref(&a[0])?);
                         self.heap.alloc(Object::StrMap(m))
                     }
-                    "entries" => {
+                    StrMapEntries => {
                         // Release the heap borrow before allocating the result pairs.
-                        let entries: Vec<_> =
-                            m.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                        let entries: Vec<_> = m.iter().map(|(k, v)| (k.clone(), *v)).collect();
                         let mut xs = Vec::with_capacity(entries.len());
                         for (k, v) in entries {
                             let k = self.string(k);
@@ -302,15 +300,15 @@ impl Vm {
                     _ => return Err(self.trap("unknown StrMap primitive")),
                 }
             }
-            "panic" => return Err(self.trap(self.string_value(&a[0])?)),
-            "io-read-file" => {
+            Panic => return Err(self.trap(self.string_value(&a[0])?)),
+            IoReadFile => {
                 let path = self.string_value(&a[0])?;
                 let result = std::fs::read_to_string(path)
                     .map(|s| self.string(s))
                     .map_err(|e| e.to_string());
                 self.result(result)
             }
-            "io-write-file" => {
+            IoWriteFile => {
                 let path = self.string_value(&a[0])?;
                 let contents = self.string_value(&a[1])?;
                 self.result(
@@ -319,8 +317,8 @@ impl Vm {
                         .map_err(|e| e.to_string()),
                 )
             }
-            "io-is-file?" => V::Bool(std::path::Path::new(self.str_ref(&a[0])?).is_file()),
-            "io-print" => {
+            IoIsFile => V::Bool(std::path::Path::new(self.str_ref(&a[0])?).is_file()),
+            IoPrint => {
                 let s = self.string_value(&a[0])?;
                 self.stdout.push_str(&s);
                 if self.live_io {
@@ -331,9 +329,9 @@ impl Vm {
                 }
                 V::Unit
             }
-            "io-println" | "io-eprintln" => {
+            IoPrintln | IoEprintln => {
                 let s = self.string_value(&a[0])?;
-                if op.0 == "io-println" {
+                if op == IoPrintln {
                     self.stdout.push_str(&s);
                     self.stdout.push('\n');
                     if self.live_io {
@@ -350,7 +348,7 @@ impl Vm {
                 }
                 V::Unit
             }
-            "io-read-line" => {
+            IoReadLine => {
                 let mut line = String::new();
                 let n = io::stdin()
                     .read_line(&mut line)
@@ -368,7 +366,7 @@ impl Vm {
                 };
                 self.option(v)
             }
-            _ => return Err(self.trap(format!("unimplemented primitive {}", op.0))),
+            _ => return Err(self.trap(format!("unimplemented primitive {}", op.name()))),
         })
     }
 }

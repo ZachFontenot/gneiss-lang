@@ -1,15 +1,18 @@
-use crate::{core::ir::*, vm::prims::PrimOp};
+use crate::{core::ir::*, vm::prims::PrimId};
 use std::collections::BTreeMap;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct GcId(pub u32);
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Stable handle into the generation's definition-name registry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct GlobalId(pub u32);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Value {
     Int(i64),
     Bool(bool),
     Unit,
     Char(char),
     Heap(GcId),
-    Global(DefId),
+    Global(GlobalId),
 }
 #[derive(Clone, Debug)]
 pub enum Object {
@@ -18,8 +21,8 @@ pub enum Object {
     Adt(CtorId, Vec<Value>),
     Closure {
         code: usize,
-        param: LocalId,
-        env: BTreeMap<LocalId, Value>,
+        multi: Option<(u16, usize)>,
+        env: Vec<Value>,
     },
     Ctor {
         ctor: CtorId,
@@ -27,23 +30,28 @@ pub enum Object {
         args: Vec<Value>,
     },
     Prim {
-        op: PrimOp,
+        op: PrimId,
         args: Vec<Value>,
     },
     IntMap(BTreeMap<i64, Value>),
     StrMap(BTreeMap<String, Value>),
 }
 impl Object {
-    fn children(&self) -> Vec<Value> {
+    fn trace(&self, todo: &mut Vec<GcId>) {
+        let mark = |v: &Value| {
+            if let Value::Heap(id) = v {
+                todo.push(*id);
+            }
+        };
         match self {
             Self::Vector(v)
             | Self::Adt(_, v)
             | Self::Ctor { args: v, .. }
-            | Self::Prim { args: v, .. } => v.clone(),
-            Self::Closure { env, .. } => env.values().cloned().collect(),
-            Self::IntMap(m) => m.values().cloned().collect(),
-            Self::StrMap(m) => m.values().cloned().collect(),
-            Self::String(_) => vec![],
+            | Self::Prim { args: v, .. }
+            | Self::Closure { env: v, .. } => v.iter().for_each(mark),
+            Self::IntMap(m) => m.values().for_each(mark),
+            Self::StrMap(m) => m.values().for_each(mark),
+            Self::String(_) => {}
         }
     }
 }
@@ -80,14 +88,21 @@ impl Heap {
     }
     pub fn collect(&mut self, roots: impl IntoIterator<Item = Value>) -> usize {
         let mut marks = vec![false; self.slots.len()];
-        let mut todo: Vec<Value> = roots.into_iter().collect();
-        while let Some(v) = todo.pop() {
-            if let Value::Heap(id) = v {
-                let n = id.0 as usize;
-                if !marks[n] {
-                    marks[n] = true;
-                    todo.extend(self.get(id).children())
+        let mut todo: Vec<GcId> = roots
+            .into_iter()
+            .filter_map(|v| {
+                if let Value::Heap(id) = v {
+                    Some(id)
+                } else {
+                    None
                 }
+            })
+            .collect();
+        while let Some(id) = todo.pop() {
+            let n = id.0 as usize;
+            if !marks[n] {
+                marks[n] = true;
+                self.get(id).trace(&mut todo);
             }
         }
         let mut freed = 0;
@@ -112,14 +127,12 @@ mod tests {
         for _ in 0..100 {
             let v = h.alloc(Object::Closure {
                 code: 0,
-                param: LocalId(0),
-                env: BTreeMap::new(),
+                multi: None,
+                env: vec![],
             });
-            let Value::Heap(id) = v.clone() else {
-                unreachable!()
-            };
+            let Value::Heap(id) = v else { unreachable!() };
             if let Object::Closure { env, .. } = h.get_mut(id) {
-                env.insert(LocalId(1), v);
+                env.push(v);
             }
             assert_eq!(h.collect([]), 1);
             assert_eq!(h.live(), 0);

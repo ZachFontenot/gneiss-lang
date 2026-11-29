@@ -1,8 +1,4 @@
-use super::{
-    bytecode::*,
-    heap::*,
-    prims::{self, PrimOp},
-};
+use super::{bytecode::*, heap::*, prims::PrimId};
 use crate::{core::ir::*, span::Span};
 use std::{collections::BTreeMap, rc::Rc};
 #[derive(Clone, Debug, thiserror::Error)]
@@ -17,11 +13,12 @@ pub struct CallFrame {
     pub code: usize,
     pub ip: usize,
     pub base: usize,
-    pub env: BTreeMap<LocalId, Value>,
+    pub locals_base: usize,
+    pub locals_len: usize,
 }
 #[derive(Clone, Debug)]
 pub(crate) struct NativeFrame {
-    pub kind: String,
+    pub kind: PrimId,
     pub func: Value,
     pub items: Vec<Value>,
     pub index: usize,
@@ -39,10 +36,12 @@ enum Frame {
 pub struct Vm {
     pub heap: Heap,
     pub stack: Vec<Value>,
+    pub locals: Vec<Value>,
     frames: Vec<Frame>,
     pub generation: Rc<GenTable>,
-    program: Program,
-    globals: BTreeMap<usize, Value>,
+    program: Rc<Program>,
+    globals: Vec<Option<Value>>,
+    functions: Vec<bool>,
     pub stdout: String,
     pub stderr: String,
     pub live_io: bool,
@@ -53,13 +52,22 @@ pub struct Vm {
 }
 impl Vm {
     pub fn new(program: Program) -> Self {
+        let globals = vec![None; program.code.len()];
+        let functions = program
+            .generation
+            .names
+            .iter()
+            .map(|id| program.functions.contains(id))
+            .collect();
         Self {
             generation: Rc::new(program.generation.clone()),
-            program,
+            program: Rc::new(program),
             heap: Heap::default(),
             stack: vec![],
+            locals: vec![],
             frames: vec![],
-            globals: BTreeMap::new(),
+            globals,
+            functions,
             stdout: String::new(),
             stderr: String::new(),
             live_io: false,
@@ -89,17 +97,17 @@ impl Vm {
             .cloned()
             .collect::<Vec<_>>()
         {
-            let code = self.generation.definitions[&id];
-            if !self.globals.contains_key(&code) {
+            let code = self.generation.code[self.generation.definitions[&id].0 as usize];
+            if self.globals[code].is_none() {
                 let v = self.eval_code(code)?;
-                self.globals.insert(code, v);
+                self.globals[code] = Some(v);
             }
         }
         for id in ids {
-            let code = self.generation.definitions[&id];
-            if !self.globals.contains_key(&code) {
+            let code = self.generation.code[self.generation.definitions[&id].0 as usize];
+            if self.globals[code].is_none() {
                 let v = self.eval_code(code)?;
-                self.globals.insert(code, v);
+                self.globals[code] = Some(v);
             }
         }
         Ok(())
@@ -108,7 +116,13 @@ impl Vm {
         self.initialize()?;
         let vals = args.iter().map(|s| self.string(s.clone())).collect();
         let arg = self.vector(vals);
-        let result = self.call(Value::Global(entry.clone()), arg)?;
+        let id = self
+            .generation
+            .definitions
+            .get(entry)
+            .copied()
+            .ok_or_else(|| self.trap(format!("unknown global {}", entry.0)))?;
+        let result = self.call(Value::Global(id), arg)?;
         if let Value::Int(n) = result {
             Ok(n)
         } else {
@@ -118,49 +132,67 @@ impl Vm {
     pub fn call(&mut self, func: Value, arg: Value) -> RuntimeResult<Value> {
         self.stack.clear();
         self.frames.clear();
+        self.locals.clear();
         self.dispatch(func, arg, 0)?;
         self.execute()
     }
     pub fn global(&self, id: &DefId) -> Option<Value> {
-        if self.program.functions.contains(id) {
-            Some(Value::Global(id.clone()))
+        self.generation
+            .definitions
+            .get(id)
+            .and_then(|id| self.global_value(*id))
+    }
+    fn global_value(&self, id: GlobalId) -> Option<Value> {
+        if self.functions[id.0 as usize] {
+            Some(Value::Global(id))
         } else {
-            self.generation
-                .definitions
-                .get(id)
-                .and_then(|code| self.globals.get(code))
-                .cloned()
+            self.globals[self.generation.code[id.0 as usize]]
         }
     }
     fn eval_code(&mut self, code: usize) -> RuntimeResult<Value> {
         self.stack.clear();
         self.frames.clear();
+        self.locals.clear();
+        let locals_len = self.program.code[code].locals;
+        self.locals.resize(locals_len, Value::Unit);
         self.frames.push(Frame::Byte(CallFrame {
             code,
             ip: 0,
             base: 0,
-            env: BTreeMap::new(),
+            locals_base: 0,
+            locals_len,
         }));
         self.execute()
     }
     pub fn collect(&mut self, pins: &[Value]) -> usize {
-        let mut roots = self.stack.clone();
-        roots.extend(self.globals.values().cloned());
-        roots.extend_from_slice(pins);
-        for f in &self.frames {
-            match f {
-                Frame::Byte(f) => roots.extend(f.env.values().cloned()),
-                Frame::Native(f) => {
-                    roots.push(f.func.clone());
-                    roots.push(f.acc.clone());
-                    roots.extend(f.items.clone());
-                    roots.extend(f.output.clone())
-                }
-            }
-        }
+        let roots = self
+            .stack
+            .iter()
+            .chain(self.locals.iter())
+            .chain(self.globals.iter().flatten())
+            .chain(pins)
+            .copied()
+            .chain(
+                self.frames
+                    .iter()
+                    .filter_map(|f| {
+                        if let Frame::Native(f) = f {
+                            Some(f)
+                        } else {
+                            None
+                        }
+                    })
+                    .flat_map(|f| {
+                        [f.func, f.acc]
+                            .into_iter()
+                            .chain(f.items.iter().copied())
+                            .chain(f.output.iter().copied())
+                    }),
+            );
         self.heap.collect(roots)
     }
     fn execute(&mut self) -> RuntimeResult<Value> {
+        let program = Rc::clone(&self.program);
         while !self.frames.is_empty() {
             self.max_frames = self.max_frames.max(self.frames.len());
             self.max_stack = self.max_stack.max(self.stack.len());
@@ -176,38 +208,34 @@ impl Vm {
                 let Frame::Byte(f) = self.frames.last_mut().unwrap() else {
                     unreachable!()
                 };
-                let ins = self.program.code[f.code].instructions[f.ip].clone();
+                let ins = &program.code[f.code].instructions[f.ip];
                 f.ip += 1;
                 ins
             };
             use Instruction as I;
             match ins {
                 I::Literal(l) => {
-                    let v = self.literal(l);
+                    let v = self.literal(l.clone());
                     self.stack.push(v)
                 }
                 I::Local(id) => {
-                    let v = self
-                        .frame()
-                        .env
-                        .get(&id)
-                        .cloned()
-                        .ok_or_else(|| self.trap("unbound local in bytecode"))?;
+                    let v = self.frame_locals()[*id];
                     self.stack.push(v)
                 }
                 I::Global(id) => {
+                    let name = &self.generation.names[id.0 as usize];
                     let v = self
-                        .global(&id)
-                        .ok_or_else(|| self.trap(format!("uninitialized global {}", id.0)))?;
+                        .global_value(*id)
+                        .ok_or_else(|| self.trap(format!("uninitialized global {}", name.0)))?;
                     self.stack.push(v)
                 }
                 I::Ctor(ctor, arity) => {
-                    let o = if arity == 0 {
-                        Object::Adt(ctor, vec![])
+                    let o = if *arity == 0 {
+                        Object::Adt(*ctor, vec![])
                     } else {
                         Object::Ctor {
-                            ctor,
-                            arity,
+                            ctor: *ctor,
+                            arity: *arity,
                             args: vec![],
                         }
                     };
@@ -215,65 +243,112 @@ impl Vm {
                     self.stack.push(v)
                 }
                 I::Prim(op) => {
-                    let v = match op.0.as_str() {
-                        "int-map-empty" => self.heap.alloc(Object::IntMap(BTreeMap::new())),
-                        "str-map-empty" => self.heap.alloc(Object::StrMap(BTreeMap::new())),
-                        _ => self.heap.alloc(Object::Prim { op, args: vec![] }),
+                    let v = match op {
+                        PrimId::IntMapEmpty => self.heap.alloc(Object::IntMap(BTreeMap::new())),
+                        PrimId::StrMapEmpty => self.heap.alloc(Object::StrMap(BTreeMap::new())),
+                        _ => self.heap.alloc(Object::Prim {
+                            op: *op,
+                            args: vec![],
+                        }),
                     };
                     self.stack.push(v)
                 }
                 I::Closure {
                     code,
-                    param,
+                    multi,
                     captures,
                 } => {
-                    let env = captures
-                        .into_iter()
-                        .map(|id| (id, self.frame().env[&id].clone()))
-                        .collect();
-                    let v = self.heap.alloc(Object::Closure { code, param, env });
+                    let env = captures.iter().map(|id| self.frame_locals()[*id]).collect();
+                    let v = self.heap.alloc(Object::Closure {
+                        code: *code,
+                        multi: *multi,
+                        env,
+                    });
                     self.stack.push(v)
                 }
                 I::Rec(bindings) => {
-                    let mut ids = vec![];
-                    for (id, code, param, captures) in bindings {
+                    for binding in bindings {
                         let v = self.heap.alloc(Object::Closure {
-                            code,
-                            param,
-                            env: BTreeMap::new(),
+                            code: binding.code,
+                            multi: binding.multi,
+                            env: vec![],
                         });
-                        self.frame_mut().env.insert(id, v.clone());
-                        if let Value::Heap(g) = v {
-                            ids.push((g, captures))
-                        }
+                        self.frame_locals_mut()[binding.slot] = v;
                     }
-                    let env = self.frame().env.clone();
-                    for (id, captures) in ids {
+                    for binding in bindings {
+                        let env = binding
+                            .captures
+                            .iter()
+                            .map(|id| self.frame_locals()[*id])
+                            .collect();
+                        let Value::Heap(id) = self.frame_locals()[binding.slot] else {
+                            unreachable!()
+                        };
                         if let Object::Closure { env: e, .. } = self.heap.get_mut(id) {
-                            *e = captures
-                                .into_iter()
-                                .map(|id| (id, env[&id].clone()))
-                                .collect();
+                            *e = env;
                         }
                     }
                 }
                 I::Bind(id) => {
                     let v = self.pop()?;
-                    self.frame_mut().env.insert(id, v);
+                    self.frame_locals_mut()[*id] = v;
                 }
                 I::Unbind(ids) => {
                     for id in ids {
-                        self.frame_mut().env.remove(&id);
+                        self.frame_locals_mut()[*id] = Value::Unit;
                     }
                 }
+                I::CallPrim { op, span, tail } => {
+                    self.span = *span;
+                    // Temporarily move the stack so primitive execution can borrow its
+                    // argument slice while mutating the heap and I/O state. No allocation.
+                    let mut stack = std::mem::take(&mut self.stack);
+                    let start = stack.len() - op.arity();
+                    let base = if *tail {
+                        let f = self.pop_frame();
+                        f.base
+                    } else {
+                        start
+                    };
+                    let result =
+                        if matches!(op, PrimId::VecMap | PrimId::VecFold | PrimId::VecFromFn) {
+                            self.start_native(*op, &stack[start..], base).map(|()| None)
+                        } else {
+                            self.primitive(*op, &stack[start..]).map(Some)
+                        };
+                    stack.truncate(base);
+                    self.stack = stack;
+                    if let Some(v) = result? {
+                        self.stack.push(v);
+                    }
+                }
+                I::MakeAdt(ctor, n) => {
+                    let start = self.stack.len() - *n as usize;
+                    let fields = self.stack.split_off(start);
+                    let v = self.heap.alloc(Object::Adt(*ctor, fields));
+                    self.stack.push(v);
+                }
+                I::ApplyN { arity, tail, span } => {
+                    self.span = *span;
+                    let mut stack = std::mem::take(&mut self.stack);
+                    let start = stack.len() - *arity as usize;
+                    let func = stack[start - 1];
+                    let base = if *tail {
+                        self.pop_frame().base
+                    } else {
+                        start - 1
+                    };
+                    let result = self.dispatch_multi(func, &stack[start..], base);
+                    stack.truncate(base);
+                    self.stack = stack;
+                    result?;
+                }
                 I::Apply { tail, span } => {
-                    self.span = span;
+                    self.span = *span;
                     let arg = self.pop()?;
                     let func = self.pop()?;
-                    let base = if tail {
-                        let Frame::Byte(f) = self.frames.pop().unwrap() else {
-                            unreachable!()
-                        };
+                    let base = if *tail {
+                        let f = self.pop_frame();
                         self.stack.truncate(f.base);
                         f.base
                     } else {
@@ -282,7 +357,7 @@ impl Vm {
                     self.dispatch(func, arg, base)?;
                 }
                 I::Vector(n) => {
-                    let start = self.stack.len() - n;
+                    let start = self.stack.len() - *n;
                     let v = self.stack.split_off(start);
                     let v = self.vector(v);
                     self.stack.push(v)
@@ -292,29 +367,32 @@ impl Vm {
                     let Value::Bool(b) = v else {
                         return Err(self.trap("non-boolean branch"));
                     };
-                    self.frame_mut().ip = if b { yes } else { no }
+                    self.frame_mut().ip = if b { *yes } else { *no }
                 }
-                I::Jump(ip) => self.frame_mut().ip = ip,
+                I::Jump(ip) => self.frame_mut().ip = *ip,
                 I::Case { arms, default } => {
                     let val = self.pop()?;
                     let mut selected = None;
                     for (test, ip) in arms {
                         match test {
                             Test::Lit(l) => {
-                                if self.matches(&val, &l) {
-                                    selected = Some(ip);
+                                if self.matches(&val, l) {
+                                    selected = Some(*ip);
                                     break;
                                 }
                             }
                             Test::Ctor(c, ids) => {
                                 if let Value::Heap(h) = &val {
                                     if let Object::Adt(tag, fields) = self.heap.get(*h) {
-                                        if *tag == c {
-                                            let fields = fields.clone();
-                                            for (id, v) in ids.into_iter().zip(fields) {
-                                                self.frame_mut().env.insert(id, v);
+                                        if tag == c {
+                                            let Some(Frame::Byte(frame)) = self.frames.last_mut()
+                                            else {
+                                                unreachable!()
+                                            };
+                                            for (id, v) in ids.iter().zip(fields) {
+                                                self.locals[frame.locals_base + *id] = *v;
                                             }
-                                            selected = Some(ip);
+                                            selected = Some(*ip);
                                             break;
                                         }
                                     }
@@ -323,14 +401,12 @@ impl Vm {
                         }
                     }
                     self.frame_mut().ip = selected
-                        .or(default)
+                        .or(*default)
                         .ok_or_else(|| self.trap("non-exhaustive bytecode case"))?;
                 }
                 I::Return => {
                     let v = self.pop()?;
-                    let Frame::Byte(f) = self.frames.pop().unwrap() else {
-                        unreachable!()
-                    };
+                    let f = self.pop_frame();
                     self.stack.truncate(f.base);
                     self.stack.push(v)
                 }
@@ -349,6 +425,53 @@ impl Vm {
             unreachable!()
         };
         f
+    }
+    fn frame_locals(&self) -> &[Value] {
+        let f = self.frame();
+        &self.locals[f.locals_base..f.locals_base + f.locals_len]
+    }
+    fn frame_locals_mut(&mut self) -> &mut [Value] {
+        let f = self.frame();
+        let (base, len) = (f.locals_base, f.locals_len);
+        &mut self.locals[base..base + len]
+    }
+    fn pop_frame(&mut self) -> CallFrame {
+        let Frame::Byte(f) = self.frames.pop().unwrap() else {
+            unreachable!()
+        };
+        self.locals.truncate(f.locals_base);
+        f
+    }
+    // ApplyN is emitted only for a statically known intra-revision lambda chain.
+    // Neither entering a closure nor invoking a primitive is a GC safepoint.
+    fn dispatch_multi(&mut self, func: Value, args: &[Value], base: usize) -> RuntimeResult<()> {
+        let Value::Heap(id) = func else {
+            return Err(self.trap("calling a non-function"));
+        };
+        let Object::Closure {
+            multi: Some((arity, code)),
+            env,
+            ..
+        } = self.heap.get(id)
+        else {
+            unreachable!("compiler emits ApplyN only for known lambda chains")
+        };
+        debug_assert_eq!(*arity as usize, args.len());
+        let code = *code;
+        let locals_base = self.locals.len();
+        let locals_len = self.program.code[code].locals;
+        self.locals.resize(locals_base + locals_len, Value::Unit);
+        self.locals[locals_base..locals_base + env.len()].copy_from_slice(env);
+        let args_base = locals_base + env.len();
+        self.locals[args_base..args_base + args.len()].copy_from_slice(args);
+        self.frames.push(Frame::Byte(CallFrame {
+            code,
+            ip: 0,
+            base,
+            locals_base,
+            locals_len,
+        }));
+        Ok(())
     }
     fn pop(&mut self) -> RuntimeResult<Value> {
         self.stack
@@ -378,36 +501,35 @@ impl Vm {
     }
     fn dispatch(&mut self, mut func: Value, arg: Value, base: usize) -> RuntimeResult<()> {
         while let Value::Global(id) = func {
-            func = self
-                .generation
-                .definitions
-                .get(&id)
-                .and_then(|code| self.globals.get(code))
-                .cloned()
-                .ok_or_else(|| self.trap(format!("unknown global {}", id.0)))?;
+            func = self.globals[self.generation.code[id.0 as usize]].ok_or_else(|| {
+                self.trap(format!(
+                    "unknown global {}",
+                    self.generation.names[id.0 as usize].0
+                ))
+            })?;
         }
         let Value::Heap(id) = func else {
             return Err(self.trap("calling a non-function"));
         };
-        match self.heap.get(id).clone() {
-            Object::Closure {
-                code,
-                param,
-                mut env,
-            } => {
-                env.insert(param, arg);
+        match self.heap.get(id) {
+            Object::Closure { code, env, .. } => {
+                let code = *code;
+                let locals_base = self.locals.len();
+                let locals_len = self.program.code[code].locals;
+                self.locals.resize(locals_base + locals_len, Value::Unit);
+                self.locals[locals_base..locals_base + env.len()].copy_from_slice(env);
+                self.locals[locals_base + env.len()] = arg;
                 self.frames.push(Frame::Byte(CallFrame {
                     code,
                     ip: 0,
                     base,
-                    env,
+                    locals_base,
+                    locals_len,
                 }))
             }
-            Object::Ctor {
-                ctor,
-                arity,
-                mut args,
-            } => {
+            Object::Ctor { ctor, arity, args } => {
+                let (ctor, arity) = (*ctor, *arity);
+                let mut args = args.clone();
                 args.push(arg);
                 let o = if args.len() == arity {
                     Object::Adt(ctor, args)
@@ -417,45 +539,48 @@ impl Vm {
                 let v = self.heap.alloc(o);
                 self.stack.push(v)
             }
-            Object::Prim { op, mut args } => {
+            Object::Prim { op, args } => {
+                let op = *op;
+                let mut args = args.clone();
                 args.push(arg);
-                if args.len() < arity(&op) {
+                if args.len() < op.arity() {
                     let v = self.heap.alloc(Object::Prim { op, args });
                     self.stack.push(v)
-                } else if matches!(op.0.as_str(), "vec-map" | "vec-fold" | "vec-from-fn") {
-                    let (func, items, acc) = match op.0.as_str() {
-                        "vec-map" => (args[0].clone(), self.vec_value(&args[1])?, Value::Unit),
-                        "vec-fold" => (args[0].clone(), self.vec_value(&args[2])?, args[1].clone()),
-                        _ => {
-                            let n = self.int_value(&args[0])?;
-                            if n < 0 {
-                                return Err(self.trap("negative vec-from-fn length"));
-                            }
-                            (
-                                args[1].clone(),
-                                (0..n).map(Value::Int).collect(),
-                                Value::Unit,
-                            )
-                        }
-                    };
-                    self.frames.push(Frame::Native(NativeFrame {
-                        kind: op.0,
-                        func,
-                        items,
-                        index: 0,
-                        acc,
-                        output: vec![],
-                        phase: 0,
-                        base,
-                        span: self.span,
-                    }))
+                } else if matches!(op, PrimId::VecMap | PrimId::VecFold | PrimId::VecFromFn) {
+                    self.start_native(op, &args, base)?;
                 } else {
-                    let v = self.primitive(&op, &args)?;
+                    let v = self.primitive(op, &args)?;
                     self.stack.push(v)
                 }
             }
             _ => return Err(self.trap("calling a non-function")),
         }
+        Ok(())
+    }
+    fn start_native(&mut self, op: PrimId, args: &[Value], base: usize) -> RuntimeResult<()> {
+        let (func, items, acc) = match op {
+            PrimId::VecMap => (args[0], self.vec_value(&args[1])?, Value::Unit),
+            PrimId::VecFold => (args[0], self.vec_value(&args[2])?, args[1]),
+            PrimId::VecFromFn => {
+                let n = self.int_value(&args[0])?;
+                if n < 0 {
+                    return Err(self.trap("negative vec-from-fn length"));
+                }
+                (args[1], (0..n).map(Value::Int).collect(), Value::Unit)
+            }
+            _ => unreachable!(),
+        };
+        self.frames.push(Frame::Native(NativeFrame {
+            kind: op,
+            func,
+            items,
+            index: 0,
+            acc,
+            output: vec![],
+            phase: 0,
+            base,
+            span: self.span,
+        }));
         Ok(())
     }
     fn native_step(&mut self) -> RuntimeResult<()> {
@@ -465,8 +590,8 @@ impl Vm {
         self.span = n.span;
         if n.phase == 1 {
             let result = self.pop()?;
-            if n.kind == "vec-fold" {
-                let arg = n.items[n.index].clone();
+            if n.kind == PrimId::VecFold {
+                let arg = n.items[n.index];
                 n.phase = 2;
                 self.frames.push(Frame::Native(n));
                 return self.dispatch(result, arg, self.stack.len());
@@ -480,7 +605,7 @@ impl Vm {
             n.phase = 0;
         }
         if n.index == n.items.len() {
-            let v = if n.kind == "vec-fold" {
+            let v = if n.kind == PrimId::VecFold {
                 n.acc
             } else {
                 self.vector(n.output)
@@ -489,31 +614,22 @@ impl Vm {
             self.stack.push(v);
             return Ok(());
         }
-        let arg = if n.kind == "vec-fold" {
-            n.acc.clone()
+        let arg = if n.kind == PrimId::VecFold {
+            n.acc
         } else {
-            n.items[n.index].clone()
+            n.items[n.index]
         };
-        let func = n.func.clone();
+        let func = n.func;
         n.phase = 1;
         self.frames.push(Frame::Native(n));
         self.dispatch(func, arg, self.stack.len())
     }
 }
-fn arity(op: &PrimOp) -> usize {
-    let mut t = prims::signature(op).expect("verified primitive").body;
-    let mut n = 0;
-    while let CoreType::Fun(_, b) = t {
-        n += 1;
-        t = *b
-    }
-    n
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::vm::compile::compile;
+    use crate::vm::prims::{self, PrimOp};
     fn s() -> Span {
         Span::new(0, 4, 9)
     }
@@ -571,6 +687,78 @@ mod tests {
         (vm, result)
     }
     #[test]
+    fn saturated_mutual_multi_calls_reuse_frames_and_locals() {
+        let resolved = crate::resolve::resolve_source(
+            r#"(module multi)
+            (define (main args)
+              (define (even n acc)
+                (if (int= n 0) acc (odd (- n 1) (+ acc 1))))
+              (define (odd n acc)
+                (if (int= n 0) acc (even (- n 1) (+ acc 1))))
+              (even 50000 0))"#,
+        )
+        .unwrap();
+        let core = crate::types::infer::infer(&resolved).unwrap();
+        let mut vm = Vm::new(compile(&core).unwrap());
+        assert_eq!(vm.run(&DefId("multi.main".into()), &[]).unwrap(), 50_000);
+        // One global, one argument vector, and the two recursive closures:
+        // no intermediate closures or other objects over all 50,000 steps.
+        assert_eq!(vm.heap.live(), 4);
+        assert_eq!(vm.heap.peak_live, 4);
+        assert_eq!(vm.heap.collections, 0);
+        assert!(vm.max_frames <= 1);
+        assert!(vm.max_stack <= 4);
+        assert!(vm.locals.is_empty());
+        assert!(vm.locals.capacity() <= 16);
+        let capacity = vm.locals.capacity();
+        let main = vm.global(&DefId("multi.main".into())).unwrap();
+        // The argument is unused; a second evaluation reuses all frame storage.
+        assert_eq!(vm.call(main, Value::Unit).unwrap(), Value::Int(50_000));
+        assert_eq!(vm.locals.capacity(), capacity);
+        assert!(vm.locals.is_empty());
+    }
+    #[test]
+    fn multi_entry_and_unary_partial_entry_share_minimal_captures() {
+        let resolved = crate::resolve::resolve_source(
+            r#"(module partial)
+            (define (main args)
+              (let [offset 10
+                    f (fn [x y] (+ offset (+ x y)))
+                    partial (f 3)
+                    values (vec-map (fn [n] (f n 2)) [1 2])]
+                (+ (f 4 5) (+ (partial 7) (vec-get 1 values)))))"#,
+        )
+        .unwrap();
+        let core = crate::types::infer::infer(&resolved).unwrap();
+        let mut vm = Vm::new(compile(&core).unwrap());
+        assert_eq!(vm.run(&DefId("partial.main".into()), &[]).unwrap(), 53);
+        assert!(vm.locals.is_empty());
+        vm.collect(&[]);
+        assert_eq!(vm.heap.live(), 1);
+    }
+    #[test]
+    fn named_handles_follow_generation_but_partial_closures_pin_code() {
+        let resolved = crate::resolve::resolve_source(
+            "(module live) (define (add x y) (+ x y)) (define (sub x y) (- x y))",
+        )
+        .unwrap();
+        let core = crate::types::infer::infer(&resolved).unwrap();
+        let mut vm = Vm::new(compile(&core).unwrap());
+        vm.initialize().unwrap();
+        let add = DefId("live.add".into());
+        let sub = DefId("live.sub".into());
+        let named = vm.global(&add).unwrap();
+        let partial = vm.call(named, Value::Int(10)).unwrap();
+        let mut generation = (*vm.generation).clone();
+        let add_id = generation.definitions[&add];
+        let sub_id = generation.definitions[&sub];
+        generation.code[add_id.0 as usize] = generation.code[sub_id.0 as usize];
+        vm.generation = Rc::new(generation);
+        let updated = vm.call(named, Value::Int(10)).unwrap();
+        assert_eq!(vm.call(updated, Value::Int(3)).unwrap(), Value::Int(7));
+        assert_eq!(vm.call(partial, Value::Int(3)).unwrap(), Value::Int(13));
+    }
+    #[test]
     fn mutual_tail_calls_have_bounded_stacks() {
         let ft = CoreType::fun(it(), it());
         let mut bs = vec![];
@@ -602,7 +790,8 @@ mod tests {
         assert_eq!(r.unwrap(), Value::Int(1));
         assert!(vm.max_frames <= 2, "frames {}", vm.max_frames);
         assert!(vm.max_stack <= 4, "stack {}", vm.max_stack);
-        assert!(vm.heap.collections > 0);
+        // Saturated integer primitives allocate nothing, even over 50,000 calls.
+        assert!(vm.heap.peak_live <= 4);
     }
     #[test]
     fn sibling_local_id_reuse_preserves_closure_scopes() {
@@ -630,14 +819,8 @@ mod tests {
         };
         let (mut vm, result) = evaluate(e, CoreType::vec(ft));
         let closures = vm.vec_value(&result.unwrap()).unwrap();
-        assert_eq!(
-            vm.call(closures[0].clone(), Value::Int(0)).unwrap(),
-            Value::Int(1)
-        );
-        assert_eq!(
-            vm.call(closures[1].clone(), Value::Int(0)).unwrap(),
-            Value::Int(4)
-        );
+        assert_eq!(vm.call(closures[0], Value::Int(0)).unwrap(), Value::Int(1));
+        assert_eq!(vm.call(closures[1], Value::Int(0)).unwrap(), Value::Int(4));
     }
     #[test]
     fn closures_capture_only_free_locals() {

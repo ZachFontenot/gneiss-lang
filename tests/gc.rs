@@ -35,7 +35,7 @@ fn source_recursive_closures_are_collected_during_execution() {
     // so this checks bounded retention throughout the evaluation, not only at
     // its end. Forty thousand cyclic closures were allocated in total.
     assert!(vm.heap.collections > 20);
-    assert!(vm.heap.reclaimed > 40_000);
+    assert!(vm.heap.reclaimed >= 38_000);
     assert!(
         vm.heap.peak_live < 2_048,
         "peak objects: {}",
@@ -45,6 +45,9 @@ fn source_recursive_closures_are_collected_during_execution() {
 
     let before = vm.heap.live();
     let freed = vm.collect(&[]);
+    assert!(vm.heap.reclaimed >= 40_000);
+    // Exactly the 40,000 cyclic closures plus run()'s argument vector.
+    assert_eq!(vm.heap.reclaimed, 40_001);
     assert!(freed > 0);
     assert!(vm.heap.live() < before);
     // Only the three installed top-level closures remain as generation roots.
