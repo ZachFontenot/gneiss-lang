@@ -78,9 +78,21 @@ This repository is developed with a **spec-first, coordinator/implementer workfl
 1. **Spec before code:** Before starting a new stage or feature slice, write or update a concise contract in `docs/` covering exact syntax/schemas, invariants, and concrete positive/negative acceptance cases.
 2. **Commit clean checkpoints:** Commit at the end of each verified milestone so every implementation run begins from a clean `git status` and produces a focused, reviewable diff.
 3. **Sized, single-goal worker runs:** Keep each dispatched implementation run scoped to one clear deliverable with explicit non-goals and acceptance tests. Start a fresh worker session for a new stage once context grows large.
-4. **Dispatching prompts via Rex:**
+4. **Dispatching interactive Codex/Astra runs via Rex:**
    - Identify panes with `rex whoami --json` and `rex session inspect --json`; never send input to your own pane.
-   - For multi-line prompts into an interactive TUI (e.g., Codex/Astra), check `bracketed_paste` via `rex block call -b <target> modes` and wrap the payload in `\033[200~...\033[201~` when piping to `rex send -b <target>`, then submit with `rex send-key -b <target> enter`.
+   - Write the full worker prompt to a scratch file (avoiding shell-quoting and TUI paste glitches).
+   - **Single sequential worker (reuse existing worker pane, preserving layout):**
+     - If Codex is currently open in the worker shell pane, quit it cleanly to return to the shell prompt, then launch a fresh 0%-context interactive session in one command:
+       ```sh
+       rex send -b <WORKER_BLOCK_ID> 'codex "$(cat /path/to/prompt.txt)"' && \
+         rex send-key -b <WORKER_BLOCK_ID> enter
+       ```
+     - *(If reusing an already-running Codex TUI directly instead of restarting, check `bracketed_paste` via `rex block call -b <target> modes` and wrap multi-line text in `\033[200~...\033[201~`.)*
+   - **Parallel workers (avoid cluttering the tiled layout):** Launch background interactive tabs with isolated worktrees so the main split layout stays calm:
+     ```sh
+     rex run -c "$PWD" --label "<slice>" --focus=false --json -- \
+       codex --worktree "$(cat /path/to/prompt.txt)"
+     ```
 5. **Completion callback ping:** Include the coordinator pane's full block ID in worker prompts so the worker pings back once checks pass:
    ```sh
    rex send -b <COORDINATOR_BLOCK_ID> "Done: <1-line summary>. Ready for review." && \
