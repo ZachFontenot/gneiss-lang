@@ -1,3 +1,6 @@
+#[path = "support/library.rs"]
+mod library;
+
 use gneiss::{
     core::{ir::*, verify},
     resolve,
@@ -768,28 +771,55 @@ fn s3_n2_loader_errors_preserve_multifile_context() {
         assert_error(actual, expected, reason, &texts);
     }
 }
-#[test]
-fn s3_p3_all_library_modules_resolve_identically() {
-    // This aggregate deliberately reloads each entry and its dependencies: source
-    // IDs/order and entry-derived roots are part of the differential contract.
-    // The complete corpus exceeds the per-test timing budget (about 25s debug /
-    // 2.4s release before hash optimization); individual entry timings below
-    // make regressions visible without dropping required self-hosting coverage.
-    let _time = Timing::new("all library resolver parity");
-    let mut paths = vec![];
-    for directory in ["lib/gneiss", "lib/gneiss/compiler"] {
-        paths.extend(
-            fs::read_dir(root().join(directory))
-                .unwrap()
-                .map(|p| p.unwrap().path())
-                .filter(|p| p.extension().is_some_and(|e| e == "gneiss")),
-        );
+// Keep each entry context: file IDs/order and entry-derived roots differ even
+// when dependencies overlap. Separate cases expose their cost and allow libtest
+// to schedule them; this does not reduce the differential corpus.
+mod library_entries {
+    use super::*;
+
+    macro_rules! entries {
+        ($($name:ident => $path:literal),+ $(,)?) => {
+            const PATHS: &[&str] = &[$($path),+];
+            $(#[test]
+            fn $name() {
+                let _time = Timing::new(concat!("resolve ", $path));
+                assert_load(&root().join($path), &[root().join("lib")]);
+            })+
+        };
     }
-    paths.sort();
-    for path in paths {
-        let start = Instant::now();
-        assert_load(&path, &[root().join("lib")]);
-        eprintln!("resolve {}: {:?}", path.display(), start.elapsed());
+    entries! {
+        char => "lib/gneiss/char.gneiss",
+        fmt => "lib/gneiss/fmt.gneiss",
+        fmt_cli => "lib/gneiss/fmt-cli.gneiss",
+        list => "lib/gneiss/list.gneiss",
+        option => "lib/gneiss/option.gneiss",
+        reader => "lib/gneiss/reader.gneiss",
+        result => "lib/gneiss/result.gneiss",
+        span => "lib/gneiss/span.gneiss",
+        str => "lib/gneiss/str.gneiss",
+        vec => "lib/gneiss/vec.gneiss",
+        compiler_ast => "lib/gneiss/compiler/ast.gneiss",
+        compiler_cli => "lib/gneiss/compiler/cli.gneiss",
+        compiler_core => "lib/gneiss/compiler/core.gneiss",
+        compiler_exhaust => "lib/gneiss/compiler/exhaust.gneiss",
+        compiler_hash => "lib/gneiss/compiler/hash.gneiss",
+        compiler_infer => "lib/gneiss/compiler/infer.gneiss",
+        compiler_parser => "lib/gneiss/compiler/parser.gneiss",
+        compiler_prims => "lib/gneiss/compiler/prims.gneiss",
+        compiler_resolve => "lib/gneiss/compiler/resolve.gneiss",
+        compiler_sexp => "lib/gneiss/compiler/sexp.gneiss",
+        compiler_uf => "lib/gneiss/compiler/uf.gneiss",
+    }
+
+    #[test]
+    fn every_library_entry_has_a_case() {
+        let actual = library::sources(&root().join("lib/gneiss"));
+        let mut expected: Vec<_> = PATHS.iter().map(|path| root().join(path)).collect();
+        expected.sort();
+        assert_eq!(
+            actual, expected,
+            "update library_entries for the changed corpus"
+        );
     }
 }
 #[test]

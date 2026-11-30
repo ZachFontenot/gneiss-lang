@@ -68,6 +68,10 @@ Gneiss runs on an unoptimized bytecode VM with no constant hoisting, allocation 
 
 ## 3. Testing & Behavior-Checking Standards
 
+Follow [docs/testing.md](docs/testing.md) for coverage ownership, corpus completeness,
+and performance measurement. Every expensive test must protect a distinct behavior
+or invariant; identify its remaining coverage owner before removing duplicate work.
+
 ### Right Layer of Granularity
 - **End-to-end Gneiss tests (`tests/conformance.rs`, `tests/primitives.rs`, `tests/gc.rs`, `tests/cli.rs`):** Test language semantics, primitive behavior, runtime traps, file/stdio I/O, module loading, and end-to-end cyclic-closure GC through real Gneiss source. Do not duplicate these with hand-built Core IR or direct `Vm::primitive()` calls.
 - **Trust-boundary tests (`tests/core_verify.rs`):** Construct hostile or malformed Core IR directly and verify `core::verify` catches every soundness, scoping, exhaustiveness, layout, and dependency violation.

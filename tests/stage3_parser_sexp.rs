@@ -1,3 +1,6 @@
+#[path = "support/library.rs"]
+mod library;
+
 use gneiss::{
     core::{ir::*, sexp, verify},
     resolve,
@@ -49,18 +52,7 @@ fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 fn modules() -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-    for dir in ["lib/gneiss", "lib/gneiss/compiler"] {
-        paths.extend(
-            fs::read_dir(root().join(dir))
-                .unwrap()
-                .map(|p| p.unwrap().path())
-                .filter(|p| p.extension().is_some_and(|e| e == "gneiss")),
-        );
-    }
-    paths.sort();
-    assert_eq!(paths.len(), 18);
-    paths
+    library::sources(&root().join("lib/gneiss"))
 }
 fn checked(path: &Path) -> CoreProgram {
     let resolved = resolve::load_with_roots(path, &[root().join("lib")])
@@ -273,15 +265,53 @@ fn parser_harness() -> &'static Harness {
 (define (parse source) (p.parse 37 source))
 (define (forms source) (match (r.read 37 source) [(Err e) (Err e)] [(Ok xs) (p.parse-forms 37 xs)]))"#))
 }
+fn compiler_modules() -> Vec<PathBuf> {
+    modules()
+        .into_iter()
+        .filter(|p| p.starts_with(root().join("lib/gneiss/compiler")))
+        .collect()
+}
 #[test]
-fn all_compiler_modules_cross_the_trust_boundary_and_are_self_formatted() {
-    let paths = modules();
-    for path in paths
-        .iter()
-        .filter(|p| p.parent().unwrap().ends_with("compiler"))
-    {
-        compile::compile(&checked(path)).unwrap();
+fn all_compiler_modules_cross_the_trust_boundary() {
+    let start = std::time::Instant::now();
+    let paths = compiler_modules();
+    assert!(!paths.is_empty());
+    // One graph checks all private and exported definitions without repeatedly
+    // inferring shared dependencies. Resolver entry contexts and cli.main are
+    // covered by their dedicated suites.
+    let mut source = String::from("(module test)\n");
+    for (index, path) in paths.iter().enumerate() {
+        let relative = path.strip_prefix(root().join("lib")).unwrap();
+        let module = relative
+            .with_extension("")
+            .to_str()
+            .unwrap()
+            .replace('/', ".");
+        source.push_str(&format!("(import {module} as dependency{index})\n"));
     }
+    let temp = Temp::new();
+    let resolved = resolve::load_with_roots(&temp.write(&source), &[root().join("lib")]).unwrap();
+    let loaded: std::collections::BTreeSet<_> = resolved
+        .sources
+        .iter()
+        .map(|source| source.path.canonicalize().unwrap())
+        .collect();
+    for path in paths {
+        assert!(
+            loaded.contains(&path.canonicalize().unwrap()),
+            "{} was not loaded",
+            path.display()
+        );
+    }
+    // compile itself invokes the independent verifier.
+    compile::compile(&infer::infer(&resolved).unwrap()).unwrap();
+    eprintln!("compiler seed graph: {:?}", start.elapsed());
+}
+#[test]
+fn all_compiler_modules_are_self_formatted() {
+    // Stage 2 owns formatting its modules; this is the sole compiler owner.
+    let start = std::time::Instant::now();
+    let paths = compiler_modules();
     let output = Command::new(env!("CARGO_BIN_EXE_gneiss"))
         .args(["run", "--root"])
         .arg(root().join("lib"))
@@ -296,6 +326,8 @@ fn all_compiler_modules_cross_the_trust_boundary_and_are_self_formatted() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(output.stdout.is_empty());
+    assert!(output.stderr.is_empty());
+    eprintln!("compiler source formatting: {:?}", start.elapsed());
 }
 #[test]
 fn s3_p1_parser_matches_complete_ast_and_spans() {
@@ -306,15 +338,19 @@ fn s3_p1_parser_matches_complete_ast_and_spans() {
     for path in inputs {
         let source = fs::read_to_string(&path).unwrap();
         let expected = c("Ok", vec![parser::parse(37, &source).unwrap().canon()]);
-        for forms in [false, true] {
-            assert_eq!(
-                parser_harness().parse(&source, forms),
-                expected,
-                "{} (forms={forms})",
-                path.display()
-            );
-        }
+        // parse already calls reader.read -> parse-forms. Exercise the corpus once.
+        let start = std::time::Instant::now();
+        assert_eq!(
+            parser_harness().parse(&source, false),
+            expected,
+            "{}",
+            path.display()
+        );
+        eprintln!("parser {}: {:?}", path.display(), start.elapsed());
     }
+}
+#[test]
+fn s3_p1_parser_entry_points_match_ast_and_spans() {
     for source in [
         "(module alpha.beta) (import other.path as o) (import third [Thing name &&]) (export Thing name ||)",
         "(module test) (define-record (Box a) [value : a]) (define-type Empty Void) (decl f : a -> [a] -> a) (define (f x ys) (define identity (fn [v] v)) (let [[y : a] x (Box z) (Box x)] (and true (or false true)) (match () [() (: z a)])))",
@@ -322,7 +358,9 @@ fn s3_p1_parser_matches_complete_ast_and_spans() {
         "(module test) (define-fn choose [((Some x) _) x] [(None y) y])",
     ] {
         let expected = c("Ok",vec![parser::parse(37,source).unwrap().canon()]);
-        assert_eq!(parser_harness().parse(source,false),expected,"{source}");
+        for forms in [false, true] {
+            assert_eq!(parser_harness().parse(source, forms), expected, "{source} (forms={forms})");
+        }
     }
 }
 #[test]

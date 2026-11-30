@@ -1,0 +1,51 @@
+(module gneiss.compiler.cli)
+(import gneiss.compiler.resolve as resolve)
+(import gneiss.compiler.infer as infer)
+(import gneiss.compiler.sexp as sexp)
+(import gneiss.span as span)
+(import gneiss.str as str)
+(import gneiss.vec as vec)
+(export main)
+
+(define (failure message) (io-eprintln message) 1)
+
+(define (process command roots path)
+  (let [(Pair sources result) (resolve.load-with-roots path roots)]
+    (match result
+      [(Err diagnostic)
+        (failure (span.format-diagnostic-in sources diagnostic))]
+      [(Ok resolved)
+        (match (infer.infer resolved)
+          [(Err diagnostic)
+            (failure (span.format-diagnostic-in sources diagnostic))]
+          [(Ok core)
+            (if (str= command "emit-core")
+              (io-print (sexp.format-core core))
+              ())
+            0])])))
+
+(decl main : [String] -> Int)
+(define (main args)
+  (define (arguments command index roots)
+    (if (int= index (vec-len args))
+      (failure "missing entry file")
+      (let [argument (vec-get index args)]
+        (if (or (str= argument "--root") (str= argument "-I"))
+          (if (int= (+ index 1) (vec-len args))
+            (failure (str-concat "missing path argument for " argument))
+            (let [path (vec-get (+ index 1) args)]
+              (if (str.starts-with? "-" path)
+                (failure (str-concat "missing path argument for " argument))
+                (arguments command (+ index 2) (vec.builder-push path roots)))))
+          (if (str.starts-with? "-" argument)
+            (failure (str-concat "unknown flag " argument))
+            (if (int= (+ index 1) (vec-len args))
+              (process command (vec.builder-finish roots) argument)
+              (failure "program arguments must follow -- with the run command")))))))
+  (if (int= (vec-len args) 0)
+    (failure
+      "usage: compiler check [--root <dir> | -I <dir>]... <file> | emit-core [--root <dir> | -I <dir>]... <file>")
+    (let [command (vec-get 0 args)]
+      (if (or (str= command "check") (str= command "emit-core"))
+        (arguments command 1 vec.builder-empty)
+        (failure (str-concat "unknown command " command))))))

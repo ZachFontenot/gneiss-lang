@@ -1,0 +1,175 @@
+(module gneiss.compiler.uf)
+(import gneiss.compiler.core as core)
+(import gneiss.option as option)
+(import gneiss.list as list)
+(import gneiss.vec as vec)
+(export Uf empty fresh find resolve bind apply-type occurs? reset)
+
+; Only inference owns these links: bind requires an occurs-checked root.
+(define-record Uf [next-ty : Int] [links : IntMap core.CoreType])
+(decl empty : Uf)
+(define empty (Uf 0 int-map-empty))
+(decl fresh : Uf -> Pair Int Uf)
+(define (fresh state)
+  (Pair (uf-next-ty state) (Uf (+ 1 (uf-next-ty state)) (uf-links state))))
+(decl reset : Uf -> Uf)
+(define (reset state) (Uf (uf-next-ty state) int-map-empty))
+
+(decl find : Int -> Uf -> Pair (Option core.CoreType) (Pair Int Uf))
+(define (find id state)
+  (define (finish root solved path)
+    (let [replacement (option.unwrap-or (core.TyVar root) solved)
+          compressed (list.foldl
+                       (fn [links intermediate]
+                         (int-map-insert intermediate replacement links))
+                       (uf-links state)
+                       path)]
+      (Pair solved (Pair root (Uf (uf-next-ty state) compressed)))))
+  (define (walk current path)
+    (match (int-map-get current (uf-links state))
+      [None (finish current None path)]
+      [(Some (core.TyVar parent)) (walk parent (list.Cons current path))]
+      [(Some solved) (finish current (Some solved) path)]))
+  (walk id list.Nil))
+
+; Resolve only the head; structural descent belongs to the work-stack passes.
+(decl resolve : core.CoreType -> Uf -> Pair core.CoreType Uf)
+(define (resolve ty state)
+  (match ty
+    [(core.TyVar id)
+      (let [(Pair solved (Pair root compressed)) (find id state)]
+        (Pair (option.unwrap-or (core.TyVar root) solved) compressed))]
+    [_ (Pair ty state)]))
+(decl bind : Int -> core.CoreType -> Uf -> Uf)
+(define (bind id ty state)
+  (match ty
+    [(core.TyVar other)
+      (if (int= id other)
+        state
+        (Uf (uf-next-ty state) (int-map-insert id ty (uf-links state))))]
+    [_ (Uf (uf-next-ty state) (int-map-insert id ty (uf-links state)))]))
+
+(define-type Work (Visit core.CoreType) (Build core.CoreType Int) (Cache Int))
+(define (children ty)
+  (match ty
+    [(core.TyVec element) [element]]
+    [(core.TyIntMap value) [value]]
+    [(core.TyStrMap value) [value]]
+    [(core.TyFun argument result) [argument result]]
+    [(core.TyAdt _ arguments) arguments]
+    [_ []]))
+(define (push-visits types work)
+  (define (loop index stack)
+    (if (int< index 0)
+      stack
+      (loop (- index 1) (list.Cons (Visit (vec-get index types)) stack))))
+  (loop (- (vec-len types) 1) work))
+(define (take-results count results collected)
+  (if (int= count 0)
+    (Pair (vec.from-list collected) results)
+    (match results
+      [(list.Cons value remaining)
+        (take-results (- count 1) remaining (list.Cons value collected))]
+      [list.Nil (panic "missing union-find traversal result")])))
+(define (rebuild ty results)
+  (match ty
+    [(core.TyVec _) (core.TyVec (vec-get 0 results))]
+    [(core.TyIntMap _) (core.TyIntMap (vec-get 0 results))]
+    [(core.TyStrMap _) (core.TyStrMap (vec-get 0 results))]
+    [(core.TyFun _ _) (core.TyFun (vec-get 0 results) (vec-get 1 results))]
+    [(core.TyAdt id _) (core.TyAdt id results)]
+    [_ ty]))
+
+; Cache solved roots after their children are zonked. Both traversal and
+; reconstruction are tail recursive, including arbitrarily deep solved types.
+(decl apply-type : Uf -> core.CoreType -> Pair core.CoreType Uf)
+(define (apply-type initial ty)
+  (define (loop work results state finished)
+    (match work
+      [list.Nil
+        (match results
+          [(list.Cons result _) (Pair result state)]
+          [list.Nil (panic "missing union-find result")])]
+      [(list.Cons job remaining)
+        (match job
+          [(Visit node)
+            (match node
+              [(core.TyVar id)
+                (let [(Pair solved (Pair root compressed)) (find id state)]
+                  (match solved
+                    [None
+                      (loop
+                        remaining
+                        (list.Cons (core.TyVar root) results)
+                        compressed
+                        finished)]
+                    [(Some replacement)
+                      (if (option.is-some? (int-map-get root finished))
+                        (loop
+                          remaining
+                          (list.Cons replacement results)
+                          compressed
+                          finished)
+                        (loop
+                          (list.Cons
+                            (Visit replacement)
+                            (list.Cons (Cache root) remaining))
+                          results
+                          compressed
+                          finished))]))]
+              [(core.TyPrim _)
+                (loop remaining (list.Cons node results) state finished)]
+              [_
+                (let [nested (children node)]
+                  (loop
+                    (push-visits
+                      nested
+                      (list.Cons (Build node (vec-len nested)) remaining))
+                    results
+                    state
+                    finished))])]
+          [(Build node count)
+            (let [(Pair nested rest) (take-results count results list.Nil)]
+              (loop
+                remaining
+                (list.Cons (rebuild node nested) rest)
+                state
+                finished))]
+          [(Cache root)
+            (match results
+              [(list.Cons result _)
+                (loop
+                  remaining
+                  results
+                  (bind root result state)
+                  (int-map-insert root true finished))]
+              [list.Nil (panic "missing solved union-find result")])])]))
+  (loop (list.Cons (Visit ty) list.Nil) list.Nil initial int-map-empty))
+
+(decl occurs? : Int -> core.CoreType -> Uf -> Pair Bool Uf)
+(define (occurs? target ty initial)
+  (define (loop work state visited)
+    (match work
+      [list.Nil (Pair false state)]
+      [(list.Cons node remaining)
+        (match node
+          [(core.TyVar id)
+            (let [(Pair solved (Pair root compressed)) (find id state)]
+              (if (int= target root)
+                (Pair true compressed)
+                (if (option.is-some? (int-map-get root visited))
+                  (loop remaining compressed visited)
+                  (let [seen (int-map-insert root true visited)]
+                    (match solved
+                      [None (loop remaining compressed seen)]
+                      [(Some replacement)
+                        (loop (list.Cons replacement remaining) compressed seen)])))))]
+          [_
+            (loop
+              (vec-fold
+                (fn [stack child] (list.Cons child stack))
+                remaining
+                (children node))
+              state
+              visited)])]))
+  (loop (list.Cons ty list.Nil) initial int-map-empty))

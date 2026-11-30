@@ -1,0 +1,2082 @@
+(module gneiss.compiler.infer)
+(import gneiss.compiler.ast as ast)
+(import gneiss.compiler.core as core)
+(import gneiss.compiler.prims as prims)
+(import gneiss.compiler.resolve as resolve)
+(import gneiss.compiler.exhaust as exhaust)
+(import gneiss.compiler.uf as uf)
+(import gneiss.span as span)
+(import gneiss.str as str)
+(import gneiss.vec as vec)
+(import gneiss.list as list)
+(import gneiss.option as option)
+(import gneiss.result as result)
+(export infer)
+
+(define-type Target
+  (TargetLocal Int)
+  (TargetGlobal String)
+  (TargetCtor core.CtorId)
+  (TargetPrim String))
+(define-record Binding [target : Target] [scheme : core.TypeScheme])
+; Closed globals never participate in environment free-variable scans.
+(define-record Env [globals : StrMap Binding] [locals : StrMap Binding])
+(define-record State
+  [store : uf.Uf]
+  [next-local : Int]
+  [rigid : IntMap Bool]
+  [types : StrMap core.CoreTypeDecl]
+  [names : StrMap resolve.TypeEntry])
+(define (pure value state) (Ok (Pair value state)))
+(define (then action continuation state)
+  (match (action state)
+    [(Err error) (Err error)]
+    [(Ok (Pair value next)) (continuation value next)]))
+(define (lift answer state) (result.map (fn [value] (Pair value state)) answer))
+(define (fail sp message state) (Err (span.Diagnostic sp message)))
+(define (get-state state) (pure state state))
+(define (put-state state _) (pure () state))
+(define (each f values state)
+  (define (loop index output state)
+    (if (int= index (vec-len values))
+      (pure (vec.builder-finish output) state)
+      (match (f (vec-get index values) state)
+        [(Err error) (Err error)]
+        [(Ok (Pair value state))
+          (loop (+ index 1) (vec.builder-push value output) state)])))
+  (loop 0 vec.builder-empty state))
+(define (has name table) (option.is-some? (str-map-get name table)))
+(define (ihas id table) (option.is-some? (int-map-get id table)))
+(define (get name table)
+  (option.unwrap-or-else
+    (fn [_] (panic (str-concat "missing inference key " name)))
+    (str-map-get name table)))
+(define (lookup name env)
+  (match (str-map-get name (env-locals env))
+    [(Some b) (Some b)]
+    [None (str-map-get name (env-globals env))]))
+(define (insert name binding env)
+  (match (binding-target binding)
+    [(TargetLocal _)
+      (env-with-locals (str-map-insert name binding (env-locals env)) env)]
+    [_ (env-with-globals (str-map-insert name binding (env-globals env)) env)]))
+(define (fresh state)
+  (let [(Pair id store) (uf.fresh (state-store state))]
+    (pure (core.TyVar id) (state-with-store store state))))
+(define (local state)
+  (pure
+    (state-next-local state)
+    (state-with-next-local (+ 1 (state-next-local state)) state)))
+(define (zonk ty state)
+  (let [(Pair ty store) (uf.apply-type (state-store state) ty)]
+    (pure ty (state-with-store store state))))
+(define (shallow ty state)
+  (let [(Pair ty store) (uf.resolve ty (state-store state))]
+    (Pair ty (state-with-store store state))))
+(define (primitive=? a b)
+  (match (Pair a b)
+    [(Pair core.PrimInt core.PrimInt) true]
+    [(Pair core.PrimBool core.PrimBool) true]
+    [(Pair core.PrimUnit core.PrimUnit) true]
+    [(Pair core.PrimChar core.PrimChar) true]
+    [(Pair core.PrimString core.PrimString) true]
+    [_ false]))
+(define-type DescriptionWork (Describe core.CoreType) (DescribeText String))
+(define (type-description ty)
+  (define (loop work output)
+    (match work
+      [list.Nil (str.builder-finish output)]
+      [(list.Cons job rest)
+        (match job
+          [(DescribeText text) (loop rest (str.builder-push text output))]
+          [(Describe ty)
+            (match ty
+              [(core.TyVar id)
+                (loop
+                  rest
+                  (str.builder-push
+                    (str.join "" ["Var(TyVarId(" (int->str id) "))"])
+                    output))]
+              [(core.TyPrim primitive)
+                (loop
+                  rest
+                  (str.builder-push
+                    (match primitive
+                      [core.PrimInt "Prim(Int)"]
+                      [core.PrimBool "Prim(Bool)"]
+                      [core.PrimUnit "Prim(Unit)"]
+                      [core.PrimChar "Prim(Char)"]
+                      [core.PrimString "Prim(String)"])
+                    output))]
+              [(core.TyFun a b)
+                (loop
+                  (list.Cons
+                    (Describe a)
+                    (list.Cons
+                      (DescribeText ", ")
+                      (list.Cons
+                        (Describe b)
+                        (list.Cons (DescribeText ")") rest))))
+                  (str.builder-push "Fun(" output))]
+              [(core.TyAdt id args)
+                (loop
+                  (vec.fold-indexed
+                    (fn [work index arg]
+                      (list.Cons
+                        (Describe arg)
+                        (if (int= index 0)
+                          work
+                          (list.Cons (DescribeText ", ") work))))
+                    (list.Cons (DescribeText "])") rest)
+                    (vec.rev args))
+                  (str.builder-push (str.join "" ["Adt(" id ", ["]) output))]
+              [_
+                (let [(Pair prefix child) (match ty
+                                            [(core.TyVec child)
+                                              (Pair "Vec(" child)]
+                                            [(core.TyIntMap child)
+                                              (Pair "IntMap(" child)]
+                                            [(core.TyStrMap child)
+                                              (Pair "StrMap(" child)]
+                                            [_ (panic "description collection")])]
+                  (loop
+                    (list.Cons
+                      (Describe child)
+                      (list.Cons (DescribeText ")") rest))
+                    (str.builder-push prefix output)))])])]))
+  (loop (list.Cons (Describe ty) list.Nil) str.builder-empty))
+; Unification only resolves roots; structural children are processed once on a
+; work stack, avoiding a deep zonk at every recursive type node.
+(define (unify left right sp state)
+  (define (mismatch a b state)
+    (fail
+      sp
+      (str.join
+        ""
+        ["type mismatch: cannot unify "
+          (type-description a)
+          " with "
+          (type-description b)
+          (match (Pair a b)
+            [(Pair (core.TyVar _) _) " (rigid type variable)"]
+            [(Pair _ (core.TyVar _)) " (rigid type variable)"]
+            [_ ""])])
+      state))
+  (define (bind-variable id ty rest state)
+    (let [(Pair occurs store) (uf.occurs? id ty (state-store state))
+          state (state-with-store store state)]
+      (if occurs
+        (fail sp "infinite type (occurs check)" state)
+        (loop rest (state-with-store (uf.bind id ty store) state)))))
+  (define (structural a b rest state)
+    (match (Pair a b)
+      [(Pair (core.TyPrim a) (core.TyPrim b))
+        (if (primitive=? a b)
+          (loop rest state)
+          (mismatch (core.TyPrim a) (core.TyPrim b) state))]
+      [(Pair (core.TyFun a b) (core.TyFun c d))
+        (loop (list.Cons (Pair a c) (list.Cons (Pair b d) rest)) state)]
+      [(Pair (core.TyVec a) (core.TyVec b))
+        (loop (list.Cons (Pair a b) rest) state)]
+      [(Pair (core.TyIntMap a) (core.TyIntMap b))
+        (loop (list.Cons (Pair a b) rest) state)]
+      [(Pair (core.TyStrMap a) (core.TyStrMap b))
+        (loop (list.Cons (Pair a b) rest) state)]
+      [(Pair (core.TyAdt id args) (core.TyAdt other bs))
+        (if (and (str= id other) (int= (vec-len args) (vec-len bs)))
+          (loop
+            (vec-fold
+              (fn [stack pair] (list.Cons pair stack))
+              rest
+              (vec.rev (vec.zip args bs)))
+            state)
+          (mismatch a b state))]
+      [_ (mismatch a b state)]))
+  (define (loop work state)
+    (match work
+      [list.Nil (pure () state)]
+      [(list.Cons (Pair a b) rest)
+        (let [(Pair a state) (shallow a state) (Pair b state) (shallow b state)]
+          (match (Pair a b)
+            [(Pair (core.TyVar v) (core.TyVar w))
+              (if (int= v w)
+                (loop rest state)
+                (if (not (ihas v (state-rigid state)))
+                  (bind-variable v b rest state)
+                  (if (not (ihas w (state-rigid state)))
+                    (bind-variable w a rest state)
+                    (mismatch a b state))))]
+            [(Pair (core.TyVar v) _)
+              (if (ihas v (state-rigid state))
+                (mismatch a b state)
+                (bind-variable v b rest state))]
+            [(Pair _ (core.TyVar v))
+              (if (ihas v (state-rigid state))
+                (mismatch a b state)
+                (bind-variable v a rest state))]
+            [_ (structural a b rest state)]))]))
+  (loop (list.Cons (Pair left right) list.Nil) state))
+(define (instantiate scheme)
+  (then
+    (each (fn [_] fresh) (core.type-scheme-vars scheme))
+    (fn [args]
+      (pure
+        (Pair
+          (core.substitute
+            (vec.fold-indexed
+              (fn [sub index id] (int-map-insert id (vec-get index args) sub))
+              int-map-empty
+              (core.type-scheme-vars scheme))
+            (core.type-scheme-body scheme))
+          args)))))
+(define (reference binding sp)
+  (then
+    (instantiate (binding-scheme binding))
+    (fn [instantiated]
+      (let [(Pair ty args) instantiated]
+        (pure
+          (Pair
+            (match (binding-target binding)
+              [(TargetLocal id) (core.Local id args sp)]
+              [(TargetGlobal id) (core.Global id args sp)]
+              [(TargetCtor id) (core.Ctor id args sp)]
+              [(TargetPrim op) (core.Prim op args sp)])
+            ty))))))
+(define (union-ints into from)
+  (vec-fold
+    (fn [out entry] (let [(Pair id _) entry] (int-map-insert id true out)))
+    into
+    (int-map-entries from)))
+(define (env-free env state)
+  (define (loop entries index found state)
+    (if (int= index (vec-len entries))
+      (pure found state)
+      (let [(Pair _ binding) (vec-get index entries)
+            scheme (binding-scheme binding)]
+        (match (zonk (core.type-scheme-body scheme) state)
+          [(Err error) (Err error)]
+          [(Ok (Pair ty state))
+            (loop
+              entries
+              (+ index 1)
+              (union-ints
+                found
+                (vec-fold
+                  (fn [set id] (int-map-remove id set))
+                  (core.free-ty-vars ty int-map-empty)
+                  (core.type-scheme-vars scheme)))
+              state)]))))
+  (loop (str-map-entries (env-locals env)) 0 int-map-empty state))
+(define (scope-free scope initial)
+  (then
+    (each
+      (fn [entry] (let [(Pair _ ty) entry] (zonk ty)))
+      (str-map-entries scope))
+    (fn [types]
+      (pure (vec-fold (fn [free ty] (core.free-ty-vars ty free)) initial types)))))
+(define (generalize types env scope)
+  (then
+    (each zonk types)
+    (fn [types]
+      (then
+        (env-free env)
+        (fn [environment]
+          (then
+            (scope-free scope environment)
+            (fn [excluded]
+              (pure
+                (vec.filter-map
+                  (fn [entry]
+                    (let [(Pair id _) entry]
+                      (if (ihas id excluded) None (Some id))))
+                  (int-map-entries
+                    (vec-fold
+                      (fn [free ty] (core.free-ty-vars ty free))
+                      int-map-empty
+                      types)))))))))))
+(define (introduced outer inner)
+  (vec.filter-map
+    (fn [entry]
+      (let [(Pair name ty) entry]
+        (if (has name outer)
+          None
+          (match ty [(core.TyVar id) (Some id)] [_ None]))))
+    (str-map-entries inner)))
+(define (check-escape vars env sp message)
+  (then
+    (env-free env)
+    (fn [free]
+      (if (vec.any? (fn [id] (ihas id free)) vars) (fail sp message) (pure ())))))
+
+(define-type AnnotationWork
+  (AnnotationVisit ast.Type)
+  AnnotationFun
+  (AnnotationApply String span.Span Int))
+(define (annotation-head ty args)
+  (match (ast.type-kind ty)
+    [(ast.TypeApp a b) (annotation-head a (list.Cons b args))]
+    [_ (Pair ty (vec.from-list args))]))
+(define (take-values count values out)
+  (if (int= count 0)
+    (Pair (vec.from-list out) values)
+    (match values
+      [(list.Cons value rest)
+        (take-values (- count 1) rest (list.Cons value out))]
+      [_ (panic "inference result stack")])))
+(define (variable-name? name)
+  (and
+    (int> (str-byte-len name) 0)
+    (and
+      (int>= (str-byte-at 0 name) 97)
+      (and (int<= (str-byte-at 0 name) 122) (not (str.contains-char? #\. name))))))
+(define (annotation ty scope introduce state)
+  (define (apply-name name sp args scope state)
+    (if (variable-name? name)
+      (if (not (int= (vec-len args) 0))
+        (fail sp "type variables cannot be applied" state)
+        (match (str-map-get name scope)
+          [(Some ty) (pure (Pair ty scope) state)]
+          [None
+            (if introduce
+              (let [(Pair id store) (uf.fresh (state-store state))
+                    ty (core.TyVar id)]
+                (pure
+                  (Pair ty (str-map-insert name ty scope))
+                  (state-with-rigid
+                    (int-map-insert id true (state-rigid state))
+                    (state-with-store store state))))
+              (fail
+                sp
+                (str-concat
+                  "unbound annotation type variable `"
+                  (str-concat
+                    name
+                    "`; introduce it in a decl or binding annotation"))
+                state))]))
+      (let [primitive (match name
+                        ["Int" (Some core.PrimInt)]
+                        ["Bool" (Some core.PrimBool)]
+                        ["Unit" (Some core.PrimUnit)]
+                        ["Char" (Some core.PrimChar)]
+                        ["String" (Some core.PrimString)]
+                        [_ None])]
+        (match primitive
+          [(Some p)
+            (if (int= (vec-len args) 0)
+              (pure (Pair (core.TyPrim p) scope) state)
+              (fail sp "primitive type takes no arguments" state))]
+          [None
+            (if (or
+                  (str= name "Vec")
+                  (or (str= name "IntMap") (str= name "StrMap")))
+              (if (int= (vec-len args) 1)
+                (pure
+                  (Pair
+                    (match name
+                      ["Vec" (core.TyVec (vec-get 0 args))]
+                      ["IntMap" (core.TyIntMap (vec-get 0 args))]
+                      [_ (core.TyStrMap (vec-get 0 args))])
+                    scope)
+                  state)
+                (fail sp "collection type needs one argument" state))
+              (match (str-map-get name (state-names state))
+                [None
+                  (fail
+                    sp
+                    (str-concat "unknown type `" (str-concat name "`"))
+                    state)]
+                [(Some entry)
+                  (if (int= (vec-len args) (resolve.type-entry-arity entry))
+                    (pure
+                      (Pair
+                        (core.TyAdt (resolve.type-entry-id entry) args)
+                        scope)
+                      state)
+                    (fail
+                      sp
+                      (str.join
+                        ""
+                        ["type `"
+                          name
+                          "` expects "
+                          (int->str (resolve.type-entry-arity entry))
+                          " arguments"])
+                      state))]))]))))
+  (define (loop work values scope state)
+    (match work
+      [list.Nil
+        (match values
+          [(list.Cons ty _) (pure (Pair ty scope) state)]
+          [_ (panic "annotation result")])]
+      [(list.Cons job rest)
+        (match job
+          [AnnotationFun
+            (match values
+              [(list.Cons b (list.Cons a tail))
+                (loop rest (list.Cons (core.TyFun a b) tail) scope state)]
+              [_ (panic "annotation function")])]
+          [(AnnotationApply name sp count)
+            (let [(Pair args remaining) (take-values count values list.Nil)]
+              (match (apply-name name sp args scope state)
+                [(Err error) (Err error)]
+                [(Ok (Pair (Pair ty scope) state))
+                  (loop rest (list.Cons ty remaining) scope state)]))]
+          [(AnnotationVisit node)
+            (match (ast.type-kind node)
+              [(ast.TypeFun a b)
+                (loop
+                  (list.Cons
+                    (AnnotationVisit a)
+                    (list.Cons
+                      (AnnotationVisit b)
+                      (list.Cons AnnotationFun rest)))
+                  values
+                  scope
+                  state)]
+              [_
+                (let [(Pair head args) (annotation-head node list.Nil)]
+                  (match (ast.type-kind head)
+                    [(ast.TypeName name)
+                      (if (and (variable-name? name) (int> (vec-len args) 0))
+                        (fail
+                          (ast.type-span node)
+                          "type variables cannot be applied"
+                          state)
+                        (loop
+                          (vec-fold
+                            (fn [stack arg]
+                              (list.Cons (AnnotationVisit arg) stack))
+                            (list.Cons
+                              (AnnotationApply
+                                name
+                                (ast.type-span node)
+                                (vec-len args))
+                              rest)
+                            (vec.rev args))
+                          values
+                          scope
+                          state))]
+                    [_
+                      (fail
+                        (ast.type-span node)
+                        "type application requires a type constructor"
+                        state)]))])])]))
+  (loop (list.Cons (AnnotationVisit ty) list.Nil) list.Nil scope state))
+(define (annotation-type ty scope)
+  (then
+    (annotation ty scope false)
+    (fn [answer] (let [(Pair ty _) answer] (pure ty)))))
+
+(define (wrap-lambdas sp params answer)
+  (vec-fold
+    (fn [answer param]
+      (let [(Pair expr ty) answer (Pair id param-ty) param]
+        (Pair (core.Lam id param-ty expr sp) (core.TyFun param-ty ty))))
+    answer
+    (vec.rev params)))
+(define (parameters params env scope)
+  (define (loop index env seen output state)
+    (if (int= index (vec-len params))
+      (pure (Pair env (vec.builder-finish output)) state)
+      (let [param (vec-get index params) name (ast.param-name param)]
+        (if (and (not (str= name "_")) (has name seen))
+          (fail (ast.param-span param) "duplicate function parameter" state)
+          (then
+            (match (ast.param-annotation param)
+              [None fresh]
+              [(Some ty) (annotation-type ty scope)])
+            (fn [ty]
+              (then
+                local
+                (fn [id]
+                  (loop
+                    (+ index 1)
+                    (if (str= name "_")
+                      env
+                      (insert
+                        name
+                        (Binding (TargetLocal id) (core.scheme-mono ty))
+                        env))
+                    (str-map-insert name true seen)
+                    (vec.builder-push (Pair id ty) output)))))
+            state)))))
+  (loop 0 env str-map-empty vec.builder-empty))
+(define (expr expression env scope)
+  (let [sp (ast.expr-span expression)]
+    (match (ast.expr-kind expression)
+      [(ast.ExprLit literal)
+        (pure (Pair (core.Lit literal sp) (core.literal-ty literal)))]
+      [(ast.ExprVar name)
+        (match (lookup name env)
+          [(Some binding) (reference binding sp)]
+          [None (fail sp (str-concat "unknown value `" (str-concat name "`")))])]
+      [(ast.ExprVec expressions)
+        (then
+          fresh
+          (fn [element-type]
+            (then
+              (each
+                (fn [element]
+                  (then
+                    (expr element env scope)
+                    (fn [answer]
+                      (let [(Pair value ty) answer]
+                        (then
+                          (unify element-type ty (ast.expr-span element))
+                          (fn [_] (pure value)))))))
+                expressions)
+              (fn [elements]
+                (pure
+                  (Pair
+                    (core.VecLit element-type elements sp)
+                    (core.TyVec element-type)))))))]
+      [(ast.ExprApp func arg)
+        (then
+          (expr func env scope)
+          (fn [function]
+            (then
+              (expr arg env scope)
+              (fn [argument]
+                (then
+                  fresh
+                  (fn [ty]
+                    (let [(Pair func ft) function (Pair arg at) argument]
+                      (then
+                        (unify ft (core.TyFun at ty) sp)
+                        (fn [_] (pure (Pair (core.App func arg sp) ty)))))))))))]
+      [(ast.ExprFn params contents)
+        (then
+          (parameters params env scope)
+          (fn [parameters]
+            (let [(Pair env params) parameters]
+              (then
+                (body contents env scope)
+                (fn [answer] (pure (wrap-lambdas sp params answer)))))))]
+      [(ast.ExprIf condition yes no)
+        (then
+          (expr condition env scope)
+          (fn [condition]
+            (let [(Pair condition ct) condition]
+              (then
+                (unify ct (core.TyPrim core.PrimBool) sp)
+                (fn [_]
+                  (then
+                    (expr yes env scope)
+                    (fn [yes]
+                      (then
+                        (expr no env scope)
+                        (fn [no]
+                          (let [(Pair yes at) yes (Pair no bt) no]
+                            (then
+                              (unify at bt sp)
+                              (fn [_]
+                                (pure (Pair (core.If condition yes no sp) at))))))))))))))]
+      [(ast.ExprAscribe value annotation)
+        (then
+          (annotation-type annotation scope)
+          (fn [annotated]
+            (then
+              (expr value env scope)
+              (fn [answer]
+                (let [(Pair value inferred) answer]
+                  (then
+                    (unify annotated inferred sp)
+                    (fn [_] (pure (Pair value annotated)))))))))]
+      [(ast.ExprLet bindings contents)
+        (let-bindings bindings 0 contents env scope)]
+      [(ast.ExprPipeline stages) (pipeline stages env scope sp)]
+      [(ast.ExprMatch scrutinee clauses)
+        (then
+          (expr scrutinee env scope)
+          (fn [answer]
+            (let [(Pair value ty) answer]
+              (then
+                local
+                (fn [id]
+                  (then
+                    (patterns
+                      [(exhaust.Column (core.Local id [] sp) ty)]
+                      (vec-map
+                        (fn [clause]
+                          (ast.FnClause
+                            [(ast.clause-pattern clause)]
+                            (ast.clause-body clause)
+                            (ast.clause-span clause)))
+                        clauses)
+                      env
+                      scope
+                      sp)
+                    (fn [answer]
+                      (let [(Pair matched result) answer]
+                        (pure
+                          (Pair (core.Let id [] ty value matched sp) result))))))))))]
+      [(ast.ExprMatchFn clauses)
+        (then
+          (each
+            (fn [_]
+              (then local (fn [id] (then fresh (fn [ty] (pure (Pair id ty)))))))
+            (ast.fn-clause-patterns (vec-get 0 clauses)))
+          (fn [params]
+            (then
+              (patterns
+                (vec-map
+                  (fn [param]
+                    (let [(Pair id ty) param]
+                      (exhaust.Column (core.Local id [] sp) ty)))
+                  params)
+                clauses
+                env
+                scope
+                sp)
+              (fn [answer] (pure (wrap-lambdas sp params answer))))))])))
+(define-record Step [id : Int] [ty : core.CoreType] [rhs : core.CoreExpr])
+(define (pipeline stages env scope sp)
+  (define (loop index id ty steps)
+    (if (int= index (vec-len stages))
+      (pure
+        (Pair
+          (list.foldl
+            (fn [body step]
+              (core.Let
+                (step-id step)
+                []
+                (step-ty step)
+                (step-rhs step)
+                body
+                sp))
+            (core.Local id [] sp)
+            steps)
+          ty))
+      (let [stage (vec-get index stages)]
+        (then
+          (expr stage env scope)
+          (fn [answer]
+            (let [(Pair func ft) answer]
+              (then
+                fresh
+                (fn [out]
+                  (then
+                    (unify ft (core.TyFun ty out) (ast.expr-span stage))
+                    (fn [_]
+                      (then
+                        local
+                        (fn [next]
+                          (loop
+                            (+ index 1)
+                            next
+                            out
+                            (list.Cons
+                              (Step
+                                next
+                                out
+                                (core.App func (core.Local id [] sp) sp))
+                              steps))))))))))))))
+  (then
+    (expr (vec-get 0 stages) env scope)
+    (fn [answer]
+      (let [(Pair value ty) answer]
+        (then
+          local
+          (fn [id] (loop 1 id ty (list.Cons (Step id ty value) list.Nil))))))))
+
+(define-record Item
+  [name : String]
+  [target : Target]
+  [scheme : core.TypeScheme]
+  [body : core.CoreExpr]
+  [span : span.Span])
+(define-record Group
+  [vars : [Int]]
+  [items : [Item]]
+  [recursive : Bool]
+  [span : span.Span])
+(define-record Checking
+  [definition : ast.Definition]
+  [target : Target]
+  [ty : core.CoreType]
+  [scope : StrMap core.CoreType]
+  [introduced : [Int]])
+(define (prepare-group defs indices outer scope module-name)
+  (define (loop position env output state)
+    (if (int= position (vec-len indices))
+      (pure (Pair env (vec.builder-finish output)) state)
+      (let [definition (vec-get (vec-get position indices) defs)]
+        (then
+          (match (ast.definition-annotation definition)
+            [None (then fresh (fn [ty] (pure (Pair ty scope))))]
+            [(Some annotated-type) (annotation annotated-type scope true)])
+          (fn [annotated]
+            (let [(Pair ty scoped) annotated vars (introduced scope scoped)]
+              (then
+                get-state
+                (fn [state]
+                  (then
+                    (put-state
+                      (if (int> (vec-len indices) 1)
+                        (state-with-rigid
+                          (vec-fold
+                            (fn [rigid id] (int-map-remove id rigid))
+                            (state-rigid state)
+                            vars)
+                          state)
+                        state))
+                    (fn [_]
+                      (then
+                        (match module-name
+                          [None (then local (fn [id] (pure (TargetLocal id))))]
+                          [(Some name)
+                            (pure
+                              (TargetGlobal
+                                (str.join
+                                  ""
+                                  [name "." (ast.definition-name definition)])))])
+                        (fn [target]
+                          (loop
+                            (+ position 1)
+                            (insert
+                              (ast.definition-name definition)
+                              (Binding target (core.scheme-mono ty))
+                              env)
+                            (vec.builder-push
+                              (Checking definition target ty scoped vars)
+                              output))))))))))
+          state))))
+  (loop 0 outer vec.builder-empty))
+(define (check-definition env before scope entry checking)
+  (let [definition (checking-definition checking)
+        sp (ast.definition-span definition)
+        ty (checking-ty checking)]
+    (then
+      (expr (ast.definition-value definition) env (checking-scope checking))
+      (fn [answer]
+        (let [(Pair value inferred) answer]
+          (then
+            (unify ty inferred sp)
+            (fn [_]
+              (then
+                (if (and entry (str= (ast.definition-name definition) "main"))
+                  (unify
+                    ty
+                    (core.TyFun
+                      (core.TyVec (core.TyPrim core.PrimString))
+                      (core.TyPrim core.PrimInt))
+                    sp)
+                  (pure ()))
+                (fn [_]
+                  (then
+                    (check-escape
+                      (checking-introduced checking)
+                      before
+                      sp
+                      "rigid annotation type variable escapes into environment")
+                    (fn [_]
+                      (pure
+                        (Item
+                          (ast.definition-name definition)
+                          (checking-target checking)
+                          (core.scheme-mono ty)
+                          value
+                          sp)))))))))))))
+(define (check-pending checking environmental)
+  (define (loop vars index distinct state)
+    (if (int= index (vec-len vars))
+      (pure () state)
+      (then
+        (zonk (core.TyVar (vec-get index vars)))
+        (fn [ty]
+          (match ty
+            [(core.TyVar representative)
+              (if (or
+                    (ihas representative distinct)
+                    (ihas representative environmental))
+                (fail
+                  (ast.definition-span (checking-definition checking))
+                  "rigid annotation type variables must remain independent of each other and the environment")
+                (fn [state]
+                  (loop
+                    vars
+                    (+ index 1)
+                    (int-map-insert representative true distinct)
+                    (state-with-rigid
+                      (int-map-insert representative true (state-rigid state))
+                      state))))]
+            [_
+              (fail
+                (ast.definition-span (checking-definition checking))
+                "cannot specialize rigid annotation type variable")]))
+        state)))
+  (loop (checking-introduced checking) 0 int-map-empty))
+(define (finish-items items vars)
+  (each
+    (fn [item]
+      (then
+        (zonk (core.type-scheme-body (item-scheme item)))
+        (fn [ty] (pure (item-with-scheme (core.TypeScheme vars ty) item)))))
+    items))
+(define (finalize-items items state)
+  (let [schemes (vec-fold
+                  (fn [schemes item]
+                    (match (item-target item)
+                      [(TargetGlobal id)
+                        (str-map-insert id (item-scheme item) schemes)]
+                      [_ schemes]))
+                  str-map-empty
+                  items)
+        (Pair items store) (vec-fold
+                             (fn [acc item]
+                               (let [(Pair output store) acc]
+                                 (match (item-target item)
+                                   [(TargetGlobal id)
+                                     (let [(Pair definition store) (finalize-def
+                                                                     schemes
+                                                                     store
+                                                                     (core.CoreDef
+                                                                       id
+                                                                       (item-scheme
+                                                                         item)
+                                                                       (item-body
+                                                                         item)
+                                                                       []
+                                                                       (item-span
+                                                                         item)))]
+                                       (Pair
+                                         (vec.builder-push
+                                           (item-with-body
+                                             (core.core-def-body definition)
+                                             (item-with-scheme
+                                               (core.core-def-scheme definition)
+                                               item))
+                                           output)
+                                         store))]
+                                   [_ (panic "local top-level item")])))
+                             (Pair vec.builder-empty (state-store state))
+                             items)]
+    (pure
+      (vec.builder-finish items)
+      (state-with-rigid int-map-empty (state-with-store (uf.reset store) state)))))
+(define (infer-group defs indices before scope module-name entry)
+  (then
+    (prepare-group defs indices before scope module-name)
+    (fn [prepared]
+      (let [(Pair env checking) prepared]
+        (then
+          (each (check-definition env before scope entry) checking)
+          (fn [items]
+            (then
+              (env-free before)
+              (fn [environmental]
+                (then
+                  (scope-free scope environmental)
+                  (fn [environmental]
+                    (then
+                      (if (int> (vec-len indices) 1)
+                        (then
+                          (each
+                            (fn [check] (check-pending check environmental))
+                            checking)
+                          (fn [_] (pure ())))
+                        (pure ()))
+                      (fn [_]
+                        (then
+                          (generalize
+                            (vec-map
+                              (fn [item]
+                                (core.type-scheme-body (item-scheme item)))
+                              items)
+                            before
+                            scope)
+                          (fn [vars]
+                            (then
+                              (finish-items items vars)
+                              (fn [items]
+                                (then
+                                  (match module-name
+                                    [None (pure items)]
+                                    [(Some _) (finalize-items items)])
+                                  (fn [items]
+                                    (let [env (vec-fold
+                                                (fn [env item]
+                                                  (insert
+                                                    (item-name item)
+                                                    (Binding
+                                                      (item-target item)
+                                                      (item-scheme item))
+                                                    env))
+                                                before
+                                                items)
+                                          first (vec-get 0 items)
+                                          recursive (or
+                                                      (int> (vec-len items) 1)
+                                                      (match (item-body first)
+                                                        [(core.Lam _ _ _ _)
+                                                          true]
+                                                        [_ false]))]
+                                      (pure
+                                        (Pair
+                                          env
+                                          (Group
+                                            vars
+                                            items
+                                            recursive
+                                            (item-span first)))))))))))))))))))))))
+(define (definitions defs outer scope module-name entry)
+  (then
+    (lift (resolve.groups defs))
+    (fn [groups]
+      (define (loop index env output state)
+        (if (int= index (vec-len groups))
+          (pure (Pair env (vec.builder-finish output)) state)
+          (match (infer-group
+                   defs
+                   (vec-get index groups)
+                   env
+                   scope
+                   module-name
+                   entry
+                   state)
+            [(Err error) (Err error)]
+            [(Ok (Pair (Pair env group) state))
+              (loop (+ index 1) env (vec.builder-push group output) state)])))
+      (loop 0 outer vec.builder-empty))))
+(define (wrap-group group body)
+  (if (group-recursive group)
+    (core.LetRec
+      (group-vars group)
+      (vec-map
+        (fn [item]
+          (match (item-target item)
+            [(TargetLocal id)
+              (core.CoreRecBinding
+                id
+                (core.type-scheme-body (item-scheme item))
+                (item-body item))]
+            [_ (panic "nonlocal local group")]))
+        (group-items group))
+      body
+      (group-span group))
+    (let [item (vec-get 0 (group-items group))]
+      (match (item-target item)
+        [(TargetLocal id)
+          (core.Let
+            id
+            (core.type-scheme-vars (item-scheme item))
+            (core.type-scheme-body (item-scheme item))
+            (item-body item)
+            body
+            (group-span group))]
+        [_ (panic "nonlocal local binding")]))))
+(define (body contents env scope)
+  (then
+    (definitions (ast.body-defs contents) env scope None false)
+    (fn [answer]
+      (let [(Pair env groups) answer expressions (ast.body-exprs contents)]
+        (define (loop index previous state)
+          (if (int= index (vec-len expressions))
+            (fail (ast.body-span contents) "empty body" state)
+            (let [expression (vec-get index expressions)]
+              (then
+                (expr expression env scope)
+                (fn [answer]
+                  (let [(Pair value ty) answer]
+                    (if (int= (+ index 1) (vec-len expressions))
+                      (then
+                        (each
+                          (fn [prior]
+                            (then local (fn [id] (pure (Pair id prior)))))
+                          (vec.from-list previous))
+                        (fn [wrappers]
+                          (let [value (vec-fold
+                                        (fn [value wrapper]
+                                          (let [(Pair id prior) wrapper
+                                                (Pair rhs (Pair ty sp)) prior]
+                                            (core.Let id [] ty rhs value sp)))
+                                        value
+                                        wrappers)]
+                            (pure
+                              (Pair
+                                (vec-fold
+                                  (fn [value group] (wrap-group group value))
+                                  value
+                                  (vec.rev groups))
+                                ty)))))
+                      (then
+                        (unify
+                          ty
+                          (core.TyPrim core.PrimUnit)
+                          (ast.expr-span expression))
+                        (fn [_]
+                          (loop
+                            (+ index 1)
+                            (list.Cons
+                              (Pair value (Pair ty (ast.expr-span expression)))
+                              previous)))))))
+                state))))
+        (loop 0 list.Nil)))))
+
+(define (constructor-scheme types id)
+  (let [declaration (get (core.ctor-id-ty id) types)
+        ctor (vec-get
+               (core.ctor-id-tag id)
+               (core.core-type-decl-ctors declaration))
+        vars (core.core-type-decl-params declaration)]
+    (core.TypeScheme
+      vars
+      (vec-fold
+        (fn [ty field] (core.TyFun field ty))
+        (core.TyAdt (core.ctor-id-ty id) (vec-map core.TyVar vars))
+        (vec.rev (core.core-ctor-decl-fields ctor))))))
+(define (module-env source known types)
+  (Env
+    (vec-fold
+      (fn [bindings entry]
+        (let [(Pair name value) entry]
+          (match value
+            [(resolve.ValGlobal id)
+              (match (str-map-get id known)
+                [None bindings]
+                [(Some scheme)
+                  (str-map-insert
+                    name
+                    (Binding (TargetGlobal id) scheme)
+                    bindings)])]
+            [(resolve.ValCtor id)
+              (str-map-insert
+                name
+                (Binding (TargetCtor id) (constructor-scheme types id))
+                bindings)]
+            [(resolve.ValPrim op)
+              (str-map-insert
+                name
+                (Binding
+                  (TargetPrim op)
+                  (option.unwrap-or-else
+                    (fn [_] (panic "unknown primitive"))
+                    (prims.prim-signature op)))
+                bindings)])))
+      str-map-empty
+      (str-map-entries (resolve.resolved-module-values source)))
+    str-map-empty))
+(decl
+  infer
+  :
+  resolve.ResolvedProgram
+  ->
+  Result
+  span.Diagnostic
+  core.CoreProgram)
+(define (infer program)
+  (let [types (vec-fold
+                (fn [types declaration]
+                  (str-map-insert
+                    (core.core-type-decl-id declaration)
+                    declaration
+                    types))
+                str-map-empty
+                (resolve.resolved-program-types program))
+        modules (resolve.resolved-program-modules program)]
+    (define (loop index known output state)
+      (if (int= index (vec-len modules))
+        (Ok
+          (core.CoreProgram
+            (resolve.resolved-program-types program)
+            (vec-map (deps-def types known) (vec.builder-finish output))))
+        (let [source (vec-get index modules)
+              name (resolve.resolved-module-name source)
+              state (state-with-names
+                      (resolve.resolved-module-types source)
+                      state)]
+          (match (definitions
+                   (resolve.resolved-module-defs source)
+                   (module-env source known types)
+                   str-map-empty
+                   (Some name)
+                   (str= name (resolve.resolved-program-entry program))
+                   state)
+            [(Err error) (Err error)]
+            [(Ok (Pair (Pair _ groups) state))
+              (let [(Pair known output) (vec-fold
+                                          (fn [acc group]
+                                            (vec-fold
+                                              (fn [acc item]
+                                                (let [(Pair known output) acc]
+                                                  (match (item-target item)
+                                                    [(TargetGlobal id)
+                                                      (Pair
+                                                        (str-map-insert
+                                                          id
+                                                          (item-scheme item)
+                                                          known)
+                                                        (vec.builder-push
+                                                          (core.CoreDef
+                                                            id
+                                                            (item-scheme item)
+                                                            (item-body item)
+                                                            []
+                                                            (item-span item))
+                                                          output))]
+                                                    [_
+                                                      (panic
+                                                        "non-global module item")])))
+                                              acc
+                                              (group-items group)))
+                                          (Pair known output)
+                                          groups)]
+                (loop (+ index 1) known output state))]))))
+    (loop
+      0
+      str-map-empty
+      vec.builder-empty
+      (State (uf.Uf 100 int-map-empty) 0 int-map-empty types str-map-empty))))
+; Finalization walks each expression once, retaining only explicit quantifiers.
+(define-type FinalizeWork
+  (FinalizeVisit core.CoreExpr)
+  (FinalizeBuild core.CoreExpr Int))
+(define (finalize-children expr)
+  (match expr
+    [(core.Lam _ _ body _) [body]]
+    [(core.App f a _) [f a]]
+    [(core.Let _ _ _ rhs body _) [rhs body]]
+    [(core.LetRec _ bindings body _)
+      (vec.builder-finish
+        (vec.builder-push
+          body
+          (vec-fold
+            (fn [builder binding]
+              (vec.builder-push (core.core-rec-binding-rhs binding) builder))
+            vec.builder-empty
+            bindings)))]
+    [(core.If c t e _) [c t e]]
+    [(core.Case scrutinee _ _ arms default _)
+      (let [builder (vec-fold
+                      (fn [builder arm]
+                        (vec.builder-push
+                          (match arm
+                            [(core.ArmCtor _ _ body) body]
+                            [(core.ArmLit _ body) body])
+                          builder))
+                      (vec.builder-push scrutinee vec.builder-empty)
+                      arms)]
+        (vec.builder-finish
+          (match default
+            [None builder]
+            [(Some body) (vec.builder-push body builder)])))]
+    [(core.VecLit _ elems _) elems]
+    [_ []]))
+(define (finalize-take count results found)
+  (if (int= count 0)
+    (Pair (vec.from-list found) results)
+    (match results
+      [(list.Cons value rest)
+        (finalize-take (- count 1) rest (list.Cons value found))]
+      [list.Nil (panic "missing finalization result")])))
+(define (finalize-retained vars body)
+  (define (loop work retained)
+    (match work
+      [list.Nil retained]
+      [(list.Cons node rest)
+        (let [vars (match node
+                     [(core.Let _ vars _ _ _ _) vars]
+                     [(core.LetRec vars _ _ _) vars]
+                     [_ []])]
+          (loop
+            (vec-fold
+              (fn [stack child] (list.Cons child stack))
+              rest
+              (finalize-children node))
+            (vec-fold (fn [set id] (int-map-insert id true set)) retained vars)))]))
+  (loop
+    (list.Cons body list.Nil)
+    (vec-fold (fn [set id] (int-map-insert id true set)) int-map-empty vars)))
+(define (finalize-type retained store ty)
+  (let [(Pair zonked store) (uf.apply-type store ty)
+        defaults (vec-fold
+                   (fn [sub entry]
+                     (let [(Pair id _) entry]
+                       (match (int-map-get id retained)
+                         [(Some _) sub]
+                         [None
+                           (int-map-insert id (core.TyPrim core.PrimUnit) sub)])))
+                   int-map-empty
+                   (int-map-entries (core.free-ty-vars zonked int-map-empty)))]
+    (Pair (core.substitute defaults zonked) store)))
+(define (finalize-types retained store types)
+  (let [(Pair builder store) (vec-fold
+                               (fn [state ty]
+                                 (let [(Pair builder store) state
+                                       (Pair ty store) (finalize-type
+                                                         retained
+                                                         store
+                                                         ty)]
+                                   (Pair (vec.builder-push ty builder) store)))
+                               (Pair vec.builder-empty store)
+                               types)]
+    (Pair (vec.builder-finish builder) store)))
+; This is a shallow collection: no subtree is zonked at each ancestor.
+(define (finalize-node-types node)
+  (match node
+    [(core.Local _ args _) args]
+    [(core.Global _ args _) args]
+    [(core.Ctor _ args _) args]
+    [(core.Prim _ args _) args]
+    [(core.Lam _ ty _ _) [ty]]
+    [(core.Let _ _ ty _ _ _) [ty]]
+    [(core.LetRec _ bindings _ _) (vec-map core.core-rec-binding-ty bindings)]
+    [(core.Case _ scrutinee-ty result-ty arms _ _)
+      (vec.builder-finish
+        (vec-fold
+          (fn [builder arm]
+            (match arm
+              [(core.ArmCtor _ binders _)
+                (vec-fold
+                  (fn [builder binder]
+                    (let [(Pair _ ty) binder] (vec.builder-push ty builder)))
+                  builder
+                  binders)]
+              [_ builder]))
+          (vec.builder-push
+            result-ty
+            (vec.builder-push scrutinee-ty vec.builder-empty))
+          arms))]
+    [(core.VecLit ty _ _) [ty]]
+    [_ []]))
+(define (finalize-rebuild node types children)
+  (match node
+    [(core.Lit _ _) node]
+    [(core.Local id _ sp) (core.Local id types sp)]
+    [(core.Global id _ sp) (core.Global id types sp)]
+    [(core.Ctor id _ sp) (core.Ctor id types sp)]
+    [(core.Prim op _ sp) (core.Prim op types sp)]
+    [(core.Lam id _ _ sp)
+      (core.Lam id (vec-get 0 types) (vec-get 0 children) sp)]
+    [(core.App _ _ sp) (core.App (vec-get 0 children) (vec-get 1 children) sp)]
+    [(core.Let id vars _ _ _ sp)
+      (core.Let
+        id
+        vars
+        (vec-get 0 types)
+        (vec-get 0 children)
+        (vec-get 1 children)
+        sp)]
+    [(core.LetRec vars bindings _ sp)
+      (core.LetRec
+        vars
+        (vec.map-indexed
+          (fn [index binding]
+            (core.CoreRecBinding
+              (core.core-rec-binding-id binding)
+              (vec-get index types)
+              (vec-get index children)))
+          bindings)
+        (vec-get (vec-len bindings) children)
+        sp)]
+    [(core.If _ _ _ sp)
+      (core.If
+        (vec-get 0 children)
+        (vec-get 1 children)
+        (vec-get 2 children)
+        sp)]
+    [(core.Case _ _ _ arms default sp)
+      (let [(Pair rebuilt-arms _) (vec.fold-indexed
+                                    (fn [state index arm]
+                                      (let [(Pair builder offset) state
+                                            body (vec-get (+ index 1) children)]
+                                        (match arm
+                                          [(core.ArmLit lit _)
+                                            (Pair
+                                              (vec.builder-push
+                                                (core.ArmLit lit body)
+                                                builder)
+                                              offset)]
+                                          [(core.ArmCtor id binders _)
+                                            (Pair
+                                              (vec.builder-push
+                                                (core.ArmCtor
+                                                  id
+                                                  (vec.map-indexed
+                                                    (fn [index binder]
+                                                      (let [(Pair id _) binder]
+                                                        (Pair
+                                                          id
+                                                          (vec-get
+                                                            (+ offset index)
+                                                            types))))
+                                                    binders)
+                                                  body)
+                                                builder)
+                                              (+ offset (vec-len binders)))])))
+                                    (Pair vec.builder-empty 2)
+                                    arms)]
+        (core.Case
+          (vec-get 0 children)
+          (vec-get 0 types)
+          (vec-get 1 types)
+          (vec.builder-finish rebuilt-arms)
+          (match default
+            [None None]
+            [(Some _) (Some (vec-get (+ 1 (vec-len arms)) children))])
+          sp))]
+    [(core.VecLit _ _ sp) (core.VecLit (vec-get 0 types) children sp)]))
+(define (finalize-body schemes retained initial-store body)
+  (define (loop work results store)
+    (match work
+      [list.Nil
+        (match results
+          [(list.Cons result _) (Pair result store)]
+          [_ (panic "missing finalized body")])]
+      [(list.Cons job rest)
+        (match job
+          [(FinalizeVisit node)
+            (let [node (match node
+                         [(core.Global id args sp)
+                           (match (str-map-get id schemes)
+                             [(Some scheme)
+                               (core.Global
+                                 id
+                                 (vec-map
+                                   core.TyVar
+                                   (core.type-scheme-vars scheme))
+                                 sp)]
+                             [None node])]
+                         [_ node])
+                  children (finalize-children node)]
+              (loop
+                (vec-fold
+                  (fn [stack child] (list.Cons (FinalizeVisit child) stack))
+                  (list.Cons (FinalizeBuild node (vec-len children)) rest)
+                  (vec.rev children))
+                results
+                store))]
+          [(FinalizeBuild node count)
+            (let [(Pair children remaining) (finalize-take
+                                              count
+                                              results
+                                              list.Nil)
+                  (Pair types store) (finalize-types
+                                       retained
+                                       store
+                                       (finalize-node-types node))]
+              (loop
+                rest
+                (list.Cons (finalize-rebuild node types children) remaining)
+                store))])]))
+  (loop (list.Cons (FinalizeVisit body) list.Nil) list.Nil initial-store))
+(decl
+  finalize-def
+  :
+  StrMap
+  core.TypeScheme
+  ->
+  uf.Uf
+  ->
+  core.CoreDef
+  ->
+  Pair
+  core.CoreDef
+  uf.Uf)
+(define (finalize-def schemes store definition)
+  (let [scheme (core.core-def-scheme definition)
+        vars (core.type-scheme-vars scheme)
+        retained (finalize-retained vars (core.core-def-body definition))
+        (Pair ty store) (uf.apply-type store (core.type-scheme-body scheme))
+        (Pair body store) (finalize-body
+                            schemes
+                            retained
+                            store
+                            (core.core-def-body definition))]
+    (Pair
+      (core.CoreDef
+        (core.core-def-id definition)
+        (core.TypeScheme vars ty)
+        body
+        []
+        (core.core-def-span definition))
+      store)))
+
+; Dependency traversal includes signatures that are implicit in Core leaves.
+(define (deps-type ty initial)
+  (define (loop work found)
+    (match work
+      [list.Nil found]
+      [(list.Cons ty rest)
+        (match ty
+          [(core.TyAdt id args)
+            (loop
+              (vec-fold (fn [stack arg] (list.Cons arg stack)) rest args)
+              (str-map-insert id true found))]
+          [(core.TyFun a b) (loop (list.Cons a (list.Cons b rest)) found)]
+          [(core.TyVec a) (loop (list.Cons a rest) found)]
+          [(core.TyIntMap a) (loop (list.Cons a rest) found)]
+          [(core.TyStrMap a) (loop (list.Cons a rest) found)]
+          [_ (loop rest found)])]))
+  (loop (list.Cons ty list.Nil) initial))
+(define (deps-types types initial)
+  (vec-fold (fn [found ty] (deps-type ty found)) initial types))
+(define (deps-substitution vars args)
+  (vec.fold-indexed
+    (fn [sub index id] (int-map-insert id (vec-get index args) sub))
+    int-map-empty
+    vars))
+(define (deps-node declarations node initial)
+  (let [found (deps-types (finalize-node-types node) initial)]
+    (match node
+      [(core.Ctor id args _)
+        (let [type-id (core.ctor-id-ty id)
+              declaration (match (str-map-get type-id declarations)
+                            [(Some declaration) declaration]
+                            [None (panic "missing constructor declaration")])
+              ctor (vec-get
+                     (core.ctor-id-tag id)
+                     (core.core-type-decl-ctors declaration))
+              sub (deps-substitution
+                    (core.core-type-decl-params declaration)
+                    args)]
+          (vec-fold
+            (fn [found field] (deps-type (core.substitute sub field) found))
+            (str-map-insert type-id true found)
+            (core.core-ctor-decl-fields ctor)))]
+      [(core.Prim op args _)
+        (let [scheme (match (prims.prim-signature op)
+                       [(Some scheme) scheme]
+                       [None (panic "missing primitive signature")])
+              sub (deps-substitution (core.type-scheme-vars scheme) args)]
+          (deps-type (core.substitute sub (core.type-scheme-body scheme)) found))]
+      [(core.Case _ _ _ arms _ _)
+        (vec-fold
+          (fn [found arm]
+            (match arm
+              [(core.ArmCtor id _ _)
+                (str-map-insert (core.ctor-id-ty id) true found)]
+              [_ found]))
+          found
+          arms)]
+      [_ found])))
+(decl
+  deps-def
+  :
+  StrMap
+  core.CoreTypeDecl
+  ->
+  StrMap
+  core.TypeScheme
+  ->
+  core.CoreDef
+  ->
+  core.CoreDef)
+(define (deps-def declarations schemes definition)
+  (define (loop work globals types)
+    (match work
+      [list.Nil (Pair globals types)]
+      [(list.Cons node rest)
+        (loop
+          (vec-fold
+            (fn [stack child] (list.Cons child stack))
+            rest
+            (finalize-children node))
+          (match node
+            [(core.Global id _ _) (str-map-insert id true globals)]
+            [_ globals])
+          (deps-node declarations node types))]))
+  (let [(Pair globals types) (loop
+                               (list.Cons
+                                 (core.core-def-body definition)
+                                 list.Nil)
+                               str-map-empty
+                               (deps-type
+                                 (core.type-scheme-body
+                                   (core.core-def-scheme definition))
+                                 str-map-empty))
+        globals (str-map-entries globals)
+        types (vec-fold
+                (fn [types entry]
+                  (let [(Pair id _) entry
+                        scheme (match (str-map-get id schemes)
+                                 [(Some scheme) scheme]
+                                 [None (panic "missing dependency scheme")])]
+                    (deps-type (core.type-scheme-body scheme) types)))
+                types
+                globals)
+        builder (vec-fold
+                  (fn [builder entry]
+                    (let [(Pair id _) entry]
+                      (vec.builder-push (core.DepType id) builder)))
+                  vec.builder-empty
+                  (str-map-entries types))
+        builder (vec-fold
+                  (fn [builder entry]
+                    (let [(Pair id _) entry
+                          scheme (match (str-map-get id schemes)
+                                   [(Some scheme) scheme]
+                                   [None (panic "missing dependency scheme")])]
+                      (vec.builder-push (core.DepDef id scheme) builder)))
+                  builder
+                  globals)]
+    (core.CoreDef
+      (core.core-def-id definition)
+      (core.core-def-scheme definition)
+      (core.core-def-body definition)
+      (vec.builder-finish builder)
+      (core.core-def-span definition))))
+; Traverse only this binding's pattern, never the surrounding environment.
+(define (projection-names syntax typed)
+  (define (loop work names)
+    (match work
+      [list.Nil names]
+      [(list.Cons (Pair syntax typed) rest)
+        (match (Pair (ast.pattern-kind syntax) typed)
+          [(Pair (ast.PatBind name _) (exhaust.PatBind id _))
+            (loop rest (int-map-insert id name names))]
+          [(Pair (ast.PatCtor _ fields) (exhaust.PatCtor _ pats))
+            (loop
+              (vec.fold-indexed
+                (fn [work index field]
+                  (list.Cons (Pair field (vec-get index pats)) work))
+                rest
+                fields)
+              names)]
+          [_ (loop rest names)])]))
+  (loop (list.Cons (Pair syntax typed) list.Nil) int-map-empty))
+(define (pattern-fields ty)
+  (define (loop ty fields)
+    (match ty
+      [(core.TyFun argument result)
+        (loop result (vec.builder-push argument fields))]
+      [_ (Pair (vec.builder-finish fields) ty)]))
+  (loop ty vec.builder-empty))
+(define (pattern-list pats types env scope seen irrefutable)
+  (define (loop index env seen output)
+    (if (int= index (vec-len pats))
+      (pure (Pair (vec.builder-finish output) (Pair env seen)))
+      (then
+        (pattern
+          (vec-get index pats)
+          (vec-get index types)
+          env
+          scope
+          seen
+          irrefutable)
+        (fn [answer]
+          (let [(Pair pat (Pair env seen)) answer]
+            (loop (+ index 1) env seen (vec.builder-push pat output)))))))
+  (loop 0 env seen vec.builder-empty))
+(define (pattern p ty env scope seen irrefutable)
+  (let [sp (ast.pattern-span p)]
+    (match (ast.pattern-kind p)
+      [ast.PatWild (pure (Pair exhaust.PatWild (Pair env seen)))]
+      [(ast.PatBind name ann)
+        (if (has name seen)
+          (fail sp (str.join "" ["duplicate pattern variable `" name "`"]))
+          (then
+            (match ann
+              [None (pure ())]
+              [(Some annotation)
+                (then
+                  (annotation-type annotation scope)
+                  (fn [annotated] (unify ty annotated sp)))])
+            (fn [_]
+              (then
+                local
+                (fn [id]
+                  (pure
+                    (Pair
+                      (exhaust.PatBind id ty)
+                      (Pair
+                        (insert
+                          name
+                          (Binding (TargetLocal id) (core.scheme-mono ty))
+                          env)
+                        (str-map-insert name true seen)))))))))]
+      [(ast.PatLit literal)
+        (if irrefutable
+          (fail sp "literal pattern is refutable; use match")
+          (then
+            (unify ty (core.literal-ty literal) sp)
+            (fn [_] (pure (Pair (exhaust.PatLit literal) (Pair env seen))))))]
+      [(ast.PatCtor name pats)
+        (match (lookup name env)
+          [None (fail sp (str.join "" ["unknown constructor `" name "`"]))]
+          [(Some binding)
+            (match (binding-target binding)
+              [(TargetCtor id)
+                (then
+                  get-state
+                  (fn [state]
+                    (let [declaration (get
+                                        (core.ctor-id-ty id)
+                                        (state-types state))]
+                      (if (and
+                            irrefutable
+                            (not
+                              (int=
+                                (vec-len
+                                  (core.core-type-decl-ctors declaration))
+                                1)))
+                        (fail
+                          sp
+                          (str.join
+                            ""
+                            ["pattern `"
+                              name
+                              "` is refutable; use match (refutable pattern in let binding)"]))
+                        (then
+                          (instantiate (binding-scheme binding))
+                          (fn [answer]
+                            (let [(Pair ctor-ty _) answer
+                                  (Pair fields result) (pattern-fields ctor-ty)]
+                              (if (not (int= (vec-len fields) (vec-len pats)))
+                                (fail sp "constructor pattern arity mismatch")
+                                (then
+                                  (unify ty result sp)
+                                  (fn [_]
+                                    (then
+                                      (pattern-list
+                                        pats
+                                        fields
+                                        env
+                                        scope
+                                        seen
+                                        irrefutable)
+                                      (fn [answer]
+                                        (let [(Pair pats context) answer]
+                                          (pure
+                                            (Pair
+                                              (exhaust.PatCtor id pats)
+                                              context)))))))))))))))]
+              [_ (fail sp "pattern name is not a constructor")])])])))
+(define (zonk-pattern pat)
+  (match pat
+    [(exhaust.PatBind id ty)
+      (then (zonk ty) (fn [ty] (pure (exhaust.PatBind id ty))))]
+    [(exhaust.PatCtor id pats)
+      (then
+        (each zonk-pattern pats)
+        (fn [pats] (pure (exhaust.PatCtor id pats))))]
+    [_ (pure pat)]))
+(define (patterns columns clauses env scope sp)
+  (then
+    fresh
+    (fn [result]
+      (define (rows index output)
+        (if (int= index (vec-len clauses))
+          (pure (vec.builder-finish output))
+          (let [clause (vec-get index clauses)
+                pats (ast.fn-clause-patterns clause)
+                csp (ast.fn-clause-span clause)]
+            (if (not (int= (vec-len pats) (vec-len columns)))
+              (fail csp "patterned function clauses have different arities")
+              (then
+                (pattern-list
+                  pats
+                  (vec-map exhaust.column-ty columns)
+                  env
+                  scope
+                  str-map-empty
+                  false)
+                (fn [answer]
+                  (let [(Pair pats (Pair row-env _)) answer]
+                    (then
+                      (body (ast.fn-clause-body clause) row-env scope)
+                      (fn [answer]
+                        (let [(Pair row-body ty) answer]
+                          (then
+                            (unify result ty csp)
+                            (fn [_]
+                              (rows
+                                (+ index 1)
+                                (vec.builder-push
+                                  (exhaust.Row pats row-body index [])
+                                  output))))))))))))))
+      (then
+        (rows 0 vec.builder-empty)
+        (fn [rows]
+          (then
+            (each
+              (fn [row]
+                (then
+                  (each zonk-pattern (exhaust.row-pats row))
+                  (fn [pats] (pure (exhaust.row-with-pats pats row)))))
+              rows)
+            (fn [rows]
+              (then
+                (each
+                  (fn [column]
+                    (then
+                      (zonk (exhaust.column-ty column))
+                      (fn [ty]
+                        (pure (exhaust.Column (exhaust.column-expr column) ty)))))
+                  columns)
+                (fn [columns]
+                  (then
+                    (zonk result)
+                    (fn [result]
+                      (then
+                        get-state
+                        (fn [state]
+                          (then
+                            (lift
+                              (exhaust.compile-checked
+                                (state-types state)
+                                (state-next-local state)
+                                sp
+                                result
+                                columns
+                                rows
+                                (vec-map ast.fn-clause-span clauses)))
+                            (fn [answer]
+                              (let [(Pair expression next-local) answer]
+                                (then
+                                  (put-state
+                                    (state-with-next-local next-local state))
+                                  (fn [_] (pure (Pair expression result))))))))))))))))))))
+; Annotation variables introduced anywhere in a destructuring binder are in
+; scope for the complete initializer.
+(define (binding-annotations pattern scope state)
+  (define (loop work scope state)
+    (match work
+      [list.Nil (pure scope state)]
+      [(list.Cons pattern rest)
+        (match (ast.pattern-kind pattern)
+          [(ast.PatBind _ (Some ty))
+            (match (annotation ty scope true state)
+              [(Err error) (Err error)]
+              [(Ok (Pair (Pair _ scope) state)) (loop rest scope state)])]
+          [(ast.PatCtor _ fields)
+            (loop
+              (vec-fold
+                (fn [work field] (list.Cons field work))
+                rest
+                (vec.rev fields))
+              scope
+              state)]
+          [_ (loop rest scope state)])]))
+  (loop (list.Cons pattern list.Nil) scope state))
+(define-record Projection
+  [id : Int]
+  [ty : core.CoreType]
+  [value : core.CoreExpr])
+(define-record ProjectionContext
+  [ctor : core.CtorId]
+  [ty : core.CoreType]
+  [value : core.CoreExpr]
+  [binders : [Pair Int core.CoreType]])
+(define-record ProjectionWork
+  [pat : exhaust.Pat]
+  [ty : core.CoreType]
+  [value : core.CoreExpr]
+  [contexts : list.List ProjectionContext])
+(define (projection-wrap ty value contexts sp)
+  (list.foldl
+    (fn [body context]
+      (core.Case
+        (projection-context-value context)
+        (projection-context-ty context)
+        ty
+        [(core.ArmCtor
+           (projection-context-ctor context)
+           (projection-context-binders context)
+           body)]
+        None
+        sp))
+    value
+    contexts))
+(define (projections pat ty value sp state)
+  (define (children index pats fields ctor ty value contexts output state)
+    (if (int= index (vec-len pats))
+      (pure (vec.builder-finish output) state)
+      (match (each
+               (fn [field] (then local (fn [id] (pure (Pair id field)))))
+               fields
+               state)
+        [(Err error) (Err error)]
+        [(Ok (Pair binders state))
+          (let [(Pair id _) (vec-get index binders)
+                child (ProjectionWork
+                        (vec-get index pats)
+                        (vec-get index fields)
+                        (core.Local id [] sp)
+                        (list.Cons
+                          (ProjectionContext ctor ty value binders)
+                          contexts))]
+            (children
+              (+ index 1)
+              pats
+              fields
+              ctor
+              ty
+              value
+              contexts
+              (vec.builder-push child output)
+              state))])))
+  (define (loop work output state)
+    (match work
+      [list.Nil (pure (vec.builder-finish output) state)]
+      [(list.Cons item rest)
+        (let [pat (projection-work-pat item)
+              ty (projection-work-ty item)
+              value (projection-work-value item)
+              contexts (projection-work-contexts item)]
+          (match pat
+            [(exhaust.PatBind id ty)
+              (loop
+                rest
+                (vec.builder-push
+                  (Projection id ty (projection-wrap ty value contexts sp))
+                  output)
+                state)]
+            [(exhaust.PatCtor ctor pats)
+              (let [declaration (get (core.ctor-id-ty ctor) (state-types state))
+                    args (match ty
+                           [(core.TyAdt _ args) args]
+                           [_ (panic "constructor projection type")])
+                    sub (deps-substitution
+                          (core.core-type-decl-params declaration)
+                          args)
+                    fields (vec-map
+                             (fn [field] (core.substitute sub field))
+                             (core.core-ctor-decl-fields
+                               (vec-get
+                                 (core.ctor-id-tag ctor)
+                                 (core.core-type-decl-ctors declaration))))]
+                (match (children
+                         0
+                         pats
+                         fields
+                         ctor
+                         ty
+                         value
+                         contexts
+                         vec.builder-empty
+                         state)
+                  [(Err error) (Err error)]
+                  [(Ok (Pair children state))
+                    (loop
+                      (vec-fold
+                        (fn [work child] (list.Cons child work))
+                        rest
+                        (vec.rev children))
+                      output
+                      state)]))]
+            [_ (loop rest output state)]))]))
+  (loop
+    (list.Cons (ProjectionWork pat ty value list.Nil) list.Nil)
+    vec.builder-empty
+    state))
+(define-record ProjectionBinding
+  [id : Int]
+  [vars : [Int]]
+  [ty : core.CoreType]
+  [rhs : core.CoreExpr])
+(define (projection-bindings projections vars names env)
+  (define (loop index env wrappers)
+    (if (int= index (vec-len projections))
+      (pure (Pair env (vec.builder-finish wrappers)))
+      (let [projection (vec-get index projections)
+            id (projection-id projection)]
+        (then
+          (each (fn [_] fresh) vars)
+          (fn [fresh-types]
+            (let [fresh-vars (vec-map
+                               (fn [ty]
+                                 (match ty
+                                   [(core.TyVar id) id]
+                                   [_ (panic "fresh projection variable")]))
+                               fresh-types)
+                  sub (deps-substitution vars fresh-types)
+                  ty (core.substitute sub (projection-ty projection))
+                  value (core.map-expr-types
+                          (core.substitute sub)
+                          (projection-value projection))
+                  name (option.unwrap-or-else
+                         (fn [_] (panic "projection binder name"))
+                         (int-map-get id names))]
+              (loop
+                (+ index 1)
+                (insert
+                  name
+                  (Binding (TargetLocal id) (core.TypeScheme fresh-vars ty))
+                  env)
+                (vec.builder-push
+                  (ProjectionBinding id fresh-vars ty value)
+                  wrappers))))))))
+  (loop 0 env vec.builder-empty))
+(define (let-destructure
+          bs
+          index
+          body-syntax
+          env
+          scope
+          binding-scope
+          p
+          rhs
+          ty
+          sp)
+  (then
+    (pattern p ty env binding-scope str-map-empty true)
+    (fn [answer]
+      (let [(Pair pat _) answer]
+        (then
+          (check-escape
+            (introduced scope binding-scope)
+            env
+            sp
+            "annotation type variable escapes into its environment")
+          (fn [_]
+            (then
+              (generalize [ty] env scope)
+              (fn [vars]
+                (then
+                  (zonk ty)
+                  (fn [ty]
+                    (then
+                      (zonk-pattern pat)
+                      (fn [pat]
+                        (then
+                          local
+                          (fn [temporary]
+                            (then
+                              (projections
+                                pat
+                                ty
+                                (core.Local
+                                  temporary
+                                  (vec-map core.TyVar vars)
+                                  sp)
+                                sp)
+                              (fn [projections]
+                                (let [names (projection-names p pat)]
+                                  (then
+                                    (projection-bindings
+                                      projections
+                                      vars
+                                      names
+                                      env)
+                                    (fn [answer]
+                                      (let [(Pair env wrappers) answer]
+                                        (then
+                                          (let-bindings
+                                            bs
+                                            (+ index 1)
+                                            body-syntax
+                                            env
+                                            scope)
+                                          (fn [answer]
+                                            (let [(Pair result-body result) answer
+                                                  result-body (vec-fold
+                                                                (fn [body
+                                                                      wrapper]
+                                                                  (core.Let
+                                                                    (projection-binding-id
+                                                                      wrapper)
+                                                                    (projection-binding-vars
+                                                                      wrapper)
+                                                                    (projection-binding-ty
+                                                                      wrapper)
+                                                                    (projection-binding-rhs
+                                                                      wrapper)
+                                                                    body
+                                                                    sp))
+                                                                result-body
+                                                                (vec.rev
+                                                                  wrappers))]
+                                              (pure
+                                                (Pair
+                                                  (core.Let
+                                                    temporary
+                                                    vars
+                                                    ty
+                                                    rhs
+                                                    result-body
+                                                    sp)
+                                                  result)))))))))))))))))))))))))
+(define (let-bindings bs index body-syntax env scope)
+  (if (int= index (vec-len bs))
+    (body body-syntax env scope)
+    (let [(Pair p e) (vec-get index bs) sp (ast.pattern-span p)]
+      (then
+        (binding-annotations p scope)
+        (fn [binding-scope]
+          (then
+            (expr e env binding-scope)
+            (fn [answer]
+              (let [(Pair rhs ty) answer]
+                (then
+                  (match (ast.pattern-kind p)
+                    [(ast.PatBind _ (Some ann))
+                      (then
+                        (annotation-type ann binding-scope)
+                        (fn [annotated] (unify annotated ty sp)))]
+                    [_ (pure ())])
+                  (fn [_]
+                    (then
+                      (check-escape
+                        (introduced scope binding-scope)
+                        env
+                        sp
+                        "annotation type variable escapes into its environment")
+                      (fn [_]
+                        (match (ast.pattern-kind p)
+                          [(ast.PatCtor _ _)
+                            (let-destructure
+                              bs
+                              index
+                              body-syntax
+                              env
+                              scope
+                              binding-scope
+                              p
+                              rhs
+                              ty
+                              sp)]
+                          [(ast.PatLit _)
+                            (let-destructure
+                              bs
+                              index
+                              body-syntax
+                              env
+                              scope
+                              binding-scope
+                              p
+                              rhs
+                              ty
+                              sp)]
+                          [_
+                            (then
+                              (generalize [ty] env scope)
+                              (fn [vars]
+                                (then
+                                  (zonk ty)
+                                  (fn [ty]
+                                    (then
+                                      local
+                                      (fn [id]
+                                        (let [env (match (ast.pattern-kind p)
+                                                    [(ast.PatBind name _)
+                                                      (insert
+                                                        name
+                                                        (Binding
+                                                          (TargetLocal id)
+                                                          (core.TypeScheme
+                                                            vars
+                                                            ty))
+                                                        env)]
+                                                    [_ env])]
+                                          (then
+                                            (let-bindings
+                                              bs
+                                              (+ index 1)
+                                              body-syntax
+                                              env
+                                              scope)
+                                            (fn [answer]
+                                              (let [(Pair result-body result) answer]
+                                                (pure
+                                                  (Pair
+                                                    (core.Let
+                                                      id
+                                                      vars
+                                                      ty
+                                                      rhs
+                                                      result-body
+                                                      sp)
+                                                    result))))))))))))]))))))))))))
+
+)
