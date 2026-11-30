@@ -120,6 +120,16 @@ impl CodeStore {
             CodeId(id)
         }
     }
+    pub fn get_opt(&self, id: CodeId) -> Option<&CodeChunk> {
+        self.slots.get(id.0 as usize)?.as_ref()
+    }
+    pub fn live_ids(&self) -> Vec<CodeId> {
+        self.slots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, slot)| slot.as_ref().map(|_| CodeId(i as u32)))
+            .collect()
+    }
     pub fn get(&self, id: CodeId) -> &CodeChunk {
         self.slots[id.0 as usize]
             .as_ref()

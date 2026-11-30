@@ -326,3 +326,33 @@ Replacement expressions see candidate definitions and retained roots, excluding
 roots staged for release or replacement. Replacements are independent and do not
 refer to one another. Checking never executes them; commit evaluates them on a
 private session snapshot and installs all state only after every evaluation succeeds.
+
+### Slice 5.3 kernel API checkpoint
+
+`LiveSession` exposes structured information queries, `inspect_root` /
+`inspect_gc_id`, `release_root`, `why_live`, and `gc_revisions`. Information queries
+read verified Core and current module scopes without inference; source positions
+and documentation describe the current buffer, while closure excerpts always
+come from the creation revision's immutable snapshot. Inspection and repair use
+the same deterministic breadth-first retaining paths, with one shortest path per
+named root. Invalid or reclaimed heap handles return `UnknownGcId`.
+
+Collection first traces the heap, then retains revision/code owners from active
+and explicitly pinned generations, root origins, live closures, VM frames and
+function entries, and open/shelved candidate references. Remaining revisions own
+their original snapshots; the current publication also keeps its source snapshot.
+Releasing the last root permits anonymous eval code and its snapshot to be freed.
+`pin_generation` / `unpin_generation` explicitly control historical generation
+retention; they do not change active dispatch.
+
+`ManifestStore::new(directory)` persists committed sources and revision identities,
+not transient roots or candidate state. The canonical schema is
+`(gneiss-generation (version 1) (generation "<u64>") (modules ("key" "source")...)
+(revisions ("def" "<u64>")...))`. Unsigned identities use decimal strings to
+preserve the full u64 range with the existing signed-integer lexer. Saves sync a
+unique temporary file, rename it atomically, and sync the directory. Loads delete
+leftover temporary files, recompile and independently verify committed sources,
+check the complete revision map, and restore the recorded generation identity.
+Malformed schemas or revision mismatches are `CorruptManifest`; source restoration
+failures carry `RestoreFailed(Diagnostic)`. L7, L9, and LN6 are owned by
+`tests/stage6_inspect_gc.rs`; the wire protocol remains Slice 5.4.

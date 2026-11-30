@@ -77,6 +77,16 @@ impl Heap {
         self.peak_live = self.peak_live.max(self.live());
         Value::Heap(GcId(id))
     }
+    pub fn get_opt(&self, id: GcId) -> Option<&Object> {
+        self.slots.get(id.0 as usize)?.as_ref()
+    }
+    pub fn live_ids(&self) -> Vec<GcId> {
+        self.slots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, slot)| slot.as_ref().map(|_| GcId(i as u32)))
+            .collect()
+    }
     pub fn get(&self, id: GcId) -> &Object {
         self.slots[id.0 as usize].as_ref().expect("live GC handle")
     }

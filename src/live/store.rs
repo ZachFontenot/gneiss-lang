@@ -56,6 +56,7 @@ pub struct TopLevelForm {
 }
 #[derive(Clone, Debug, Default)]
 pub struct TypeMetadata {
+    pub is_record: bool,
     pub doc: Option<String>,
     pub record_fields: Vec<String>,
     pub module: String,
@@ -120,6 +121,7 @@ pub fn module_metadata(
             metadata.insert(
                 *id,
                 TypeMetadata {
+                    is_record: ty.record_fields.is_some(),
                     doc: docs.get(&ty.name).cloned(),
                     record_fields: ty.record_fields.clone().unwrap_or_default(),
                     module: ast.name.clone(),
@@ -449,7 +451,7 @@ pub fn leading_doc(source: &str, span: Span) -> Option<String> {
     (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
-fn children(expr: &CoreExpr) -> Vec<&CoreExpr> {
+pub(super) fn children(expr: &CoreExpr) -> Vec<&CoreExpr> {
     match expr {
         CoreExpr::Lam { body, .. } => vec![body],
         CoreExpr::App { func, arg, .. } => vec![func, arg],

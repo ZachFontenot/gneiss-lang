@@ -53,13 +53,10 @@ pub(super) fn scan(
             continue;
         }
         let root_path = RetainingPath(vec![PathStep::Root(name.clone())]);
-        let mut pending = VecDeque::from([(root.value, root_path.clone())]);
-        let mut visited = BTreeSet::new();
-        let mut globals = BTreeSet::new();
         let mut reported_types = BTreeSet::new();
-        while let Some((value, path)) = pending.pop_front() {
+        for (value, path) in retaining_values(session, root.value, root_path.clone()) {
             let gc_id = match value {
-                Value::Global(gid) if globals.insert(gid) => {
+                Value::Global(gid) => {
                     let id = &session.active_gen.table.names[gid.0 as usize];
                     let Some(revision) = session.active_gen.revisions.get(id) else {
                         continue;
@@ -77,17 +74,11 @@ pub(super) fn scan(
                     }
                     continue;
                 }
-                Value::Heap(id) if visited.insert(id) => id,
+                Value::Heap(id) => id,
                 _ => continue,
             };
-            let mut enqueue = |value, step| {
-                let mut next = path.clone();
-                next.0.push(step);
-                pending.push_back((value, next));
-            };
             match session.vm.heap.get(gc_id) {
-                Object::Closure { code, multi, env } => {
-                    let meta = &session.vm.code_store.get(CodeId(*code as u32)).meta;
+                Object::Closure { code, multi, .. } => {
                     let mut revisions = BTreeSet::new();
                     for code in std::iter::once(*code).chain(multi.map(|(_, code)| code)) {
                         let meta = &session.vm.code_store.get(CodeId(code as u32)).meta;
@@ -121,18 +112,8 @@ pub(super) fn scan(
                             });
                         }
                     }
-                    for (index, value) in env.iter().enumerate() {
-                        let name = meta.captures.get(index).map_or_else(
-                            || format!("capture{index}"),
-                            |capture| capture.name.clone(),
-                        );
-                        enqueue(*value, PathStep::ClosureCapture { index, name });
-                    }
                 }
-                Object::Adt(ctor, values)
-                | Object::Ctor {
-                    ctor, args: values, ..
-                } => {
+                Object::Adt(ctor, _) | Object::Ctor { ctor, .. } => {
                     if !types.contains(&ctor.ty) {
                         reported_types.insert(ctor.ty);
                         conditions.push(Condition::LiveValueObstacle {
@@ -143,46 +124,9 @@ pub(super) fn scan(
                             type_name: type_name(ctor.ty),
                         });
                     }
-                    let ctor_name = session
-                        .active_gen
-                        .types
-                        .get(&ctor.ty)
-                        .and_then(|ty| ty.ctors.iter().find(|decl| decl.id == *ctor))
-                        .map_or_else(
-                            || format!("{}:{}", ctor.ty.0, ctor.tag),
-                            |decl| decl.name.clone(),
-                        );
-                    let is_adt = matches!(session.vm.heap.get(gc_id), Object::Adt(..));
-                    for (field, value) in values.iter().enumerate() {
-                        enqueue(
-                            *value,
-                            if is_adt {
-                                PathStep::AdtField {
-                                    ctor: ctor_name.clone(),
-                                    field,
-                                }
-                            } else {
-                                PathStep::CtorArg(field)
-                            },
-                        );
-                    }
                 }
-                Object::Vector(values) => {
-                    for (index, value) in values.iter().enumerate() {
-                        enqueue(*value, PathStep::VecIndex(index));
-                    }
+                Object::Vector(_) | Object::Prim { .. } | Object::IntMap(_) | Object::StrMap(_) => {
                 }
-                Object::Prim { args, .. } => {
-                    for (index, value) in args.iter().enumerate() {
-                        enqueue(*value, PathStep::PrimArg(index));
-                    }
-                }
-                Object::IntMap(map) => {
-                    map.for_each(&mut |key, value| enqueue(*value, PathStep::IntMapValue(*key)))
-                }
-                Object::StrMap(map) => map.for_each(&mut |key, value| {
-                    enqueue(*value, PathStep::StrMapValue(key.clone()))
-                }),
                 Object::String(_) => {}
             }
         }
@@ -215,4 +159,86 @@ pub(super) fn scan(
         }
     }
     conditions
+}
+
+/// One shortest path per reachable heap identity (or global), in stable BFS order.
+/// All consumers share this traversal, including cyclic closure handling.
+pub(super) fn retaining_values(
+    session: &LiveSession,
+    value: Value,
+    path: RetainingPath,
+) -> Vec<(Value, RetainingPath)> {
+    let mut pending = VecDeque::from([(value, path)]);
+    let mut visited = BTreeSet::new();
+    let mut globals = BTreeSet::new();
+    let mut result = Vec::new();
+    while let Some((value, path)) = pending.pop_front() {
+        let object = match value {
+            Value::Heap(id) if visited.insert(id) => session.vm.heap.get_opt(id),
+            Value::Global(id) if globals.insert(id) => None,
+            Value::Heap(_) | Value::Global(_) => continue,
+            _ => None,
+        };
+        result.push((value, path.clone()));
+        let mut enqueue = |value, step| {
+            let mut next = path.clone();
+            next.0.push(step);
+            pending.push_back((value, next));
+        };
+        match object {
+            Some(Object::Closure { code, env, .. }) => {
+                let names = session.capture_names(CodeId(*code as u32));
+                for (index, value) in env.iter().enumerate() {
+                    let name = names
+                        .get(index)
+                        .cloned()
+                        .unwrap_or_else(|| format!("capture{index}"));
+                    enqueue(*value, PathStep::ClosureCapture { index, name });
+                }
+            }
+            Some(Object::Adt(ctor, values)) => {
+                let name = session
+                    .active_gen
+                    .types
+                    .get(&ctor.ty)
+                    .and_then(|ty| ty.ctors.iter().find(|decl| decl.id == *ctor))
+                    .map_or_else(
+                        || format!("{}:{}", ctor.ty.0, ctor.tag),
+                        |decl| decl.name.clone(),
+                    );
+                for (field, value) in values.iter().enumerate() {
+                    enqueue(
+                        *value,
+                        PathStep::AdtField {
+                            ctor: name.clone(),
+                            field,
+                        },
+                    );
+                }
+            }
+            Some(Object::Ctor { args, .. }) => {
+                for (i, value) in args.iter().enumerate() {
+                    enqueue(*value, PathStep::CtorArg(i));
+                }
+            }
+            Some(Object::Prim { args, .. }) => {
+                for (i, value) in args.iter().enumerate() {
+                    enqueue(*value, PathStep::PrimArg(i));
+                }
+            }
+            Some(Object::Vector(values)) => {
+                for (i, value) in values.iter().enumerate() {
+                    enqueue(*value, PathStep::VecIndex(i));
+                }
+            }
+            Some(Object::IntMap(map)) => {
+                map.for_each(&mut |key, value| enqueue(*value, PathStep::IntMapValue(*key)))
+            }
+            Some(Object::StrMap(map)) => {
+                map.for_each(&mut |key, value| enqueue(*value, PathStep::StrMapValue(key.clone())))
+            }
+            Some(Object::String(_)) | None => {}
+        }
+    }
+    result
 }

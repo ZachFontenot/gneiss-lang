@@ -268,6 +268,21 @@ impl Vm {
         }));
         self.execute()
     }
+    pub fn active_frame_codes(&self) -> Vec<CodeId> {
+        self.frames
+            .iter()
+            .filter_map(|frame| match frame {
+                Frame::Byte(frame) => Some(CodeId(frame.code as u32)),
+                Frame::Native(_) => None,
+            })
+            .collect()
+    }
+    pub fn function_entry_codes(&self) -> Vec<CodeId> {
+        self.function_entries
+            .keys()
+            .map(|code| CodeId(*code as u32))
+            .collect()
+    }
     pub fn collect(&mut self, pins: &[Value]) -> usize {
         let roots = self
             .stack

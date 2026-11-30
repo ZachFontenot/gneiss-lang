@@ -515,9 +515,7 @@ impl LiveSession {
             let replaced_roots = replacements.keys().cloned().collect();
             staged.roots.extend(replacements);
             staged.transient_roots.clear();
-            staged
-                .vm
-                .set_live_roots(staged.roots.values().map(|r| r.value).collect());
+            staged.vm.set_live_roots(staged.retained_values());
             candidate.status = CandidateStatus::Committed;
             staged.candidates.insert(id, candidate);
             *self = staged;

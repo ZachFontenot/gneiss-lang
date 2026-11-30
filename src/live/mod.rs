@@ -1,5 +1,13 @@
 //! Verified, transactional live evaluation and compatible publication.
 mod analysis;
+pub mod gc;
+pub mod info;
+pub mod inspect;
+pub mod manifest;
+pub use gc::*;
+pub use info::*;
+pub use inspect::*;
+pub use manifest::*;
 mod obstacles;
 pub mod repair;
 pub use repair::*;
@@ -81,8 +89,24 @@ pub struct LiveSession {
     sources: BTreeMap<String, String>,
     next_snapshot: u64,
     transient_roots: Vec<Value>,
+    pinned_generations: BTreeMap<GenId, Rc<Generation>>,
+    active_snapshot: Option<SnapshotId>,
 }
 impl LiveSession {
+    /// Heap roots shared by explicit and automatic collections.
+    fn retained_values(&self) -> Vec<Value> {
+        self.roots
+            .values()
+            .map(|root| root.value)
+            .chain(self.transient_roots.iter().copied())
+            .chain(
+                self.pinned_generations
+                    .values()
+                    .flat_map(|generation| generation.constants.values().copied()),
+            )
+            .collect()
+    }
+
     pub fn from_sources(sources: BTreeMap<String, String>) -> Result<Self> {
         Self::with_frontend(sources, Box::new(SeedFrontend))
     }
@@ -114,6 +138,8 @@ impl LiveSession {
             sources: BTreeMap::new(),
             next_snapshot: 1,
             transient_roots: Vec::new(),
+            pinned_generations: BTreeMap::new(),
+            active_snapshot: None,
         };
         match session.publish(sources) {
             PublishOutcome::Published { .. } => Ok(session),
@@ -299,13 +325,7 @@ impl LiveSession {
         let table = Rc::new(table);
         let mut vm = self.vm.clone();
         vm.install_live(store, table.clone(), functions);
-        vm.set_live_roots(
-            self.roots
-                .values()
-                .map(|r| r.value)
-                .chain(self.transient_roots.iter().copied())
-                .collect(),
-        );
+        vm.set_live_roots(self.retained_values());
         for id in &updated_defs {
             vm.clear_global(table.definitions[id]);
         }
@@ -378,6 +398,7 @@ impl LiveSession {
         );
         self.next_snapshot += 1;
         self.vm = vm;
+        self.active_snapshot = Some(snapshot);
         self.revisions = revisions;
         self.active_gen = Rc::new(generation);
         self.core = core;
@@ -563,13 +584,7 @@ impl LiveSession {
         )?;
         vm.stdout.clear();
         vm.stderr.clear();
-        vm.set_live_roots(
-            self.roots
-                .values()
-                .map(|r| r.value)
-                .chain(self.transient_roots.iter().copied())
-                .collect(),
-        );
+        vm.set_live_roots(self.retained_values());
         let mut value = vm
             .eval_live(entry_code)
             .map_err(|e| Diagnostic::new(e.span, e.message))?;
@@ -630,13 +645,7 @@ impl LiveSession {
             gen: self.active_gen.id,
             revision,
         };
-        vm.set_live_roots(
-            self.roots
-                .values()
-                .map(|r| r.value)
-                .chain(self.transient_roots.iter().copied())
-                .collect(),
-        );
+        vm.set_live_roots(self.retained_values());
         self.vm = vm;
         self.next_snapshot += 1;
         Ok(output)
