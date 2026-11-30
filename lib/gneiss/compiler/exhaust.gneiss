@@ -10,8 +10,13 @@
   (PatBind Int core.CoreType)
   (PatLit core.Literal)
   (PatCtor core.CtorId [Pat]))
-(define-record Alias [id : Int] [ty : core.CoreType] [rhs : core.CoreExpr])
-(define-record Column [expr : core.CoreExpr] [ty : core.CoreType])
+(define-record Alias
+  [id : Int]
+  [ty : core.CoreType]
+  [rhs : core.CoreExpr])
+(define-record Column
+  [expr : core.CoreExpr]
+  [ty : core.CoreType])
 (define-record Row
   [pats : [Pat]]
   [body : core.CoreExpr]
@@ -29,7 +34,9 @@
   [body : core.CoreExpr]
   [index : Int]
   [aliases : list.List Alias])
-(define-type Head (HeadCtor core.CtorId) (HeadLit core.Literal))
+(define-type Head
+  (HeadCtor core.CtorId)
+  (HeadLit core.Literal))
 (define-record Branches
   [columns : [Column]]
   [rows : [MatrixRow]]
@@ -48,12 +55,18 @@
   [(HeadLit (core.LitBool false)) (HeadLit (core.LitBool true))])
 (define unit-heads [(HeadLit core.LitUnit)])
 
-(define (wild? pat) (match pat [PatWild true] [(PatBind _ _) true] [_ false]))
+(define (wild? pat)
+  (match pat
+    [PatWild true]
+    [(PatBind _ _) true]
+    [_ false]))
 (define (first-column pats)
   (define (loop index)
     (if (int= index (vec-len pats))
       None
-      (if (wild? (vec-get index pats)) (loop (+ index 1)) (Some index))))
+      (if (wild? (vec-get index pats))
+        (loop (+ index 1))
+        (Some index))))
   (loop 0))
 (define (literal=? left right)
   (match (Pair left right)
@@ -84,7 +97,8 @@
           [_ maps])]
       [_ maps])))
 (define (push-literal-head builder entry)
-  (let [(Pair _ literal) entry] (vec.builder-push (HeadLit literal) builder)))
+  (let [(Pair _ literal) entry]
+    (vec.builder-push (HeadLit literal) builder)))
 (define (literal-heads column rows)
   (let [(Pair integers strings) (vec-fold
                                   (collect-literal column)
@@ -155,7 +169,9 @@
           (vec-get index leading)
           (let [remaining (- index count)]
             (vec-get
-              (if (int< remaining column) remaining (+ remaining 1))
+              (if (int< remaining column)
+                remaining
+                (+ remaining 1))
               values)))))))
 (define (select-leading head pat wilds)
   (if (wild? pat)

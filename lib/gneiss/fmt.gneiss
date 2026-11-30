@@ -10,6 +10,7 @@
   FlatDone
   (FlatNode reader.CstNode FlatWork)
   (FlatText String FlatWork)
+  (FlatMaxWidth Int FlatWork)
   (FlatSeq [reader.CstNode] Int FlatWork))
 
 (define (literal-text value)
@@ -19,9 +20,13 @@
     [(reader.LitChar c) (str.escape-char c)]
     [(reader.LitString s) (str.escape-string s)]))
 (define (opening delimiter)
-  (match delimiter [reader.Paren "("] [reader.Bracket "["]))
+  (match delimiter
+    [reader.Paren "("]
+    [reader.Bracket "["]))
 (define (closing delimiter)
-  (match delimiter [reader.Paren ")"] [reader.Bracket "]"]))
+  (match delimiter
+    [reader.Paren ")"]
+    [reader.Bracket "]"]))
 (define (columns text) (vec-len (str->chars text)))
 
 ; Stop at the soft width: there is no need to flatten a large subtree merely
@@ -32,6 +37,8 @@
       None
       (match work
         [FlatDone (Some (str.builder-finish acc))]
+        [(FlatMaxWidth limit rest)
+          (if (int> width limit) None (go rest width acc))]
         [(FlatText text rest)
           (go rest (+ width (columns text)) (str.builder-push text acc))]
         [(FlatSeq nodes i rest)
@@ -49,17 +56,30 @@
             [(reader.CstLit value)
               (go (FlatText (literal-text value) rest) width acc)]
             [(reader.CstList delimiter nodes)
-              (go
-                (FlatText
-                  (opening delimiter)
-                  (FlatSeq nodes 0 (FlatText (closing delimiter) rest)))
-                width
-                acc)]
+              (let [head (list-head delimiter nodes)]
+                (if (must-break? head nodes)
+                  None
+                  (go
+                    (FlatText
+                      (opening delimiter)
+                      (FlatSeq
+                        nodes
+                        0
+                        (FlatText
+                          (closing delimiter)
+                          (if (str= head "if")
+                            (FlatMaxWidth (+ width 50) rest)
+                            rest))))
+                    width
+                    acc)))]
             [(reader.CstComment _ _) None]
             [reader.CstBlank None])])))
   (go (FlatNode node FlatDone) 0 str.builder-empty))
 
-(define-record Output [chunks : str.StrBuilder] [column : Int] [breaks : Int])
+(define-record Output
+  [chunks : str.StrBuilder]
+  [column : Int]
+  [breaks : Int])
 (define (put text out)
   (if (str= text "")
     out
@@ -77,7 +97,9 @@
       out
       (Output (str.builder-push "\n" (output-chunks out)) 0 2))))
 (define (indent amount out)
-  (if (int= (output-column out) 0) (put (str.repeat amount " ") out) out))
+  (if (int= (output-column out) 0)
+    (put (str.repeat amount " ") out)
+    out))
 
 (define (semantic-at wanted nodes)
   (define (go i count)
@@ -87,15 +109,20 @@
         (match (reader.cst-node-kind node)
           [reader.CstBlank (go (+ i 1) count)]
           [(reader.CstComment _ _) (go (+ i 1) count)]
-          [_ (if (int= count wanted) (Some node) (go (+ i 1) (+ count 1)))]))))
+          [_
+            (if (int= count wanted)
+              (Some node)
+              (go (+ i 1) (+ count 1)))]))))
   (go 0 0))
 (define (head-name nodes)
   (match (semantic-at 0 nodes)
     [(Some node)
-      (match (reader.cst-node-kind node) [(reader.CstAtom name) name] [_ ""])]
+      (match (reader.cst-node-kind node)
+        [(reader.CstAtom name) name]
+        [_ ""])]
     [None ""]))
-(define (body-column start nodes)
-  (if (str= (head-name nodes) "~>")
+(define (body-column start head nodes)
+  (if (str= head "~>")
     (match (semantic-at 1 nodes)
       [(Some initial)
         (match (flat initial)
@@ -107,19 +134,54 @@
       [None (+ start 2)])
     (+ start 2)))
 (define (body-form? head)
-  (or
-    (str= head "define")
-    (or
-      (str= head "define-fn")
+  (match head
+    ["define" true]
+    ["fn" true]
+    ["define-type" true]
+    ["define-record" true]
+    [_ (branch-block? head)]))
+(define (branch-block? head)
+  (match head
+    ["let" true]
+    ["match" true]
+    ["if" true]
+    ["~>" true]
+    ["define-fn" true]
+    [_ false]))
+(define (list-head delimiter nodes)
+  (match delimiter
+    [reader.Paren (head-name nodes)]
+    [reader.Bracket ""]))
+(define (node-head node)
+  (match (reader.cst-node-kind node)
+    [(reader.CstList delimiter nodes) (list-head delimiter nodes)]
+    [_ ""]))
+(define (has-child? index nodes)
+  (match (semantic-at index nodes)
+    [(Some _) true]
+    [None false]))
+(define (child-block? predicate index nodes)
+  (match (semantic-at index nodes)
+    [(Some node) (predicate (node-head node))]
+    [None false]))
+; Only a bounded prefix of immediate children is inspected; never a subtree.
+(define (definition-break? nodes)
+  (or (has-child? 3 nodes) (child-block? body-form? 2 nodes)))
+(define (must-break? head nodes)
+  (match head
+    ["let" true]
+    ["define" (definition-break? nodes)]
+    ["fn" (definition-break? nodes)]
+    ["match" (has-child? 2 nodes)]
+    ["define-fn" (has-child? 2 nodes)]
+    ["~>" (has-child? 2 nodes)]
+    ["if"
       (or
-        (str= head "define-type")
-        (or
-          (str= head "define-record")
-          (or
-            (str= head "fn")
-            (or
-              (str= head "let")
-              (or (str= head "match") (or (str= head "if") (str= head "~>"))))))))))
+        (child-block? branch-block? 2 nodes)
+        (child-block? branch-block? 3 nodes))]
+    ["define-type" (has-child? 3 nodes)]
+    ["define-record" (has-child? 3 nodes)]
+    [_ false]))
 
 (define-type Work
   Done
@@ -140,7 +202,9 @@
               (trim-end (- end 1))
               end))
           (let [end (trim-end (str-byte-len text))]
-            (if (int= end 0) "" (str-concat (str-slice-bytes 0 end text) "\n"))))]
+            (if (int= end 0)
+              ""
+              (str-concat (str-slice-bytes 0 end text) "\n"))))]
       [(Close start text rest) (go rest (put text (indent start out)))]
       [(Node start bindings node rest)
         (match (reader.cst-node-kind node)
@@ -157,34 +221,28 @@
                     (indent start (line out))))))]
           [reader.CstBlank (go rest (blank out))]
           [(reader.CstList delimiter nodes)
-            (let [candidate (flat node)]
-              (match candidate
-                [(Some text)
-                  (if (int<= (+ (output-column out) (columns text)) 80)
-                    (go rest (put text out))
-                    (go
-                      (Sequence
-                        start
-                        (body-column start nodes)
-                        (head-name nodes)
-                        bindings
-                        nodes
-                        0
-                        0
-                        (Close start (closing delimiter) rest))
-                      (put (opening delimiter) out)))]
-                [None
-                  (go
-                    (Sequence
-                      start
-                      (body-column start nodes)
-                      (head-name nodes)
-                      bindings
-                      nodes
-                      0
-                      0
-                      (Close start (closing delimiter) rest))
-                    (put (opening delimiter) out))]))])]
+            (let [candidate (if (and bindings (has-child? 2 nodes))
+                              None
+                              (flat node))
+                  fitting (match candidate
+                            [(Some text)
+                              (int<= (+ (output-column out) (columns text)) 80)]
+                            [None false])]
+              (if fitting
+                (match candidate
+                  [(Some text) (go rest (put text out))]
+                  [None (go rest out)])
+                (go
+                  (Sequence
+                    start
+                    (body-column start (list-head delimiter nodes) nodes)
+                    (list-head delimiter nodes)
+                    bindings
+                    nodes
+                    0
+                    0
+                    (Close start (closing delimiter) rest))
+                  (put (opening delimiter) out))))])]
       [(Sequence start body head bindings nodes i count rest)
         (if (int= i (vec-len nodes))
           (go rest out)
@@ -216,7 +274,9 @@
                                      (not bindings)
                                      (and (int= count 1) (body-form? head)))
                       same-line (or pair-space header-space)
-                      target (if top 0 (if bindings (+ start 1) body))
+                      target (if top
+                               0
+                               (if bindings (+ start 1) body))
                       out (if (int= count 0)
                             (indent
                               (if top

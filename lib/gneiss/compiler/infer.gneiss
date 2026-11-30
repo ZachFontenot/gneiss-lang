@@ -18,9 +18,13 @@
   (TargetGlobal String)
   (TargetCtor core.CtorId)
   (TargetPrim String))
-(define-record Binding [target : Target] [scheme : core.TypeScheme])
+(define-record Binding
+  [target : Target]
+  [scheme : core.TypeScheme])
 ; Closed globals never participate in environment free-variable scans.
-(define-record Env [globals : StrMap Binding] [locals : StrMap Binding])
+(define-record Env
+  [globals : StrMap Binding]
+  [locals : StrMap Binding])
 (define-record State
   [store : uf.Uf]
   [next-local : Int]
@@ -81,7 +85,9 @@
     [(Pair core.PrimChar core.PrimChar) true]
     [(Pair core.PrimString core.PrimString) true]
     [_ false]))
-(define-type DescriptionWork (Describe core.CoreType) (DescribeText String))
+(define-type DescriptionWork
+  (Describe core.CoreType)
+  (DescribeText String))
 (define (type-description ty)
   (define (loop work output)
     (match work
@@ -196,7 +202,8 @@
     (match work
       [list.Nil (pure () state)]
       [(list.Cons (Pair a b) rest)
-        (let [(Pair a state) (shallow a state) (Pair b state) (shallow b state)]
+        (let [(Pair a state) (shallow a state)
+              (Pair b state) (shallow b state)]
           (match (Pair a b)
             [(Pair (core.TyVar v) (core.TyVar w))
               (if (int= v w)
@@ -244,7 +251,9 @@
             ty))))))
 (define (union-ints into from)
   (vec-fold
-    (fn [out entry] (let [(Pair id _) entry] (int-map-insert id true out)))
+    (fn [out entry]
+      (let [(Pair id _) entry]
+        (int-map-insert id true out)))
     into
     (int-map-entries from)))
 (define (env-free env state)
@@ -270,7 +279,9 @@
 (define (scope-free scope initial)
   (then
     (each
-      (fn [entry] (let [(Pair _ ty) entry] (zonk ty)))
+      (fn [entry]
+        (let [(Pair _ ty) entry]
+          (zonk ty)))
       (str-map-entries scope))
     (fn [types]
       (pure (vec-fold (fn [free ty] (core.free-ty-vars ty free)) initial types)))))
@@ -300,13 +311,17 @@
       (let [(Pair name ty) entry]
         (if (has name outer)
           None
-          (match ty [(core.TyVar id) (Some id)] [_ None]))))
+          (match ty
+            [(core.TyVar id) (Some id)]
+            [_ None]))))
     (str-map-entries inner)))
 (define (check-escape vars env sp message)
   (then
     (env-free env)
     (fn [free]
-      (if (vec.any? (fn [id] (ihas id free)) vars) (fail sp message) (pure ())))))
+      (if (vec.any? (fn [id] (ihas id free)) vars)
+        (fail sp message)
+        (pure ())))))
 
 (define-type AnnotationWork
   (AnnotationVisit ast.Type)
@@ -465,12 +480,15 @@
 (define (annotation-type ty scope)
   (then
     (annotation ty scope false)
-    (fn [answer] (let [(Pair ty _) answer] (pure ty)))))
+    (fn [answer]
+      (let [(Pair ty _) answer]
+        (pure ty)))))
 
 (define (wrap-lambdas sp params answer)
   (vec-fold
     (fn [answer param]
-      (let [(Pair expr ty) answer (Pair id param-ty) param]
+      (let [(Pair expr ty) answer
+            (Pair id param-ty) param]
         (Pair (core.Lam id param-ty expr sp) (core.TyFun param-ty ty))))
     answer
     (vec.rev params)))
@@ -478,7 +496,8 @@
   (define (loop index env seen output state)
     (if (int= index (vec-len params))
       (pure (Pair env (vec.builder-finish output)) state)
-      (let [param (vec-get index params) name (ast.param-name param)]
+      (let [param (vec-get index params)
+            name (ast.param-name param)]
         (if (and (not (str= name "_")) (has name seen))
           (fail (ast.param-span param) "duplicate function parameter" state)
           (then
@@ -540,7 +559,8 @@
                 (then
                   fresh
                   (fn [ty]
-                    (let [(Pair func ft) function (Pair arg at) argument]
+                    (let [(Pair func ft) function
+                          (Pair arg at) argument]
                       (then
                         (unify ft (core.TyFun at ty) sp)
                         (fn [_] (pure (Pair (core.App func arg sp) ty)))))))))))]
@@ -566,7 +586,8 @@
                       (then
                         (expr no env scope)
                         (fn [no]
-                          (let [(Pair yes at) yes (Pair no bt) no]
+                          (let [(Pair yes at) yes
+                                (Pair no bt) no]
                             (then
                               (unify at bt sp)
                               (fn [_]
@@ -629,7 +650,10 @@
                 scope
                 sp)
               (fn [answer] (pure (wrap-lambdas sp params answer))))))])))
-(define-record Step [id : Int] [ty : core.CoreType] [rhs : core.CoreExpr])
+(define-record Step
+  [id : Int]
+  [ty : core.CoreType]
+  [rhs : core.CoreExpr])
 (define (pipeline stages env scope sp)
   (define (loop index id ty steps)
     (if (int= index (vec-len stages))
@@ -706,7 +730,8 @@
             [None (then fresh (fn [ty] (pure (Pair ty scope))))]
             [(Some annotated-type) (annotation annotated-type scope true)])
           (fn [annotated]
-            (let [(Pair ty scoped) annotated vars (introduced scope scoped)]
+            (let [(Pair ty scoped) annotated
+                  vars (introduced scope scoped)]
               (then
                 get-state
                 (fn [state]
@@ -969,7 +994,8 @@
   (then
     (definitions (ast.body-defs contents) env scope None false)
     (fn [answer]
-      (let [(Pair env groups) answer expressions (ast.body-exprs contents)]
+      (let [(Pair env groups) answer
+            expressions (ast.body-exprs contents)]
         (define (loop index previous state)
           (if (int= index (vec-len expressions))
             (fail (ast.body-span contents) "empty body" state)
@@ -1229,7 +1255,8 @@
               [(core.ArmCtor _ binders _)
                 (vec-fold
                   (fn [builder binder]
-                    (let [(Pair _ ty) binder] (vec.builder-push ty builder)))
+                    (let [(Pair _ ty) binder]
+                      (vec.builder-push ty builder)))
                   builder
                   binders)]
               [_ builder]))
@@ -1990,7 +2017,8 @@
 (define (let-bindings bs index body-syntax env scope)
   (if (int= index (vec-len bs))
     (body body-syntax env scope)
-    (let [(Pair p e) (vec-get index bs) sp (ast.pattern-span p)]
+    (let [(Pair p e) (vec-get index bs)
+          sp (ast.pattern-span p)]
       (then
         (binding-annotations p scope)
         (fn [binding-scope]

@@ -305,6 +305,144 @@ fn s2_p6_formatter_is_idempotent_semantic_and_comment_preserving() {
     assert_eq!(format(" \t\r\n"), "");
     assert_eq!(format("( define x 1_000 )"), "(define x 1000)\n");
 }
+#[test]
+fn formatter_structural_breaks_are_mandatory_and_propagate_to_parents() {
+    let cases = [
+        (
+            "(let [len (vec-len items)] (go 0 []))",
+            "(let [len (vec-len items)]\n  (go 0 []))\n",
+        ),
+        (
+            "(let [a 1 b 2] (+ a b))",
+            "(let [a 1\n      b 2]\n  (+ a b))\n",
+        ),
+        (
+            "(let [mapped (~> [1 2 3] (map f))] mapped)",
+            "(let [mapped (~> [1 2 3]\n                 (map f))]\n  mapped)\n",
+        ),
+        ("(define x 42)", "(define x 42)\n"),
+        ("(define (inc x) (+ x 1))", "(define (inc x) (+ x 1))\n"),
+        ("(fn [x] (+ x 1))", "(fn [x] (+ x 1))\n"),
+        (
+            "(define (f x) (print x) 0)",
+            "(define (f x)\n  (print x)\n  0)\n",
+        ),
+        ("(fn [x] (print x) 0)", "(fn [x]\n  (print x)\n  0)\n"),
+        (
+            "(define (f x) (define y 1) y)",
+            "(define (f x)\n  (define y 1)\n  y)\n",
+        ),
+        ("(fn [x] (define y 1) y)", "(fn [x]\n  (define y 1)\n  y)\n"),
+        ("(define x (if c a b))", "(define x\n  (if c a b))\n"),
+        ("(fn [x] (let [y x] y))", "(fn [x]\n  (let [y x]\n    y))\n"),
+        ("(match x [0 1] [_ 2])", "(match x\n  [0 1]\n  [_ 2])\n"),
+        ("(define-fn f [x x])", "(define-fn f\n  [x x])\n"),
+        ("(~> [1 2 3] (map f))", "(~> [1 2 3]\n    (map f))\n"),
+        ("(~> (let [x 1] x) f)", "(~> (let [x 1]\n      x)\n  f)\n"),
+        ("(if c a b)", "(if c a b)\n"),
+        ("(if c (if d a b) e)", "(if c\n  (if d a b)\n  e)\n"),
+        (
+            "(if c a (let [x 1] x))",
+            "(if c\n  a\n  (let [x 1]\n    x))\n",
+        ),
+        ("(define-type Empty)", "(define-type Empty)\n"),
+        ("(define-type T (T Int))", "(define-type T (T Int))\n"),
+        ("(define-type T A B)", "(define-type T\n  A\n  B)\n"),
+        (
+            "(define-record R [x : Int])",
+            "(define-record R [x : Int])\n",
+        ),
+        (
+            "(define-record R [x : Int] [y : Int])",
+            "(define-record R\n  [x : Int]\n  [y : Int])\n",
+        ),
+        // Brackets are data/pattern containers, not form-head dispatch sites.
+        ("[let match if]", "[let match if]\n"),
+        ("(wrap (match x [a b]))", "(wrap\n  (match x\n    [a b]))\n"),
+        (
+            "(let [a 1 ; first\n b 2] ; bindings\n (+ a b))",
+            "(let [a 1 ; first\n      b 2] ; bindings\n  (+ a b))\n",
+        ),
+    ];
+    for (source, expected) in cases {
+        assert_eq!(format(source), expected, "{source}");
+        assert_eq!(format(expected), expected, "{source}");
+        assert_eq!(semantics(source), semantics(expected), "{source}");
+        assert_eq!(comments(source), comments(expected), "{source}");
+    }
+    for width in [50, 51] {
+        let atom = "x".repeat(width - 9);
+        let source = format!("(if c {atom} b)");
+        assert_eq!(source.len(), width);
+        let expected = if width == 50 {
+            format!("{source}\n")
+        } else {
+            format!("(if c\n  {atom}\n  b)\n")
+        };
+        assert_eq!(format(&source), expected);
+        assert_eq!(format(&expected), expected);
+        // A parent cannot bypass the child's local 50-column limit.
+        let wrapped = format!("(wrap {source})");
+        let output = format(&wrapped);
+        assert_eq!(
+            output.contains('\n') && output.lines().count() > 1,
+            width > 50
+        );
+        assert_eq!(format(&output), output);
+        assert_eq!(semantics(&wrapped), semantics(&output));
+    }
+    let pattern = "p".repeat(30);
+    let branch = "a".repeat(41);
+    let source = format!("(let [{pattern} (if c {branch} b)] x)");
+    let output = format(&source);
+    // A 50-column if at column 37 must break to respect the line budget.
+    assert!(output.contains("(if c\n"), "{output}");
+    assert_eq!(format(&output), output);
+    assert_eq!(semantics(&source), semantics(&output));
+    let initial = "x".repeat(77);
+    let source = format!("(~> {initial} f)");
+    assert_eq!(format(&source), format!("(~> {initial}\n  f)\n"));
+    for block in [
+        "(let [x 1] x)",
+        "(match x [a b])",
+        "(if c a b)",
+        "(~> x f)",
+        "(define-fn f [x x])",
+    ] {
+        for head in ["(define x", "(fn [x]"] {
+            let source = format!("{head} {block})");
+            let output = format(&source);
+            assert!(output.starts_with(&format!("{head}\n  ")), "{output}");
+            assert_eq!(format(&output), output);
+            assert_eq!(semantics(&source), semantics(&output));
+        }
+        for source in [format!("(if c {block} z)"), format!("(if c z {block})")] {
+            let output = format(&source);
+            assert!(output.starts_with("(if c\n  "), "{output}");
+            assert_eq!(format(&output), output);
+            assert_eq!(semantics(&source), semantics(&output));
+        }
+    }
+}
+
+#[test]
+fn formatter_deep_structural_inputs_use_bounded_vm_frames() {
+    for source in [
+        format!("{}x{}", "(wrap ".repeat(1000), ")".repeat(1000)),
+        format!("{}x{}", "(let [x 1] ".repeat(1000), ")".repeat(1000)),
+    ] {
+        let (code, vm) = run("format", &source);
+        assert_eq!(code, 0, "{}", vm.stdout);
+        assert!(
+            vm.max_frames <= 64,
+            "formatter used {} frames",
+            vm.max_frames
+        );
+        assert_eq!(format(&vm.stdout), vm.stdout);
+        assert_eq!(semantics(&source), semantics(&vm.stdout));
+    }
+}
+
 fn cli(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_gneiss"))
         .args(["run", "--root"])
@@ -317,7 +455,8 @@ fn cli(args: &[&str]) -> Output {
 }
 #[test]
 fn s2_p6_all_modules_are_self_formatted() {
-    let paths = modules();
+    let mut paths = modules();
+    paths.push(root().join("examples/basic.gneiss"));
     let mut args = vec!["--check"];
     args.extend(paths.iter().map(|p| p.to_str().unwrap()));
     let output = cli(&args);

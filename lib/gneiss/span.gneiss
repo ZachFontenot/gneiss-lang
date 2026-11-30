@@ -13,10 +13,19 @@
   format-diagnostic
   format-diagnostic-in)
 
-(define-record Span [file-id : Int] [start : Int] [end : Int])
-(define-record Pos [line : Int] [col : Int])
-(define-record Diagnostic [span : Span] [message : String])
-(define-record LineIndex [text : String] [starts : [Int]])
+(define-record Span
+  [file-id : Int]
+  [start : Int]
+  [end : Int])
+(define-record Pos
+  [line : Int]
+  [col : Int])
+(define-record Diagnostic
+  [span : Span]
+  [message : String])
+(define-record LineIndex
+  [text : String]
+  [starts : [Int]])
 (define-record SourceFile
   [id : Int]
   [path : String]
@@ -40,7 +49,10 @@
 (define (source-file id path text)
   (SourceFile id path text (build-line-index text)))
 
-(define (clamp low high n) (if (int< n low) low (if (int> n high) high n)))
+(define (clamp low high n)
+  (if (int< n low)
+    low
+    (if (int> n high) high n)))
 
 ; Return the greatest line-start index at or before the clamped byte offset.
 (define (line-at starts offset)
@@ -62,7 +74,9 @@
       (let [byte (str-byte-at i text)
             width (if (int< byte 128)
                     1
-                    (if (int< byte 224) 2 (if (int< byte 240) 3 4)))
+                    (if (int< byte 224)
+                      2
+                      (if (int< byte 240) 3 4)))
             next (+ i width)]
         (if (int> next end) count (scan next (+ count 1))))))
   (scan start 0))

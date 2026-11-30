@@ -2,20 +2,36 @@
 (export map map-err and-then unwrap-or unwrap-or-else is-ok? is-err? ok err)
 
 (decl map : (a -> b) -> Result e a -> Result e b)
-(define-fn map [(_ (Err e)) (Err e)] [(f (Ok x)) (Ok (f x))])
+(define-fn map
+  [(_ (Err e)) (Err e)]
+  [(f (Ok x)) (Ok (f x))])
 (decl map-err : (e -> f) -> Result e a -> Result f a)
-(define-fn map-err [(f (Err e)) (Err (f e))] [(_ (Ok x)) (Ok x)])
+(define-fn map-err
+  [(f (Err e)) (Err (f e))]
+  [(_ (Ok x)) (Ok x)])
 (decl and-then : (a -> Result e b) -> Result e a -> Result e b)
-(define-fn and-then [(_ (Err e)) (Err e)] [(f (Ok x)) (f x)])
+(define-fn and-then
+  [(_ (Err e)) (Err e)]
+  [(f (Ok x)) (f x)])
 (decl unwrap-or : a -> Result e a -> a)
-(define-fn unwrap-or [(fallback (Err _)) fallback] [(_ (Ok x)) x])
+(define-fn unwrap-or
+  [(fallback (Err _)) fallback]
+  [(_ (Ok x)) x])
 (decl unwrap-or-else : (e -> a) -> Result e a -> a)
-(define-fn unwrap-or-else [(fallback (Err e)) (fallback e)] [(_ (Ok x)) x])
+(define-fn unwrap-or-else
+  [(fallback (Err e)) (fallback e)]
+  [(_ (Ok x)) x])
 (decl is-ok? : Result e a -> Bool)
-(define-fn is-ok? [((Err _)) false] [((Ok _)) true])
+(define-fn is-ok?
+  [((Err _)) false]
+  [((Ok _)) true])
 (decl is-err? : Result e a -> Bool)
 (define (is-err? x) (not (is-ok? x)))
 (decl ok : Result e a -> Option a)
-(define-fn ok [((Err _)) None] [((Ok x)) (Some x)])
+(define-fn ok
+  [((Err _)) None]
+  [((Ok x)) (Some x)])
 (decl err : Result e a -> Option e)
-(define-fn err [((Err e)) (Some e)] [((Ok _)) None])
+(define-fn err
+  [((Err e)) (Some e)]
+  [((Ok _)) None])

@@ -20,7 +20,9 @@
   (CtorDoc core.CoreCtorDecl)
   (DeclDoc core.CoreTypeDecl)
   (DefDoc core.CoreDef))
-(define-type Work (Visit Doc String) (Items [Doc] Int String Bool String))
+(define-type Work
+  (Visit Doc String)
+  (Items [Doc] Int String Bool String))
 
 (define (tag name fields) (Group false (vec-concat [(Atom name)] fields)))
 (define (number n) (Atom (int->str n)))
@@ -28,7 +30,8 @@
 (define (numbers xs) (Group true (vec.map number xs)))
 (define (types xs) (Group true (vec.map TypeDoc xs)))
 (define (source-span s)
-  (let [(span.Span file start end) s] (numbers [file start end])))
+  (let [(span.Span file start end) s]
+    (numbers [file start end])))
 (define (literal value)
   (match value
     [(core.LitInt n) (number n)]
@@ -44,7 +47,8 @@
     [core.PrimChar "Char"]
     [core.PrimString "String"]))
 (define (binder pair)
-  (let [(Pair id ty) pair] (Group true [(number id) (TypeDoc ty)])))
+  (let [(Pair id ty) pair]
+    (Group true [(number id) (TypeDoc ty)])))
 (define (default-doc default)
   (match default
     [None (tag "none" [])]

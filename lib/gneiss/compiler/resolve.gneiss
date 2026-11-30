@@ -21,8 +21,13 @@
   groups
   path-parent
   path-join)
-(define-type ValueRef (ValGlobal String) (ValCtor core.CtorId) (ValPrim String))
-(define-record TypeEntry [id : String] [arity : Int])
+(define-type ValueRef
+  (ValGlobal String)
+  (ValCtor core.CtorId)
+  (ValPrim String))
+(define-record TypeEntry
+  [id : String]
+  [arity : Int])
 (define-record ResolvedModule
   [name : String]
   [defs : [ast.Definition]]
@@ -38,9 +43,13 @@
   [types : StrMap TypeEntry]
   [bundles : StrMap [String]])
 (define (has name table)
-  (match (str-map-get name table) [None false] [(Some _) true]))
+  (match (str-map-get name table)
+    [None false]
+    [(Some _) true]))
 (define (ihas name table)
-  (match (int-map-get name table) [None false] [(Some _) true]))
+  (match (int-map-get name table)
+    [None false]
+    [(Some _) true]))
 (define (get name table)
   (match (str-map-get name table)
     [(Some value) value]
@@ -61,7 +70,9 @@
   (loop 0 vec.builder-empty))
 
 ; Iterative postorder DFS exactly preserves the oracle's neighbor order.
-(define-type DfsWork (DfsEnter Int) (DfsExit Int))
+(define-type DfsWork
+  (DfsEnter Int)
+  (DfsExit Int))
 (define (dfs vertex graph seen)
   (define (loop work seen output)
     (match work
@@ -135,7 +146,9 @@
           [(ast.TypeApp a b) (loop (list.Cons a (list.Cons b rest)) names)]
           [(ast.TypeFun a b) (loop (list.Cons a (list.Cons b rest)) names)])]))
   (loop (vec.to-list fields) initial))
-(define-type CanonWork (CanonType ast.Type) (CanonText String))
+(define-type CanonWork
+  (CanonType ast.Type)
+  (CanonText String))
 (define (canonical-type ty params members types)
   (define (loop work out)
     (match work
@@ -359,7 +372,9 @@
               [(ast.ExprVar name)
                 (loop
                   rest
-                  (if (has name bound) names (str-map-insert name true names)))]
+                  (if (has name bound)
+                    names
+                    (str-map-insert name true names)))]
               [(ast.ExprLit _) (loop rest names)]
               [(ast.ExprVec exprs) (loop (push-exprs exprs bound rest) names)]
               [(ast.ExprPipeline exprs)
@@ -432,7 +447,9 @@
   (loop (list.Cons (FreeExpr expr str-map-empty) list.Nil) str-map-empty))
 (define (dependency-indices names indices)
   (vec.filter-map
-    (fn [entry] (let [(Pair name _) entry] (str-map-get name indices)))
+    (fn [entry]
+      (let [(Pair name _) entry]
+        (str-map-get name indices)))
     (str-map-entries names)))
 (decl groups : [ast.Definition] -> Result span.Diagnostic [[Int]])
 (define (groups defs)
@@ -449,7 +466,8 @@
         (define (check i j)
           (if (int= i (vec-len components))
             (Ok components)
-            (let [group (vec-get i components) first (vec-get 0 group)]
+            (let [group (vec-get i components)
+                  first (vec-get 0 group)]
               (if (or
                     (int> (vec-len group) 1)
                     (vec.any? (int= first) (vec-get first graph)))
@@ -476,9 +494,13 @@
               uppercase (and (int>= code 65) (int<= code 90))]
           (str.builder-push-char
             (if uppercase
-              (match (int->char (+ code 32)) [(Some c) c] [None c])
+              (match (int->char (+ code 32))
+                [(Some c) c]
+                [None c])
               c)
-            (if (and (int> i 0) uppercase) (str.builder-push "-" out) out))))
+            (if (and (int> i 0) uppercase)
+              (str.builder-push "-" out)
+              out))))
       str.builder-empty
       (str->chars name))))
 (define (record-defs declaration fields)
@@ -703,7 +725,8 @@
   (define (ctors-loop ctors i names)
     (if (int= i (vec-len ctors))
       (Ok names)
-      (let [ctor (vec-get i ctors) name (ast.ctor-decl-name ctor)]
+      (let [ctor (vec-get i ctors)
+            name (ast.ctor-decl-name ctor)]
         (if (or
               (has name names)
               (has name (import-state-imported-values imports)))
@@ -779,7 +802,9 @@
                         str-map-empty
                         group)
               sorted (vec-map
-                       (fn [entry] (let [(Pair _ i) entry] i))
+                       (fn [entry]
+                         (let [(Pair _ i) entry]
+                           i))
                        (str-map-entries members))
               canonical (str.builder-finish
                           (vec-fold
@@ -897,7 +922,8 @@
   (define (loop i names values own)
     (if (int= i (vec-len defs))
       (Ok (Pair values own))
-      (let [def (vec-get i defs) name (ast.definition-name def)]
+      (let [def (vec-get i defs)
+            name (ast.definition-name def)]
         (if (or (has name names) (has name imported))
           (fail
             (ast.definition-span def)
@@ -1057,7 +1083,9 @@
     (if (int< index 0)
       ""
       (if (int= (str-byte-at index path) 47)
-        (if (int= index 0) "/" (str-slice-bytes 0 (trim-end index) path))
+        (if (int= index 0)
+          "/"
+          (str-slice-bytes 0 (trim-end index) path))
         (scan (- index 1)))))
   (scan (- (trim-end (str-byte-len path)) 1)))
 (define (path-join root relative)
@@ -1084,10 +1112,13 @@
         root
         (ancestor
           (+ index 1)
-          (if (int= (str-byte-at index name) 46) (path-parent root) root))))
+          (if (int= (str-byte-at index name) 46)
+            (path-parent root)
+            root))))
     (let [root (ancestor 0 parent)]
       (define (add path state)
-        (let [(Pair seen out) state path (normalize-root path)]
+        (let [(Pair seen out) state
+              path (normalize-root path)]
           (match (str-map-get path seen)
             [(Some _) state]
             [None
@@ -1104,7 +1135,9 @@
     (if (int= index (vec-len roots))
       None
       (let [path (path-join (vec-get index roots) relative)]
-        (if (io-is-file? path) (Some path) (scan (+ index 1))))))
+        (if (io-is-file? path)
+          (Some path)
+          (scan (+ index 1))))))
   (scan 0))
 
 ; Suspended import indices replace recursive loader calls, keeping frames bounded.

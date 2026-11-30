@@ -7,7 +7,9 @@
 (import gneiss.vec as vec)
 (export main)
 
-(define (failure message) (io-eprintln message) 1)
+(define (failure message)
+  (io-eprintln message)
+  1)
 
 (define (process command roots path)
   (let [(Pair sources result) (resolve.load-with-roots path roots)]

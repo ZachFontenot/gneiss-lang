@@ -19,7 +19,9 @@
   (define (loop i)
     (if (int= i (str-byte-len s))
       false
-      (if (int= (str-byte-at i s) (char->int c)) true (loop (+ i 1)))))
+      (if (int= (str-byte-at i s) (char->int c))
+        true
+        (loop (+ i 1)))))
   (loop 0))
 (decl is-ascii-digit? : Char -> Bool)
 (define (is-ascii-digit? c) (between 48 57 c))
@@ -40,7 +42,9 @@
     (Some (- (char->int c) 48))
     (if (between 65 70 c)
       (Some (- (char->int c) 55))
-      (if (between 97 102 c) (Some (- (char->int c) 87)) None))))
+      (if (between 97 102 c)
+        (Some (- (char->int c) 87))
+        None))))
 (decl is-whitespace? : Char -> Bool)
 (define (is-whitespace? c) (in-string? " \t\n\r" c))
 (decl is-ident-start-lower? : Char -> Bool)

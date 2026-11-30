@@ -48,7 +48,8 @@
         (list.Cons (Pair size chunk) buckets))]))
 (decl builder-push : a -> VecBuilder a -> VecBuilder a)
 (define (builder-push x builder)
-  (let [(VecBuilder buckets) builder] (VecBuilder (carry 1 [x] buckets))))
+  (let [(VecBuilder buckets) builder]
+    (VecBuilder (carry 1 [x] buckets))))
 (decl builder-push-all : [a] -> VecBuilder a -> VecBuilder a)
 (define (builder-push-all xs builder)
   (vec-fold (fn [b x] (builder-push x b)) builder xs))
@@ -56,7 +57,9 @@
 (define (builder-finish builder)
   (let [(VecBuilder buckets) builder]
     (list.foldl
-      (fn [acc bucket] (let [(Pair _ chunk) bucket] (vec-concat chunk acc)))
+      (fn [acc bucket]
+        (let [(Pair _ chunk) bucket]
+          (vec-concat chunk acc)))
       []
       buckets)))
 
@@ -87,17 +90,26 @@
 (decl fold-indexed : (b -> Int -> a -> b) -> b -> [a] -> b)
 (define (fold-indexed f initial xs)
   (define (loop i acc)
-    (if (int= i (vec-len xs)) acc (loop (+ i 1) (f acc i (vec-get i xs)))))
+    (if (int= i (vec-len xs))
+      acc
+      (loop (+ i 1) (f acc i (vec-get i xs)))))
   (loop 0 initial))
 (decl filter : (a -> Bool) -> [a] -> [a])
 (define (filter pred xs)
   (builder-finish
-    (vec-fold (fn [b x] (if (pred x) (builder-push x b) b)) builder-empty xs)))
+    (vec-fold
+      (fn [b x]
+        (if (pred x) (builder-push x b) b))
+      builder-empty
+      xs)))
 (decl filter-map : (a -> Option b) -> [a] -> [b])
 (define (filter-map f xs)
   (builder-finish
     (vec-fold
-      (fn [b x] (match (f x) [None b] [(Some y) (builder-push y b)]))
+      (fn [b x]
+        (match (f x)
+          [None b]
+          [(Some y) (builder-push y b)]))
       builder-empty
       xs)))
 (decl flat-map : (a -> [b]) -> [a] -> [b])
@@ -118,7 +130,8 @@
   (define (loop i)
     (if (int= i (vec-len xs))
       None
-      (let [x (vec-get i xs)] (if (pred x) (Some x) (loop (+ i 1))))))
+      (let [x (vec-get i xs)]
+        (if (pred x) (Some x) (loop (+ i 1))))))
   (loop 0))
 (decl rev : [a] -> [a])
 (define (rev xs)
@@ -134,12 +147,16 @@
 ; Half-open ascending range; reversed bounds produce an empty vector.
 (decl range : Int -> Int -> [Int])
 (define (range start end)
-  (if (int<= end start) [] (vec-from-fn (- end start) (fn [i] (+ start i)))))
+  (if (int<= end start)
+    []
+    (vec-from-fn (- end start) (fn [i] (+ start i)))))
 ; Zip truncates to the shorter input.
 (decl zip : [a] -> [b] -> [Pair a b])
 (define (zip xs ys)
   (vec-from-fn
-    (if (int< (vec-len xs) (vec-len ys)) (vec-len xs) (vec-len ys))
+    (if (int< (vec-len xs) (vec-len ys))
+      (vec-len xs)
+      (vec-len ys))
     (fn [i] (Pair (vec-get i xs) (vec-get i ys)))))
 (decl from-list : list.List a -> [a])
 (define (from-list xs)
@@ -147,5 +164,7 @@
 (decl to-list : [a] -> list.List a)
 (define (to-list xs)
   (define (loop i acc)
-    (if (int< i 0) acc (loop (- i 1) (list.Cons (vec-get i xs) acc))))
+    (if (int< i 0)
+      acc
+      (loop (- i 1) (list.Cons (vec-get i xs) acc))))
   (loop (- (vec-len xs) 1) list.Nil))

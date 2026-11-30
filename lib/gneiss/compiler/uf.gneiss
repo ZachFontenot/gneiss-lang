@@ -6,7 +6,9 @@
 (export Uf empty fresh find resolve bind apply-type occurs? reset)
 
 ; Only inference owns these links: bind requires an occurs-checked root.
-(define-record Uf [next-ty : Int] [links : IntMap core.CoreType])
+(define-record Uf
+  [next-ty : Int]
+  [links : IntMap core.CoreType])
 (decl empty : Uf)
 (define empty (Uf 0 int-map-empty))
 (decl fresh : Uf -> Pair Int Uf)
@@ -49,7 +51,10 @@
         (Uf (uf-next-ty state) (int-map-insert id ty (uf-links state))))]
     [_ (Uf (uf-next-ty state) (int-map-insert id ty (uf-links state)))]))
 
-(define-type Work (Visit core.CoreType) (Build core.CoreType Int) (Cache Int))
+(define-type Work
+  (Visit core.CoreType)
+  (Build core.CoreType Int)
+  (Cache Int))
 (define (children ty)
   (match ty
     [(core.TyVec element) [element]]

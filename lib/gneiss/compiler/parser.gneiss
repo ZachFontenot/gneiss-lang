@@ -22,7 +22,9 @@
 (define (tail n xs) (vec-slice n (vec-len xs) xs))
 (define (error s m) (Err (span.Diagnostic (reader.sexp-span s) m)))
 (define (atom-text s)
-  (match (reader.sexp-kind s) [(reader.SexpAtom n) n] [_ ""]))
+  (match (reader.sexp-kind s)
+    [(reader.SexpAtom n) n]
+    [_ ""]))
 (define (atom s continuation)
   (match (reader.sexp-kind s)
     [(reader.SexpAtom n) (continuation n)]
@@ -30,14 +32,18 @@
 (define (items paren s continuation)
   (match (reader.sexp-kind s)
     [(reader.SexpList d xs)
-      (if (match d [reader.Paren paren] [reader.Bracket (not paren)])
+      (if (match d
+            [reader.Paren paren]
+            [reader.Bracket (not paren)])
         (continuation xs)
         (error s "unexpected delimiter or atom"))]
     [_ (error s "unexpected delimiter or atom")]))
 (define (head s)
   (match (reader.sexp-kind s)
     [(reader.SexpList reader.Paren xs)
-      (if (int= 0 (vec-len xs)) "" (atom-text (vec-get 0 xs)))]
+      (if (int= 0 (vec-len xs))
+        ""
+        (atom-text (vec-get 0 xs)))]
     [_ ""]))
 (define (reserved n)
   (match n
@@ -66,7 +72,12 @@
 (define (byte-cont-upper? b)
   (or
     (byte-alnum? b)
-    (match b [45 true] [95 true] [63 true] [33 true] [_ false])))
+    (match b
+      [45 true]
+      [95 true]
+      [63 true]
+      [33 true]
+      [_ false])))
 (define (byte-start-lower? b)
   (or
     (byte-lower? b)
@@ -110,7 +121,9 @@
 (define (cased first rest n)
   (let [len (str-byte-len n)]
     (define (go i)
-      (if (int= i len) true (if (rest (str-byte-at i n)) (go (+ i 1)) false)))
+      (if (int= i len)
+        true
+        (if (rest (str-byte-at i n)) (go (+ i 1)) false)))
     (and (int> len 0) (and (first (str-byte-at 0 n)) (go 1)))))
 (define (upper n) (cased byte-upper? byte-cont-upper? n))
 (define (lower n) (cased byte-start-lower? byte-cont-lower? n))
@@ -118,7 +131,9 @@
   (atom
     s
     (fn [n]
-      (if (if up (upper n) (and (lower n) (not (reserved n))))
+      (if (if up
+            (upper n)
+            (and (lower n) (not (reserved n))))
         (continuation n)
         (error
           s
@@ -134,7 +149,8 @@
         (go (+ i 1) start out))))
   (go 0 0 vec.builder-empty))
 (define (ctor-name n)
-  (let [ss (segments n)] (upper (vec-get (- (vec-len ss) 1) ss))))
+  (let [ss (segments n)]
+    (upper (vec-get (- (vec-len ss) 1) ss))))
 (define (module-path s continuation)
   (atom
     s
@@ -179,7 +195,9 @@
   (define (arrow i)
     (if (int= i end)
       i
-      (if (str= "->" (atom-text (vec-get i xs))) i (arrow (+ i 1)))))
+      (if (str= "->" (atom-text (vec-get i xs)))
+        i
+        (arrow (+ i 1)))))
   (define (apps i t sp continuation)
     (if (int= i end)
       (continuation t)
@@ -188,7 +206,8 @@
         (fn [a] (apps (+ i 1) (ast.Type (ast.TypeApp t a) sp) sp continuation)))))
   (if (int= start end)
     (Err (span.Diagnostic (span.Span 0 0 0) "empty type"))
-    (let [i (arrow start) sp (reader.sexp-span (vec-get start xs))]
+    (let [i (arrow start)
+          sp (reader.sexp-span (vec-get start xs))]
       (if (int< i end)
         (if (or (int= i start) (int= (+ i 1) end))
           (error (vec-get i xs) "missing arrow operand")
@@ -233,7 +252,9 @@
           (fn [n] (continuation (ast.Param n None (reader.sexp-span s)))))])))
 (define (check-linear ps continuation)
   (define (push i xs rest)
-    (if (int< i 0) rest (push (- i 1) xs (list.Cons (vec-get i xs) rest))))
+    (if (int< i 0)
+      rest
+      (push (- i 1) xs (list.Cons (vec-get i xs) rest))))
   (define (go todo names continuation)
     (match todo
       [list.Nil (continuation ())]
@@ -300,7 +321,9 @@
   (define (count i)
     (if (int= i (vec-len xs))
       i
-      (if (definition-head (head (vec-get i xs))) (count (+ i 1)) i)))
+      (if (definition-head (head (vec-get i xs)))
+        (count (+ i 1))
+        i)))
   (let [n (count 0)]
     (if (int= n (vec-len xs))
       (Err (span.Diagnostic sp "body requires an expression"))
@@ -556,7 +579,8 @@
               (span.Diagnostic
                 (ast.type-span t)
                 (str-concat "orphaned decl " n))))))
-      (let [d (vec-get i ds) n (ast.definition-name d)]
+      (let [d (vec-get i ds)
+            n (ast.definition-name d)]
         (match (str-map-get n decls)
           [None (attach (+ i 1) ds decls (vec.builder-push d out) continuation)]
           [(Some t)
@@ -658,8 +682,16 @@
                       (fn [t] (continuation (Pair name t))))))))))
         (tail 2 xs)
         (fn [fs]
-          (let [names (vec.map (fn [p] (let [(Pair n _) p] n)) fs)
-                fields (vec.map (fn [p] (let [(Pair _ t) p] t)) fs)]
+          (let [names (vec.map
+                        (fn [p]
+                          (let [(Pair n _) p]
+                            n))
+                        fs)
+                fields (vec.map
+                         (fn [p]
+                           (let [(Pair _ t) p]
+                             t))
+                         fs)]
             (if (unique names)
               (continuation
                 (ast.TypeDecl
@@ -774,7 +806,8 @@
               (vec.builder-finish types)
               ds
               sp))))
-      (let [s (vec-get i forms) h (head s)]
+      (let [s (vec-get i forms)
+            h (head s)]
         (if (str= h "module")
           (items
             true
@@ -814,7 +847,9 @@
             (if (str= h "export")
               (if (or
                     (int> phase 0)
-                    (match exports [None false] [(Some _) true]))
+                    (match exports
+                      [None false]
+                      [(Some _) true]))
                 (error s "export must precede declarations")
                 (items
                   true

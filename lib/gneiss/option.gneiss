@@ -11,20 +11,36 @@
   ok-or)
 
 (decl map : (a -> b) -> Option a -> Option b)
-(define-fn map [(f None) None] [(f (Some x)) (Some (f x))])
+(define-fn map
+  [(f None) None]
+  [(f (Some x)) (Some (f x))])
 (decl and-then : (a -> Option b) -> Option a -> Option b)
-(define-fn and-then [(f None) None] [(f (Some x)) (f x)])
+(define-fn and-then
+  [(f None) None]
+  [(f (Some x)) (f x)])
 (decl unwrap-or : a -> Option a -> a)
-(define-fn unwrap-or [(fallback None) fallback] [(_ (Some x)) x])
+(define-fn unwrap-or
+  [(fallback None) fallback]
+  [(_ (Some x)) x])
 (decl unwrap-or-else : (Unit -> a) -> Option a -> a)
-(define-fn unwrap-or-else [(fallback None) (fallback ())] [(_ (Some x)) x])
+(define-fn unwrap-or-else
+  [(fallback None) (fallback ())]
+  [(_ (Some x)) x])
 (decl is-some? : Option a -> Bool)
-(define-fn is-some? [(None) false] [((Some _)) true])
+(define-fn is-some?
+  [(None) false]
+  [((Some _)) true])
 (decl is-none? : Option a -> Bool)
 (define (is-none? x) (not (is-some? x)))
 (decl filter : (a -> Bool) -> Option a -> Option a)
-(define-fn filter [(_ None) None] [(pred (Some x)) (if (pred x) (Some x) None)])
+(define-fn filter
+  [(_ None) None]
+  [(pred (Some x)) (if (pred x) (Some x) None)])
 (decl or-else : (Unit -> Option a) -> Option a -> Option a)
-(define-fn or-else [(fallback None) (fallback ())] [(_ (Some x)) (Some x)])
+(define-fn or-else
+  [(fallback None) (fallback ())]
+  [(_ (Some x)) (Some x)])
 (decl ok-or : e -> Option a -> Result e a)
-(define-fn ok-or [(e None) (Err e)] [(_ (Some x)) (Ok x)])
+(define-fn ok-or
+  [(e None) (Err e)]
+  [(_ (Some x)) (Ok x)])

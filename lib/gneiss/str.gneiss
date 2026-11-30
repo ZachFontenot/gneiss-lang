@@ -26,7 +26,9 @@
 
 ; Buckets are newest-first with strictly increasing power-of-two chunk counts.
 ; Each chunk participates in at most log N merges, preserving insertion order.
-(define-type StrBuilder NoChunks (Chunks Int String StrBuilder))
+(define-type StrBuilder
+  NoChunks
+  (Chunks Int String StrBuilder))
 (decl builder-empty : StrBuilder)
 (define builder-empty NoChunks)
 
@@ -94,7 +96,9 @@
     (define (go i)
       (if (int= i (vec-len chars))
         false
-        (if (char= needle (vec-get i chars)) true (go (+ i 1)))))
+        (if (char= needle (vec-get i chars))
+          true
+          (go (+ i 1)))))
     (go 0)))
 
 (decl index-of-byte : Int -> String -> Option Int)
@@ -102,7 +106,9 @@
   (define (go i)
     (if (int= i (str-byte-len text))
       None
-      (if (int= byte (str-byte-at i text)) (Some i) (go (+ i 1)))))
+      (if (int= byte (str-byte-at i text))
+        (Some i)
+        (go (+ i 1)))))
   (go 0))
 
 ; Like source lines: empty input has no lines; a terminal LF adds no empty line.
@@ -146,12 +152,17 @@
       acc
       (let [next-acc (if (int= (mod n 2) 1) (str-concat acc chunk) acc)
             half (/ n 2)]
-        (if (int= half 0) next-acc (go half (str-concat chunk chunk) next-acc)))))
-  (if (or (int<= count 0) (int= 0 (str-byte-len text))) "" (go count text "")))
+        (if (int= half 0)
+          next-acc
+          (go half (str-concat chunk chunk) next-acc)))))
+  (if (or (int<= count 0) (int= 0 (str-byte-len text)))
+    ""
+    (go count text "")))
 
 (decl trim : String -> String)
 (define (trim text)
-  (let [chars (str->chars text) n (vec-len chars)]
+  (let [chars (str->chars text)
+        n (vec-len chars)]
     (define (left i)
       (if (and (int< i n) (char.is-whitespace? (vec-get i chars)))
         (left (+ i 1))
@@ -160,7 +171,8 @@
       (if (and (int> end start) (char.is-whitespace? (vec-get (- end 1) chars)))
         (right start (- end 1))
         end))
-    (let [start (left 0)] (chars->str (vec-slice start (right start n) chars)))))
+    (let [start (left 0)]
+      (chars->str (vec-slice start (right start n) chars)))))
 
 (define (control? code)
   (or (int< code 32) (and (int>= code 127) (int<= code 159))))
@@ -181,7 +193,10 @@
     [#\return "\\r"]
     [#\tab "\\t"]
     [#\u{0} "\\0"]
-    [_ (if (control? (char->int c)) (unicode-escape c) (chars->str [c]))]))
+    [_
+      (if (control? (char->int c))
+        (unicode-escape c)
+        (chars->str [c]))]))
 
 ; Complete canonical literal including its quotes, as in Core S-expression output.
 (decl escape-string : String -> String)

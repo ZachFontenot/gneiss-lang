@@ -31,8 +31,15 @@
   LitUnit
   (LitChar Char)
   (LitString String))
-(define-record CtorId [ty : String] [tag : Int])
-(define-type PrimType PrimInt PrimBool PrimUnit PrimChar PrimString)
+(define-record CtorId
+  [ty : String]
+  [tag : Int])
+(define-type PrimType
+  PrimInt
+  PrimBool
+  PrimUnit
+  PrimChar
+  PrimString)
 (define-type CoreType
   (TyVar Int)
   (TyPrim PrimType)
@@ -41,16 +48,26 @@
   (TyStrMap CoreType)
   (TyAdt String [CoreType])
   (TyFun CoreType CoreType))
-(define-record TypeScheme [vars : [Int]] [body : CoreType])
-(define-record CoreCtorDecl [id : CtorId] [name : String] [fields : [CoreType]])
+(define-record TypeScheme
+  [vars : [Int]]
+  [body : CoreType])
+(define-record CoreCtorDecl
+  [id : CtorId]
+  [name : String]
+  [fields : [CoreType]])
 (define-record CoreTypeDecl
   [id : String]
   [name : String]
   [params : [Int]]
   [ctors : [CoreCtorDecl]]
   [span : span.Span])
-(define-type DepRef (DepDef String TypeScheme) (DepType String))
-(define-record CoreRecBinding [id : Int] [ty : CoreType] [rhs : CoreExpr])
+(define-type DepRef
+  (DepDef String TypeScheme)
+  (DepType String))
+(define-record CoreRecBinding
+  [id : Int]
+  [ty : CoreType]
+  [rhs : CoreExpr])
 (define-type CoreCaseArm
   (ArmCtor CtorId [Pair Int CoreType] CoreExpr)
   (ArmLit Literal CoreExpr))
@@ -73,7 +90,9 @@
   [body : CoreExpr]
   [deps : [DepRef]]
   [span : span.Span])
-(define-record CoreProgram [types : [CoreTypeDecl]] [defs : [CoreDef]])
+(define-record CoreProgram
+  [types : [CoreTypeDecl]]
+  [defs : [CoreDef]])
 (decl literal-ty : Literal -> CoreType)
 (define (literal-ty lit)
   (TyPrim
@@ -91,7 +110,9 @@
 (define (scheme-mono ty) (TypeScheme [] ty))
 
 ; Work and result stacks keep every tree traversal independent of VM depth.
-(define-type TypeWork (TypeVisit CoreType) (TypeBuild CoreType Int))
+(define-type TypeWork
+  (TypeVisit CoreType)
+  (TypeBuild CoreType Int))
 (define (type-children ty)
   (match ty
     [(TyVec a) [a]]
@@ -166,9 +187,13 @@
               found)])]))
   (loop (list.Cons ty list.Nil) initial))
 
-(define-type ExprWork (ExprVisit CoreExpr) (ExprBuild CoreExpr Int))
+(define-type ExprWork
+  (ExprVisit CoreExpr)
+  (ExprBuild CoreExpr Int))
 (define (arm-body arm)
-  (match arm [(ArmCtor _ _ body) body] [(ArmLit _ body) body]))
+  (match arm
+    [(ArmCtor _ _ body) body]
+    [(ArmLit _ body) body]))
 (define (expr-children expr)
   (match expr
     [(Lam _ _ body _) [body]]
@@ -182,7 +207,9 @@
         [scrutinee]
         (vec-concat
           (vec-map arm-body arms)
-          (match default [None []] [(Some e) [e]])))]
+          (match default
+            [None []]
+            [(Some e) [e]])))]
     [(VecLit _ elems _) elems]
     [_ []]))
 (define (rebuild-expr f expr children)
@@ -223,7 +250,9 @@
                   (ArmCtor
                     id
                     (vec-map
-                      (fn [binder] (let [(Pair id ty) binder] (Pair id (f ty))))
+                      (fn [binder]
+                        (let [(Pair id ty) binder]
+                          (Pair id (f ty))))
                       binders)
                     body)]
                 [(ArmLit lit _) (ArmLit lit body)])))

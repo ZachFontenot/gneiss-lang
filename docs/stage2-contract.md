@@ -207,11 +207,15 @@ One shared lexer/reader implementation serves both the Stage 2 formatter and the
   - 2-space indentation; 80-column soft line-width target for single-line vs. multi-line breaking.
   - Preserve all `;` comments (leading, standalone, and inline trailing comments) in order without dropping or duplicating comment text.
   - Collapse consecutive blank lines to at most 1 blank line; preserve intentional single blank-line breaks between top-level forms and clauses.
-  - Form-aware indentation for Gneiss forms (`define`, `define-fn`, `define-type`, `define-record`, `fn`, `let`, `match`, `if`, `~>`):
-    - Body forms indent body/clauses by 2 spaces relative to their opening `(`.
-    - Multi-line `let [...]` places one binding-pattern + initializer pair per line, aligning subsequent pairs with the first binding.
-    - Multi-line `(~> init s1 s2 ...)` aligns stages beneath `init` (or 2-space indented when `init` breaks).
-    - Non-empty files end with a single trailing `\n`.
+  - Structural forms use these mandatory breaks (counts exclude comments and blank lines); bodies/items indent 2 spaces from the opening `(`:
+    1. `let` always breaks its body. With more than two semantic binding-vector children, place one `pat expr` pair per line, subsequent pairs at `col([) + 1`. A single pair stays on the header when flat and within 80 columns; otherwise its initializer breaks naturally after the pattern.
+    2. `define` / `fn` break with more than three semantic children (multiple body forms/local definitions), or a single body headed by any structural form listed here. Tiny single-expression definitions/lambdas may stay flat within 80 columns.
+    3. `match` / `define-fn` always put clauses on separate lines when there are at least three semantic children.
+    4. `~>` always puts stages on separate lines when there are at least three semantic children: at `start + 4` if the initial value fits flat there within 80 columns, otherwise `start + 2`.
+    5. `if` stays flat only when its entire flat width is at most 50 columns, fits the remaining 80-column line budget, and neither branch is headed by `let`, `match`, `if`, `~>`, or `define-fn`. Otherwise branches occupy separate lines at `start + 2`.
+    6. `define-type` / `define-record` break constructors/fields onto separate lines when there are more than three semantic children. Marker and single-item declarations may stay flat within 80 columns.
+  - Mandatory child breaks propagate to parents inside the single-pass explicit `FlatWork` fitting loop; an `if` width continuation checks its local 50-column limit without recursively fitting its subtree. Fitting and rendering use bounded VM call frames.
+  - Non-empty files end with a single trailing `\n`.
 - **Non-negotiable formatter invariants:**
   1. **Idempotence:** `format-source 0 (format-source 0 src) == format-source 0 src`.
   2. **Semantic equivalence:** `read 0 (format-source 0 src)` produces the exact same `Sexp` structure (delimiters, atoms, literals) as `read 0 src` modulo spans.

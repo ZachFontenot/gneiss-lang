@@ -22,11 +22,13 @@
           1]
         [(Ok formatted)
           (if (str= mode "stdout")
-            (let [_ (io-print formatted)] 0)
+            (let [_ (io-print formatted)]
+              0)
             (if (str= source formatted)
               0
               (if (str= mode "check")
-                (let [_ (io-eprintln (str-concat "unformatted: " path))] 1)
+                (let [_ (io-eprintln (str-concat "unformatted: " path))]
+                  1)
                 (match (io-write-file path formatted)
                   [(Ok _) 0]
                   [(Err message) (report path source message)]))))])]))
@@ -54,5 +56,8 @@
           (usage ())
           (many (if (str= first "--check") "check" "write") 1 0))
         (if (str.starts-with? "-" first)
-          (let [_ (io-eprintln (str-concat "unknown flag: " first))] 1)
-          (if (int= (vec-len args) 1) (process "stdout" first) (usage ())))))))
+          (let [_ (io-eprintln (str-concat "unknown flag: " first))]
+            1)
+          (if (int= (vec-len args) 1)
+            (process "stdout" first)
+            (usage ())))))))

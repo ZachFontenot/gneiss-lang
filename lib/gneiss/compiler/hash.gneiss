@@ -283,7 +283,8 @@
 (define (hash text)
   (define (loop index value)
     (if (int= index (str-byte-len text))
-      (match value [(U64 h3 h2 h1 h0) (U64 (+ 32768 (mod h3 32768)) h2 h1 h0)])
+      (match value
+        [(U64 h3 h2 h1 h0) (U64 (+ 32768 (mod h3 32768)) h2 h1 h0)])
       (loop (+ index 1) (step (str-byte-at index text) value))))
   (loop 0 (U64 52210 40164 33826 8997)))
 

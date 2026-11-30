@@ -1,10 +1,27 @@
 (module basic)
 
 (decl map : (a -> b) -> [a] -> [b])
-(define (map fn lst)
-  (define (go [acc : Vectorof b] [xs : Vectorof b])
-    (if (empty-vec? xs) acc
-      (let [hd (head xs)
-            rst (rest xs)]
-        (go (push (fn hd) acc) rst))))
-  (go [] lst))
+(define (map fun items)
+  (let [len (vec-len items)]
+    (define (go [i : Int] [acc : [b]])
+      (if (int= i len)
+        acc
+        (go (+ i 1) (vec-push (fun (vec-get i items)) acc))))
+    (go 0 [])))
+
+(decl print-ints : [Int] -> Unit)
+(define (print-ints items)
+  (let [len (vec-len items)]
+    (define (go i)
+      (if (int= i len)
+        ()
+        (let [_ (io-println (int->str (vec-get i items)))]
+          (go (+ i 1)))))
+    (go 0)))
+
+(decl main : [String] -> Int)
+(define (main _)
+  (let [mapped (~> [1 2 3]
+                   (map (fn [x] (+ x 1))))]
+    (print-ints mapped)
+    0))
