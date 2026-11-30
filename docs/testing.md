@@ -15,6 +15,7 @@ Language contracts remain authoritative.
 | Full AST/span parser parity and compiler module compile/format checks | `stage3_parser_sexp` | Parse every library file once; exercise `parse-forms` separately on focused cases; own compiler module formatting checks |
 | TypeId, module loading, exports, SCC and source-context parity | `stage3_resolve` | Keep every library entry context, including dependency reloads; expose each entry as a separately named test |
 | Pattern-matrix decisions, reachability, bounded frames | `stage3_exhaust` | Retain focused differential cases; do not repeat compiler module compile/format checks |
+| Stage 0 → 1 → 2 → 3 fixed point and S3-N6 self-hosted artifact tamper rejection | `bootstrap` (sole owner) | Share all three verified artifacts through `OnceLock`; retain real CLI checks and exact rejection spans; source formatting stays with `stage2_tools` and `stage3_parser_sexp` |
 | HM behavior, diagnostics, schemes/dependencies, emitted Core and CLI | `stage3_compiler` | Keep every Stage 2 entry, Core verification and execution comparisons; expose library entries separately |
 
 `parse` delegates to `reader.read` then `parse-forms`. Running that same pipeline
@@ -38,8 +39,12 @@ imported `main` functions intentionally do not receive the entry restriction.
 CLI failures assert offending source locations as well as reasons; root-option
 success tests must import a module that actually requires the supplied root.
 
-Stage 4 bootstrap fixed-point evidence remains separate future work; Stage 3
-corpus checks are not a substitute for compiling the compiler with itself.
+Stage 4 bootstrap evidence is owned by `bootstrap`: it compiles the compiler
+through three generations, compares Stage 2/3 bytes, round-trips Stage 2 Core,
+and runs Stage 2 self-check. S3-N6 removes a real Case arm and a scheme type
+dependency independently, checks both CLI verification and execution rejection,
+and re-verifies the untouched Stage 2 bytes. Stage 3 corpus checks remain
+separate evidence. Source formatting checks are not repeated in `bootstrap`.
 
 ## Measurement and acceptance
 
@@ -106,3 +111,38 @@ budgets or claims that the performance goals are finished. The initial CPU sampl
 of self-hosted standard-library compilation primarily showed VM execution, with
 about 8% in GC; it does not establish the absence of algorithmic problems in any
 individual compiler pass.
+
+## Stage 4 bootstrap checkpoint
+
+Sequential command runs on the audit machine (release first, then debug; no
+concurrent Cargo processes), using `cargo test --release --test bootstrap --
+--nocapture` and `cargo test --test bootstrap -- --nocapture`:
+
+| Measurement | Release | Debug |
+| --- | ---: | ---: |
+| Cargo build time (incremental, separate from execution) | 0.41 s | 0.27 s |
+| Test-binary execution | 19.17 s | 180.95 s |
+| Stage 0 → stage1.core | 0.927 s | 3.532 s |
+| Stage 1 → stage2.core | 7.160 s | 70.017 s |
+| Stage 2 → stage3.core | 7.318 s | 69.758 s |
+| verify-core stage1 / stage2 / stage3 | 0.069 / 0.068 / 0.068 s | 0.699 / 0.691 / 0.693 s |
+| Stage 2 self-check | 3.436 s | 34.756 s |
+| S3-P5/P6 after shared bootstrap (includes self-check) | 3.552 s | 35.551 s |
+| S3-N6 after shared bootstrap | 0.528 s | 4.830 s |
+
+The three emission/verification stages run sequentially once per test process;
+`OnceLock` retains only verified bytes, and RAII guards remove all directories.
+After initialization, the two tests use default test scheduling, so their final
+checks may overlap; per-command times are wall-clock observations, not isolated
+CPU benchmarks. Both tests' harness elapsed times include the shared bootstrap.
+
+These costs exceed the unchanged review thresholds. The retained workload is
+three whole-compiler compilations, an additional self-hosted whole-compiler
+check, Core round-trip comparison, and five real CLI verification/rejection
+processes for S3-N6. The two self-hosted emission stages dominate and have similar
+costs in each profile. They are required fixed-point evidence, shared rather than
+repeated by the negative test. The negative checks parse/verify the entire real
+compiler artifact to test the CLI trust boundary. No source formatting pass is
+added, no tests are ignored or weakened, and no compiler bug or nondeterminism
+was exposed by this checkpoint. These remain future profiling targets, not
+increased performance budgets.
