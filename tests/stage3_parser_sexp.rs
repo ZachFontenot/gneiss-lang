@@ -59,7 +59,7 @@ fn modules() -> Vec<PathBuf> {
         );
     }
     paths.sort();
-    assert_eq!(paths.len(), 17);
+    assert_eq!(paths.len(), 18);
     paths
 }
 fn checked(path: &Path) -> CoreProgram {

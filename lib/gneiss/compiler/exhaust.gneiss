@@ -1,0 +1,388 @@
+(module gneiss.compiler.exhaust)
+(import gneiss.compiler.core as core)
+(import gneiss.span as span)
+(import gneiss.vec as vec)
+(import gneiss.list as list)
+(export Pat Alias Column Row CompileOutcome compile compile-checked)
+
+(define-type Pat
+  PatWild
+  (PatBind Int core.CoreType)
+  (PatLit core.Literal)
+  (PatCtor core.CtorId [Pat]))
+(define-record Alias [id : Int] [ty : core.CoreType] [rhs : core.CoreExpr])
+(define-record Column [expr : core.CoreExpr] [ty : core.CoreType])
+(define-record Row
+  [pats : [Pat]]
+  [body : core.CoreExpr]
+  [index : Int]
+  [aliases : [Alias]])
+(define-record CompileOutcome
+  [expr : core.CoreExpr]
+  [next-local : Int]
+  [reached : IntMap Bool])
+
+; Internal aliases are newest first: specialization adds in O(1), and leaf
+; assembly folds directly into the outer-to-inner order of the Rust oracle.
+(define-record MatrixRow
+  [pats : [Pat]]
+  [body : core.CoreExpr]
+  [index : Int]
+  [aliases : list.List Alias])
+(define-type Head (HeadCtor core.CtorId) (HeadLit core.Literal))
+(define-record Branches
+  [columns : [Column]]
+  [rows : [MatrixRow]]
+  [column : Int]
+  [heads : [Head]]
+  [complete : Bool]
+  [substitutions : IntMap core.CoreType]
+  [position : Int]
+  [arms : vec.VecBuilder core.CoreCaseArm])
+(define-type Work
+  (Visit [Column] [MatrixRow])
+  (Next Branches)
+  (ArmDone Branches Head [Pair Int core.CoreType])
+  (DefaultDone Branches))
+(define bool-heads
+  [(HeadLit (core.LitBool false)) (HeadLit (core.LitBool true))])
+(define unit-heads [(HeadLit core.LitUnit)])
+
+(define (wild? pat) (match pat [PatWild true] [(PatBind _ _) true] [_ false]))
+(define (first-column pats)
+  (define (loop index)
+    (if (int= index (vec-len pats))
+      None
+      (if (wild? (vec-get index pats)) (loop (+ index 1)) (Some index))))
+  (loop 0))
+(define (literal=? left right)
+  (match (Pair left right)
+    [(Pair (core.LitInt a) (core.LitInt b)) (int= a b)]
+    [(Pair (core.LitBool a) (core.LitBool b)) (bool= a b)]
+    [(Pair core.LitUnit core.LitUnit) true]
+    [(Pair (core.LitChar a) (core.LitChar b)) (char= a b)]
+    [(Pair (core.LitString a) (core.LitString b)) (str= a b)]
+    [_ false]))
+(define (ctor=? left right)
+  (and
+    (str= (core.ctor-id-ty left) (core.ctor-id-ty right))
+    (int= (core.ctor-id-tag left) (core.ctor-id-tag right))))
+(define (type-decl types id)
+  (match (str-map-get id types)
+    [(Some declaration) declaration]
+    [None (panic "missing pattern type")]))
+(define (collect-literal column maps row)
+  (let [(Pair integers strings) maps]
+    (match (vec-get column (matrix-row-pats row))
+      [(PatLit literal)
+        (match literal
+          [(core.LitInt n) (Pair (int-map-insert n literal integers) strings)]
+          [(core.LitChar c)
+            (Pair (int-map-insert (char->int c) literal integers) strings)]
+          [(core.LitString s)
+            (Pair integers (str-map-insert s literal strings))]
+          [_ maps])]
+      [_ maps])))
+(define (push-literal-head builder entry)
+  (let [(Pair _ literal) entry] (vec.builder-push (HeadLit literal) builder)))
+(define (literal-heads column rows)
+  (let [(Pair integers strings) (vec-fold
+                                  (collect-literal column)
+                                  (Pair int-map-empty str-map-empty)
+                                  rows)]
+    (vec.builder-finish
+      (vec-fold
+        push-literal-head
+        (vec-fold
+          push-literal-head
+          vec.builder-empty
+          (int-map-entries integers))
+        (str-map-entries strings)))))
+; Typed matrices have a single literal domain in each column.
+(define (branches types columns rows column)
+  (let [ty (column-ty (vec-get column columns))
+        empty (Branches
+                columns
+                rows
+                column
+                []
+                false
+                int-map-empty
+                0
+                vec.builder-empty)]
+    (match ty
+      [(core.TyAdt id args)
+        (let [declaration (type-decl types id)
+              substitutions (vec.fold-indexed
+                              (fn [sub index param]
+                                (int-map-insert param (vec-get index args) sub))
+                              int-map-empty
+                              (core.core-type-decl-params declaration))]
+          (Branches
+            columns
+            rows
+            column
+            (vec-map
+              (fn [ctor] (HeadCtor (core.core-ctor-decl-id ctor)))
+              (core.core-type-decl-ctors declaration))
+            true
+            substitutions
+            0
+            vec.builder-empty))]
+      [(core.TyPrim core.PrimBool)
+        (branches-with-complete true (branches-with-heads bool-heads empty))]
+      [(core.TyPrim core.PrimUnit)
+        (branches-with-complete true (branches-with-heads unit-heads empty))]
+      [_ (branches-with-heads (literal-heads column rows) empty)])))
+(define (fields types state head)
+  (match head
+    [(HeadLit _) []]
+    [(HeadCtor id)
+      (vec-map
+        (core.substitute (branches-substitutions state))
+        (core.core-ctor-decl-fields
+          (vec-get
+            (core.ctor-id-tag id)
+            (core.core-type-decl-ctors (type-decl types (core.ctor-id-ty id))))))]))
+; Prepend fields, then retain all columns except the selected one. No shrinking
+; slices or repeated concatenations are used in matrix construction.
+(define (replace-column leading column values)
+  (let [count (vec-len leading)]
+    (vec-from-fn
+      (+ count (- (vec-len values) 1))
+      (fn [index]
+        (if (int< index count)
+          (vec-get index leading)
+          (let [remaining (- index count)]
+            (vec-get
+              (if (int< remaining column) remaining (+ remaining 1))
+              values)))))))
+(define (select-leading head pat wilds)
+  (if (wild? pat)
+    (Some wilds)
+    (match (Pair head pat)
+      [(Pair (Some (HeadCtor id)) (PatCtor other args))
+        (if (ctor=? id other) (Some args) None)]
+      [(Pair (Some (HeadLit literal)) (PatLit other))
+        (if (literal=? literal other) (Some []) None)]
+      [_ None])))
+(define (specialize state head field-count)
+  (let [column (branches-column state)
+        scrutinee (column-expr (vec-get column (branches-columns state)))
+        wilds (vec-from-fn field-count (fn [_] PatWild))]
+    (vec.filter-map
+      (fn [row]
+        (let [pat (vec-get column (matrix-row-pats row))]
+          (match (select-leading head pat wilds)
+            [None None]
+            [(Some leading)
+              (Some
+                (MatrixRow
+                  (replace-column leading column (matrix-row-pats row))
+                  (matrix-row-body row)
+                  (matrix-row-index row)
+                  (match pat
+                    [(PatBind id ty)
+                      (list.Cons
+                        (Alias id ty scrutinee)
+                        (matrix-row-aliases row))]
+                    [_ (matrix-row-aliases row)])))])))
+      (branches-rows state))))
+(define (leaf sp columns row)
+  (let [aliases (vec.fold-indexed
+                  (fn [aliases index pat]
+                    (match pat
+                      [(PatBind id _)
+                        (let [column (vec-get index columns)]
+                          (list.Cons
+                            (Alias id (column-ty column) (column-expr column))
+                            aliases))]
+                      [_ aliases]))
+                  (matrix-row-aliases row)
+                  (matrix-row-pats row))]
+    (list.foldl
+      (fn [body alias]
+        (core.Let
+          (alias-id alias)
+          []
+          (alias-ty alias)
+          (alias-rhs alias)
+          body
+          sp))
+      (matrix-row-body row)
+      aliases)))
+(define (case-expr sp result state default)
+  (let [column (vec-get (branches-column state) (branches-columns state))]
+    (core.Case
+      (column-expr column)
+      (column-ty column)
+      result
+      (vec.builder-finish (branches-arms state))
+      default
+      sp)))
+
+(decl
+  compile
+  :
+  StrMap
+  core.CoreTypeDecl
+  ->
+  Int
+  ->
+  span.Span
+  ->
+  core.CoreType
+  ->
+  [Column]
+  ->
+  [Row]
+  ->
+  Result
+  span.Diagnostic
+  CompileOutcome)
+(define (compile types initial-local sp result columns rows)
+  ; Each arm is visited before allocating the next arm's locals. This preserves
+  ; the oracle's depth-first numbering while all recursion is tail-position.
+  (define (loop work next-local reached value)
+    (match work
+      [list.Nil (Ok (CompileOutcome value next-local reached))]
+      [(list.Cons job rest)
+        (match job
+          [(Visit columns rows)
+            (if (int= (vec-len rows) 0)
+              (Err (span.Diagnostic sp "non-exhaustive patterns"))
+              (let [row (vec-get 0 rows)]
+                (match (first-column (matrix-row-pats row))
+                  [None
+                    (loop
+                      rest
+                      next-local
+                      (int-map-insert (matrix-row-index row) true reached)
+                      (leaf sp columns row))]
+                  [(Some column)
+                    (loop
+                      (list.Cons
+                        (Next (branches types columns rows column))
+                        rest)
+                      next-local
+                      reached
+                      value)])))]
+          [(Next state)
+            (if (int<
+                  (branches-position state)
+                  (vec-len (branches-heads state)))
+              (let [head (vec-get
+                           (branches-position state)
+                           (branches-heads state))
+                    field-types (fields types state head)
+                    binders (vec.map-indexed
+                              (fn [index ty] (Pair (+ next-local index) ty))
+                              field-types)
+                    leading (vec-map
+                              (fn [binder]
+                                (let [(Pair id ty) binder]
+                                  (Column (core.Local id [] sp) ty)))
+                              binders)
+                    columns (replace-column
+                              leading
+                              (branches-column state)
+                              (branches-columns state))
+                    selected (specialize
+                               state
+                               (Some head)
+                               (vec-len field-types))]
+                (loop
+                  (list.Cons
+                    (Visit columns selected)
+                    (list.Cons (ArmDone state head binders) rest))
+                  (+ next-local (vec-len field-types))
+                  reached
+                  value))
+              (if (branches-complete state)
+                (loop rest next-local reached (case-expr sp result state None))
+                (loop
+                  (list.Cons
+                    (Visit
+                      (replace-column
+                        []
+                        (branches-column state)
+                        (branches-columns state))
+                      (specialize state None 0))
+                    (list.Cons (DefaultDone state) rest))
+                  next-local
+                  reached
+                  value)))]
+          [(ArmDone state head binders)
+            (let [arm (match head
+                        [(HeadCtor id) (core.ArmCtor id binders value)]
+                        [(HeadLit literal) (core.ArmLit literal value)])
+                  updated (branches-with-position
+                            (+ 1 (branches-position state))
+                            (branches-with-arms
+                              (vec.builder-push arm (branches-arms state))
+                              state))]
+              (loop (list.Cons (Next updated) rest) next-local reached value))]
+          [(DefaultDone state)
+            (loop
+              rest
+              next-local
+              reached
+              (case-expr sp result state (Some value)))])]))
+  (loop
+    (list.Cons
+      (Visit
+        columns
+        (vec-map
+          (fn [row]
+            (MatrixRow
+              (row-pats row)
+              (row-body row)
+              (row-index row)
+              (vec-fold
+                (fn [aliases alias] (list.Cons alias aliases))
+                list.Nil
+                (row-aliases row))))
+          rows))
+      list.Nil)
+    initial-local
+    int-map-empty
+    (core.Lit core.LitUnit sp)))
+(decl
+  compile-checked
+  :
+  StrMap
+  core.CoreTypeDecl
+  ->
+  Int
+  ->
+  span.Span
+  ->
+  core.CoreType
+  ->
+  [Column]
+  ->
+  [Row]
+  ->
+  [span.Span]
+  ->
+  Result
+  span.Diagnostic
+  (Pair core.CoreExpr Int))
+(define (compile-checked types next-local sp result columns rows clause-spans)
+  (match (compile types next-local sp result columns rows)
+    [(Err diagnostic) (Err diagnostic)]
+    [(Ok outcome)
+      (define (check index)
+        (if (int= index (vec-len clause-spans))
+          (Ok
+            (Pair
+              (compile-outcome-expr outcome)
+              (compile-outcome-next-local outcome)))
+          (match (int-map-get index (compile-outcome-reached outcome))
+            [(Some _) (check (+ index 1))]
+            [None
+              (Err
+                (span.Diagnostic
+                  (vec-get index clause-spans)
+                  "unreachable pattern clause"))])))
+      (check 0)]))
