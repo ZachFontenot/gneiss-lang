@@ -1,7 +1,7 @@
 use gneiss::{
     core::ir::{CoreType, DefId, PrimType},
     diag::Diagnostic,
-    live::{GenId, LiveSession, PublishOutcome},
+    live::{Condition, GenId, LiveSession, PublishOutcome},
     span::Span,
     vm::{
         bytecode::CodeId,
@@ -25,9 +25,14 @@ fn published(outcome: PublishOutcome, generation: u64) {
 }
 fn rejected(outcome: PublishOutcome) -> Diagnostic {
     match outcome {
-        PublishOutcome::Rejected { diagnostic } | PublishOutcome::NeedsRepair { diagnostic } => {
-            diagnostic
-        }
+        PublishOutcome::Rejected { diagnostic } => diagnostic,
+        PublishOutcome::NeedsRepair { conditions, .. } => conditions
+            .into_iter()
+            .find_map(|c| match c {
+                Condition::CompileError { diagnostic } => Some(diagnostic),
+                _ => None,
+            })
+            .expect("expected compile condition"),
         other => panic!("expected rejection: {other:?}"),
     }
 }
@@ -146,23 +151,12 @@ fn l8_append_types_records_and_remove_unused_definition() {
         .contains_key(&DefId("app.inc".into())));
     published(live.define_form("app", "(define (caller x) (twice x))"), 6);
     let before = live.active_gen.clone();
-    let diagnostic = rejected(live.undefine("app", "twice"));
-    assert!(
-        diagnostic.message.contains("unknown value `twice`"),
-        "{diagnostic}"
-    );
-    let candidate = gneiss::live::splice::undefine(
-        before.modules["app"].file_id,
-        &before.modules["app"].source,
-        "twice",
-    )
-    .unwrap();
-    assert_span(
-        &diagnostic,
-        before.modules["app"].file_id,
-        &candidate,
-        "twice",
-    );
+    let PublishOutcome::NeedsRepair { conditions, .. } = live.undefine("app", "twice") else {
+        panic!("expected repair")
+    };
+    assert!(conditions.iter().any(|condition| matches!(condition,
+        Condition::IncompatibleCaller { def_id, changed_target, actual_scheme: None, .. }
+        if def_id.0 == "app.caller" && changed_target.0 == "app.twice")));
     assert!(Rc::ptr_eq(&before, &live.active_gen));
 }
 
@@ -347,29 +341,25 @@ fn incompatible_live_callback_and_adt_edits_leave_roots_intact() {
     let callback = live.eval(None, "inc", Some("cb")).unwrap();
     let before = live.active_gen.clone();
     let codes = live.vm.code_store.live();
-    let diagnostic = rejected(live.define_form("app", "(define (inc x) (not x))"));
-    assert!(
-        diagnostic.message.contains("incompatible live root cb"),
-        "{diagnostic}"
-    );
-    assert_eq!(
-        diagnostic.span,
-        Span::new(before.modules.len() as u32, 0, 3)
-    );
+    let PublishOutcome::NeedsRepair { conditions, .. } =
+        live.define_form("app", "(define (inc x) (not x))")
+    else {
+        panic!("expected repair")
+    };
+    assert!(conditions.iter().any(|condition| matches!(condition,
+        Condition::LiveClosureObstacle { root, .. } if root == "cb")));
     assert!(Rc::ptr_eq(&before, &live.active_gen));
     assert_eq!(live.vm.code_store.live(), codes);
     assert_eq!(live.roots["cb"].value, callback.value);
     live.eval(None, "(Item 3)", Some("item")).unwrap();
     let codes = live.vm.code_store.live();
-    let diagnostic = rejected(live.define_form("app", "(define-type Item (Item Bool))"));
-    assert!(
-        diagnostic.message.contains("incompatible live root item"),
-        "{diagnostic}"
-    );
-    assert_eq!(
-        diagnostic.span,
-        Span::new(before.modules.len() as u32, 0, 8)
-    );
+    let PublishOutcome::NeedsRepair { conditions, .. } =
+        live.define_form("app", "(define-type Item (Item Bool))")
+    else {
+        panic!("expected repair")
+    };
+    assert!(conditions.iter().any(|condition| matches!(condition,
+        Condition::LiveValueObstacle { root, .. } if root == "item")));
     assert!(Rc::ptr_eq(&before, &live.active_gen));
     assert_eq!(live.vm.code_store.live(), codes);
     assert_eq!(value(&mut live, "(cb 1)"), Value::Int(2));
@@ -382,15 +372,13 @@ fn retained_closure_dependency_blocks_signature_changes() {
     let closure = live.eval(None, expression, Some("c")).unwrap();
     let before = live.active_gen.clone();
     let codes = live.vm.code_store.live();
-    let diagnostic = rejected(live.define_form("app", "(define (helper x) (not x))"));
-    assert!(
-        diagnostic.message.contains("incompatible live root c"),
-        "{diagnostic}"
-    );
-    assert_eq!(
-        diagnostic.span,
-        Span::new(before.modules.len() as u32, 0, expression.len())
-    );
+    let PublishOutcome::NeedsRepair { conditions, .. } =
+        live.define_form("app", "(define (helper x) (not x))")
+    else {
+        panic!("expected repair")
+    };
+    assert!(conditions.iter().any(|condition| matches!(condition,
+        Condition::LiveClosureObstacle { root, .. } if root == "c")));
     assert!(Rc::ptr_eq(&before, &live.active_gen));
     assert_eq!(live.vm.code_store.live(), codes);
     assert_eq!(live.roots["c"].value, closure.value);

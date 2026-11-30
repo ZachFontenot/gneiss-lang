@@ -162,7 +162,7 @@ pub enum Condition {
     LiveClosureObstacle {
         root: String,
         path: RetainingPath,
-        gc_id: GcId,
+        gc_id: Option<GcId>,
         revision: RevisionId,
         def_id: Option<DefId>,
         changed_target: ObstacleTarget, // Def(DefId) | Type(TypeId)
@@ -171,7 +171,7 @@ pub enum Condition {
     LiveValueObstacle {
         root: String,
         path: RetainingPath,
-        gc_id: GcId,
+        gc_id: Option<GcId>,
         old_type_id: TypeId,
         type_name: String,
     },
@@ -187,7 +187,7 @@ Starting from sorted `roots` (excluding any root already staged for replacement/
 **Generation-guarded `RepairAction`s (each mutating action carries `expected_gen: GenId`):**
 - `DefineForm { candidate, expected_gen, module, source }` — splice a single-def fix into the candidate and recheck!
 - `EditSources { candidate, expected_gen, edits: BTreeMap<String, String> }` — update one or more full modules in the candidate and recheck.
-- `ReplaceRoot { candidate, expected_gen, root, expr }` — stage a replacement expression (verified against the candidate; evaluated and installed atomically on commit).
+- `ReplaceRoot { candidate, expected_gen, root, module: Option<String>, expr }` — stage a replacement expression (verified against the candidate; evaluated and installed atomically on commit).
 - `ReleaseRoot { candidate, expected_gen, root }` — stage removal of `root` on commit.
 - `RetryCommit { candidate, expected_gen }` — re-verify; if zero conditions remain, evaluate staged replacement roots against the new generation and commit `GenId(active + 1)` + root updates **atomically**.
 - `Shelve { candidate, expected_gen }` / `Discard { candidate, expected_gen }`
@@ -293,9 +293,9 @@ The in-process entry point is `LiveSession::from_sources(BTreeMap<String,
 String>)`; keys are module/file labels and each value is a complete module.
 `load_project` replaces that source set, while `apply_edits` overlays module
 names or existing file labels. `load_module`, `define_form`, and `undefine`
-share the same verified transaction path. Rejected proposals return a diagnostic;
-live obstacles return `NeedsRepair` with a diagnostic until Slice 5.2 introduces
-candidate identities and repair actions. No rejected proposal changes the active
+share the same verified transaction path. Pre-splice rejections return a diagnostic;
+compile failures and live obstacles return `NeedsRepair` with candidate identity
+and structured conditions (see the Slice 5.2 checkpoint). No rejected proposal changes the active
 generation, code slab, snapshots, revisions, heap, or named roots.
 
 `Frontend::compile` and `Frontend::eval` return untrusted Core. The kernel checks
@@ -312,3 +312,17 @@ is `io-*` or `panic`. This also rejects aliases to effectful functions. Function
 definitions themselves may perform effects when called by eval. Pure initializers
 can still trap; their execution occurs on staged VM state and publication rolls
 back on such a trap. More precise effect analysis is outside this slice.
+
+### Slice 5.2 kernel API checkpoint
+
+`LiveSession::candidate`, `candidates`, and `repair` expose retained candidates and
+structured, generation-guarded repair outcomes. Obstacle `gc_id` fields use
+`Option<GcId>`: globals and non-heap typed roots have no heap identity. Paths are
+structured `PathStep`s, scanned breadth-first in sorted root and map-key order.
+Candidate source operations are replayed on rebase; form splices preserve newer
+sibling edits, while explicit full-module edits replace that module. Shelved
+candidates can be reopened by rebase; committed/discarded candidates are terminal.
+Replacement expressions see candidate definitions and retained roots, excluding
+roots staged for release or replacement. Replacements are independent and do not
+refer to one another. Checking never executes them; commit evaluates them on a
+private session snapshot and installs all state only after every evaluation succeeds.

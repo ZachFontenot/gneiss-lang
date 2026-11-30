@@ -1,4 +1,8 @@
 //! Verified, transactional live evaluation and compatible publication.
+mod analysis;
+mod obstacles;
+pub mod repair;
+pub use repair::*;
 pub mod splice;
 pub mod store;
 use crate::{
@@ -9,9 +13,9 @@ use crate::{
     syntax::{ast, lexer, parser},
     types::infer,
     vm::{
-        bytecode::{CodeId, CodeStore, GenTable, RevisionId},
+        bytecode::{CodeStore, GenTable, RevisionId},
         compile,
-        heap::{GlobalId, Object, Value},
+        heap::{GlobalId, Value},
         vm::Vm,
     },
 };
@@ -58,19 +62,25 @@ pub enum PublishOutcome {
         diagnostic: Diagnostic,
     },
     NeedsRepair {
-        diagnostic: Diagnostic,
+        candidate: CandidateId,
+        base_gen: GenId,
+        conditions: Vec<Condition>,
     },
 }
+#[derive(Clone)]
 pub struct LiveSession {
     pub active_gen: Rc<Generation>,
     pub roots: BTreeMap<String, LiveRoot>,
     pub revisions: BTreeMap<RevisionId, Revision>,
     pub snapshots: BTreeMap<SnapshotId, SourceSnapshot>,
     pub vm: Vm,
-    frontend: Box<dyn Frontend>,
+    frontend: Rc<dyn Frontend>,
+    candidates: BTreeMap<CandidateId, Candidate>,
+    next_candidate: u64,
     core: CoreProgram,
     sources: BTreeMap<String, String>,
     next_snapshot: u64,
+    transient_roots: Vec<Value>,
 }
 impl LiveSession {
     pub fn from_sources(sources: BTreeMap<String, String>) -> Result<Self> {
@@ -97,15 +107,27 @@ impl LiveSession {
             revisions: BTreeMap::new(),
             snapshots: BTreeMap::new(),
             vm: Vm::new_live(CodeStore::default(), table),
-            frontend,
+            frontend: Rc::from(frontend),
+            candidates: BTreeMap::new(),
+            next_candidate: 1,
             core: CoreProgram::default(),
             sources: BTreeMap::new(),
             next_snapshot: 1,
+            transient_roots: Vec::new(),
         };
         match session.publish(sources) {
             PublishOutcome::Published { .. } => Ok(session),
-            PublishOutcome::Rejected { diagnostic }
-            | PublishOutcome::NeedsRepair { diagnostic } => Err(diagnostic),
+            PublishOutcome::Rejected { diagnostic } => Err(diagnostic),
+            PublishOutcome::NeedsRepair { conditions, .. } => {
+                let diagnostic = conditions
+                    .into_iter()
+                    .find_map(|c| match c {
+                        Condition::CompileError { diagnostic } => Some(diagnostic),
+                        _ => None,
+                    })
+                    .expect("initial load has no retained obstacles");
+                Err(diagnostic)
+            }
         }
     }
     pub fn load_project(&mut self, sources: BTreeMap<String, String>) -> PublishOutcome {
@@ -127,7 +149,16 @@ impl LiveSession {
     pub fn load_module(&mut self, path: Option<&str>, source: &str) -> PublishOutcome {
         let module = match parser::parse(0, source) {
             Ok(m) => m,
-            Err(diagnostic) => return PublishOutcome::Rejected { diagnostic },
+            Err(_) => {
+                let key = path
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        (self.sources.len() == 1)
+                            .then(|| self.sources.keys().next().unwrap().clone())
+                    })
+                    .unwrap_or_else(|| "<module>".to_owned());
+                return self.apply_edits(BTreeMap::from([(key, source.to_owned())]));
+            }
         };
         let key = self
             .active_gen
@@ -138,12 +169,30 @@ impl LiveSession {
         self.apply_edits(BTreeMap::from([(key, source.to_owned())]))
     }
     pub fn define_form(&mut self, module: &str, source: &str) -> PublishOutcome {
-        self.splice_update(module, |m| {
+        let outcome = self.splice_update(module, |m| {
             splice::define_form(m.file_id, &m.source, source)
-        })
+        });
+        if let PublishOutcome::NeedsRepair { candidate, .. } = &outcome {
+            let m = &self.active_gen.modules[module];
+            self.candidates.get_mut(candidate).unwrap().edits = vec![repair::SourceEdit::Form {
+                key: m.path.clone().unwrap_or_else(|| module.to_owned()),
+                file: m.file_id,
+                source: source.to_owned(),
+            }];
+        }
+        outcome
     }
     pub fn undefine(&mut self, module: &str, name: &str) -> PublishOutcome {
-        self.splice_update(module, |m| splice::undefine(m.file_id, &m.source, name))
+        let outcome = self.splice_update(module, |m| splice::undefine(m.file_id, &m.source, name));
+        if let PublishOutcome::NeedsRepair { candidate, .. } = &outcome {
+            let m = &self.active_gen.modules[module];
+            self.candidates.get_mut(candidate).unwrap().edits = vec![repair::SourceEdit::Remove {
+                key: m.path.clone().unwrap_or_else(|| module.to_owned()),
+                file: m.file_id,
+                name: name.to_owned(),
+            }];
+        }
+        outcome
     }
     fn splice_update(
         &mut self,
@@ -162,23 +211,16 @@ impl LiveSession {
         self.apply_edits(BTreeMap::from([(module.to_owned(), source)]))
     }
     fn publish(&mut self, sources: BTreeMap<String, String>) -> PublishOutcome {
-        let prepared = (|| -> Result<_> {
-            let resolved = resolve::resolve_sources(&sources)?;
-            let core = self.frontend.compile(&sources)?;
-            verify::verify(&core)?;
-            check_purity(&core)?;
-            Ok((resolved, core))
-        })();
-        let (resolved, core) = match prepared {
-            Ok(p) => p,
-            Err(diagnostic) => return PublishOutcome::Rejected { diagnostic },
-        };
-        if let Some(diagnostic) = self.obstacle(&core) {
-            return PublishOutcome::NeedsRepair { diagnostic };
+        let (prepared, conditions) = analysis::analyze(self, &sources, &BTreeSet::new());
+        if !conditions.is_empty() {
+            return self.open_candidate(sources, conditions);
         }
-        match self.stage_publication(sources, resolved, core) {
+        let (resolved, core) = prepared.expect("condition-free analysis has verified Core");
+        match self.stage_publication(sources.clone(), resolved, core) {
             Ok(outcome) => outcome,
-            Err(diagnostic) => PublishOutcome::Rejected { diagnostic },
+            Err(diagnostic) => {
+                self.open_candidate(sources, vec![Condition::CompileError { diagnostic }])
+            }
         }
     }
     fn stage_publication(
@@ -257,7 +299,13 @@ impl LiveSession {
         let table = Rc::new(table);
         let mut vm = self.vm.clone();
         vm.install_live(store, table.clone(), functions);
-        vm.set_live_roots(self.roots.values().map(|r| r.value).collect());
+        vm.set_live_roots(
+            self.roots
+                .values()
+                .map(|r| r.value)
+                .chain(self.transient_roots.iter().copied())
+                .collect(),
+        );
         for id in &updated_defs {
             vm.clear_global(table.definitions[id]);
         }
@@ -340,96 +388,20 @@ impl LiveSession {
             unchanged_defs,
         })
     }
-    fn obstacle(&self, candidate: &CoreProgram) -> Option<Diagnostic> {
-        let schemes: BTreeMap<_, _> = candidate.defs.iter().map(|d| (&d.id, &d.scheme)).collect();
-        let types: BTreeSet<_> = candidate.types.iter().map(|t| t.id).collect();
-        let incompatible = |deps: &[DepRef]| {
-            deps.iter().any(|dep| match dep {
-                DepRef::Def {
-                    id,
-                    expected_scheme,
-                } => schemes
-                    .get(id)
-                    .is_none_or(|actual| !compatible_schemes(expected_scheme, actual)),
-                DepRef::Type { id } => !types.contains(id),
-            })
-        };
-        fn has_removed_type(ty: &CoreType, types: &BTreeSet<TypeId>) -> bool {
-            match ty {
-                CoreType::Adt(id, args) => {
-                    !types.contains(id) || args.iter().any(|t| has_removed_type(t, types))
-                }
-                CoreType::Fun(a, b) => has_removed_type(a, types) || has_removed_type(b, types),
-                CoreType::Vec(t) | CoreType::IntMap(t) | CoreType::StrMap(t) => {
-                    has_removed_type(t, types)
-                }
-                _ => false,
-            }
-        }
-        for root in self.roots.values() {
-            let span = root
-                .origin_revision
-                .and_then(|id| self.revisions.get(&id))
-                .map_or(Span::default(), |r| r.span);
-            let error = || Diagnostic::new(span, format!("incompatible live root {}", root.name));
-            if has_removed_type(&root.ty, &types) {
-                return Some(error());
-            }
-            let mut todo = vec![root.value];
-            let mut seen = BTreeSet::new();
-            while let Some(value) = todo.pop() {
-                match value {
-                    Value::Global(gid) => {
-                        let id = &self.active_gen.table.names[gid.0 as usize];
-                        let old = &self.revisions[&self.active_gen.revisions[id]].scheme;
-                        if schemes
-                            .get(id)
-                            .is_none_or(|new| !compatible_schemes(old, new))
-                        {
-                            return Some(error());
-                        }
-                    }
-                    Value::Heap(id) if seen.insert(id) => match self.vm.heap.get(id) {
-                        Object::Closure { code, multi, env } => {
-                            for code in std::iter::once(*code).chain(multi.map(|(_, code)| code)) {
-                                let meta = &self.vm.code_store.get(CodeId(code as u32)).meta;
-                                if self
-                                    .revisions
-                                    .get(&meta.revision)
-                                    .is_some_and(|r| incompatible(&r.deps))
-                                {
-                                    return Some(error());
-                                }
-                            }
-                            todo.extend(env);
-                        }
-                        Object::Adt(ctor, values)
-                        | Object::Ctor {
-                            ctor, args: values, ..
-                        } => {
-                            if !types.contains(&ctor.ty) {
-                                return Some(error());
-                            }
-                            todo.extend(values);
-                        }
-                        Object::Vector(values) | Object::Prim { args: values, .. } => {
-                            todo.extend(values)
-                        }
-                        Object::IntMap(map) => map.for_each_value(&mut |v| todo.push(*v)),
-                        Object::StrMap(map) => map.for_each_value(&mut |v| todo.push(*v)),
-                        Object::String(_) => (),
-                    },
-                    _ => (),
-                }
-            }
-        }
-        None
-    }
     pub fn eval(
         &mut self,
         module: Option<&str>,
         expr_source: &str,
         bind_root: Option<&str>,
+    ) -> Result<EvalOutput> {
+        self.eval_checked(module, expr_source, bind_root, false)
+    }
+    fn eval_checked(
+        &mut self,
+        module: Option<&str>,
+        expr_source: &str,
+        bind_root: Option<&str>,
+        check_only: bool,
     ) -> Result<EvalOutput> {
         let module = module
             .map(str::to_owned)
@@ -569,6 +541,16 @@ impl LiveSession {
         let mut checked = self.core.clone();
         checked.defs.push(def.clone());
         verify::verify(&checked)?;
+        if check_only {
+            return Ok(EvalOutput {
+                value: Value::Unit,
+                ty: result_ty,
+                stdout: String::new(),
+                stderr: String::new(),
+                gen: self.active_gen.id,
+                revision: RevisionId(0),
+            });
+        }
         let revision = revision_ids(&checked)[&def.id];
         let mut vm = self.vm.clone();
         let (entry_code, code_ids) = compile::compile_live_verified(
@@ -581,7 +563,13 @@ impl LiveSession {
         )?;
         vm.stdout.clear();
         vm.stderr.clear();
-        vm.set_live_roots(self.roots.values().map(|r| r.value).collect());
+        vm.set_live_roots(
+            self.roots
+                .values()
+                .map(|r| r.value)
+                .chain(self.transient_roots.iter().copied())
+                .collect(),
+        );
         let mut value = vm
             .eval_live(entry_code)
             .map_err(|e| Diagnostic::new(e.span, e.message))?;
@@ -642,7 +630,13 @@ impl LiveSession {
             gen: self.active_gen.id,
             revision,
         };
-        vm.set_live_roots(self.roots.values().map(|r| r.value).collect());
+        vm.set_live_roots(
+            self.roots
+                .values()
+                .map(|r| r.value)
+                .chain(self.transient_roots.iter().copied())
+                .collect(),
+        );
         self.vm = vm;
         self.next_snapshot += 1;
         Ok(output)
