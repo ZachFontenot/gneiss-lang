@@ -146,3 +146,16 @@ compiler artifact to test the CLI trust boundary. No source formatting pass is
 added, no tests are ignored or weakened, and no compiler bug or nondeterminism
 was exposed by this checkpoint. These remain future profiling targets, not
 increased performance budgets.
+
+### Dev profile optimization (`[profile.dev] opt-level = 2`)
+
+Because `cargo test` runs the Gneiss bytecode VM both in-process and via
+`CARGO_BIN_EXE_gneiss` (built under `[profile.dev]`), `Cargo.toml` sets
+`[profile.dev] opt-level = 2` (inherited by `[profile.test]`) while retaining
+`debug = true`, `debug-assertions = true`, and `overflow-checks = true`. The
+earlier Stage 3 / Stage 4 Debug figures above reflect `opt-level = 0` before
+this change. With `[profile.dev] opt-level = 2`, a sequential `cargo test`
+across all 200 tests (compilation excluded; full clean test build `12.01 s`)
+runs in about **32 s** (`bootstrap` `25.34 s`, `stage3_compiler` `2.31 s`,
+`stage3_resolve` `1.62 s`, `stage3_parser_sexp` `1.09 s`, `stage2_tools`
+`0.84 s`, `stage3_exhaust` `0.30 s`, `stdlib` `0.25 s`, lib unit tests `0.08 s`).

@@ -9,3 +9,8 @@ thiserror = "2"
 [lints.rust]
 unsafe_code = "forbid"
 
+# Optimize the bytecode VM in dev and inherited test/CARGO_BIN_EXE runs while
+# retaining debuginfo, debug assertions, and overflow checks.
+[profile.dev]
+opt-level = 2
+
