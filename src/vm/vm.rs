@@ -33,7 +33,12 @@ enum Frame {
     Byte(CallFrame),
     Native(NativeFrame),
 }
+#[derive(Clone)]
 pub struct Vm {
+    pub code_store: CodeStore,
+    live_mode: bool,
+    live_roots: Vec<Value>,
+    evaluation_generation: Rc<GenTable>,
     pub heap: Heap,
     pub stack: Vec<Value>,
     pub locals: Vec<Value>,
@@ -42,6 +47,7 @@ pub struct Vm {
     program: Rc<Program>,
     globals: Vec<Option<Value>>,
     functions: Vec<bool>,
+    function_entries: std::collections::BTreeMap<usize, Value>,
     pub stdout: String,
     pub stderr: String,
     pub live_io: bool,
@@ -52,7 +58,7 @@ pub struct Vm {
 }
 impl Vm {
     pub fn new(program: Program) -> Self {
-        let globals = vec![None; program.code.len()];
+        let globals = vec![None; program.generation.names.len()];
         let functions = program
             .generation
             .names
@@ -60,6 +66,10 @@ impl Vm {
             .map(|id| program.functions.contains(id))
             .collect();
         Self {
+            code_store: CodeStore::default(),
+            live_mode: false,
+            live_roots: vec![],
+            evaluation_generation: Rc::new(program.generation.clone()),
             generation: Rc::new(program.generation.clone()),
             program: Rc::new(program),
             heap: Heap::default(),
@@ -68,6 +78,7 @@ impl Vm {
             frames: vec![],
             globals,
             functions,
+            function_entries: Default::default(),
             stdout: String::new(),
             stderr: String::new(),
             live_io: false,
@@ -75,6 +86,105 @@ impl Vm {
             max_stack: 0,
             gc_threshold: 1024,
             span: Span::default(),
+        }
+    }
+    /// Empty live VM; staged publication clones this state, including the heap.
+    pub fn new_live(store: CodeStore, generation: Rc<GenTable>) -> Self {
+        let mut vm = Self::new(Program {
+            code: vec![],
+            generation: (*generation).clone(),
+            initializers: vec![],
+            functions: Default::default(),
+        });
+        vm.code_store = store;
+        vm.live_mode = true;
+        vm.generation = generation;
+        vm
+    }
+    /// Installation is legal only at an evaluation boundary.
+    pub fn install_live(
+        &mut self,
+        store: CodeStore,
+        generation: Rc<GenTable>,
+        functions: std::collections::BTreeSet<DefId>,
+    ) {
+        assert!(self.frames.is_empty(), "publication during evaluation");
+        self.globals.resize(generation.names.len(), None);
+        let active: std::collections::BTreeSet<_> =
+            generation.definitions.values().copied().collect();
+        for (index, value) in self.globals.iter_mut().enumerate() {
+            if !active.contains(&GlobalId(index as u32)) {
+                *value = None;
+            }
+        }
+        self.functions = generation
+            .names
+            .iter()
+            .enumerate()
+            .map(|(index, id)| active.contains(&GlobalId(index as u32)) && functions.contains(id))
+            .collect();
+        let retained: std::collections::BTreeSet<_> = active
+            .iter()
+            .map(|id| generation.code[id.0 as usize])
+            .collect();
+        self.function_entries
+            .retain(|code, _| retained.contains(code));
+        self.code_store = store;
+        self.live_mode = true;
+        self.generation = generation;
+    }
+    pub fn set_global(&mut self, id: GlobalId, value: Value) {
+        self.globals
+            .resize(self.globals.len().max(id.0 as usize + 1), None);
+        self.functions.resize(self.globals.len(), false);
+        self.globals[id.0 as usize] = Some(value);
+    }
+    pub fn clear_global(&mut self, id: GlobalId) {
+        self.globals[id.0 as usize] = None;
+    }
+    pub fn constants(&self) -> std::collections::BTreeMap<GlobalId, Value> {
+        self.globals
+            .iter()
+            .enumerate()
+            .filter_map(|(i, value)| {
+                if self.functions[i] {
+                    None
+                } else {
+                    value.map(|v| (GlobalId(i as u32), v))
+                }
+            })
+            .collect()
+    }
+    pub fn initialize_def(&mut self, id: &DefId) -> RuntimeResult<()> {
+        let global = self.generation.definitions[id];
+        if self.globals[global.0 as usize].is_none() {
+            let code = self.generation.code[global.0 as usize];
+            let value = self.eval_code(code)?;
+            self.globals[global.0 as usize] = Some(value);
+            if self.functions[global.0 as usize] {
+                self.function_entries.insert(code, value);
+            }
+        }
+        Ok(())
+    }
+    pub fn eval_live(&mut self, code: CodeId) -> RuntimeResult<Value> {
+        let result = self.eval_code(code.0 as usize);
+        // Runtime errors must not leave an active frame that blocks publication.
+        if result.is_err() {
+            self.frames.clear();
+            self.stack.clear();
+            self.locals.clear();
+        }
+        result
+    }
+    pub fn set_live_roots(&mut self, roots: Vec<Value>) {
+        self.live_roots = roots;
+    }
+    fn code_locals(&self, code: usize) -> usize {
+        if self.live_mode {
+            self.code_store.get(CodeId(code as u32)).code.locals
+        } else {
+            self.program.code[code].locals
         }
     }
     pub(crate) fn trap(&self, message: impl Into<String>) -> Trap {
@@ -97,18 +207,10 @@ impl Vm {
             .cloned()
             .collect::<Vec<_>>()
         {
-            let code = self.generation.code[self.generation.definitions[&id].0 as usize];
-            if self.globals[code].is_none() {
-                let v = self.eval_code(code)?;
-                self.globals[code] = Some(v);
-            }
+            self.initialize_def(&id)?;
         }
         for id in ids {
-            let code = self.generation.code[self.generation.definitions[&id].0 as usize];
-            if self.globals[code].is_none() {
-                let v = self.eval_code(code)?;
-                self.globals[code] = Some(v);
-            }
+            self.initialize_def(&id)?;
         }
         Ok(())
     }
@@ -130,6 +232,7 @@ impl Vm {
         }
     }
     pub fn call(&mut self, func: Value, arg: Value) -> RuntimeResult<Value> {
+        self.evaluation_generation = Rc::clone(&self.generation);
         self.stack.clear();
         self.frames.clear();
         self.locals.clear();
@@ -146,14 +249,15 @@ impl Vm {
         if self.functions[id.0 as usize] {
             Some(Value::Global(id))
         } else {
-            self.globals[self.generation.code[id.0 as usize]]
+            self.globals[id.0 as usize]
         }
     }
     fn eval_code(&mut self, code: usize) -> RuntimeResult<Value> {
+        self.evaluation_generation = Rc::clone(&self.generation);
         self.stack.clear();
         self.frames.clear();
         self.locals.clear();
-        let locals_len = self.program.code[code].locals;
+        let locals_len = self.code_locals(code);
         self.locals.resize(locals_len, Value::Unit);
         self.frames.push(Frame::Byte(CallFrame {
             code,
@@ -170,7 +274,9 @@ impl Vm {
             .iter()
             .chain(self.locals.iter())
             .chain(self.globals.iter().flatten())
+            .chain(self.function_entries.values())
             .chain(pins)
+            .chain(self.live_roots.iter())
             .copied()
             .chain(
                 self.frames
@@ -193,6 +299,10 @@ impl Vm {
     }
     fn execute(&mut self) -> RuntimeResult<Value> {
         let program = Rc::clone(&self.program);
+        // Hold only the current chunk while executing. Cloning the entire
+        // arena at every initializer/eval would make loading N definitions
+        // quadratic in the number of compiled chunks.
+        let mut live_code: Option<(usize, Rc<Code>)> = None;
         while !self.frames.is_empty() {
             self.max_frames = self.max_frames.max(self.frames.len());
             self.max_stack = self.max_stack.max(self.stack.len());
@@ -204,11 +314,24 @@ impl Vm {
                 self.native_step()?;
                 continue;
             }
+            if self.live_mode {
+                let code = self.frame().code;
+                if live_code.as_ref().is_none_or(|(id, _)| *id != code) {
+                    live_code = Some((
+                        code,
+                        Rc::clone(&self.code_store.get(CodeId(code as u32)).code),
+                    ));
+                }
+            }
             let ins = {
                 let Frame::Byte(f) = self.frames.last_mut().unwrap() else {
                     unreachable!()
                 };
-                let ins = &program.code[f.code].instructions[f.ip];
+                let code = match &live_code {
+                    Some((_, code)) => code.as_ref(),
+                    None => &program.code[f.code],
+                };
+                let ins = &code.instructions[f.ip];
                 f.ip += 1;
                 ins
             };
@@ -223,7 +346,7 @@ impl Vm {
                     self.stack.push(v)
                 }
                 I::Global(id) => {
-                    let name = &self.generation.names[id.0 as usize];
+                    let name = &self.evaluation_generation.names[id.0 as usize];
                     let v = self
                         .global_value(*id)
                         .ok_or_else(|| self.trap(format!("uninitialized global {}", name.0)))?;
@@ -463,7 +586,7 @@ impl Vm {
         debug_assert_eq!(*arity as usize, args.len());
         let code = *code;
         let locals_base = self.locals.len();
-        let locals_len = self.program.code[code].locals;
+        let locals_len = self.code_locals(code);
         self.locals.resize(locals_base + locals_len, Value::Unit);
         self.locals[locals_base..locals_base + env.len()].copy_from_slice(env);
         let args_base = locals_base + env.len();
@@ -505,7 +628,14 @@ impl Vm {
     }
     fn dispatch(&mut self, mut func: Value, arg: Value, base: usize) -> RuntimeResult<()> {
         while let Value::Global(id) = func {
-            func = self.globals[self.generation.code[id.0 as usize]].ok_or_else(|| {
+            func = if self.functions[id.0 as usize] {
+                self.function_entries
+                    .get(&self.evaluation_generation.code[id.0 as usize])
+                    .copied()
+            } else {
+                self.globals[id.0 as usize]
+            }
+            .ok_or_else(|| {
                 self.trap(format!(
                     "unknown global {}",
                     self.generation.names[id.0 as usize].0
@@ -519,7 +649,7 @@ impl Vm {
             Object::Closure { code, env, .. } => {
                 let code = *code;
                 let locals_base = self.locals.len();
-                let locals_len = self.program.code[code].locals;
+                let locals_len = self.code_locals(code);
                 self.locals.resize(locals_base + locals_len, Value::Unit);
                 self.locals[locals_base..locals_base + env.len()].copy_from_slice(env);
                 self.locals[locals_base + env.len()] = arg;

@@ -286,3 +286,29 @@ Canonical S-expressions (one complete S-expr per message, newline-delimited, usi
 - **LN5 (Invalid replacement root rejected):** Staging `ReplaceRoot` with an ill-typed or trapping expression fails cleanly without corrupting the existing root or advancing `active_gen`.
 - **LN6 (Interrupted manifest recovery):** A truncated/corrupt `.tmp.*` manifest alongside a valid committed `manifest.gneiss-gen` is ignored/cleaned up on reload, recovering the last complete committed generation.
 - **LN7 (Malformed / invalid protocol requests):** Malformed S-exprs, unknown ops, missing fields, or stale `expected-gen` over `gneiss serve` return structured `(res <id> (err <code> <msg> ...))` without crashing or corrupting the live server session.
+
+### Slice 5.1 kernel API checkpoint
+
+The in-process entry point is `LiveSession::from_sources(BTreeMap<String,
+String>)`; keys are module/file labels and each value is a complete module.
+`load_project` replaces that source set, while `apply_edits` overlays module
+names or existing file labels. `load_module`, `define_form`, and `undefine`
+share the same verified transaction path. Rejected proposals return a diagnostic;
+live obstacles return `NeedsRepair` with a diagnostic until Slice 5.2 introduces
+candidate identities and repair actions. No rejected proposal changes the active
+generation, code slab, snapshots, revisions, heap, or named roots.
+
+`Frontend::compile` and `Frontend::eval` return untrusted Core. The kernel checks
+it independently before compilation. Eval root references elaborate into typed
+lexical parameters carrying the retained values (including distinct instantiations
+of polymorphic roots); they never re-run root source expressions. An eval owns an
+anonymous revision and source snapshot, and captures its output independently.
+Revision identity excludes source positions and generated binder numbers, so
+moving an unchanged sibling preserves its original code and source provenance.
+
+The first purity checker is conservative: a non-lambda initializer is rejected
+if any primitive anywhere in its body, or in a transitively referenced definition,
+is `io-*` or `panic`. This also rejects aliases to effectful functions. Function
+definitions themselves may perform effects when called by eval. Pure initializers
+can still trap; their execution occurs on staged VM state and publication rolls
+back on such a trap. More precise effect analysis is outside this slice.

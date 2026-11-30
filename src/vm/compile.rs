@@ -14,6 +14,8 @@ pub fn compile(program: &CoreProgram) -> Result<Program> {
         globals: generation.definitions.clone(),
         code: vec![],
         closures: BTreeMap::new(),
+        capture_meta: BTreeMap::new(),
+        metadata: vec![],
         ctors: program
             .types
             .iter()
@@ -64,6 +66,8 @@ pub fn compile(program: &CoreProgram) -> Result<Program> {
 type ClosureKey = (usize, Vec<(LocalId, u16)>, bool);
 type ClosureEntries = (usize, Option<(u16, usize)>);
 struct Compiler {
+    capture_meta: BTreeMap<usize, (crate::span::Span, Vec<CaptureMeta>)>,
+    metadata: Vec<(crate::span::Span, Vec<CaptureMeta>)>,
     closures: BTreeMap<ClosureKey, ClosureEntries>,
     code: Vec<Code>,
     ctors: BTreeMap<CtorId, usize>,
@@ -126,6 +130,7 @@ impl Compiler {
         self.expr(e, true, &mut ins, &mut slots);
         ins.push(Instruction::Return);
         let id = self.code.len();
+        self.metadata.push((crate::span::Span::default(), vec![]));
         self.code.push(Code {
             arity: params.len(),
             instructions: ins,
@@ -171,6 +176,12 @@ impl Compiler {
         } else {
             None
         };
+        if let Some(meta) = self.capture_meta.get(&(e as *const CoreExpr as usize)) {
+            self.metadata[code] = meta.clone();
+            if let Some((_, direct_code)) = multi {
+                self.metadata[direct_code] = meta.clone();
+            }
+        }
         self.closures.insert(key, (code, multi));
         (code, multi, captures)
     }
@@ -466,6 +477,8 @@ mod tests {
         Compiler {
             code: vec![],
             closures: BTreeMap::new(),
+            capture_meta: BTreeMap::new(),
+            metadata: vec![],
             ctors: BTreeMap::new(),
             globals: BTreeMap::new(),
         }
@@ -817,5 +830,307 @@ mod tests {
             Instruction::Apply { tail: false, span: first }, Instruction::Literal(Literal::Int(7)),
             Instruction::Apply { tail: true, span: second }, Instruction::Return,
         ] if *first == span(2) && *second == span(3)));
+    }
+}
+
+/// Compile one definition of a verified program into a reclaimable arena.
+/// Global IDs belong to the caller's immutable generation registry.
+pub fn compile_live(
+    program: &CoreProgram,
+    def: &CoreDef,
+    revision: RevisionId,
+    def_id: Option<DefId>,
+    generation: &GenTable,
+    store: &mut CodeStore,
+) -> Result<(CodeId, Vec<CodeId>)> {
+    crate::core::verify::verify(program)?;
+    if !program.defs.contains(def) {
+        return Err(crate::diag::Diagnostic::new(
+            def.span,
+            "live definition is not in verified program",
+        ));
+    }
+    compile_live_verified(program, def, revision, def_id, generation, store)
+}
+
+/// Internal publication path: the caller must have independently verified the
+/// entire unchanged `program`, and `def` must be one of its definitions. Keeping
+/// this boundary crate-private lets LiveSession verify once per atomic candidate
+/// instead of once per compiled definition. Public callers use `compile_live`.
+pub(crate) fn compile_live_verified(
+    program: &CoreProgram,
+    def: &CoreDef,
+    revision: RevisionId,
+    def_id: Option<DefId>,
+    generation: &GenTable,
+    store: &mut CodeStore,
+) -> Result<(CodeId, Vec<CodeId>)> {
+    for dependency in &def.deps {
+        if let DepRef::Def { id, .. } = dependency {
+            if !generation.definitions.contains_key(id) {
+                return Err(crate::diag::Diagnostic::new(
+                    def.span,
+                    format!("missing live global {}", id.0),
+                ));
+            }
+        }
+    }
+    let mut compiler = Compiler {
+        closures: BTreeMap::new(),
+        capture_meta: BTreeMap::new(),
+        metadata: vec![],
+        code: vec![],
+        ctors: program
+            .types
+            .iter()
+            .flat_map(|t| t.ctors.iter().map(|c| (c.id, c.fields.len())))
+            .collect(),
+        globals: generation.definitions.clone(),
+    };
+    capture_metadata(&def.body, &mut BTreeMap::new(), &mut compiler.capture_meta);
+    let entry = compiler.function(&def.body, &[], None);
+    compiler.metadata[entry] = (def.span, vec![]);
+    // Allocate all IDs before rewriting cross-chunk references, including reused slots.
+    let ids: Vec<_> = compiler
+        .metadata
+        .iter()
+        .map(|(span, captures)| {
+            store.alloc(CodeChunk {
+                code: std::rc::Rc::new(Code::default()),
+                meta: CodeMeta {
+                    revision,
+                    def_id: def_id.clone(),
+                    span: *span,
+                    captures: captures.clone(),
+                },
+            })
+        })
+        .collect();
+    for (index, mut code) in compiler.code.into_iter().enumerate() {
+        for instruction in &mut code.instructions {
+            match instruction {
+                Instruction::Closure { code, multi, .. } => {
+                    *code = ids[*code].0 as usize;
+                    if let Some((_, code)) = multi {
+                        *code = ids[*code].0 as usize;
+                    }
+                }
+                Instruction::Rec(bindings) => {
+                    for binding in bindings {
+                        binding.code = ids[binding.code].0 as usize;
+                        if let Some((_, code)) = &mut binding.multi {
+                            *code = ids[*code].0 as usize;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        store.replace_code(ids[index], code);
+    }
+    Ok((ids[entry], ids))
+}
+
+// The lexical environment is threaded once through the tree. Core permits
+// LocalId reuse in disjoint scopes, so restore bindings rather than gathering a
+// definition-wide LocalId map (which would silently mislabel captured slots).
+fn capture_metadata(
+    expr: &CoreExpr,
+    locals: &mut BTreeMap<LocalId, CoreType>,
+    output: &mut BTreeMap<usize, (crate::span::Span, Vec<CaptureMeta>)>,
+) {
+    fn restore(locals: &mut BTreeMap<LocalId, CoreType>, id: LocalId, previous: Option<CoreType>) {
+        if let Some(ty) = previous {
+            locals.insert(id, ty);
+        } else {
+            locals.remove(&id);
+        }
+    }
+    use CoreExpr::*;
+    match expr {
+        Lam {
+            param,
+            param_ty,
+            body,
+            span,
+        } => {
+            let captures = free(expr)
+                .into_iter()
+                .enumerate()
+                .map(|(index, id)| CaptureMeta {
+                    name: format!("$cap{index}"),
+                    ty: locals[&id].clone(),
+                })
+                .collect();
+            output.insert(expr as *const CoreExpr as usize, (*span, captures));
+            let previous = locals.insert(*param, param_ty.clone());
+            capture_metadata(body, locals, output);
+            restore(locals, *param, previous);
+        }
+        Let {
+            id,
+            val_ty,
+            rhs,
+            body,
+            ..
+        } => {
+            capture_metadata(rhs, locals, output);
+            let previous = locals.insert(*id, val_ty.clone());
+            capture_metadata(body, locals, output);
+            restore(locals, *id, previous);
+        }
+        LetRec { bindings, body, .. } => {
+            let previous: Vec<_> = bindings
+                .iter()
+                .map(|b| (b.id, locals.insert(b.id, b.ty.clone())))
+                .collect();
+            for binding in bindings {
+                capture_metadata(&binding.rhs, locals, output);
+            }
+            capture_metadata(body, locals, output);
+            for (id, previous) in previous.into_iter().rev() {
+                restore(locals, id, previous);
+            }
+        }
+        App { func, arg, .. } => {
+            capture_metadata(func, locals, output);
+            capture_metadata(arg, locals, output);
+        }
+        If {
+            cond,
+            then_br,
+            else_br,
+            ..
+        } => {
+            for e in [cond, then_br, else_br] {
+                capture_metadata(e, locals, output);
+            }
+        }
+        VecLit { elems, .. } => {
+            for e in elems {
+                capture_metadata(e, locals, output);
+            }
+        }
+        Case {
+            scrutinee,
+            arms,
+            default,
+            ..
+        } => {
+            capture_metadata(scrutinee, locals, output);
+            for arm in arms {
+                match arm {
+                    CoreCaseArm::Ctor { binders, body, .. } => {
+                        let previous: Vec<_> = binders
+                            .iter()
+                            .map(|(id, ty)| (*id, locals.insert(*id, ty.clone())))
+                            .collect();
+                        capture_metadata(body, locals, output);
+                        for (id, previous) in previous.into_iter().rev() {
+                            restore(locals, id, previous);
+                        }
+                    }
+                    CoreCaseArm::Lit { body, .. } => capture_metadata(body, locals, output),
+                }
+            }
+            if let Some(e) = default {
+                capture_metadata(e, locals, output);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod live_capture_tests {
+    use super::*;
+
+    #[test]
+    fn public_live_compilation_verifies_before_allocating() {
+        let span = crate::span::Span::new(2, 10, 20);
+        let def = CoreDef {
+            id: DefId("invalid.value".into()),
+            scheme: TypeScheme::mono(CoreType::Prim(PrimType::Int)),
+            body: CoreExpr::Lit {
+                val: Literal::Bool(true),
+                span,
+            },
+            deps: vec![],
+            span,
+        };
+        let core = CoreProgram {
+            types: vec![],
+            defs: vec![def.clone()],
+        };
+        let mut store = CodeStore::default();
+        let error = compile_live(
+            &core,
+            &def,
+            RevisionId(1),
+            None,
+            &GenTable::default(),
+            &mut store,
+        )
+        .unwrap_err();
+        assert!(
+            error.message.contains("Core type mismatch"),
+            "{}",
+            error.message
+        );
+        assert_eq!(error.span, span);
+        assert_eq!(store.live(), 0);
+    }
+    #[test]
+    fn live_capture_types_match_the_runtime_environment() {
+        let resolved = crate::resolve::resolve_source(
+            "(module captures) (define value (let [number 42 text \"ok\"] (fn [ignored] (Pair number text))))",
+        ).unwrap();
+        let core = crate::types::infer::infer(&resolved).unwrap();
+        let def = core
+            .defs
+            .iter()
+            .find(|d| d.id.0 == "captures.value")
+            .unwrap();
+        let mut generation = GenTable::default();
+        generation.definitions.insert(def.id.clone(), GlobalId(0));
+        generation.names.push(def.id.clone());
+        generation.code.push(0);
+        let mut store = CodeStore::default();
+        let (entry, ids) = compile_live(
+            &core,
+            def,
+            RevisionId(4),
+            Some(def.id.clone()),
+            &generation,
+            &mut store,
+        )
+        .unwrap();
+        generation.code[0] = entry.0 as usize;
+        let mut vm = crate::vm::vm::Vm::new_live(store, std::rc::Rc::new(generation));
+        vm.initialize_def(&def.id).unwrap();
+        let crate::vm::heap::Value::Heap(id) = vm.global(&def.id).unwrap() else {
+            panic!("expected closure")
+        };
+        let crate::vm::heap::Object::Closure { code, env, .. } = vm.heap.get(id) else {
+            panic!("expected closure")
+        };
+        let meta = &vm.code_store.get(CodeId(*code as u32)).meta;
+        assert!(ids.contains(&CodeId(*code as u32)));
+        assert_eq!(meta.captures.len(), env.len());
+        assert_eq!(
+            meta.captures
+                .iter()
+                .map(|c| c.ty.clone())
+                .collect::<Vec<_>>(),
+            [
+                CoreType::Prim(PrimType::Int),
+                CoreType::Prim(PrimType::String)
+            ]
+        );
+        assert_eq!(env[0], crate::vm::heap::Value::Int(42));
+        let crate::vm::heap::Value::Heap(text) = env[1] else {
+            panic!("expected captured string")
+        };
+        assert!(matches!(vm.heap.get(text), crate::vm::heap::Object::String(s) if s == "ok"));
     }
 }

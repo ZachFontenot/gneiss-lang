@@ -1092,6 +1092,14 @@ struct Group {
 /// Infer modules in import order and emit explicit Core. Execution callers must
 /// independently verify the result before compiling it to bytecode.
 pub fn infer(program: &Program) -> Result<CoreProgram> {
+    infer_with_globals(program, &BTreeMap::new())
+}
+
+/// Infer a live expression against already verified global schemes.
+pub fn infer_with_globals(
+    program: &Program,
+    globals: &BTreeMap<DefId, TypeScheme>,
+) -> Result<CoreProgram> {
     let mut inference = Infer {
         next_ty: 100,
         next_local: 0,
@@ -1100,7 +1108,7 @@ pub fn infer(program: &Program) -> Result<CoreProgram> {
         types: program.types.iter().map(|d| (d.id, d.clone())).collect(),
         names: BTreeMap::new(),
     };
-    let mut known = BTreeMap::<DefId, TypeScheme>::new();
+    let mut known = globals.clone();
     let mut defs = vec![];
     for module in &program.modules {
         inference.names = module.types.clone();
@@ -1175,9 +1183,10 @@ pub fn infer(program: &Program) -> Result<CoreProgram> {
             lower::substitute(&t, &defaults)
         });
     }
-    let schemes: BTreeMap<_, _> = defs
+    let schemes: BTreeMap<_, _> = globals
         .iter()
-        .map(|d| (d.id.clone(), d.scheme.clone()))
+        .map(|(id, scheme)| (id.clone(), scheme.clone()))
+        .chain(defs.iter().map(|d| (d.id.clone(), d.scheme.clone())))
         .collect();
     for d in &mut defs {
         let mut globals = BTreeSet::new();

@@ -81,3 +81,91 @@ pub struct Program {
     pub initializers: Vec<DefId>,
     pub functions: std::collections::BTreeSet<DefId>,
 }
+
+/// Stable slab handle; a slot is reusable only after its last live owner is gone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CodeId(pub u32);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RevisionId(pub u64);
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CaptureMeta {
+    pub name: String,
+    pub ty: CoreType,
+}
+#[derive(Clone, Debug)]
+pub struct CodeMeta {
+    pub revision: RevisionId,
+    pub def_id: Option<DefId>,
+    pub span: Span,
+    pub captures: Vec<CaptureMeta>,
+}
+#[derive(Clone, Debug)]
+pub struct CodeChunk {
+    pub code: std::rc::Rc<Code>,
+    pub meta: CodeMeta,
+}
+#[derive(Clone, Debug, Default)]
+pub struct CodeStore {
+    slots: Vec<Option<CodeChunk>>,
+    free: Vec<u32>,
+}
+impl CodeStore {
+    pub fn alloc(&mut self, chunk: CodeChunk) -> CodeId {
+        if let Some(id) = self.free.pop() {
+            self.slots[id as usize] = Some(chunk);
+            CodeId(id)
+        } else {
+            let id = u32::try_from(self.slots.len()).expect("code handle space exhausted");
+            self.slots.push(Some(chunk));
+            CodeId(id)
+        }
+    }
+    pub fn get(&self, id: CodeId) -> &CodeChunk {
+        self.slots[id.0 as usize]
+            .as_ref()
+            .expect("live code handle")
+    }
+    pub fn free(&mut self, id: CodeId) -> Option<CodeChunk> {
+        let chunk = self.slots.get_mut(id.0 as usize)?.take()?;
+        self.free.push(id.0);
+        Some(chunk)
+    }
+    pub(crate) fn replace_code(&mut self, id: CodeId, code: Code) {
+        self.slots[id.0 as usize]
+            .as_mut()
+            .expect("live code handle")
+            .code = std::rc::Rc::new(code);
+    }
+    pub fn live(&self) -> usize {
+        self.slots.len() - self.free.len()
+    }
+    pub fn contains(&self, id: CodeId) -> bool {
+        self.slots.get(id.0 as usize).is_some_and(Option::is_some)
+    }
+}
+
+#[cfg(test)]
+mod live_store_tests {
+    use super::*;
+    #[test]
+    fn reclaiming_a_chunk_reuses_only_its_slot() {
+        let mut store = CodeStore::default();
+        let chunk = || CodeChunk {
+            code: std::rc::Rc::new(Code::default()),
+            meta: CodeMeta {
+                revision: RevisionId(7),
+                def_id: None,
+                span: Span::default(),
+                captures: vec![],
+            },
+        };
+        let first = store.alloc(chunk());
+        let retained = store.alloc(chunk());
+        assert_eq!(store.live(), 2);
+        assert!(store.free(first).is_some());
+        assert!(!store.contains(first));
+        assert_eq!(store.get(retained).meta.revision, RevisionId(7));
+        assert_eq!(store.alloc(chunk()), first);
+        assert_eq!(store.live(), 2);
+    }
+}

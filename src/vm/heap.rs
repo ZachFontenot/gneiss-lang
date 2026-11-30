@@ -55,7 +55,7 @@ impl Object {
         }
     }
 }
-#[derive(Default, Debug)]
+#[derive(Clone, Default, Debug)]
 pub struct Heap {
     slots: Vec<Option<Object>>,
     free: Vec<u32>,

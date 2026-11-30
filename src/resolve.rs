@@ -149,6 +149,59 @@ pub fn load_with_roots(path: &Path, extra_roots: &[PathBuf]) -> Result<Program> 
     )?;
     resolve(modules, name, sources)
 }
+/// Resolve an in-memory project in deterministic dependency order.
+pub fn resolve_sources(sources: &BTreeMap<String, String>) -> Result<Program> {
+    let mut files = Vec::new();
+    let mut modules = BTreeMap::new();
+    for (path, text) in sources {
+        let module = parser::parse(files.len() as u32, text)?;
+        if modules.contains_key(&module.name) {
+            return Err(Diagnostic::new(module.span, "duplicate module"));
+        }
+        files.push(SourceFile {
+            path: path.into(),
+            text: text.clone(),
+        });
+        modules.insert(module.name.clone(), module);
+    }
+    fn visit(
+        name: &str,
+        modules: &BTreeMap<String, Module>,
+        active: &mut BTreeSet<String>,
+        done: &mut BTreeSet<String>,
+        ordered: &mut Vec<Module>,
+    ) -> Result<()> {
+        if done.contains(name) {
+            return Ok(());
+        }
+        let module = &modules[name];
+        if !active.insert(name.to_owned()) {
+            return Err(Diagnostic::new(module.span, "module import cycle"));
+        }
+        for import in &module.imports {
+            if !modules.contains_key(&import.module) {
+                return Err(Diagnostic::new(
+                    import.span,
+                    format!("module not found: {}", import.module),
+                ));
+            }
+            visit(&import.module, modules, active, done, ordered)?;
+        }
+        active.remove(name);
+        done.insert(name.to_owned());
+        ordered.push(module.clone());
+        Ok(())
+    }
+    let mut ordered = Vec::new();
+    let mut active = BTreeSet::new();
+    let mut done = BTreeSet::new();
+    for name in modules.keys() {
+        visit(name, &modules, &mut active, &mut done, &mut ordered)?;
+    }
+    // Live projects have no CLI entry-point restriction.
+    resolve(ordered, String::new(), files)
+}
+
 fn resolve(modules: Vec<Module>, entry: String, sources: Vec<SourceFile>) -> Result<Program> {
     let mut program = Program {
         modules: vec![],

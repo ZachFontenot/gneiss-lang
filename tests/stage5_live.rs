@@ -1,0 +1,490 @@
+use gneiss::{
+    core::ir::{CoreType, DefId, PrimType},
+    diag::Diagnostic,
+    live::{GenId, LiveSession, PublishOutcome},
+    span::Span,
+    vm::{
+        bytecode::CodeId,
+        heap::{Object, Value},
+    },
+};
+use std::{collections::BTreeMap, rc::Rc};
+
+fn session(body: &str) -> LiveSession {
+    LiveSession::from_sources(BTreeMap::from([(
+        "app".into(),
+        format!("(module app)\n{body}\n"),
+    )]))
+    .unwrap()
+}
+fn published(outcome: PublishOutcome, generation: u64) {
+    match outcome {
+        PublishOutcome::Published { new_gen, .. } => assert_eq!(new_gen, GenId(generation)),
+        other => panic!("expected publication: {other:?}"),
+    }
+}
+fn rejected(outcome: PublishOutcome) -> Diagnostic {
+    match outcome {
+        PublishOutcome::Rejected { diagnostic } | PublishOutcome::NeedsRepair { diagnostic } => {
+            diagnostic
+        }
+        other => panic!("expected rejection: {other:?}"),
+    }
+}
+fn value(session: &mut LiveSession, expression: &str) -> Value {
+    session.eval(Some("app"), expression, None).unwrap().value
+}
+fn assert_span(diagnostic: &Diagnostic, file: u32, source: &str, offending: &str) {
+    let start = source.find(offending).unwrap();
+    assert_eq!(
+        diagnostic.span,
+        Span::new(file, start, start + offending.len())
+    );
+}
+
+#[test]
+fn l1_global_callback_tracks_compatible_publication() {
+    let mut live = session("(define (inc x) (+ x 1))");
+    live.eval(None, "inc", Some("cb")).unwrap();
+    assert_eq!(value(&mut live, "(cb 1)"), Value::Int(2));
+    published(live.define_form("app", "(define (inc x) (+ x 10))"), 2);
+    assert_eq!(value(&mut live, "(cb 1)"), Value::Int(11));
+    assert_eq!(live.roots["cb"].created_gen, GenId(1));
+}
+
+#[test]
+fn l2_partial_application_pins_code_and_wrapper_dispatches_live() {
+    let mut live = session("(define (add x y) (+ x y))");
+    live.eval(None, "(add 5)", Some("add5")).unwrap();
+    live.eval(None, "(fn [y] (add 5 y))", Some("wrapper"))
+        .unwrap();
+    published(
+        live.define_form("app", "(define (add x y) (+ x (* y 2)))"),
+        2,
+    );
+    assert_eq!(value(&mut live, "(add5 3)"), Value::Int(8));
+    assert_eq!(value(&mut live, "(add 5 3)"), Value::Int(11));
+    assert_eq!(value(&mut live, "(wrapper 3)"), Value::Int(11));
+}
+
+#[test]
+fn l3a_capture_metadata_and_cross_definition_dispatch() {
+    let mut live = session("(define (helper x) (+ x 1))");
+    let output = live
+        .eval(None, "(let [k 10] (fn [y] (helper (+ k y))))", Some("c"))
+        .unwrap();
+    let Value::Heap(id) = output.value else {
+        panic!("expected closure")
+    };
+    let Object::Closure { code, env, .. } = live.vm.heap.get(id) else {
+        panic!("expected closure")
+    };
+    let meta = &live.vm.code_store.get(CodeId(*code as u32)).meta;
+    assert_eq!(meta.captures.len(), env.len());
+    assert_eq!(env, &[Value::Int(10)]);
+    assert_eq!(meta.captures[0].ty, CoreType::Prim(PrimType::Int));
+    assert_eq!(meta.revision, output.revision);
+    assert_eq!(meta.def_id, None);
+    published(live.define_form("app", "(define (helper x) (* x 2))"), 2);
+    assert_eq!(value(&mut live, "(c 1)"), Value::Int(22));
+}
+
+#[test]
+fn l8_splice_preserves_declarations_siblings_and_revision_code_identity() {
+    let mut live = session("; Increment documentation\n(decl inc : Int -> Int)\n(define (inc x) (+ x 1))\n(define (sibling x) (* x 2))");
+    let sibling = DefId("app.sibling".into());
+    let revision = live.active_gen.revisions[&sibling];
+    let code = live.revisions[&revision].entry_code;
+    published(live.define_form("app", "(define (inc x) (+ x 100))"), 2);
+    assert_eq!(live.active_gen.revisions[&sibling], revision);
+    assert_eq!(live.revisions[&revision].entry_code, code);
+    assert_eq!(value(&mut live, "(sibling 3)"), Value::Int(6));
+    let before = live.active_gen.clone();
+    let code_count = live.vm.code_store.live();
+    let bad = "(define (inc x) true)";
+    let candidate = before.modules["app"]
+        .source
+        .replace("(define (inc x) (+ x 100))", bad);
+    let diagnostic = rejected(live.define_form("app", bad));
+    assert!(diagnostic.message.contains("type mismatch"), "{diagnostic}");
+    assert_span(&diagnostic, before.modules["app"].file_id, &candidate, bad);
+    assert!(Rc::ptr_eq(&before, &live.active_gen));
+    assert_eq!(live.vm.code_store.live(), code_count);
+    assert_eq!(value(&mut live, "(inc 1)"), Value::Int(101));
+}
+
+#[test]
+fn l8_append_types_records_and_remove_unused_definition() {
+    let mut live = session("(define (inc x) (+ x 1))");
+    published(live.define_form("app", "(define (twice x) (* x 2))"), 2);
+    published(
+        live.define_form("app", "; Flag docs\n(define-type Flag Off On)"),
+        3,
+    );
+    published(
+        live.define_form("app", "(define-record Point [x : Int])"),
+        4,
+    );
+    let flag = live.active_gen.modules["app"].types["Flag"].0;
+    assert_eq!(
+        live.active_gen.type_metadata[&flag].doc.as_deref(),
+        Some("Flag docs")
+    );
+    let point = live.active_gen.modules["app"].types["Point"].0;
+    assert_eq!(
+        live.active_gen.type_metadata[&point].record_fields,
+        vec!["x"]
+    );
+    assert_eq!(
+        value(&mut live, "(point-x (Point (twice 3)))"),
+        Value::Int(6)
+    );
+    published(live.undefine("app", "inc"), 5);
+    assert!(!live
+        .active_gen
+        .revisions
+        .contains_key(&DefId("app.inc".into())));
+    published(live.define_form("app", "(define (caller x) (twice x))"), 6);
+    let before = live.active_gen.clone();
+    let diagnostic = rejected(live.undefine("app", "twice"));
+    assert!(
+        diagnostic.message.contains("unknown value `twice`"),
+        "{diagnostic}"
+    );
+    let candidate = gneiss::live::splice::undefine(
+        before.modules["app"].file_id,
+        &before.modules["app"].source,
+        "twice",
+    )
+    .unwrap();
+    assert_span(
+        &diagnostic,
+        before.modules["app"].file_id,
+        &candidate,
+        "twice",
+    );
+    assert!(Rc::ptr_eq(&before, &live.active_gen));
+}
+
+#[test]
+fn l8_load_module_replaces_buffer_and_constants() {
+    let mut live = session("(define answer 10)\n(define (read x) (+ answer x))");
+    published(
+        live.load_module(
+            None,
+            "(module app)\n(define answer 40)\n(define (read x) (+ answer x))",
+        ),
+        2,
+    );
+    assert_eq!(value(&mut live, "(read 2)"), Value::Int(42));
+    assert_eq!(live.active_gen.constants.len(), 1);
+}
+
+#[test]
+fn l8_cross_module_signature_refactor_is_atomic() {
+    let mut live = LiveSession::from_sources(BTreeMap::from([
+        (
+            "a".into(),
+            "(module a) (export convert) (define (convert x) (+ x 1))".into(),
+        ),
+        (
+            "b".into(),
+            "(module b) (import a) (define (use x) (a.convert x))".into(),
+        ),
+    ]))
+    .unwrap();
+    let generation = live.active_gen.clone();
+    published(
+        live.apply_edits(BTreeMap::from([
+            (
+                "a".into(),
+                "(module a) (export convert) (define (convert x) (not x))".into(),
+            ),
+            (
+                "b".into(),
+                "(module b) (import a) (define (use x) (if (a.convert x) 42 0))".into(),
+            ),
+        ])),
+        2,
+    );
+    assert_eq!(generation.id, GenId(1));
+    assert_eq!(
+        live.eval(Some("b"), "(use false)", None).unwrap().value,
+        Value::Int(42)
+    );
+}
+
+#[test]
+fn ln2_effectful_initializers_never_execute_or_change_state() {
+    for (form, op) in [
+        ("(define side (io-println \"hi\"))", "io-println"),
+        ("(define boom (panic \"no\"))", "panic"),
+    ] {
+        let mut live = session("(define (inc x) (+ x 1))");
+        live.eval(None, "inc", Some("cb")).unwrap();
+        let before = live.active_gen.clone();
+        let root = live.roots["cb"].value;
+        let codes = live.vm.code_store.live();
+        let candidate = format!("{}{form}\n", before.modules["app"].source);
+        let diagnostic = rejected(live.define_form("app", form));
+        assert!(diagnostic.message.contains("live purity"), "{diagnostic}");
+        assert!(diagnostic.message.contains(if op == "panic" {
+            "app.boom"
+        } else {
+            "app.side"
+        }));
+        assert_span(&diagnostic, before.modules["app"].file_id, &candidate, op);
+        assert!(live.vm.stdout.is_empty());
+        assert!(live.vm.stderr.is_empty());
+        assert!(Rc::ptr_eq(&before, &live.active_gen));
+        assert_eq!(live.vm.code_store.live(), codes);
+        assert_eq!(live.roots["cb"].value, root);
+        assert_eq!(value(&mut live, "(cb 1)"), Value::Int(2));
+    }
+}
+
+#[test]
+fn failed_parse_and_type_edits_preserve_roots_and_generation() {
+    let mut live = session("(define (inc x) (+ x 1))");
+    live.eval(None, "inc", Some("cb")).unwrap();
+    let before = live.active_gen.clone();
+    let root = live.roots["cb"].value;
+    let parse = rejected(live.define_form("app", ")"));
+    assert!(parse.message.contains("mismatched closing delimiter"));
+    assert_eq!(parse.span, Span::new(before.modules["app"].file_id, 0, 1));
+    let form = "(define (inc x) missing)";
+    let candidate = before.modules["app"]
+        .source
+        .replace("(define (inc x) (+ x 1))", form);
+    let diagnostic = rejected(live.define_form("app", form));
+    assert!(diagnostic.message.contains("unknown value `missing`"));
+    assert_span(
+        &diagnostic,
+        before.modules["app"].file_id,
+        &candidate,
+        "missing",
+    );
+    assert!(Rc::ptr_eq(&before, &live.active_gen));
+    assert_eq!(live.roots["cb"].value, root);
+    assert_eq!(value(&mut live, "(cb 1)"), Value::Int(2));
+}
+
+#[test]
+fn ln1_retained_evaluation_snapshot_dispatches_one_generation() {
+    let mut live = session("(define (inc x) (+ x 1))\n(define (twice x) (inc (inc x)))");
+    let old_generation = live.active_gen.clone();
+    let mut old_evaluation = live.vm.clone();
+    let target = DefId("app.twice".into());
+    let callable = Value::Global(old_generation.table.definitions[&target]);
+    published(live.define_form("app", "(define (inc x) (+ x 10))"), 2);
+    assert_eq!(
+        old_evaluation.call(callable, Value::Int(0)).unwrap(),
+        Value::Int(2)
+    );
+    assert_eq!(value(&mut live, "(twice 0)"), Value::Int(20));
+    assert_eq!(old_generation.id, GenId(1));
+    assert_eq!(
+        old_generation.table.definitions[&target],
+        live.active_gen.table.definitions[&target]
+    );
+}
+
+#[test]
+fn untrusted_frontend_is_verified_before_publication() {
+    use gneiss::{
+        core::ir::{CoreProgram, TypeScheme},
+        live::{Frontend, SeedFrontend},
+    };
+    use std::cell::Cell;
+    struct Untrusted(Rc<Cell<bool>>);
+    impl Frontend for Untrusted {
+        fn compile(&self, sources: &BTreeMap<String, String>) -> gneiss::diag::Result<CoreProgram> {
+            let mut program = SeedFrontend.compile(sources)?;
+            if self.0.get() {
+                let def = program
+                    .defs
+                    .iter_mut()
+                    .find(|d| d.id.0 == "app.answer")
+                    .unwrap();
+                def.scheme = TypeScheme {
+                    vars: vec![],
+                    body: CoreType::Prim(PrimType::Bool),
+                };
+            }
+            Ok(program)
+        }
+    }
+    let corrupt = Rc::new(Cell::new(false));
+    let mut live = LiveSession::with_frontend(
+        BTreeMap::from([("app".into(), "(module app)\n(define answer 42)".into())]),
+        Box::new(Untrusted(corrupt.clone())),
+    )
+    .unwrap();
+    live.eval(None, "answer", Some("saved")).unwrap();
+    let before = live.active_gen.clone();
+    let codes = live.vm.code_store.live();
+    corrupt.set(true);
+    let source = "(module app)\n(define answer 43)";
+    let diagnostic = rejected(live.load_module(None, source));
+    assert!(
+        diagnostic.message.contains("Core type mismatch"),
+        "{diagnostic}"
+    );
+    assert_span(
+        &diagnostic,
+        before.modules["app"].file_id,
+        source,
+        "(define answer 43)",
+    );
+    assert!(Rc::ptr_eq(&before, &live.active_gen));
+    assert_eq!(live.roots["saved"].value, Value::Int(42));
+    assert_eq!(live.vm.code_store.live(), codes);
+}
+
+#[test]
+fn incompatible_live_callback_and_adt_edits_leave_roots_intact() {
+    let mut live = session("(define (inc x) (+ x 1))\n(define-type Item (Item Int))");
+    let callback = live.eval(None, "inc", Some("cb")).unwrap();
+    let before = live.active_gen.clone();
+    let codes = live.vm.code_store.live();
+    let diagnostic = rejected(live.define_form("app", "(define (inc x) (not x))"));
+    assert!(
+        diagnostic.message.contains("incompatible live root cb"),
+        "{diagnostic}"
+    );
+    assert_eq!(
+        diagnostic.span,
+        Span::new(before.modules.len() as u32, 0, 3)
+    );
+    assert!(Rc::ptr_eq(&before, &live.active_gen));
+    assert_eq!(live.vm.code_store.live(), codes);
+    assert_eq!(live.roots["cb"].value, callback.value);
+    live.eval(None, "(Item 3)", Some("item")).unwrap();
+    let codes = live.vm.code_store.live();
+    let diagnostic = rejected(live.define_form("app", "(define-type Item (Item Bool))"));
+    assert!(
+        diagnostic.message.contains("incompatible live root item"),
+        "{diagnostic}"
+    );
+    assert_eq!(
+        diagnostic.span,
+        Span::new(before.modules.len() as u32, 0, 8)
+    );
+    assert!(Rc::ptr_eq(&before, &live.active_gen));
+    assert_eq!(live.vm.code_store.live(), codes);
+    assert_eq!(value(&mut live, "(cb 1)"), Value::Int(2));
+}
+
+#[test]
+fn retained_closure_dependency_blocks_signature_changes() {
+    let mut live = session("(define (helper x) (+ x 1))");
+    let expression = "(let [k 10] (fn [y] (helper (+ k y))))";
+    let closure = live.eval(None, expression, Some("c")).unwrap();
+    let before = live.active_gen.clone();
+    let codes = live.vm.code_store.live();
+    let diagnostic = rejected(live.define_form("app", "(define (helper x) (not x))"));
+    assert!(
+        diagnostic.message.contains("incompatible live root c"),
+        "{diagnostic}"
+    );
+    assert_eq!(
+        diagnostic.span,
+        Span::new(before.modules.len() as u32, 0, expression.len())
+    );
+    assert!(Rc::ptr_eq(&before, &live.active_gen));
+    assert_eq!(live.vm.code_store.live(), codes);
+    assert_eq!(live.roots["c"].value, closure.value);
+    assert_eq!(value(&mut live, "(c 1)"), Value::Int(12));
+}
+
+#[test]
+fn eval_captures_output_and_preserves_explicit_gc_roots() {
+    let mut live = session("(define (identity x) x)");
+    let first = live.eval(None, "(io-println \"hello\")", None).unwrap();
+    assert_eq!(first.value, Value::Unit);
+    assert_eq!(first.stdout, "hello\n");
+    assert_eq!(first.stderr, "");
+    assert_eq!(first.gen, GenId(1));
+    live.eval(None, "(let [k 41] (fn [x] (+ k x)))", Some("kept"))
+        .unwrap();
+    let roots = live.roots.values().map(|r| r.value).collect::<Vec<_>>();
+    live.vm.collect(&roots);
+    let next = live.eval(None, "(kept 1)", None).unwrap();
+    assert_eq!(next.value, Value::Int(42));
+    assert!(next.stdout.is_empty());
+    assert!(next.stderr.is_empty());
+}
+
+#[test]
+fn eval_trap_rolls_back_code_snapshots_and_root_rebinding() {
+    let mut live = session("(define (inc x) (+ x 1))");
+    live.eval(None, "inc", Some("saved")).unwrap();
+    let before = live.active_gen.clone();
+    let root = live.roots["saved"].value;
+    let code_count = live.vm.code_store.live();
+    let snapshots = live.snapshots.len();
+    let revisions = live.revisions.len();
+    let expression = "(let [_ (io-println \"before trap\")] (/ 1 0))";
+    let diagnostic = live.eval(None, expression, Some("saved")).unwrap_err();
+    assert!(
+        diagnostic.message.contains("division by zero"),
+        "{diagnostic}"
+    );
+    assert_span(
+        &diagnostic,
+        before.modules.len() as u32,
+        expression,
+        "(/ 1 0)",
+    );
+    assert!(Rc::ptr_eq(&before, &live.active_gen));
+    assert_eq!(live.roots["saved"].value, root);
+    assert_eq!(live.vm.code_store.live(), code_count);
+    assert_eq!(live.snapshots.len(), snapshots);
+    assert_eq!(live.revisions.len(), revisions);
+    assert!(live.vm.stdout.is_empty());
+    assert_eq!(value(&mut live, "(saved 1)"), Value::Int(2));
+}
+
+#[test]
+fn ln2_transitive_effectful_initializer_is_rejected_before_execution() {
+    let mut live = session("(define (emit x) (io-println x))\n(define (forward x) (emit x))");
+    let before = live.active_gen.clone();
+    let codes = live.vm.code_store.live();
+    let form = "(define side (forward \"hi\"))";
+    let candidate = format!("{}{form}\n", before.modules["app"].source);
+    let diagnostic = rejected(live.define_form("app", form));
+    assert!(
+        diagnostic.message.contains("live purity: app.side"),
+        "{diagnostic}"
+    );
+    assert!(
+        diagnostic
+            .message
+            .contains("effectful dependency app.forward"),
+        "{diagnostic}"
+    );
+    let start = candidate.rfind("forward").unwrap();
+    assert_eq!(
+        diagnostic.span,
+        Span::new(
+            before.modules["app"].file_id,
+            start,
+            start + "forward".len()
+        )
+    );
+    assert!(Rc::ptr_eq(&before, &live.active_gen));
+    assert_eq!(live.vm.code_store.live(), codes);
+    assert!(live.vm.stdout.is_empty());
+}
+
+#[test]
+fn polymorphic_roots_instantiate_independently_and_capture_values() {
+    let mut live = session("(define (inc x) (+ x 1))");
+    live.eval(None, "(fn [x] x)", Some("identity")).unwrap();
+    assert_eq!(value(&mut live, "(identity 42)"), Value::Int(42));
+    assert_eq!(value(&mut live, "(identity true)"), Value::Bool(true));
+    live.eval(None, "(fn [x] (identity (inc x)))", Some("wrapped"))
+        .unwrap();
+    published(live.define_form("app", "(define (inc x) (+ x 10))"), 2);
+    assert_eq!(value(&mut live, "(wrapped 2)"), Value::Int(12));
+}
