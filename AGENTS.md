@@ -10,6 +10,7 @@ Read these before making architectural or language changes:
 - [docs/core-contract.md](docs/core-contract.md) — Stage 0 specification: lexical rules, grammar, static/dynamic semantics, implicit prelude (`Option`, `Result e a`, `Pair`), primitives, explicitly-typed Core IR schema, Rust verifier rules, live-state acceptance scenarios, and `P1`–`P6` / `N1`–`N9` conformance cases.
 - [docs/stage2-contract.md](docs/stage2-contract.md) — Stage 2 specification: canonical S-expr Core IR interchange (`emit-core`/`verify-core`/`run-core`), `lib/gneiss/*` stdlib contracts, Gneiss reader/CST, and deterministic formatter.
 - [docs/stage3-contract.md](docs/stage3-contract.md) — Stage 3–4 specification: self-hosted `lib/gneiss/compiler/*` front end, bit-exact `TypeId` hashing, purely functional Union-Find, differential parity, and Stage 1 → 2 → 3 fixed-point bootstrap.
+- [docs/stage5-contract.md](docs/stage5-contract.md) — Stage 5–6 specification: Slynk/nREPL-style live server, reclaimable `CodeStore`, multi-granularity updates (`eval`, `define-form`, `load-module`, `load-project`), incompatible-change repair protocol, editor/agent info layer, closure inspection, revision GC, and S-expr wire protocol.
 
 ### Bootstrap Roadmap
 | Stage | Deliverable | Status |

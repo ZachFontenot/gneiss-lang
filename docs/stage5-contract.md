@@ -1,0 +1,288 @@
+# Gneiss Stage 5–6 Contract (Live Server, Multi-Granularity Updates, Info Layer, Repair & Revision GC)
+
+This document specifies **Stages 5–6** of the Gneiss bootstrap roadmap (see [language-and-bootstrap.md](language-and-bootstrap.md), [core-contract.md](core-contract.md), and [stage3-contract.md](stage3-contract.md)).
+
+Rather than building an internal-only live evaluator and bolting editor/agent tooling on later, Stages 5–6 define a **multipurpose Slynk/Swank/nREPL-style live server** (`LiveSession` + canonical S-expr wire protocol) that serves two first-class clients over the same verified backend:
+
+1. **Interactive editor integration (Emacs `gneiss-mode` / REPL):** send a single expression, a single definition (`C-c C-c`), a whole module/buffer (`C-c C-k`), or a multi-module project update; query inferred types at point (`eldoc`), symbol docs/definitions (`xref`), completions, reverse references, and live closure/heap inspection.
+2. **Agentic & programmatic harnesses:** submit structured edits and multi-module refactors, inspect structured repair conditions and live heap obstacles, apply generation-guarded repair actions, and query live program metadata over stdio or localhost TCP.
+
+**Explicit Stage 5–6 non-goals:** No weakening or bypass of `src/core/verify.rs` (every candidate and eval still passes independent Core verification before bytecode compilation or installation), no Stage 0 surface grammar or primitive additions, no multi-generation coexistence for incompatible ADT layouts (initially reject until live obstacles are replaced or released), no general mutable references or concurrent multi-threaded VM evaluation, and no Stage 7 self-hosted Gneiss REPL / Ctrl-C rollback harness or Emacs minor-mode UI implementation yet (Stage 7 builds directly on the protocol and server specified here).
+
+---
+
+## 1. Architecture & Ownership Boundary
+
+The live runtime kernel and protocol dispatcher live inside the permanent Rust trust boundary (`#![forbid(unsafe_code)]`) so live publication, type/symbol queries, heap inspection, obstacle scanning, and revision reclamation are directly backed by `core::verify` and the handle-indexed `Heap` slab.
+
+| Component | Location | Responsibility |
+| --- | --- | --- |
+| `CodeStore` & `CodeMeta` | `src/vm/bytecode.rs`, `src/vm/compile.rs`, `src/vm/vm.rs` | Slab-allocated `Option<CodeChunk>` arena indexed by `CodeId(u32)` with per-chunk `RevisionId`, `DefId`, creation `Span`, and capture metadata (`name`, `CoreType`) for closure inspection and reclamation |
+| Live kernel (`LiveSession`) | `src/live/mod.rs`, `src/live/store.rs`, `src/live/splice.rs` | Immutable `Generation`s, content-addressed `RevisionStore` (SCC-aware revision hashing), `SourceSnapshot` store, typed `LiveRoot` registry, coherent evaluation, multi-granularity updates (`eval`, `define-form`, `undefine`, `load-module`, `load-project`), compatible publication |
+| Repair & obstacle engine | `src/live/repair.rs` | `Candidate`, structured `Condition`s, generation-guarded `RepairAction`s, BFS heap obstacle scanner (live closures + live ADT values), atomic multi-def + root commit, shelve/discard/rebase |
+| Information layer, inspection, GC & manifest | `src/live/info.rs`, `src/live/inspect.rs`, `src/live/gc.rs`, `src/live/manifest.rs` | Editor/agent queries (`describe-symbol`, `type-at`, `completions`, `find-references`, `list-modules`), closure/value inspection with BFS retaining paths, `why-live`, heap+revision+code+snapshot GC, crash-safe temp+rename manifest recovery |
+| S-expr wire protocol & server | `src/live/protocol.rs`, `src/live/server.rs`, `src/main.rs` | Versioned canonical S-expr request/response codec and `gneiss serve [--stdio \| --listen 127.0.0.1:<port>] [--root <dir>]... [<entry.gneiss>]` |
+
+**Frontend independence:** `LiveSession` compiles source modules via a pluggable `Frontend` trait (defaulting to the Rust seed for fast in-process Stage 5–6 testing, with the self-hosted Gneiss compiler pluggable in Stage 7) — **always** feeding the resulting `CoreProgram` through `core::verify::verify` before bytecode compilation or installation.
+
+---
+
+## 2. Core Data Model
+
+### 2.1 Reclaimable `CodeStore` & Capture Metadata
+
+Existing batch execution (`Program` + `Vm::new`) stays backward-compatible. For live execution, compiled chunks live in a non-moving slab `CodeStore` indexed by `CodeId(u32)` (mirroring `Heap`'s `GcId(u32)` design):
+
+```rust
+pub struct CodeId(pub u32);
+
+pub struct CaptureMeta {
+    pub name: String,     // Source/local binder name (or synthetic "$capN" if unnamed)
+    pub ty: CoreType,     // Exact CoreType of the captured slot
+}
+
+pub struct CodeMeta {
+    pub revision: RevisionId,
+    pub def_id: Option<DefId>,      // None for anonymous eval / root expressions
+    pub span: Span,                 // Creation span in the revision's SourceSnapshot
+    pub captures: Vec<CaptureMeta>, // Parallel to Object::Closure.env
+}
+
+pub struct CodeChunk {
+    pub code: Code,
+    pub meta: CodeMeta,
+}
+```
+
+- `CodeStore` reuses freed `None` slots before appending, allowing unreachable `CodeChunk`s to be reclaimed without invalidating live `CodeId`s held by `Object::Closure` or active `CallFrame`s.
+
+### 2.2 Content-Addressed Revisions & Source Snapshots
+
+```rust
+pub struct RevisionId(pub u64);
+pub struct SnapshotId(pub u64);
+pub struct GenId(pub u64);
+```
+
+- **`SourceSnapshot`** (`SnapshotId`): immutable `BTreeMap<FileId, SourceFile>` (path + UTF-8 source text) retained only while at least one reachable `Revision` references it.
+- **`Revision`** (`RevisionId`): immutable record for one checked top-level definition or anonymous eval expression:
+  - `id: RevisionId` — deterministic 64-bit FNV-1a hash computed per SCC in canonical order over the canonical `CoreDef` S-expr, resolved `TypeId`s, and external dependency `RevisionId`s (SCC members reference each other as `scc:<DefId>`).
+  - `def_id: Option<DefId>` (`Some(id)` for module definitions; `None` for anonymous evals).
+  - `core_def: CoreDef` (retained for `type-at`, inspection, and dependency queries).
+  - `scheme: TypeScheme` (closed, verified).
+  - `deps: Vec<DepRef>` (exact minimal verified dependencies).
+  - `code_ids: Vec<CodeId>` (entry chunk + inner closure chunks) and `entry_code: CodeId`.
+  - `is_function: bool` (`matches!(core_def.body, CoreExpr::Lam { .. })`).
+  - `snapshot: SnapshotId`, `span: Span`, `doc: Option<String>` (leading `;` comment block immediately preceding the definition or its paired `decl`).
+
+### 2.3 Immutable `Generation` & Typed `LiveRoot`s
+
+- **`Generation`** (`GenId`, starting at `GenId(1)` on initial load and monotonically incrementing by `+1` on every committed publication):
+  - `id: GenId`
+  - `table: Rc<GenTable>` — immutable `DefId -> GlobalId` registry and `GlobalId -> CodeId` dispatch table. Compatible updates **preserve every existing `GlobalId`**; newly added definitions append fresh `GlobalId`s and never renumber existing ones.
+  - `modules: BTreeMap<String, LoadedModule>` — current authoritative source text, optional disk path, `FileId`, exports, resolved value/type scope, and top-level form index for each loaded module.
+  - `types: BTreeMap<TypeId, CoreTypeDecl>` — active nominal type declarations (plus per-type `doc`, `record_fields`, and originating module).
+  - `revisions: BTreeMap<DefId, RevisionId>` — installed revision per definition.
+  - `constants: BTreeMap<GlobalId, Value>` — evaluated values of installed pure non-function constants.
+  - Reverse dependency index (`type_dependents: BTreeMap<TypeId, BTreeSet<DefId>>`, `def_dependents: BTreeMap<DefId, BTreeSet<DefId>>`) derived directly from verified `CoreDef.deps`.
+- **`LiveRoot`**:
+  - Named session root: `roots: BTreeMap<String, LiveRoot>` with `LiveRoot { value: Value, ty: CoreType, created_gen: GenId, origin_revision: Option<RevisionId> }`.
+  - All `LiveRoot.value`s and `Generation.constants` values are GC roots for `Vm::collect`.
+
+---
+
+## 3. Multi-Granularity Updates, Evaluation Coherence & Purity
+
+All four update granularities flow through the **exact same** resolve → infer → `core::verify` → purity → compatibility/obstacle pipeline, so safety guarantees never depend on how an edit was submitted.
+
+### 3.1 Four Update & Evaluation Granularities
+
+1. **Expression / Root Evaluation (`eval`):**
+   - Inputs: `module: Option<String>` (defaults to entry module), `expr: String`, `bind_root: Option<String>`.
+   - Parses, type-checks, and verifies `expr` in the target module's full scope (including module-private definitions and, when `module` matches the session scope, optionally referencing named roots via explicit `call-root` or root bindings).
+   - Compiles under its own anonymous `Revision` (capturing its `deps` and `SourceSnapshot`), executes coherently against a snapshot `Rc<GenTable>` of `active_gen`, and returns `{ value_summary, ty, stdout, stderr, gen_id, revision_id }`.
+   - If `bind_root` is `Some(name)`, binds `roots[name]` to the resulting `LiveRoot` (which becomes visible to obstacle detection, inspection, and GC).
+2. **Single Top-Level Form (`define-form` / `undefine` — Emacs `C-c C-c`):**
+   - Inputs for `define-form`: `module: String`, `source: String` (one top-level form: `define`, `define-fn`, `decl`, `define-type`, `define-record`, or a paired `(decl name : T)` + `(define ...)`), optional `origin: Option<SourceOrigin>` (file path + line/byte offset for editor diagnostics).
+   - **Deterministic splice semantics** against the module's current source text:
+     - Parses the incoming form(s) and inspects the declared item name(s).
+     - Replaces the existing top-level form(s) with the same name in `module` (preserving all other imports, exports, types, and definitions in `module`), or appends the new form at the end of `module` if no definition/type with that name exists yet.
+     - **Paired `decl` rule:** Sending `(define (f x) ...)` alone preserves an existing `(decl f : ...)` for `f` in that module (so editing a function body checks against its existing `decl`); sending `(decl f : ...)` + `(define (f x) ...)` replaces both; sending `(decl f : ...)` alone updates `f`'s `decl` (rechecking `f`'s existing body against the new signature!).
+     - Sending `(define-type T ...)` or `(define-record R ...)` replaces the existing type/record declaration of `T`/`R` (generating a new `TypeId` if its definition changed).
+   - Inputs for `undefine`: `module: String`, `name: String` — removes the named top-level definition (and any paired `decl`) or type declaration from `module` and runs the full impact/obstacle check.
+   - Because `RevisionId` is content-addressed per SCC, unchanged definitions in `module` reuse their existing `RevisionId` and `CodeId` without recompilation!
+3. **Whole Module / Buffer (`load-module` — Emacs `C-c C-k`):**
+   - Inputs: `path: Option<String>`, `source: String` (complete module file beginning with `(module ...)`).
+   - Replaces that module's source in the session (or adds a new module if not yet loaded) and re-checks the module plus all transitive dependent modules in `active_gen`.
+4. **Package / Multi-Module Project (`load-project` / `apply-edits`):**
+   - Inputs: either a set of module source overlays (`edits: BTreeMap<String, String>` keyed by module path or file path) or a project entry + `--root` directories to load/reload from disk.
+   - Evaluates all module edits together as **one atomic candidate** — enabling cross-module signature or ADT refactors (editing module `A` and its callers in module `B` together) to commit coherently in a single `GenId` bump.
+
+### 3.2 Evaluation Coherence, Callable Dispatch & Live Purity
+- **Single-generation coherence:** Every evaluation captures `Rc<GenTable>` (and `active_gen`) at entry and observes that immutable generation from start to finish. Publications occur only at evaluation boundaries.
+- **Callable dispatch (Stage 0 rule):**
+  - `Value::Global(GlobalId)` dispatches via active `GenTable` (Scenarios 1 & 3a).
+  - `Object::Closure { code, multi, env }` (including partial applications) pins its `CodeId` and captured `env` (Scenario 2).
+  - Cross-definition calls stay uniform unary curried (`Apply`); `ApplyN` stays intra-revision.
+- **Live installation purity (Stage 5 initial rule):**
+  - Candidate checking never executes arbitrary user initializers.
+  - Top-level definitions in live updates must be syntactic functions (`CoreExpr::Lam`) or **pure constants** (verified statically on `CoreDef.body`: no `io-*` primitives, no `panic`, and acyclic per `resolve::groups`). Effectful top-level non-function definitions are rejected cleanly with a `CompileError` naming the offending `DefId` and `Span`.
+
+---
+
+## 4. Compatibility Checking & Incompatible-Change Repair Protocol
+
+### 4.1 Compatibility Rules
+- Two `TypeScheme`s are **compatible** iff they are exact alpha-equivalents (canonicalizing `TyVarId`s sequentially `0, 1, ...` by order of first appearance in `scheme.body`, matching `vars`, `body`, `TypeId`s, and calling convention).
+- Any change to a `define-type` or `define-record` yields a distinct `TypeId` (SCC-aware FNV-1a) and is treated as **incompatible** if any unaffected definition or retained live root references the old `TypeId`.
+
+### 4.2 Fast-Path Compatible Publication
+When any update (`define-form`, `undefine`, `load-module`, `load-project`/`apply-edits`) passes parse → resolve → infer → `core::verify` → purity AND introduces zero incompatible callers, zero live closure obstacles, and zero live value obstacles:
+- Compile only new/changed revisions into `CodeStore` (unchanged revisions keep their existing `RevisionId`/`CodeId`).
+- Evaluate any new/changed pure constants against the candidate `GenTable`.
+- Atomically publish `GenId(active + 1)` and return `PublishOutcome::Published { new_gen, updated_defs, unchanged_defs }`.
+
+### 4.3 Incompatible Candidate, Conditions & Generation-Guarded Repair Actions
+If an update has compile/verify errors, incompatible callers, or live heap obstacles, `active_gen` stays **completely unchanged** and the kernel opens a `Candidate` (`CandidateId`, `base_gen: GenId`), returning `PublishOutcome::NeedsRepair { candidate, base_gen, conditions }`:
+
+```rust
+pub struct CandidateId(pub u64);
+
+pub enum Condition {
+    CompileError {
+        diagnostic: Diagnostic,
+    },
+    IncompatibleCaller {
+        def_id: DefId,
+        changed_target: DefId,
+        expected_scheme: TypeScheme,
+        actual_scheme: Option<TypeScheme>,
+        span: Span,
+    },
+    LiveClosureObstacle {
+        root: String,
+        path: RetainingPath,
+        gc_id: GcId,
+        revision: RevisionId,
+        def_id: Option<DefId>,
+        changed_target: ObstacleTarget, // Def(DefId) | Type(TypeId)
+        reason: String,
+    },
+    LiveValueObstacle {
+        root: String,
+        path: RetainingPath,
+        gc_id: GcId,
+        old_type_id: TypeId,
+        type_name: String,
+    },
+}
+```
+
+**Deterministic BFS heap obstacle scan:**
+Starting from sorted `roots` (excluding any root already staged for replacement/release in the candidate), traverse `Vector`, `Adt`, `Closure.env`, `Ctor.args`, `Prim.args`, and `IntMap`/`StrMap` values:
+- `Object::Adt(ctor_id, _)` or `Object::Ctor { ctor, .. }` whose `ctor.ty` is removed/replaced → `LiveValueObstacle`.
+- `Object::Closure { code, .. }` whose `Revision.deps` contains a `DepRef::Def` with missing/incompatible candidate scheme or a `DepRef::Type` in removed/replaced types → `LiveClosureObstacle`.
+- `Value::Global(gid)` referring to a removed or incompatibly changed `DefId` → `LiveClosureObstacle` naming the root and path.
+
+**Generation-guarded `RepairAction`s (each mutating action carries `expected_gen: GenId`):**
+- `DefineForm { candidate, expected_gen, module, source }` — splice a single-def fix into the candidate and recheck!
+- `EditSources { candidate, expected_gen, edits: BTreeMap<String, String> }` — update one or more full modules in the candidate and recheck.
+- `ReplaceRoot { candidate, expected_gen, root, expr }` — stage a replacement expression (verified against the candidate; evaluated and installed atomically on commit).
+- `ReleaseRoot { candidate, expected_gen, root }` — stage removal of `root` on commit.
+- `RetryCommit { candidate, expected_gen }` — re-verify; if zero conditions remain, evaluate staged replacement roots against the new generation and commit `GenId(active + 1)` + root updates **atomically**.
+- `Shelve { candidate, expected_gen }` / `Discard { candidate, expected_gen }`
+- `Rebase { candidate }` — rebase a stale candidate's edits & staged root plan onto the current `active_gen`, returning freshly checked conditions guarded by the new `active_gen`.
+
+**Stale-action invariant (Scenario 6):** Any mutating action with `expected_gen != active_gen` is rejected immediately with `RepairError::StaleGeneration { expected, active }` without modifying session or candidate state.
+
+---
+
+## 5. Information Layer, Inspection, Revision GC & Manifest
+
+### 5.1 Editor & Agent Information Layer (`src/live/info.rs`)
+Designed to power both Emacs (`eldoc`, `xref`, `completion-at-point`, doc buffers) and agentic introspection from the single verified `Generation` truth:
+
+- **`describe-symbol(module, name)`:** Resolves `name` in `module`'s scope (including qualified names like `str.join` and prelude/primitives) and returns:
+  - `kind`: `def` | `ctor` | `type` | `record` | `prim`
+  - `canonical_name`: e.g. `gneiss.str.join`
+  - `scheme` (formatted + structured `TypeScheme`) or `type_decl` (params, constructors, record fields, `TypeId`)
+  - `location`: `Option<(file_path, Span, line, col)>`
+  - `doc`: `Option<String>` (leading `;` comment block above the definition/decl/type)
+  - `revision_id`: `Option<RevisionId>`
+  - `deps`: direct `DefId` and `TypeId` dependencies
+  - `dependents`: reverse dependents in the active generation
+- **`type-at(module, byte_offset)`:** Walks the module's verified `CoreDef`s whose `Span` contains `byte_offset`, descends to the innermost `CoreExpr` / binder covering `byte_offset`, and computes its exact `CoreType` using syntax-directed Core typing (zero re-inference!), returning `{ span, ty, symbol: Option<DefId> }`.
+- **`find-references(target)`:** Given a `DefId` or `TypeId`, returns every dependent `DefId` in `active_gen` (from the verified reverse dependency index) along with exact reference `Span`s and file paths.
+- **`list-modules()` / `list-module(module)` / `completions(module, prefix)`:** Lists loaded modules, all exported/local symbols in a module (with kind + `TypeScheme`), and prefix-filtered completion candidates in `module`'s lexical/import scope (including qualified prefixes like `vec.`).
+
+### 5.2 Value & Closure Inspection (`src/live/inspect.rs`)
+- **`inspect-root(name)` / `inspect-gc-id(gc_id)`:**
+  - For closures: `{ gc_id, code_id, revision, def_id, span, source_excerpt, captures: [{ name, ty, value }], retaining_paths }`.
+  - For ADTs/collections/primitives: `{ kind, ty, type_id, ctor_name, fields/elements, retaining_paths }`.
+  - `retaining_paths`: deterministic shortest BFS paths from every named root over the `Heap` slab (e.g. `Root("r") -> Vec[0] -> Closure#42`).
+
+### 5.3 Revision, Code & Snapshot GC (`src/live/gc.rs`)
+- **`why-live(revision)`:** Reports every retention reason (`ActiveGeneration`, `PinnedGeneration`, `ActiveFrame`, `LiveClosure { root, path, gc_id }`, `LiveRootOrigin { root }`, `Candidate`).
+- **`gc-revisions()`:** Runs `Vm::collect` over all live roots, marks reachable `RevisionId`s / `CodeId`s / `SnapshotId`s, reclaims unmarked `CodeChunk`s, `Revision`s, and `SourceSnapshot`s, and returns `ReclaimReport { heap_freed, revisions_freed, code_chunks_freed, snapshots_freed, live_revisions, live_code_chunks, live_snapshots }`.
+
+### 5.4 Crash-Safe Publication Manifest (`src/live/manifest.rs`)
+- Optional directory-backed `ManifestStore` persists committed generations to `manifest.gneiss-gen` via write-to-`manifest.gneiss-gen.tmp.<pid>.<seq>` → `File::sync_all()` → atomic `fs::rename`.
+- On reload, any leftover `.tmp.*` file is ignored and cleaned up, recovering the last complete committed generation accurately.
+
+---
+
+## 6. Slynk/nREPL-Style S-Expression Protocol (`src/live/protocol.rs`, `src/live/server.rs`)
+
+### 6.1 Wire Framing & Format
+Canonical S-expressions (one complete S-expr per message, newline-delimited, using our existing Stage 0 S-expr lexer so Emacs `(read)` and Gneiss `gneiss.reader` parse responses natively with zero external dependencies):
+
+- **Request:** `(req <id:Int> <op:Atom> (<key> <val>)...)`
+- **Success response:** `(res <id:Int> (ok <payload>))`
+- **Error response:** `(res <id:Int> (err <code:Atom> <message:String> <details>...))`
+  - Well-known error codes: `parse-error`, `stale-generation`, `unknown-module`, `unknown-symbol`, `unknown-root`, `unknown-candidate`, `runtime-trap`, `invalid-request`.
+
+### 6.2 Core Operations
+- **Session & eval:** `status`, `eval`, `call-root`, `list-roots`, `release-root`
+- **Multi-granularity updates:** `define-form`, `undefine`, `load-module`, `load-project`
+- **Repair protocol:** `candidate-status`, `repair-define-form`, `repair-edit`, `repair-replace-root`, `repair-release-root`, `repair-retry`, `repair-rebase`, `repair-shelve`, `repair-discard`
+- **Editor / agent info layer:** `describe-symbol`, `type-at`, `find-references`, `list-modules`, `list-module`, `completions`
+- **Introspection & GC:** `inspect-root`, `inspect-gc`, `why-live`, `gc-revisions`
+
+### 6.3 CLI Entrypoint (`gneiss serve`)
+- `gneiss serve --stdio [--root <dir>]... [<entry.gneiss>]` — reads S-expr requests from stdin, writes S-expr responses to stdout (flushed per response; program `io-println` output is captured into the `eval` response's `stdout` field rather than corrupting the protocol stream!).
+- `gneiss serve --listen 127.0.0.1:<port> [--root <dir>]... [<entry.gneiss>]` — binds localhost TCP (port `0` prints the bound `(server-ready (port <N>))` line to stdout for zero-race Emacs/harness startup!) and handles sequential session requests on a connection.
+
+---
+
+## 7. Implementation Slices & Acceptance Cases
+
+### 7.1 Implementation Slices
+
+| Slice | Modules & Tests | Goal |
+| --- | --- | --- |
+| **5.1** | `src/vm/{bytecode,compile,vm}.rs` (`CodeStore`, `CodeMeta`), `src/live/{mod,store,splice}.rs` + `tests/stage5_live.rs` | Reclaimable `CodeStore` with capture metadata, SCC-aware `RevisionId`, `SourceSnapshot`, immutable `Generation`, typed `LiveRoot`s, pure-constant check, coherent `eval`, all 4 update granularities (`eval`, `define-form`/`undefine`, `load-module`, `load-project`), compatible `GenTable` publication (`L1`, `L2`, `L3a`, `L8`, `LN1`, `LN2`) |
+| **5.2** | `src/live/repair.rs` + `tests/stage6_repair.rs` | Incompatible-change `Candidate`, `Condition`s, BFS heap obstacle scanner, generation-guarded `RepairAction`s (including `DefineForm` inside a candidate), stale-action rejection, shelve/discard/rebase, atomic multi-def + root commit (`L3b`, `L4`, `L5`, `L6`, `LN3`–`LN5`) |
+| **5.3** | `src/live/{info,inspect,gc,manifest}.rs` + `tests/stage6_inspect_gc.rs` | Editor/agent info layer (`describe-symbol`, `type-at`, `find-references`, `completions`, `list-module`), closure/value inspection with source excerpts & BFS retaining paths, `why-live`, heap+revision+code+snapshot GC, atomic manifest recovery (`L7`, `L9`, `LN6`) |
+| **5.4** | `src/live/{protocol,server}.rs`, `src/main.rs` (`gneiss serve`) + `tests/stage6_server.rs` | Versioned S-expr protocol codec, `--stdio` and `--listen 127.0.0.1:<port>` server, stdout capture isolation, end-to-end wire tests covering eval, `define-form`, info queries, incompatible repair, and inspection/GC (`L10`, `LN7`) |
+
+### 7.2 Positive Acceptance Cases (`L1`–`L10`)
+- **L1 (Stored named function — Scenario 1):** Live root `cb = inc` (`(cb 1) == 2`). Compatible single-def `define-form` edit to `inc` (now adds 10) publishes `gen + 1`; `(cb 1)` returns `11`.
+- **L2 (Partial application pinned — Scenario 2):** Live root `add5 = (add 5)`. Compatible edit to `add` (`(+ x (* y 2))`) publishes `gen + 1`; `(add5 3)` stays pinned (`8`), `(add 5 3)` returns `11`, and wrapper `(fn [y] (add 5 y))` returns `11`.
+- **L3a (Closure capturing local data + compatible callee edit — Scenario 3a):** Live root `c = (let [k 10] (fn [y] (helper (+ k y))))`. Compatible edit to `helper : Int -> Int` publishes `gen + 1`; `(c 1)` calls new `helper` with `k = 10`.
+- **L3b (Closure capturing local data + incompatible callee edit — Scenario 3b):** Incompatible edit to `helper : Int -> String` opens a candidate with `LiveClosureObstacle` naming root `c` (path + revision) and incompatible callers; `active_gen` stays untouched and `(c 1)` still succeeds.
+- **L4 (Changed function return type + multi-def atomic repair — Scenario 4):** `f : Int -> Int`, caller `g` uses `(+ (f 1) 1)`. Single-def edit changing `f` to return `String` opens candidate listing `IncompatibleCaller(g)`. Applying `RepairAction::DefineForm` updating `g` + `RetryCommit` publishes both atomically into `gen + 1`.
+- **L5 (Changed ADT layout + live-value obstacle repair — Scenario 5):** `(define-type Box (Box Int))`, live root `b = (Box 42)`. Editing `Box` to `(Box Int String)` assigns a distinct `TypeId` and reports `LiveValueObstacle(b, old_type_id)`. Staging `ReplaceRoot("b", "(Box 42 \"ok\")")` (or `ReleaseRoot("b")`) + caller updates + `RetryCommit` commits atomically into `gen + 1`.
+- **L6 (Stale repair action + rebase — Scenario 6):** Candidate `C1` opens at `gen 5`; another compatible edit publishes `gen 6`. Submitting any `C1` action guarded by `gen 5` fails with `StaleGeneration { expected: 5, active: 6 }` without mutating state; `Rebase(C1)` rechecks against `gen 6` and allows commit with `expected_gen: 6`.
+- **L7 (Retained old revision inspection & GC reclamation — Scenario 7):** Live root `r` holds an anonymous closure from `gen 1`; compatible updates advance to `gen 4`. `inspect-root("r")` reports creation `Span`, `gen 1` `RevisionId`, original `SourceSnapshot` excerpt, captured binding name/type/value, and retaining path `Root("r")`. `why-live` cites `LiveClosure("r")` and `gc-revisions` cannot reclaim it. After `release-root("r")` + `gc-revisions`, the closure, `CodeChunk`, `Revision`, and `SourceSnapshot` are reclaimed.
+- **L8 (Multi-granularity update parity):** Updating a single definition via `define-form` preserves sibling definitions, existing `decl`s, and unchanged `RevisionId`s; `load-module` replaces a full buffer; `load-project` / `apply-edits` commits a cross-module signature refactor atomically across two modules in a single generation bump.
+- **L9 (Editor & agent information layer):** `describe-symbol` returns accurate `TypeScheme`, doc-comment, span, deps, and reverse dependents (updating immediately after live edits); `type-at` returns exact innermost `CoreType` + `Span` at subexpression offsets; `completions` lists in-scope & qualified symbols; `find-references` reports all cross-module callers.
+- **L10 (S-expr server over stdio & localhost TCP):** `gneiss serve --stdio` and `--listen 127.0.0.1:0` handle valid S-expr requests cleanly (with `io-println` isolated into `eval`'s `stdout` payload), executing live `define-form`, `eval`, `describe-symbol`, `type-at`, incompatible repair, and `inspect-root` + `gc-revisions` end-to-end.
+
+### 7.3 Negative & Edge Cases (`LN1`–`LN7`)
+- **LN1 (Active-evaluation coherence):** An active evaluation observes a single immutable `GenTable` from entry to return.
+- **LN2 (Effectful top-level live constant rejected):** Proposing `(define side (io-println "hi"))` or `(define boom (panic "no"))` fails purity with exact `DefId` and `Span` without executing the initializer or changing `active_gen`.
+- **LN3 (Failed candidate leaves installed generation intact):** Syntax, resolve, infer, or `core::verify` failure leaves `active_gen`, all `LiveRoot`s, and behavior unchanged.
+- **LN4 (Commit rejected while obstacles remain):** `RetryCommit` with unresolved `IncompatibleCaller`, `LiveClosureObstacle`, or `LiveValueObstacle` fails without advancing `active_gen` or applying staged root plans.
+- **LN5 (Invalid replacement root rejected):** Staging `ReplaceRoot` with an ill-typed or trapping expression fails cleanly without corrupting the existing root or advancing `active_gen`.
+- **LN6 (Interrupted manifest recovery):** A truncated/corrupt `.tmp.*` manifest alongside a valid committed `manifest.gneiss-gen` is ignored/cleaned up on reload, recovering the last complete committed generation.
+- **LN7 (Malformed / invalid protocol requests):** Malformed S-exprs, unknown ops, missing fields, or stale `expected-gen` over `gneiss serve` return structured `(res <id> (err <code> <msg> ...))` without crashing or corrupting the live server session.
