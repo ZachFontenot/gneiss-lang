@@ -431,6 +431,26 @@ fn s3_n1_parser_diagnostics_match_reason_and_exact_span() {
     }
 }
 
+#[test]
+fn absolute_import_is_rejected_by_both_parsers() {
+    let source = "(module test) (import /tmp/example)";
+    let start = source.find("/tmp/example").unwrap();
+    let expected_span = Span::new(37, start, start + "/tmp/example".len());
+    let error = parser::parse(37, source).unwrap_err();
+    assert_eq!(error.message, "invalid module path");
+    assert_eq!(error.span, expected_span);
+    assert_eq!(
+        parser_harness().parse(source, false),
+        c(
+            "Err",
+            vec![c(
+                "Diagnostic",
+                vec![expected_span.canon(), error.message.canon()],
+            )],
+        ),
+    );
+}
+
 const CORE_CORPUS: &str = r##"(module test)
 (import gneiss.compiler.core as c)
 (import gneiss.compiler.prims as p)

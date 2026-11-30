@@ -253,6 +253,7 @@ All arithmetic and equality primitives are **monomorphic**. Overflow on `Int` (i
 ## 4. Module & Import Rules
 
 - **File mapping:** One source file per module. Module `(module a.b.c)` maps to `a/b/c.gneiss` relative to configured source roots.
+- **Relative module paths:** Paths in `module` and `import` forms must not start with `/`. Absolute module paths are rejected during parsing with `invalid module path` at the path token. For example, `(import std.vec)` is valid; `(import /tmp/example)` is invalid. Entry-file and source-root CLI arguments may still be absolute filesystem paths.
 - **Acyclic graph:** Module import cycles are a static compile error in Stage 0.
 - **Exports:**
   - If `(export ...)` is present, only listed definitions and types are visible to importers. Exporting an ADT `UIdent` exports the type and all its constructors; exporting a record `UIdent` exports the type, its constructor, and all generated field accessors and updaters.

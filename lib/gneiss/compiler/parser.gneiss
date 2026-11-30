@@ -139,7 +139,9 @@
   (atom
     s
     (fn [n]
-      (if (vec.all? (fn [p] (and (lower p) (not (reserved p)))) (segments n))
+      (if (and
+            (not (str.starts-with? "/" n))
+            (vec.all? (fn [p] (and (lower p) (not (reserved p)))) (segments n)))
         (continuation n)
         (error s "invalid module path")))))
 (define (export-item s continuation)

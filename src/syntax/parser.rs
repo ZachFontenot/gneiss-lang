@@ -65,9 +65,10 @@ fn reserved(s: &str) -> bool {
 }
 fn module_path(s: &Sexp) -> Result<String> {
     let name = atom(s)?;
-    if !name
-        .split('.')
-        .all(|part| lexer::lower(part) && !reserved(part))
+    if name.starts_with('/')
+        || !name
+            .split('.')
+            .all(|part| lexer::lower(part) && !reserved(part))
     {
         return Err(err(s, "invalid module path"));
     }
