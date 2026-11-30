@@ -1,0 +1,367 @@
+(module gneiss.compiler.hash)
+(import gneiss.str as str)
+(export hash->hex16 hash->u64-dec hex16->dec)
+
+; Unsigned arithmetic stays in base 65536; no intermediate exceeds 2^33.
+; The representation is private, including the pre-high-bit FNV state.
+(define-type U64 (U64 Int Int Int Int))
+
+; The 16 by 16 nibble XOR table is allocated once at module initialization,
+; never in the per-byte hot path. Entry 16*a+b is a XOR b.
+(define xor-nibbles
+  [0
+    1
+    2
+    3
+    4
+    5
+    6
+    7
+    8
+    9
+    10
+    11
+    12
+    13
+    14
+    15
+    1
+    0
+    3
+    2
+    5
+    4
+    7
+    6
+    9
+    8
+    11
+    10
+    13
+    12
+    15
+    14
+    2
+    3
+    0
+    1
+    6
+    7
+    4
+    5
+    10
+    11
+    8
+    9
+    14
+    15
+    12
+    13
+    3
+    2
+    1
+    0
+    7
+    6
+    5
+    4
+    11
+    10
+    9
+    8
+    15
+    14
+    13
+    12
+    4
+    5
+    6
+    7
+    0
+    1
+    2
+    3
+    12
+    13
+    14
+    15
+    8
+    9
+    10
+    11
+    5
+    4
+    7
+    6
+    1
+    0
+    3
+    2
+    13
+    12
+    15
+    14
+    9
+    8
+    11
+    10
+    6
+    7
+    4
+    5
+    2
+    3
+    0
+    1
+    14
+    15
+    12
+    13
+    10
+    11
+    8
+    9
+    7
+    6
+    5
+    4
+    3
+    2
+    1
+    0
+    15
+    14
+    13
+    12
+    11
+    10
+    9
+    8
+    8
+    9
+    10
+    11
+    12
+    13
+    14
+    15
+    0
+    1
+    2
+    3
+    4
+    5
+    6
+    7
+    9
+    8
+    11
+    10
+    13
+    12
+    15
+    14
+    1
+    0
+    3
+    2
+    5
+    4
+    7
+    6
+    10
+    11
+    8
+    9
+    14
+    15
+    12
+    13
+    2
+    3
+    0
+    1
+    6
+    7
+    4
+    5
+    11
+    10
+    9
+    8
+    15
+    14
+    13
+    12
+    3
+    2
+    1
+    0
+    7
+    6
+    5
+    4
+    12
+    13
+    14
+    15
+    8
+    9
+    10
+    11
+    4
+    5
+    6
+    7
+    0
+    1
+    2
+    3
+    13
+    12
+    15
+    14
+    9
+    8
+    11
+    10
+    5
+    4
+    7
+    6
+    1
+    0
+    3
+    2
+    14
+    15
+    12
+    13
+    10
+    11
+    8
+    9
+    6
+    7
+    4
+    5
+    2
+    3
+    0
+    1
+    15
+    14
+    13
+    12
+    11
+    10
+    9
+    8
+    7
+    6
+    5
+    4
+    3
+    2
+    1
+    0])
+(define (xor-byte left right)
+  (+
+    (* 16 (vec-get (+ (* (/ left 16) 16) (/ right 16)) xor-nibbles))
+    (vec-get (+ (* (mod left 16) 16) (mod right 16)) xor-nibbles)))
+
+(define (step byte value)
+  (match value
+    [(U64 h3 h2 h1 h0)
+      (let [low (+ (* (/ h0 256) 256) (xor-byte (mod h0 256) byte))
+            p0 (* low 435)
+            p1 (+ (* h1 435) (/ p0 65536))
+            p2 (+ (+ (* h2 435) (/ p1 65536)) (* (mod low 256) 256))
+            p3 (+ (+ (* h3 435) (/ p2 65536)) (+ (/ low 256) (* h1 256)))]
+        (U64 (mod p3 65536) (mod p2 65536) (mod p1 65536) (mod p0 65536)))]))
+
+(define (hash text)
+  (define (loop index value)
+    (if (int= index (str-byte-len text))
+      (match value [(U64 h3 h2 h1 h0) (U64 (+ 32768 (mod h3 32768)) h2 h1 h0)])
+      (loop (+ index 1) (step (str-byte-at index text) value))))
+  (loop 0 (U64 52210 40164 33826 8997)))
+
+(define (hex-digit digit)
+  (match digit
+    [0 "0"]
+    [1 "1"]
+    [2 "2"]
+    [3 "3"]
+    [4 "4"]
+    [5 "5"]
+    [6 "6"]
+    [7 "7"]
+    [8 "8"]
+    [9 "9"]
+    [10 "a"]
+    [11 "b"]
+    [12 "c"]
+    [13 "d"]
+    [14 "e"]
+    [_ "f"]))
+
+(define (hex-limb limb builder)
+  (str.builder-push
+    (hex-digit (mod limb 16))
+    (str.builder-push
+      (hex-digit (mod (/ limb 16) 16))
+      (str.builder-push
+        (hex-digit (mod (/ limb 256) 16))
+        (str.builder-push (hex-digit (/ limb 4096)) builder)))))
+
+(decl hash->hex16 : String -> String)
+(define (hash->hex16 text)
+  (match (hash text)
+    [(U64 h3 h2 h1 h0)
+      (str.builder-finish
+        (hex-limb
+          h0
+          (hex-limb h1 (hex-limb h2 (hex-limb h3 str.builder-empty)))))]))
+
+; Long division carries at most 9 into the next limb. Decimal output has
+; at most 20 digits, so prepending here has a fixed, small bound.
+(define (decimal value)
+  (define (loop remaining answer)
+    (match remaining
+      [(U64 h3 h2 h1 h0)
+        (let [p2 (+ (* (mod h3 10) 65536) h2)
+              p1 (+ (* (mod p2 10) 65536) h1)
+              p0 (+ (* (mod p1 10) 65536) h0)
+              next (str-concat (int->str (mod p0 10)) answer)
+              q3 (/ h3 10)
+              q2 (/ p2 10)
+              q1 (/ p1 10)
+              q0 (/ p0 10)]
+          (if (int= (+ (+ q3 q2) (+ q1 q0)) 0)
+            next
+            (loop (U64 q3 q2 q1 q0) next)))]))
+  (loop value ""))
+
+(decl hash->u64-dec : String -> String)
+(define (hash->u64-dec text) (decimal (hash text)))
+
+(define (read-limb start text)
+  (define (loop index answer)
+    (if (int= index (+ start 4))
+      answer
+      (let [byte (str-byte-at index text)
+            digit (if (int<= byte 57)
+                    (- byte 48)
+                    (if (int<= byte 70) (- byte 55) (- byte 87)))]
+        (loop (+ index 1) (+ (* answer 16) digit)))))
+  (loop start 0))
+
+(decl hex16->dec : String -> String)
+(define (hex16->dec text)
+  (decimal
+    (U64
+      (read-limb 0 text)
+      (read-limb 4 text)
+      (read-limb 8 text)
+      (read-limb 12 text))))

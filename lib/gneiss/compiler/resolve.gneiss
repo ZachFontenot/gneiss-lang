@@ -1,0 +1,1260 @@
+(module gneiss.compiler.resolve)
+(import gneiss.compiler.ast as ast)
+(import gneiss.compiler.core as core)
+(import gneiss.compiler.parser as parser)
+(import gneiss.compiler.prims as prims)
+(import gneiss.compiler.hash as hash)
+(import gneiss.span as span)
+(import gneiss.vec as vec)
+(import gneiss.list as list)
+(import gneiss.str as str)
+(import gneiss.result as result)
+(export
+  ValueRef
+  TypeEntry
+  ResolvedModule
+  ResolvedProgram
+  resolve-source
+  load-with-roots
+  resolve-type
+  scc
+  groups
+  path-parent
+  path-join)
+(define-type ValueRef (ValGlobal String) (ValCtor core.CtorId) (ValPrim String))
+(define-record TypeEntry [id : String] [arity : Int])
+(define-record ResolvedModule
+  [name : String]
+  [defs : [ast.Definition]]
+  [values : StrMap ValueRef]
+  [types : StrMap TypeEntry])
+(define-record ResolvedProgram
+  [modules : [ResolvedModule]]
+  [types : [core.CoreTypeDecl]]
+  [entry : String]
+  [sources : IntMap span.SourceFile])
+(define-record Exports
+  [values : StrMap ValueRef]
+  [types : StrMap TypeEntry]
+  [bundles : StrMap [String]])
+(define (has name table)
+  (match (str-map-get name table) [None false] [(Some _) true]))
+(define (ihas name table)
+  (match (int-map-get name table) [None false] [(Some _) true]))
+(define (get name table)
+  (match (str-map-get name table)
+    [(Some value) value]
+    [None (panic (str-concat "missing resolver key " name))]))
+(define (fail sp message) (Err (span.Diagnostic sp message)))
+(define (indexed names)
+  (vec.fold-indexed
+    (fn [table i name] (str-map-insert name i table))
+    str-map-empty
+    names))
+(define (collect f xs)
+  (define (loop i out)
+    (if (int= i (vec-len xs))
+      (Ok (vec.builder-finish out))
+      (match (f (vec-get i xs))
+        [(Err error) (Err error)]
+        [(Ok value) (loop (+ i 1) (vec.builder-push value out))])))
+  (loop 0 vec.builder-empty))
+
+; Iterative postorder DFS exactly preserves the oracle's neighbor order.
+(define-type DfsWork (DfsEnter Int) (DfsExit Int))
+(define (dfs vertex graph seen)
+  (define (loop work seen output)
+    (match work
+      [list.Nil (Pair seen (vec.builder-finish output))]
+      [(list.Cons job rest)
+        (match job
+          [(DfsExit v) (loop rest seen (vec.builder-push v output))]
+          [(DfsEnter v)
+            (if (ihas v seen)
+              (loop rest seen output)
+              (loop
+                (vec-fold
+                  (fn [stack w] (list.Cons (DfsEnter w) stack))
+                  (list.Cons (DfsExit v) rest)
+                  (vec.rev (vec-get v graph)))
+                (int-map-insert v true seen)
+                output))])]))
+  (loop (list.Cons (DfsEnter vertex) list.Nil) seen vec.builder-empty))
+(decl scc : [[Int]] -> [[Int]])
+(define (scc graph)
+  (let [(Pair _ order) (vec.fold-indexed
+                         (fn [state vertex _]
+                           (let [(Pair seen out) state
+                                 (Pair seen found) (dfs vertex graph seen)]
+                             (Pair seen (vec.builder-push-all found out))))
+                         (Pair int-map-empty vec.builder-empty)
+                         graph)
+        reverse-map (vec.fold-indexed
+                      (fn [table v edges]
+                        (vec-fold
+                          (fn [table w]
+                            (int-map-insert
+                              w
+                              (list.Cons
+                                v
+                                (match (int-map-get w table)
+                                  [None list.Nil]
+                                  [(Some xs) xs]))
+                              table))
+                          table
+                          edges))
+                      int-map-empty
+                      graph)
+        reversed (vec-from-fn
+                   (vec-len graph)
+                   (fn [v]
+                     (match (int-map-get v reverse-map)
+                       [None []]
+                       [(Some xs) (vec.from-list (list.rev xs))])))
+        (Pair _ output) (vec-fold
+                          (fn [state vertex]
+                            (let [(Pair seen out) state]
+                              (if (ihas vertex seen)
+                                state
+                                (let [(Pair seen group) (dfs
+                                                          vertex
+                                                          reversed
+                                                          seen)]
+                                  (Pair seen (list.Cons group out))))))
+                          (Pair int-map-empty list.Nil)
+                          (vec.rev (vec.builder-finish order)))]
+    (vec.from-list output)))
+
+(define (type-names-in initial fields)
+  (define (loop work names)
+    (match work
+      [list.Nil names]
+      [(list.Cons node rest)
+        (match (ast.type-kind node)
+          [(ast.TypeName name) (loop rest (str-map-insert name true names))]
+          [(ast.TypeApp a b) (loop (list.Cons a (list.Cons b rest)) names)]
+          [(ast.TypeFun a b) (loop (list.Cons a (list.Cons b rest)) names)])]))
+  (loop (vec.to-list fields) initial))
+(define-type CanonWork (CanonType ast.Type) (CanonText String))
+(define (canonical-type ty params members types)
+  (define (loop work out)
+    (match work
+      [list.Nil (str.builder-finish out)]
+      [(list.Cons job rest)
+        (match job
+          [(CanonText text) (loop rest (str.builder-push text out))]
+          [(CanonType node)
+            (match (ast.type-kind node)
+              [(ast.TypeName name)
+                (loop
+                  rest
+                  (str.builder-push
+                    (match (str-map-get name params)
+                      [(Some index) (str-concat "v" (int->str index))]
+                      [None
+                        (if (has name members)
+                          (str-concat "rec:" name)
+                          (match (str-map-get name types)
+                            [(Some entry)
+                              (str-concat
+                                "id:"
+                                (hash.hex16->dec (type-entry-id entry)))]
+                            [None name]))])
+                    out))]
+              [(ast.TypeApp a b)
+                (loop
+                  (list.Cons
+                    (CanonType a)
+                    (list.Cons
+                      (CanonText " ")
+                      (list.Cons (CanonType b) (list.Cons (CanonText ")") rest))))
+                  (str.builder-push "(" out))]
+              [(ast.TypeFun a b)
+                (loop
+                  (list.Cons
+                    (CanonType a)
+                    (list.Cons
+                      (CanonText "->")
+                      (list.Cons (CanonType b) (list.Cons (CanonText ")") rest))))
+                  (str.builder-push "(" out))])])]))
+  (loop (list.Cons (CanonType ty) list.Nil) str.builder-empty))
+
+(define-type ResolveWork
+  (ResolveVisit ast.Type)
+  ResolveFun
+  (ResolveApply String span.Span Int))
+(define (type-head ty args)
+  (match (ast.type-kind ty)
+    [(ast.TypeApp a b) (type-head a (list.Cons b args))]
+    [_ (Pair ty (vec.from-list args))]))
+(define (take-results count values out)
+  (if (int= count 0)
+    (Pair (vec.from-list out) values)
+    (match values
+      [(list.Cons value rest)
+        (take-results (- count 1) rest (list.Cons value out))]
+      [_ (panic "resolver result stack")])))
+(define (apply-type name sp args types vars)
+  (match (str-map-get name vars)
+    [(Some id)
+      (if (int= (vec-len args) 0)
+        (Ok (core.TyVar id))
+        (fail sp "type variable cannot be applied"))]
+    [None
+      (match (str-map-get name types)
+        [(Some entry)
+          (if (int= (vec-len args) (type-entry-arity entry))
+            (Ok (core.TyAdt (type-entry-id entry) args))
+            (fail
+              sp
+              (str.join
+                ""
+                ["type "
+                  name
+                  " expects "
+                  (int->str (type-entry-arity entry))
+                  " arguments"])))]
+        [None
+          (if (or
+                (str= name "Vec")
+                (or (str= name "IntMap") (str= name "StrMap")))
+            (if (int= (vec-len args) 1)
+              (Ok
+                (match name
+                  ["Vec" (core.TyVec (vec-get 0 args))]
+                  ["IntMap" (core.TyIntMap (vec-get 0 args))]
+                  [_ (core.TyStrMap (vec-get 0 args))]))
+              (fail sp "collection type expects one argument"))
+            (let [primitive (match name
+                              ["Int" (Some core.PrimInt)]
+                              ["Bool" (Some core.PrimBool)]
+                              ["Unit" (Some core.PrimUnit)]
+                              ["Char" (Some core.PrimChar)]
+                              ["String" (Some core.PrimString)]
+                              [_ None])]
+              (match primitive
+                [None
+                  (fail
+                    sp
+                    (str-concat "unknown type or unbound type variable " name))]
+                [(Some p)
+                  (if (int= (vec-len args) 0)
+                    (Ok (core.TyPrim p))
+                    (fail sp "primitive type takes no arguments"))])))])]))
+(decl
+  resolve-type
+  :
+  ast.Type
+  ->
+  StrMap
+  TypeEntry
+  ->
+  StrMap
+  Int
+  ->
+  Result
+  span.Diagnostic
+  core.CoreType)
+(define (resolve-type ty types vars)
+  (define (loop work values)
+    (match work
+      [list.Nil
+        (match values
+          [(list.Cons value _) (Ok value)]
+          [_ (panic "resolver result")])]
+      [(list.Cons job rest)
+        (match job
+          [ResolveFun
+            (match values
+              [(list.Cons b (list.Cons a remaining))
+                (loop rest (list.Cons (core.TyFun a b) remaining))]
+              [_ (panic "resolver function stack")])]
+          [(ResolveApply name sp count)
+            (let [(Pair args remaining) (take-results count values list.Nil)]
+              (match (apply-type name sp args types vars)
+                [(Err error) (Err error)]
+                [(Ok value) (loop rest (list.Cons value remaining))]))]
+          [(ResolveVisit node)
+            (match (ast.type-kind node)
+              [(ast.TypeFun a b)
+                (loop
+                  (list.Cons
+                    (ResolveVisit a)
+                    (list.Cons (ResolveVisit b) (list.Cons ResolveFun rest)))
+                  values)]
+              [_
+                (let [(Pair head args) (type-head node list.Nil)]
+                  (match (ast.type-kind head)
+                    [(ast.TypeName name)
+                      (loop
+                        (vec-fold
+                          (fn [stack arg] (list.Cons (ResolveVisit arg) stack))
+                          (list.Cons
+                            (ResolveApply
+                              name
+                              (ast.type-span node)
+                              (vec-len args))
+                            rest)
+                          (vec.rev args))
+                        values)]
+                    [_
+                      (fail
+                        (ast.type-span node)
+                        "type application head must be a constructor")]))])])]))
+  (loop (list.Cons (ResolveVisit ty) list.Nil) list.Nil))
+
+(define (pat-binders patterns bound)
+  (define (loop work bound)
+    (match work
+      [list.Nil bound]
+      [(list.Cons pattern rest)
+        (match (ast.pattern-kind pattern)
+          [(ast.PatBind name _) (loop rest (str-map-insert name true bound))]
+          [(ast.PatCtor _ children)
+            (loop
+              (vec-fold
+                (fn [stack child] (list.Cons child stack))
+                rest
+                children)
+              bound)]
+          [_ (loop rest bound)])]))
+  (loop (vec.to-list patterns) bound))
+(define-type FreeWork
+  (FreeExpr ast.Expr (StrMap Bool))
+  (FreeBody ast.Body (StrMap Bool)))
+(define (push-exprs exprs bound work)
+  (vec-fold
+    (fn [stack expr] (list.Cons (FreeExpr expr bound) stack))
+    work
+    exprs))
+(define (free-expr expr)
+  (define (loop work names)
+    (match work
+      [list.Nil names]
+      [(list.Cons job rest)
+        (match job
+          [(FreeBody body bound)
+            (let [bound (vec-fold
+                          (fn [bound def]
+                            (str-map-insert
+                              (ast.definition-name def)
+                              true
+                              bound))
+                          bound
+                          (ast.body-defs body))]
+              (loop
+                (push-exprs
+                  (ast.body-exprs body)
+                  bound
+                  (vec-fold
+                    (fn [stack def]
+                      (list.Cons
+                        (FreeExpr (ast.definition-value def) bound)
+                        stack))
+                    rest
+                    (ast.body-defs body)))
+                names))]
+          [(FreeExpr expr bound)
+            (match (ast.expr-kind expr)
+              [(ast.ExprVar name)
+                (loop
+                  rest
+                  (if (has name bound) names (str-map-insert name true names)))]
+              [(ast.ExprLit _) (loop rest names)]
+              [(ast.ExprVec exprs) (loop (push-exprs exprs bound rest) names)]
+              [(ast.ExprPipeline exprs)
+                (loop (push-exprs exprs bound rest) names)]
+              [(ast.ExprApp a b)
+                (loop
+                  (list.Cons
+                    (FreeExpr a bound)
+                    (list.Cons (FreeExpr b bound) rest))
+                  names)]
+              [(ast.ExprAscribe expr _)
+                (loop (list.Cons (FreeExpr expr bound) rest) names)]
+              [(ast.ExprIf a b c)
+                (loop
+                  (list.Cons
+                    (FreeExpr a bound)
+                    (list.Cons
+                      (FreeExpr b bound)
+                      (list.Cons (FreeExpr c bound) rest)))
+                  names)]
+              [(ast.ExprFn params body)
+                (loop
+                  (list.Cons
+                    (FreeBody
+                      body
+                      (vec-fold
+                        (fn [bound param]
+                          (str-map-insert (ast.param-name param) true bound))
+                        bound
+                        params))
+                    rest)
+                  names)]
+              [(ast.ExprLet bindings body)
+                (let [(Pair bound work) (vec-fold
+                                          (fn [state binding]
+                                            (let [(Pair bound work) state
+                                                  (Pair pattern rhs) binding]
+                                              (Pair
+                                                (pat-binders [pattern] bound)
+                                                (list.Cons
+                                                  (FreeExpr rhs bound)
+                                                  work))))
+                                          (Pair bound rest)
+                                          bindings)]
+                  (loop (list.Cons (FreeBody body bound) work) names))]
+              [(ast.ExprMatch expr clauses)
+                (loop
+                  (vec-fold
+                    (fn [work clause]
+                      (list.Cons
+                        (FreeBody
+                          (ast.clause-body clause)
+                          (pat-binders [(ast.clause-pattern clause)] bound))
+                        work))
+                    (list.Cons (FreeExpr expr bound) rest)
+                    clauses)
+                  names)]
+              [(ast.ExprMatchFn clauses)
+                (loop
+                  (vec-fold
+                    (fn [work clause]
+                      (list.Cons
+                        (FreeBody
+                          (ast.fn-clause-body clause)
+                          (pat-binders (ast.fn-clause-patterns clause) bound))
+                        work))
+                    rest
+                    clauses)
+                  names)])])]))
+  (loop (list.Cons (FreeExpr expr str-map-empty) list.Nil) str-map-empty))
+(define (dependency-indices names indices)
+  (vec.filter-map
+    (fn [entry] (let [(Pair name _) entry] (str-map-get name indices)))
+    (str-map-entries names)))
+(decl groups : [ast.Definition] -> Result span.Diagnostic [[Int]])
+(define (groups defs)
+  (let [indices (indexed (vec-map ast.definition-name defs))]
+    (if (not (int= (vec-len (str-map-entries indices)) (vec-len defs)))
+      (fail (ast.definition-span (vec-get 0 defs)) "duplicate definition")
+      (let [graph (vec-map
+                    (fn [def]
+                      (dependency-indices
+                        (free-expr (ast.definition-value def))
+                        indices))
+                    defs)
+            components (scc graph)]
+        (define (check i j)
+          (if (int= i (vec-len components))
+            (Ok components)
+            (let [group (vec-get i components) first (vec-get 0 group)]
+              (if (or
+                    (int> (vec-len group) 1)
+                    (vec.any? (int= first) (vec-get first graph)))
+                (if (int= j (vec-len group))
+                  (check (+ i 1) 0)
+                  (let [def (vec-get (vec-get j group) defs)]
+                    (match (ast.expr-kind (ast.definition-value def))
+                      [(ast.ExprFn _ _) (check i (+ j 1))]
+                      [(ast.ExprMatchFn _) (check i (+ j 1))]
+                      [_
+                        (fail
+                          (ast.definition-span def)
+                          (str-concat
+                            "recursive cycle contains non-function definition "
+                            (ast.definition-name def)))])))
+                (check (+ i 1) 0)))))
+        (check 0 0)))))
+
+(define (record-prefix name)
+  (str.builder-finish
+    (vec.fold-indexed
+      (fn [out i c]
+        (let [code (char->int c)
+              uppercase (and (int>= code 65) (int<= code 90))]
+          (str.builder-push-char
+            (if uppercase
+              (match (int->char (+ code 32)) [(Some c) c] [None c])
+              c)
+            (if (and (int> i 0) uppercase) (str.builder-push "-" out) out))))
+      str.builder-empty
+      (str->chars name))))
+(define (record-defs declaration fields)
+  (let [sp (ast.type-decl-span declaration)
+        name (ast.type-decl-name declaration)
+        prefix (record-prefix name)
+        record-type (vec-fold
+                      (fn [ty name]
+                        (ast.Type
+                          (ast.TypeApp ty (ast.Type (ast.TypeName name) sp))
+                          sp))
+                      (ast.Type (ast.TypeName name) sp)
+                      (ast.type-decl-params declaration))
+        field-types (ast.ctor-decl-fields
+                      (vec-get 0 (ast.type-decl-ctors declaration)))
+        pattern (ast.Pattern
+                  (ast.PatCtor
+                    name
+                    (vec-from-fn
+                      (vec-len fields)
+                      (fn [j]
+                        (ast.Pattern
+                          (ast.PatBind (str-concat "$field" (int->str j)) None)
+                          sp))))
+                  sp)]
+    (define (variable name) (ast.Expr (ast.ExprVar name) sp))
+    (define (body expr) (ast.Body [] [expr] sp))
+    (define (param name) (ast.Param name None sp))
+    (define (arrow a b) (ast.Type (ast.TypeFun a b) sp))
+    (vec.builder-finish
+      (vec.fold-indexed
+        (fn [out i field]
+          (let [getter (ast.Expr
+                         (ast.ExprLet
+                           [(Pair pattern (variable "$record"))]
+                           (body (variable (str-concat "$field" (int->str i)))))
+                         sp)
+                ctor (vec.fold-indexed
+                       (fn [expr j _]
+                         (ast.Expr
+                           (ast.ExprApp
+                             expr
+                             (variable
+                               (if (int= i j)
+                                 "$new"
+                                 (str-concat "$field" (int->str j)))))
+                           sp))
+                       (variable name)
+                       fields)
+                setter (ast.Expr
+                         (ast.ExprLet
+                           [(Pair pattern (variable "$record"))]
+                           (body ctor))
+                         sp)
+                field-type (vec-get i field-types)]
+            (vec.builder-push
+              (ast.Definition
+                (str.join "" [prefix "-with-" field])
+                (Some (arrow field-type (arrow record-type record-type)))
+                (ast.Expr
+                  (ast.ExprFn [(param "$new") (param "$record")] (body setter))
+                  sp)
+                sp)
+              (vec.builder-push
+                (ast.Definition
+                  (str.join "" [prefix "-" field])
+                  (Some (arrow record-type field-type))
+                  (ast.Expr (ast.ExprFn [(param "$record")] (body getter)) sp)
+                  sp)
+                out))))
+        vec.builder-empty
+        fields))))
+
+(define prelude-values
+  (vec-fold
+    (fn [values ty]
+      (vec-fold
+        (fn [values ctor]
+          (str-map-insert
+            (core.core-ctor-decl-name ctor)
+            (ValCtor (core.core-ctor-decl-id ctor))
+            values))
+        values
+        (core.core-type-decl-ctors ty)))
+    (vec-fold
+      (fn [values name] (str-map-insert name (ValPrim name) values))
+      str-map-empty
+      prims.prim-names)
+    prims.prelude-types))
+(define prelude-types
+  (vec-fold
+    (fn [types ty]
+      (str-map-insert
+        (core.core-type-decl-name ty)
+        (TypeEntry
+          (core.core-type-decl-id ty)
+          (vec-len (core.core-type-decl-params ty)))
+        types))
+    str-map-empty
+    prims.prelude-types))
+(define empty-exports (Exports str-map-empty str-map-empty str-map-empty))
+(define-record ImportState
+  [values : StrMap ValueRef]
+  [types : StrMap TypeEntry]
+  [imported-values : StrMap Bool]
+  [imported-types : StrMap Bool])
+(define (import-qualified declaration exported state)
+  (let [prefix (match (ast.import-mode declaration)
+                 [(ast.Qualified (Some alias)) alias]
+                 [_ (ast.import-path declaration)])
+        sp (ast.import-span declaration)]
+    (define (entries xs i table seen message)
+      (if (int= i (vec-len xs))
+        (Ok (Pair table seen))
+        (let [(Pair name value) (vec-get i xs)
+              name (str.join "" [prefix "." name])]
+          (if (has name seen)
+            (fail sp message)
+            (entries
+              xs
+              (+ i 1)
+              (str-map-insert name value table)
+              (str-map-insert name true seen)
+              message)))))
+    (match (entries
+             (str-map-entries (exports-values exported))
+             0
+             (import-state-values state)
+             (import-state-imported-values state)
+             "import name collision")
+      [(Err error) (Err error)]
+      [(Ok (Pair values imported-values))
+        (result.map
+          (fn [pair]
+            (let [(Pair types imported-types) pair]
+              (ImportState values types imported-values imported-types)))
+          (entries
+            (str-map-entries (exports-types exported))
+            0
+            (import-state-types state)
+            (import-state-imported-types state)
+            "import type collision"))])))
+(define (import-selective declaration names exported initial)
+  (let [sp (ast.import-span declaration)]
+    (define (bundle-loop bundle j state found)
+      (if (int= j (vec-len bundle))
+        (Ok (Pair state found))
+        (let [name (vec-get j bundle)]
+          (match (str-map-get name (exports-values exported))
+            [None (bundle-loop bundle (+ j 1) state found)]
+            [(Some value)
+              (if (has name (import-state-imported-values state))
+                (fail sp (str-concat "selective import collision: " name))
+                (bundle-loop
+                  bundle
+                  (+ j 1)
+                  (ImportState
+                    (str-map-insert name value (import-state-values state))
+                    (import-state-types state)
+                    (str-map-insert
+                      name
+                      true
+                      (import-state-imported-values state))
+                    (import-state-imported-types state))
+                  true))]))))
+    (define (loop i state)
+      (if (int= i (vec-len names))
+        (Ok state)
+        (let [name (vec-get i names)
+              type-result (match (str-map-get name (exports-types exported))
+                            [None (Ok (Pair state false))]
+                            [(Some ty)
+                              (if (has name (import-state-imported-types state))
+                                (fail sp "selective import collision")
+                                (Ok
+                                  (Pair
+                                    (ImportState
+                                      (import-state-values state)
+                                      (str-map-insert
+                                        name
+                                        ty
+                                        (import-state-types state))
+                                      (import-state-imported-values state)
+                                      (str-map-insert
+                                        name
+                                        true
+                                        (import-state-imported-types state)))
+                                    true)))])]
+          (match type-result
+            [(Err error) (Err error)]
+            [(Ok (Pair state found))
+              (match (bundle-loop
+                       (match (str-map-get name (exports-bundles exported))
+                         [None [name]]
+                         [(Some bundle) bundle])
+                       0
+                       state
+                       found)
+                [(Err error) (Err error)]
+                [(Ok (Pair state found))
+                  (if found
+                    (loop (+ i 1) state)
+                    (fail sp (str.join "" ["item " name " is not exported"])))])]))))
+    (loop 0 initial)))
+(define (resolve-imports imports exports)
+  (define (loop i state)
+    (if (int= i (vec-len imports))
+      (Ok state)
+      (let [declaration (vec-get i imports)
+            exported (get (ast.import-path declaration) exports)]
+        (match (match (ast.import-mode declaration)
+                 [(ast.Qualified _)
+                   (import-qualified declaration exported state)]
+                 [(ast.Selective names)
+                   (import-selective declaration names exported state)])
+          [(Err error) (Err error)]
+          [(Ok next) (loop (+ i 1) next)]))))
+  (loop
+    0
+    (ImportState prelude-values prelude-types str-map-empty str-map-empty)))
+(define (check-type-names declarations imports)
+  (define (ctors-loop ctors i names)
+    (if (int= i (vec-len ctors))
+      (Ok names)
+      (let [ctor (vec-get i ctors) name (ast.ctor-decl-name ctor)]
+        (if (or
+              (has name names)
+              (has name (import-state-imported-values imports)))
+          (fail (ast.ctor-decl-span ctor) "duplicate constructor name")
+          (ctors-loop ctors (+ i 1) (str-map-insert name true names))))))
+  (define (loop i types ctors)
+    (if (int= i (vec-len declarations))
+      (Ok ())
+      (let [declaration (vec-get i declarations)
+            name (ast.type-decl-name declaration)]
+        (if (or
+              (has name types)
+              (has name (import-state-imported-types imports)))
+          (fail (ast.type-decl-span declaration) "duplicate type name")
+          (match (ctors-loop (ast.type-decl-ctors declaration) 0 ctors)
+            [(Err error) (Err error)]
+            [(Ok ctors) (loop (+ i 1) (str-map-insert name true types) ctors)])))))
+  (loop 0 str-map-empty str-map-empty))
+(define (canonical-declaration module-name declaration members types out)
+  (let [params (indexed (ast.type-decl-params declaration))
+        fields (match (ast.type-decl-record-fields declaration)
+                 [None "None"]
+                 [(Some fields)
+                   (str.join
+                     ""
+                     ["Some(["
+                       (str.join ", " (vec-map str.escape-string fields))
+                       "])"])])
+        out (str.builder-push
+              (str.join
+                ""
+                [module-name
+                  "."
+                  (ast.type-decl-name declaration)
+                  "<"
+                  (int->str (vec-len (ast.type-decl-params declaration)))
+                  ">"
+                  fields])
+              out)]
+    (vec-fold
+      (fn [out ctor]
+        (vec-fold
+          (fn [out field]
+            (str.builder-push
+              "]"
+              (str.builder-push
+                (canonical-type field params members types)
+                (str.builder-push "[" out))))
+          (str.builder-push (str-concat "|" (ast.ctor-decl-name ctor)) out)
+          (ast.ctor-decl-fields ctor)))
+      out
+      (ast.type-decl-ctors declaration))))
+(define (hash-types module-name declarations initial)
+  (let [indices (indexed (vec-map ast.type-decl-name declarations))
+        graph (vec-map
+                (fn [declaration]
+                  (dependency-indices
+                    (vec-fold
+                      (fn [names ctor]
+                        (type-names-in names (ast.ctor-decl-fields ctor)))
+                      str-map-empty
+                      (ast.type-decl-ctors declaration))
+                    indices))
+                declarations)]
+    (vec-fold
+      (fn [types group]
+        (let [members (vec-fold
+                        (fn [members i]
+                          (str-map-insert
+                            (ast.type-decl-name (vec-get i declarations))
+                            i
+                            members))
+                        str-map-empty
+                        group)
+              sorted (vec-map
+                       (fn [entry] (let [(Pair _ i) entry] i))
+                       (str-map-entries members))
+              canonical (str.builder-finish
+                          (vec-fold
+                            (fn [out i]
+                              (canonical-declaration
+                                module-name
+                                (vec-get i declarations)
+                                members
+                                types
+                                out))
+                            str.builder-empty
+                            sorted))]
+          (vec-fold
+            (fn [types i]
+              (let [declaration (vec-get i declarations)
+                    name (ast.type-decl-name declaration)]
+                (str-map-insert
+                  name
+                  (TypeEntry
+                    (hash.hash->hex16 (str.join "" [canonical "#" name]))
+                    (vec-len (ast.type-decl-params declaration)))
+                  types)))
+            types
+            sorted)))
+      initial
+      (scc graph))))
+(define-record DeclState
+  [values : StrMap ValueRef]
+  [own : Exports]
+  [defs : vec.VecBuilder ast.Definition]
+  [decls : vec.VecBuilder core.CoreTypeDecl])
+(define (resolve-declarations
+          module-name
+          declarations
+          types
+          initial-defs
+          initial-values)
+  (define (loop i state)
+    (if (int= i (vec-len declarations))
+      (Ok state)
+      (let [declaration (vec-get i declarations)
+            name (ast.type-decl-name declaration)
+            sp (ast.type-decl-span declaration)
+            ctors (ast.type-decl-ctors declaration)
+            entry (get name types)
+            id (type-entry-id entry)
+            vars (indexed (ast.type-decl-params declaration))]
+        (if (int> (vec-len ctors) 65535)
+          (fail sp "too many constructors")
+          (match (collect
+                   (fn [tag]
+                     (let [ctor (vec-get tag ctors)]
+                       (result.map
+                         (fn [fields]
+                           (core.CoreCtorDecl
+                             (core.CtorId id tag)
+                             (ast.ctor-decl-name ctor)
+                             fields))
+                         (collect
+                           (fn [field] (resolve-type field types vars))
+                           (ast.ctor-decl-fields ctor)))))
+                   (vec.range 0 (vec-len ctors)))
+            [(Err error) (Err error)]
+            [(Ok core-ctors)
+              (let [record-definitions (match (ast.type-decl-record-fields
+                                                declaration)
+                                         [None []]
+                                         [(Some fields)
+                                           (record-defs declaration fields)])
+                    bundle (vec.builder-finish
+                             (vec.builder-push-all
+                               (vec-map ast.definition-name record-definitions)
+                               (vec.builder-push-all
+                                 (vec-map ast.ctor-decl-name ctors)
+                                 vec.builder-empty)))
+                    own (decl-state-own state)
+                    add-ctors (fn [values]
+                                (vec-fold
+                                  (fn [values ctor]
+                                    (str-map-insert
+                                      (core.core-ctor-decl-name ctor)
+                                      (ValCtor (core.core-ctor-decl-id ctor))
+                                      values))
+                                  values
+                                  core-ctors))]
+                (loop
+                  (+ i 1)
+                  (DeclState
+                    (add-ctors (decl-state-values state))
+                    (Exports
+                      (add-ctors (exports-values own))
+                      (str-map-insert name entry (exports-types own))
+                      (str-map-insert name bundle (exports-bundles own)))
+                    (vec.builder-push-all
+                      record-definitions
+                      (decl-state-defs state))
+                    (vec.builder-push
+                      (core.CoreTypeDecl
+                        id
+                        (str.join "" [module-name "." name])
+                        (vec.range
+                          0
+                          (vec-len (ast.type-decl-params declaration)))
+                        core-ctors
+                        sp)
+                      (decl-state-decls state)))))])))))
+  (loop
+    0
+    (DeclState
+      initial-values
+      empty-exports
+      (vec.builder-push-all initial-defs vec.builder-empty)
+      vec.builder-empty)))
+(define (resolve-definitions module-name defs imported state)
+  (define (loop i names values own)
+    (if (int= i (vec-len defs))
+      (Ok (Pair values own))
+      (let [def (vec-get i defs) name (ast.definition-name def)]
+        (if (or (has name names) (has name imported))
+          (fail
+            (ast.definition-span def)
+            (str-concat "duplicate definition " name))
+          (let [value (ValGlobal (str.join "" [module-name "." name]))]
+            (loop
+              (+ i 1)
+              (str-map-insert name true names)
+              (str-map-insert name value values)
+              (Exports
+                (str-map-insert name value (exports-values own))
+                (exports-types own)
+                (exports-bundles own))))))))
+  (loop 0 str-map-empty (decl-state-values state) (decl-state-own state)))
+(define (restrict-exports module-span selection own)
+  (match selection
+    [None (Ok own)]
+    [(Some selected)
+      (define (loop i restricted)
+        (if (int= i (vec-len selected))
+          (Ok restricted)
+          (let [name (vec-get i selected)
+                (Pair restricted found) (match (str-map-get
+                                                 name
+                                                 (exports-types own))
+                                          [None (Pair restricted false)]
+                                          [(Some ty)
+                                            (let [bundle (get
+                                                           name
+                                                           (exports-bundles own))]
+                                              (Pair
+                                                (Exports
+                                                  (vec-fold
+                                                    (fn [values name]
+                                                      (str-map-insert
+                                                        name
+                                                        (get
+                                                          name
+                                                          (exports-values own))
+                                                        values))
+                                                    (exports-values restricted)
+                                                    bundle)
+                                                  (str-map-insert
+                                                    name
+                                                    ty
+                                                    (exports-types restricted))
+                                                  (str-map-insert
+                                                    name
+                                                    bundle
+                                                    (exports-bundles restricted)))
+                                                true))])
+                (Pair restricted found) (match (str-map-get
+                                                 name
+                                                 (exports-values own))
+                                          [None (Pair restricted found)]
+                                          [(Some value)
+                                            (Pair
+                                              (Exports
+                                                (str-map-insert
+                                                  name
+                                                  value
+                                                  (exports-values restricted))
+                                                (exports-types restricted)
+                                                (exports-bundles restricted))
+                                              true)])]
+            (if found
+              (loop (+ i 1) restricted)
+              (fail module-span (str-concat "unknown export " name))))))
+      (loop 0 empty-exports)]))
+(define (resolve-module source-module exports)
+  (result.and-then
+    (fn [imports]
+      (result.and-then
+        (fn [_]
+          (let [name (ast.module-name source-module)
+                types (hash-types
+                        name
+                        (ast.module-types source-module)
+                        (import-state-types imports))]
+            (result.and-then
+              (fn [state]
+                (let [defs (vec.builder-finish (decl-state-defs state))]
+                  (result.and-then
+                    (fn [pair]
+                      (let [(Pair values own) pair]
+                        (result.and-then
+                          (fn [_]
+                            (result.map
+                              (fn [own]
+                                (Pair
+                                  (ResolvedModule name defs values types)
+                                  (Pair
+                                    own
+                                    (vec.builder-finish
+                                      (decl-state-decls state)))))
+                              (restrict-exports
+                                (ast.module-span source-module)
+                                (ast.module-exports source-module)
+                                own)))
+                          (groups defs))))
+                    (resolve-definitions
+                      name
+                      defs
+                      (import-state-imported-values imports)
+                      state))))
+              (resolve-declarations
+                name
+                (ast.module-types source-module)
+                types
+                (ast.module-defs source-module)
+                (import-state-values imports)))))
+        (check-type-names (ast.module-types source-module) imports)))
+    (resolve-imports (ast.module-imports source-module) exports)))
+(define (resolve-modules modules entry sources)
+  (define (loop i exports resolved declarations)
+    (if (int= i (vec-len modules))
+      (Ok
+        (ResolvedProgram
+          (vec.builder-finish resolved)
+          (vec.builder-finish declarations)
+          entry
+          sources))
+      (match (resolve-module (vec-get i modules) exports)
+        [(Err error) (Err error)]
+        [(Ok (Pair source-module (Pair own types)))
+          (loop
+            (+ i 1)
+            (str-map-insert (resolved-module-name source-module) own exports)
+            (vec.builder-push source-module resolved)
+            (vec.builder-push-all types declarations))])))
+  (loop
+    0
+    str-map-empty
+    vec.builder-empty
+    (vec.builder-push-all prims.prelude-types vec.builder-empty)))
+; Pure POSIX paths: a bare entry has the empty parent, not a dot prefix.
+(define (normalize-root path)
+  (define (end index)
+    (if (and (int> index 1) (int= (str-byte-at (- index 1) path) 47))
+      (end (- index 1))
+      index))
+  (str-slice-bytes 0 (end (str-byte-len path)) path))
+(define (path-parent path)
+  ; Path components ignore repeated separators and trailing /., while an
+  ; initial dot remains a component. Only the final boundary is sliced.
+  (define (trim-end end)
+    (if (and (int> end 1) (int= (str-byte-at (- end 1) path) 47))
+      (trim-end (- end 1))
+      (if (and
+            (int> end 1)
+            (and
+              (int= (str-byte-at (- end 1) path) 46)
+              (int= (str-byte-at (- end 2) path) 47)))
+        (trim-end (- end 1))
+        end)))
+  (define (scan index)
+    (if (int< index 0)
+      ""
+      (if (int= (str-byte-at index path) 47)
+        (if (int= index 0) "/" (str-slice-bytes 0 (trim-end index) path))
+        (scan (- index 1)))))
+  (scan (- (trim-end (str-byte-len path)) 1)))
+(define (path-join root relative)
+  (let [root (normalize-root root)]
+    (if (str= root "")
+      relative
+      (str-concat root (str-concat (if (str= root "/") "" "/") relative)))))
+(define (module-relative name)
+  (define (scan index out)
+    (if (int= index (str-byte-len name))
+      (str.builder-finish (str.builder-push ".gneiss" out))
+      (scan
+        (+ index 1)
+        (str.builder-push
+          (if (int= (str-byte-at index name) 46)
+            "/"
+            (str-slice-bytes index (+ index 1) name))
+          out))))
+  (scan 0 str.builder-empty))
+(define (loader-roots path name extras)
+  (let [parent (path-parent path)]
+    (define (ancestor index root)
+      (if (int= index (str-byte-len name))
+        root
+        (ancestor
+          (+ index 1)
+          (if (int= (str-byte-at index name) 46) (path-parent root) root))))
+    (let [root (ancestor 0 parent)]
+      (define (add path state)
+        (let [(Pair seen out) state path (normalize-root path)]
+          (match (str-map-get path seen)
+            [(Some _) state]
+            [None
+              (Pair (str-map-insert path true seen) (vec.builder-push path out))])))
+      (let [(Pair _ out) (vec-fold
+                           (fn [state path] (add path state))
+                           (add
+                             root
+                             (add parent (Pair str-map-empty vec.builder-empty)))
+                           extras)]
+        (vec.builder-finish out)))))
+(define (find-module-file relative roots)
+  (define (scan index)
+    (if (int= index (vec-len roots))
+      None
+      (let [path (path-join (vec-get index roots) relative)]
+        (if (io-is-file? path) (Some path) (scan (+ index 1))))))
+  (scan 0))
+
+; Suspended import indices replace recursive loader calls, keeping frames bounded.
+(define-type LoadFrame (LoadFrame ast.Module Int))
+(define (load-imports entry roots sources)
+  (define (loop frames active done modules sources next-id)
+    (match frames
+      [list.Nil
+        (Pair
+          sources
+          (resolve-modules
+            (vec.builder-finish modules)
+            (ast.module-name entry)
+            sources))]
+      [(list.Cons (LoadFrame current index) rest)
+        (let [name (ast.module-name current)
+              imports (ast.module-imports current)]
+          (if (int= index (vec-len imports))
+            (loop
+              rest
+              (str-map-remove name active)
+              (str-map-insert name true done)
+              (vec.builder-push current modules)
+              sources
+              next-id)
+            (let [item (vec-get index imports)
+                  requested (ast.import-path item)
+                  import-span (ast.import-span item)
+                  resume (list.Cons (LoadFrame current (+ index 1)) rest)]
+              (match (str-map-get requested active)
+                [(Some _)
+                  (Pair
+                    sources
+                    (Err
+                      (span.Diagnostic
+                        import-span
+                        (str-concat "module import cycle through " requested))))]
+                [None
+                  (match (str-map-get requested done)
+                    [(Some _) (loop resume active done modules sources next-id)]
+                    [None
+                      (let [relative (module-relative requested)]
+                        (match (find-module-file relative roots)
+                          [None
+                            (Pair
+                              sources
+                              (Err
+                                (span.Diagnostic
+                                  import-span
+                                  (str-concat
+                                    "module file not found: "
+                                    relative))))]
+                          [(Some path)
+                            (match (io-read-file path)
+                              [(Err message)
+                                (Pair
+                                  sources
+                                  (Err (span.Diagnostic import-span message)))]
+                              [(Ok text)
+                                (let [sources (int-map-insert
+                                                next-id
+                                                (span.source-file
+                                                  next-id
+                                                  path
+                                                  text)
+                                                sources)]
+                                  (match (parser.parse next-id text)
+                                    [(Err diagnostic)
+                                      (Pair sources (Err diagnostic))]
+                                    [(Ok sub)
+                                      (if (str= (ast.module-name sub) requested)
+                                        (loop
+                                          (list.Cons (LoadFrame sub 0) resume)
+                                          (str-map-insert requested true active)
+                                          done
+                                          modules
+                                          sources
+                                          (+ next-id 1))
+                                        (Pair
+                                          sources
+                                          (Err
+                                            (span.Diagnostic
+                                              (ast.module-span sub)
+                                              (str-concat
+                                                "expected module "
+                                                (str-concat
+                                                  requested
+                                                  (str-concat
+                                                    ", found "
+                                                    (ast.module-name sub))))))))]))])]))])]))))]))
+  (loop
+    (list.Cons (LoadFrame entry 0) list.Nil)
+    (str-map-insert (ast.module-name entry) true str-map-empty)
+    str-map-empty
+    vec.builder-empty
+    sources
+    1))
+
+(decl
+  resolve-source
+  :
+  String
+  ->
+  Pair
+  (IntMap span.SourceFile)
+  (Result span.Diagnostic ResolvedProgram))
+(define (resolve-source text)
+  (let [sources (int-map-insert
+                  0
+                  (span.source-file 0 "<source>" text)
+                  int-map-empty)]
+    (Pair
+      sources
+      (match (parser.parse 0 text)
+        [(Err diagnostic) (Err diagnostic)]
+        [(Ok entry)
+          (if (int= (vec-len (ast.module-imports entry)) 0)
+            (resolve-modules [entry] (ast.module-name entry) sources)
+            (Err
+              (span.Diagnostic
+                (ast.import-span (vec-get 0 (ast.module-imports entry)))
+                "use file loader for imports")))]))))
+(decl
+  load-with-roots
+  :
+  String
+  ->
+  [String]
+  ->
+  Pair
+  (IntMap span.SourceFile)
+  (Result span.Diagnostic ResolvedProgram))
+(define (load-with-roots path extras)
+  (match (io-read-file path)
+    [(Err message)
+      (Pair
+        int-map-empty
+        (Err
+          (span.Diagnostic
+            core.empty-span
+            (str-concat path (str-concat ": " message)))))]
+    [(Ok text)
+      (let [sources (int-map-insert
+                      0
+                      (span.source-file 0 path text)
+                      int-map-empty)]
+        (match (parser.parse 0 text)
+          [(Err diagnostic) (Pair sources (Err diagnostic))]
+          [(Ok entry)
+            (load-imports
+              entry
+              (loader-roots path (ast.module-name entry) extras)
+              sources)]))]))
