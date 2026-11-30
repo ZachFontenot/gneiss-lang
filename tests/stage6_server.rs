@@ -1,0 +1,611 @@
+//! L10 and LN7: real CLI transports, canonical framing, and transactional wire behavior.
+use gneiss::{
+    core::ir::Literal,
+    syntax::lexer::{read, Sexp, SexpKind},
+};
+use std::{
+    fs,
+    io::{BufRead, BufReader, Read, Write},
+    net::TcpStream,
+    path::PathBuf,
+    process::{Child, Command, Stdio},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc::{self, Receiver},
+    },
+    time::{Duration, Instant},
+};
+
+struct TempDir(PathBuf);
+impl TempDir {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = Self(std::env::temp_dir().join(format!(
+            "gneiss-server-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        )));
+        fs::create_dir_all(&dir.0).unwrap();
+        dir
+    }
+}
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+struct Process(Child);
+impl Process {
+    fn spawn(args: &[&str]) -> Self {
+        Self(
+            Command::new(env!("CARGO_BIN_EXE_gneiss"))
+                .arg("serve")
+                .args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        )
+    }
+    fn wire(&mut self) -> Wire {
+        Wire::new(self.0.stdout.take().unwrap(), self.0.stdin.take().unwrap())
+    }
+    fn finish(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(status) = self.0.try_wait().unwrap() {
+                let mut stderr = String::new();
+                self.0
+                    .stderr
+                    .take()
+                    .unwrap()
+                    .read_to_string(&mut stderr)
+                    .unwrap();
+                assert_eq!(status.code(), Some(0), "{stderr}");
+                assert!(stderr.is_empty(), "{stderr}");
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "server failed to exit after shutdown"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+impl Drop for Process {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+fn lines(reader: impl Read + Send + 'static) -> Receiver<String> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(reader).lines() {
+            match line {
+                Ok(line) => match tx.send(format!("{line}\n")) {
+                    Ok(()) => (),
+                    Err(_) => break,
+                },
+                Err(_) => break,
+            }
+        }
+    });
+    rx
+}
+struct Wire {
+    writer: Box<dyn Write>,
+    responses: Receiver<String>,
+    next: i64,
+    socket: Option<TcpStream>,
+}
+impl Wire {
+    fn new(reader: impl Read + Send + 'static, writer: impl Write + 'static) -> Self {
+        Self {
+            writer: Box::new(writer),
+            responses: lines(reader),
+            next: 1,
+            socket: None,
+        }
+    }
+    fn tcp(port: u64) -> Self {
+        let socket = TcpStream::connect(("127.0.0.1", port as u16)).unwrap();
+        socket.set_nodelay(true).unwrap();
+        let mut wire = Self::new(socket.try_clone().unwrap(), socket.try_clone().unwrap());
+        wire.socket = Some(socket);
+        wire
+    }
+    fn raw(&mut self, request: &str) -> Response {
+        writeln!(self.writer, "{request}").unwrap();
+        self.writer.flush().unwrap();
+        Response::parse(
+            self.responses
+                .recv_timeout(Duration::from_secs(5))
+                .expect("server response before timeout"),
+        )
+    }
+    fn request(&mut self, body: &str) -> Response {
+        let id = self.next;
+        self.next += 1;
+        let response = self.raw(&format!("(req {id} {body})"));
+        assert_eq!(
+            number(&list(&response.tree)[1]),
+            id as u64,
+            "{}",
+            response.text
+        );
+        response
+    }
+    fn ok(&mut self, body: &str) -> Response {
+        let response = self.request(body);
+        assert_eq!(
+            list(&list(&response.tree)[2]).len(),
+            2,
+            "one success payload: {}",
+            response.text
+        );
+        assert_eq!(
+            list(&list(&response.tree)[2])[0].atom(),
+            Some("ok"),
+            "{}",
+            response.text
+        );
+        response
+    }
+    fn error(&mut self, body: &str, code: &str) {
+        self.request(body).error(code);
+    }
+    fn eval(&mut self, expr: &str, expected: &str) {
+        let response = self.ok(&format!("eval (expr {})", quote(expr)));
+        assert_eq!(
+            string(response.field("value")),
+            expected,
+            "{}",
+            response.text
+        );
+    }
+}
+impl Drop for Wire {
+    fn drop(&mut self) {
+        if let Some(socket) = &self.socket {
+            let _ = socket.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+struct Response {
+    text: String,
+    tree: Sexp,
+}
+impl Response {
+    fn parse(text: String) -> Self {
+        assert!(text.ends_with('\n'));
+        assert_eq!(text.bytes().filter(|b| *b == b'\n').count(), 1, "{text}");
+        let mut forms = read(0, &text)
+            .unwrap_or_else(|error| panic!("noncanonical response {text:?}: {error}"));
+        assert_eq!(forms.len(), 1, "{text}");
+        Self {
+            text,
+            tree: forms.remove(0),
+        }
+    }
+    fn field(&self, name: &str) -> &Sexp {
+        find(&self.tree, name).unwrap_or_else(|| panic!("missing {name}: {}", self.text))
+    }
+    fn number(&self, name: &str) -> u64 {
+        number(self.field(name))
+    }
+    fn contains(&self, expected: &str) {
+        assert!(
+            self.text.contains(expected),
+            "expected {expected:?}: {}",
+            self.text
+        );
+    }
+    fn error(&self, code: &str) {
+        let body = list(&list(&self.tree)[2]);
+        assert_eq!(body[0].atom(), Some("err"), "{}", self.text);
+        assert_eq!(body[1].atom(), Some(code), "{}", self.text);
+        assert!(!string(&body[2]).is_empty());
+    }
+}
+fn list(sexp: &Sexp) -> &[Sexp] {
+    match &sexp.kind {
+        SexpKind::List(_, xs) => xs,
+        _ => panic!("expected list: {sexp:?}"),
+    }
+}
+fn find<'a>(sexp: &'a Sexp, name: &str) -> Option<&'a Sexp> {
+    if let SexpKind::List(_, xs) = &sexp.kind {
+        if xs.first().and_then(Sexp::atom) == Some(name) {
+            return xs.get(1);
+        }
+        xs.iter().find_map(|x| find(x, name))
+    } else {
+        None
+    }
+}
+fn number(sexp: &Sexp) -> u64 {
+    match &sexp.kind {
+        SexpKind::Lit(Literal::Int(n)) => u64::try_from(*n).unwrap(),
+        SexpKind::Lit(Literal::String(n)) => n.parse().unwrap(),
+        _ => panic!("expected number: {sexp:?}"),
+    }
+}
+fn string(sexp: &Sexp) -> &str {
+    match &sexp.kind {
+        SexpKind::Lit(Literal::String(s)) => s,
+        _ => panic!("expected string: {sexp:?}"),
+    }
+}
+fn quote(text: &str) -> String {
+    format!(
+        "\"{}\"",
+        text.replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\n', "\\n")
+            .replace('\r', "\\r")
+            .replace('\t', "\\t")
+    )
+}
+struct Timing(&'static str, Instant);
+impl Timing {
+    fn new(name: &'static str) -> Self {
+        Self(name, Instant::now())
+    }
+}
+impl Drop for Timing {
+    fn drop(&mut self) {
+        eprintln!("{}: {:?}", self.0, self.1.elapsed());
+    }
+}
+
+#[test]
+fn l10_stdio_updates_info_inspection_and_output_isolation() {
+    let _timing = Timing::new("stdio updates/info");
+    let dir = TempDir::new();
+    fs::create_dir(dir.0.join("libs")).unwrap();
+    fs::write(
+        dir.0.join("libs/math.gneiss"),
+        "(module math) (export delta) (define delta 1)",
+    )
+    .unwrap();
+    let source = "(module app) (import math [delta]) (define (inc x) (+ x delta))";
+    let entry = dir.0.join("entry.gneiss");
+    fs::write(&entry, source).unwrap();
+    let mut process = Process::spawn(&[
+        "--stdio",
+        "--root",
+        dir.0.join("libs").to_str().unwrap(),
+        entry.to_str().unwrap(),
+    ]);
+    let mut wire = process.wire();
+    wire.ok("status").contains("(gen 1)");
+    let output = wire.ok(&format!(
+        "eval (module \"app\") (expr {})",
+        quote("(let [] (io-println \"hi\") (io-eprintln \"diagnostic\") 7)")
+    ));
+    assert_eq!(string(output.field("stdout")), "hi\n");
+    assert_eq!(string(output.field("stderr")), "diagnostic\n");
+    assert_eq!(string(output.field("value")), "7");
+    wire.ok("eval (module \"app\") (expr \"inc\") (bind-root \"cb\")");
+    assert_eq!(
+        string(
+            wire.ok("call-root (module \"app\") (root \"cb\") (args (\"1\"))")
+                .field("value")
+        ),
+        "2"
+    );
+    assert_eq!(
+        string(
+            wire.ok(&format!(
+                "call-root (root \"cb\") (args ({}))",
+                quote("1 ; trailing comment")
+            ))
+            .field("value")
+        ),
+        "2"
+    );
+    wire.ok("list-roots").contains("(name \"cb\")");
+    wire.ok("define-form (module \"app\") (source \"(define (inc x) (+ x 10))\")")
+        .contains("published");
+    assert_eq!(
+        string(
+            wire.ok("call-root (root \"cb\") (arg \"1\")")
+                .field("value")
+        ),
+        "11"
+    );
+    wire.ok("describe-symbol (module \"app\") (name \"inc\")")
+        .contains("app.inc");
+    wire.ok(&format!(
+        "type-at (module \"app\") (offset {})",
+        source.find("(+").unwrap()
+    ))
+    .contains("Int");
+    wire.ok("find-references (def \"math.delta\")");
+    wire.ok("list-modules").contains("app");
+    wire.ok("list-module (module \"app\")").contains("inc");
+    wire.ok("completions (module \"app\") (prefix \"in\")")
+        .contains("inc");
+    let closure = wire
+        .ok("eval (module \"app\") (expr \"(let [k 3] (fn [x] (+ k x)))\") (bind-root \"saved\")");
+    let gc = closure.number("gc-id");
+    let revision = string(closure.field("revision")).to_owned();
+    wire.ok("inspect-root (root \"saved\")").contains("k");
+    wire.ok(&format!("inspect-gc (gc-id \"{gc}\")"))
+        .contains("k");
+    wire.ok(&format!("why-live (revision {})", quote(&revision)))
+        .contains("saved");
+    wire.ok("load-module (source \"(module extra) (define answer 9)\")")
+        .contains("published");
+    wire.ok("apply-edits (edits ((\"extra\" \"(module extra) (define answer 10)\")))")
+        .contains("published");
+    wire.ok("release-root (root \"saved\")")
+        .contains("released");
+    wire.ok("release-root (root \"cb\")");
+    wire.ok("gc-revisions");
+    wire.ok("load-project (sources ((\"fresh\" \"(module fresh) (define answer 42)\")))")
+        .contains("published");
+    wire.eval("answer", "42");
+    wire.ok("undefine (module \"fresh\") (name \"answer\")")
+        .contains("published");
+    wire.ok("shutdown").contains("(shutdown true)");
+    process.finish();
+}
+
+#[test]
+fn l10_wire_atomic_repairs_stale_generation_and_rebase() {
+    let _timing = Timing::new("wire repairs");
+    let mut process = Process::spawn(&["--stdio"]);
+    let mut wire = process.wire();
+    wire.ok("load-project (sources ((\"app\" \"(module app) (define (f x) (+ x 1)) (define (g x) (+ (f x) 1)) (define-type Box (Box Int))\")))");
+    let candidate =
+        wire.ok("define-form (module \"app\") (source \"(define (f x) (int->str x))\")");
+    candidate.contains("needs-repair");
+    candidate.contains("app.g");
+    let id = candidate.number("candidate");
+    let base = candidate.number("base-gen");
+    wire.eval("(g 1)", "3");
+    wire.ok(&format!("candidate-status (candidate \"{id}\")"))
+        .contains("app.g");
+    wire.error(
+        &format!("repair-retry (candidate {id}) (expected-gen {base})"),
+        "conditions-remain",
+    );
+    wire.error(
+        &format!("repair-retry (candidate {id}) (expected-gen 0)"),
+        "stale-generation",
+    );
+    wire.ok(&format!("repair-define-form (candidate {id}) (expected-gen \"{base}\") (module \"app\") (source \"(define (g x) (str-byte-len (f x)))\")"));
+    wire.ok("define-form (module \"app\") (source \"(define sibling 99)\")");
+    wire.error(
+        &format!("repair-retry (candidate {id}) (expected-gen {base})"),
+        "stale-generation",
+    );
+    wire.ok(&format!("repair-rebase (candidate {id})"));
+    let current = wire.ok("status").number("gen");
+    wire.ok(&format!(
+        "repair-retry (candidate {id}) (expected-gen {current})"
+    ));
+    wire.eval("(g 123)", "3");
+    wire.eval("sibling", "99");
+    wire.ok("eval (expr \"(Box 42)\") (bind-root \"b\")");
+    let candidate =
+        wire.ok("define-form (module \"app\") (source \"(define-type Box (Box Int String))\")");
+    candidate.contains("needs-repair");
+    candidate.contains("\"b\"");
+    let id = candidate.number("candidate");
+    let base = candidate.number("base-gen");
+    wire.ok(&format!("repair-replace-root (candidate {id}) (expected-gen {base}) (root \"b\") (module \"app\") (expr {})", quote("(Box 42 \"ok\")")));
+    wire.ok(&format!(
+        "repair-retry (candidate {id}) (expected-gen {base})"
+    ));
+    wire.eval("(match b [(Box n text) n])", "42");
+    wire.ok("inspect-root (root \"b\")").contains("Box");
+    wire.ok("shutdown");
+    process.finish();
+}
+
+#[test]
+fn ln7_invalid_requests_preserve_session_and_return_exact_codes() {
+    let _timing = Timing::new("invalid wire requests");
+    let mut process = Process::spawn(&["--stdio"]);
+    let mut wire = process.wire();
+    for (request, code) in [
+        ("(req 1", "parse-error"),
+        (")", "parse-error"),
+        ("(foo 1)", "invalid-request"),
+    ] {
+        wire.raw(request).error(code);
+        wire.eval("(+ 20 22)", "42");
+    }
+    for (body, code) in [
+        ("nope", "invalid-request"),
+        ("eval", "invalid-request"),
+        ("eval (expr 12)", "invalid-request"),
+        ("eval (module \"missing\") (expr \"1\")", "unknown-module"),
+        (
+            "describe-symbol (module \"user\") (name \"missing\")",
+            "unknown-symbol",
+        ),
+        ("inspect-root (root \"missing\")", "unknown-root"),
+        ("call-root (root \"missing\")", "unknown-root"),
+        ("candidate-status (candidate 999)", "unknown-candidate"),
+        ("inspect-gc (gc-id 4294967295)", "unknown-gc-id"),
+        (
+            "type-at (module \"user\") (offset 999999)",
+            "offset-out-of-range",
+        ),
+        (
+            "repair-retry (candidate 999) (expected-gen 0)",
+            "stale-generation",
+        ),
+    ] {
+        wire.error(body, code);
+        wire.eval("(+ 20 22)", "42");
+    }
+    for prefix in ["", "#\\\" "] {
+        wire.raw(&format!("{prefix}{}", "(".repeat(256)))
+            .error("parse-error");
+        wire.eval("42", "42");
+    }
+    wire.error(
+        &format!("eval (expr {})", quote(&"(".repeat(256))),
+        "invalid-request",
+    );
+    for (body, code) in [
+        ("eval (expr \"1\") (expr \"2\")", "invalid-request"),
+        ("eval (expr)", "invalid-request"),
+        ("type-at (module \"user\") (offset 0)", "no-expression"),
+    ] {
+        wire.error(body, code);
+        wire.eval("42", "42");
+    }
+    let trapped = wire.request(&format!("eval (expr {})", quote("(panic \"boom\")")));
+    trapped.error("runtime-trap");
+    trapped.contains("boom");
+    assert_eq!(trapped.number("start"), 0);
+    assert_eq!(trapped.number("end"), 14);
+    wire.eval("42", "42");
+    wire.ok("find-references (type-id \"18446744073709551615\")");
+    wire.ok("why-live (revision \"18446744073709551615\")");
+    wire.ok("status").contains("(gen 1)");
+    wire.ok("shutdown");
+    process.finish();
+}
+
+#[test]
+fn l10_tcp_ready_handshake_and_session_survives_reconnect() {
+    let _timing = Timing::new("TCP reconnect");
+    let mut process = Process::spawn(&["--listen", "127.0.0.1:0"]);
+    let ready = Response::parse(
+        lines(process.0.stdout.take().unwrap())
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap(),
+    );
+    assert_eq!(list(&ready.tree)[0].atom(), Some("server-ready"));
+    let port = ready.number("port");
+    {
+        let mut wire = Wire::tcp(port);
+        wire.writer.write_all(b"\xff\n").unwrap();
+        wire.writer.flush().unwrap();
+        Response::parse(wire.responses.recv_timeout(Duration::from_secs(5)).unwrap())
+            .error("parse-error");
+        wire.eval("(+ 2 3)", "5");
+        wire.ok("define-form (module \"user\") (source \"(define answer 42)\")");
+        wire.ok("describe-symbol (module \"user\") (name \"answer\")")
+            .contains("Int");
+    }
+    let mut wire = Wire::tcp(port);
+    wire.eval("answer", "42");
+    wire.ok("status").contains("(gen 2)");
+    wire.ok("shutdown");
+    process.finish();
+}
+
+#[test]
+fn serve_rejects_invalid_flags_and_non_loopback_listeners() {
+    let _timing = Timing::new("serve flags");
+    for (args, reason) in [
+        (vec![], "exactly one"),
+        (vec!["--stdio", "--listen", "127.0.0.1:0"], "exactly one"),
+        (vec!["--listen"], "--listen"),
+        (vec!["--stdio", "--root"], "--root"),
+        (vec!["--listen", "0.0.0.0:0"], "loopback"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_gneiss"))
+            .arg("serve")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty());
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(error.contains(reason), "{error}");
+    }
+}
+
+#[test]
+fn manifest_persists_publications_and_atomic_repair_commits_across_restart() {
+    let _timing = Timing::new("manifest restart");
+    let dir = TempDir::new();
+    let manifest = dir.0.join("manifest");
+    let entry = dir.0.join("entry.gneiss");
+    fs::write(
+        &entry,
+        "(module app) (define (f x) (+ x 1)) (define (g x) (+ (f x) 1))",
+    )
+    .unwrap();
+    let args = [
+        "--stdio",
+        "--manifest",
+        manifest.to_str().unwrap(),
+        entry.to_str().unwrap(),
+    ];
+    let mut first = Process::spawn(&args);
+    let mut wire = first.wire();
+    wire.ok("define-form (module \"app\") (source \"(define saved 73)\")");
+    let candidate =
+        wire.ok("define-form (module \"app\") (source \"(define (f x) (int->str x))\")");
+    let id = candidate.number("candidate");
+    let base = candidate.number("base-gen");
+    wire.ok(&format!("repair-define-form (candidate {id}) (expected-gen {base}) (module \"app\") (source \"(define (g x) (str-byte-len (f x)))\")"));
+    wire.ok(&format!(
+        "repair-retry (candidate {id}) (expected-gen {base})"
+    ));
+    let generation = wire.ok("status").number("gen");
+    let committed = fs::read_to_string(manifest.join("manifest.gneiss-gen")).unwrap();
+    assert!(committed.contains("str-byte-len"));
+    wire.ok("shutdown");
+    first.finish();
+    drop(wire);
+    // Existing manifest takes precedence even if the original entry has disappeared.
+    fs::remove_file(&entry).unwrap();
+    let mut second = Process::spawn(&args);
+    let mut wire = second.wire();
+    assert_eq!(wire.ok("status").number("gen"), generation);
+    wire.eval("saved", "73");
+    wire.eval("(g 1234)", "4");
+    wire.ok("shutdown");
+    second.finish();
+}
+
+#[test]
+fn wire_repair_edit_release_shelve_and_discard_dispatch() {
+    let _timing = Timing::new("repair lifecycle");
+    let mut process = Process::spawn(&["--stdio"]);
+    let mut wire = process.wire();
+    wire.ok("define-form (module \"user\") (source \"(define (f x) (+ x 1))\")");
+    wire.ok("eval (expr \"f\") (bind-root \"cb\")");
+    let candidate = wire.ok("define-form (module \"user\") (source \"(define (f x) (not x))\")");
+    let id = candidate.number("candidate");
+    let base = candidate.number("base-gen");
+    wire.ok(&format!(
+        "repair-shelve (candidate {id}) (expected-gen {base})"
+    ));
+    wire.ok(&format!("candidate-status (candidate {id})"))
+        .contains("shelved");
+    wire.ok(&format!("repair-rebase (candidate {id})"));
+    wire.ok(&format!(
+        "repair-discard (candidate {id}) (expected-gen {base})"
+    ));
+    wire.ok(&format!("candidate-status (candidate {id})"))
+        .contains("discarded");
+    wire.eval("(cb 1)", "2");
+    let candidate = wire.ok("define-form (module \"user\") (source \"(define (f x) (not x))\")");
+    let id = candidate.number("candidate");
+    wire.ok(&format!("repair-edit (candidate {id}) (expected-gen {base}) (edits ((\"user\" \"(module user) (define (f x) (not x)) (define answer 42)\")))"));
+    wire.ok(&format!(
+        "repair-release-root (candidate {id}) (expected-gen {base}) (root \"cb\")"
+    ));
+    wire.ok(&format!(
+        "repair-retry (candidate {id}) (expected-gen {base})"
+    ));
+    wire.error("inspect-root (root \"cb\")", "unknown-root");
+    wire.eval("(f false)", "true");
+    wire.eval("answer", "42");
+    wire.ok("shutdown");
+    process.finish();
+}

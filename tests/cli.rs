@@ -74,7 +74,7 @@ fn errors_and_usage_fail_cleanly() {
         .unwrap();
     assert_eq!(unknown.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&unknown.stderr).contains(
-        "unknown command \"unknown\"; expected check, run, emit-core, verify-core, or run-core"
+        "unknown command \"unknown\"; expected check, run, emit-core, verify-core, run-core, or serve"
     ));
 }
 

@@ -151,7 +151,7 @@ impl LiveSession {
                 .map_or_else(|| format!("ctor {}", ctor.tag), |c| c.name.clone()),
         )
     }
-    fn preview(&self, value: Value) -> ValuePreview {
+    pub(super) fn preview(&self, value: Value) -> ValuePreview {
         let (kind, gc_id) = match value {
             Value::Int(_) => (ValueKind::Int, None),
             Value::Bool(_) => (ValueKind::Bool, None),

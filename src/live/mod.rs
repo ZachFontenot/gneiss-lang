@@ -1,5 +1,9 @@
 //! Verified, transactional live evaluation and compatible publication.
 mod analysis;
+pub mod protocol;
+mod protocol_encode;
+pub mod server;
+pub use server::LiveServer;
 pub mod gc;
 pub mod info;
 pub mod inspect;

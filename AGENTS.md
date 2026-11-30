@@ -19,8 +19,8 @@ Read these before making architectural or language changes:
 | **Stage 1** | Rust seed: reader, minimal HM front end, Core verifier, handle-indexed GC heap, tail-call bytecode VM, CLI | Done |
 | **Stage 2** | Early Gneiss tooling: stdlib, Gneiss reader/formatter running on the seed, canonical S-expr Core IR interchange | Done |
 | **Stage 3–4** | Self-hosted front end in Gneiss (Stage 1 builds Stage 2 identically; differential tests against Stage 0) | Done |
-| **Stage 5–6** | Live environment: compatible `GenTable` updates, incompatible-change repair protocol, closure inspection, revision GC | Next |
-| **Stage 7** | Programmable harness: REPL/inspection/update policy in Gneiss with Rust interrupt/rollback escape hatch | Planned |
+| **Stage 5–6** | Live environment: compatible `GenTable` updates, incompatible-change repair protocol, closure inspection, revision GC | Done |
+| **Stage 7** | Programmable harness: REPL/inspection/update policy in Gneiss with Rust interrupt/rollback escape hatch | Next |
 
 ---
 

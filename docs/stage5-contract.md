@@ -242,8 +242,8 @@ Canonical S-expressions (one complete S-expr per message, newline-delimited, usi
   - Well-known error codes: `parse-error`, `stale-generation`, `unknown-module`, `unknown-symbol`, `unknown-root`, `unknown-candidate`, `runtime-trap`, `invalid-request`.
 
 ### 6.2 Core Operations
-- **Session & eval:** `status`, `eval`, `call-root`, `list-roots`, `release-root`
-- **Multi-granularity updates:** `define-form`, `undefine`, `load-module`, `load-project`
+- **Session & eval:** `status`, `eval`, `call-root`, `list-roots`, `release-root`, `shutdown`
+- **Multi-granularity updates:** `define-form`, `undefine`, `load-module`, `load-project`, `apply-edits`
 - **Repair protocol:** `candidate-status`, `repair-define-form`, `repair-edit`, `repair-replace-root`, `repair-release-root`, `repair-retry`, `repair-rebase`, `repair-shelve`, `repair-discard`
 - **Editor / agent info layer:** `describe-symbol`, `type-at`, `find-references`, `list-modules`, `list-module`, `completions`
 - **Introspection & GC:** `inspect-root`, `inspect-gc`, `why-live`, `gc-revisions`
@@ -355,4 +355,42 @@ leftover temporary files, recompile and independently verify committed sources,
 check the complete revision map, and restore the recorded generation identity.
 Malformed schemas or revision mismatches are `CorruptManifest`; source restoration
 failures carry `RestoreFailed(Diagnostic)`. L7, L9, and LN6 are owned by
-`tests/stage6_inspect_gc.rs`; the wire protocol remains Slice 5.4.
+`tests/stage6_inspect_gc.rs`; transport coverage belongs to Slice 5.4.
+
+### Slice 5.4 wire protocol & CLI checkpoint
+
+Stages 5–6 are complete with `LiveServer`, the canonical protocol dispatcher and
+`gneiss serve`. Requests are one newline-delimited `(req id op (key value)...)`
+form; every response is one parseable `(res id (ok payload))` or structured
+`(res id (err code message details...))` line. Embedded string newlines are escaped.
+`RevisionId` and `TypeId` always use quoted decimal strings, preserving all 64 bits
+through the signed-integer readers. Nonnegative numeric input fields accept
+integers or decimal strings; counters exceeding the signed range use strings.
+Metadata, conditions and retaining paths use structured fields, including source
+spans, rather than debug output. Records are lists of named fields; absent optional
+values are `nil`. Invalid requests leave the connection usable. Unreadable request
+IDs use `0` in error responses. Framing and submitted source nesting are limited
+to 128 levels before invoking recursive readers; excessive nesting returns an
+error. Invalid UTF-8 lines return `parse-error` without ending the session.
+
+`call-root` accepts a root name and optional `(args ("expression" ...))` evaluated
+in the selected module scope, with `(arg "expression")` / `(expr "expression")`
+as single-argument alternatives. `apply-edits` overlays source pairs;
+`load-project` replaces the project source set. `shutdown` flushes its successful
+response before terminating the server.
+
+The CLI requires exactly one of `--stdio` or `--listen <loopback-address:port>`.
+Repeated `--root` / `-I` directories resolve an optional entry's complete module
+graph. Without an entry or committed manifest, `(module user)` provides an
+immediately usable session. `--manifest <dir>` restores committed sources when
+present; otherwise startup loads the entry or default module. Successful live
+publications and repair commits persist through atomic manifest saves. Transient
+roots and candidates remain session-local.
+
+Stdio evaluation captures program output in response fields. TCP accepts only
+loopback addresses, announces and flushes `(server-ready (port N))` after binding,
+and retains one session across sequential client connections. EOF closes a
+connection; `shutdown` ends the listener. `tests/stage6_server.rs` owns `L10` and
+`LN7` through real subprocesses, canonical response parsing, malformed-request
+recovery, repair, inspection, persistence and both transports. Stage 7's harness
+and the Emacs client remain outside this checkpoint.

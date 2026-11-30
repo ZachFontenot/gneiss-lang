@@ -10,6 +10,11 @@ Language contracts remain authoritative.
 | Evidence | Owner | Cost policy |
 | --- | --- | --- |
 | Surface behavior and runtime traps | `conformance`, `primitives`, `gc`, `cli` | Small programs with observable results and precise failures |
+| Live evaluation, compatible publication and purity (`L1`, `L2`, `L3a`, `L8`, `LN1`, `LN2`) | `stage5_live` | Small real-source sessions; verify retained-root behavior and precise diagnostics |
+| Candidate repair, stale guards and atomic root commits (`L3b`–`L6`, `LN3`–`LN5`) | `stage6_repair` | In-process source edits isolate transactional invariants |
+| Impact analysis, dependency changes and obstacle classification | `stage6_analysis` | Focused source graphs isolate analysis decisions |
+| Information queries, retained provenance, revision GC and manifest recovery (`L7`, `L9`, `LN6`) | `stage6_inspect_gc` | In-process metadata assertions and RAII manifest directories |
+| Canonical wire framing, dispatch, stdio/TCP lifecycle and CLI startup (`L10`, `LN7`) | `stage6_server` | Real subprocess pipes and localhost sockets; parse every response; retain sessions across invalid requests and reconnects |
 | Hostile Core rejection | `core_verify` | Direct malformed IR; independent of either front end |
 | Reader/CST and formatter behavior, Stage 2 module formatting | `stage2_tools` | Keep formatting behavior separate from compiler correctness |
 | Full AST/span parser parity and compiler module compile/format checks | `stage3_parser_sexp` | Parse every library file once; exercise `parse-forms` separately on focused cases; own compiler module formatting checks |
@@ -159,3 +164,14 @@ across all 200 tests (compilation excluded; full clean test build `12.01 s`)
 runs in about **32 s** (`bootstrap` `25.34 s`, `stage3_compiler` `2.31 s`,
 `stage3_resolve` `1.62 s`, `stage3_parser_sexp` `1.09 s`, `stage2_tools`
 `0.84 s`, `stage3_exhaust` `0.30 s`, `stdlib` `0.25 s`, lib unit tests `0.08 s`).
+
+## Stage 5–6 server test resources
+
+Server subprocess tests own children through RAII guards that kill and reap them
+on failure, and explicitly verify successful shutdown on the normal path. Temp
+directories use unique process-ID plus atomic-counter names and `Drop` cleanup.
+TCP tests bind port zero and consume the flushed `server-ready` response before
+connecting; they never guess a free port or use startup sleeps. Wire tests own
+transport framing and operation routing while the in-process suites above remain
+the detailed owners of kernel semantics. Inspect individual server/CLI test times;
+these small cases should remain below 0.5 seconds without timing assertions.

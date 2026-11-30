@@ -1,25 +1,31 @@
 use gneiss::{
     core::{ir::DefId, sexp, verify},
+    live::{LiveServer, LiveSession, ManifestStore},
     resolve,
     types::infer,
     vm::{compile, vm::Vm},
 };
 use std::{
+    collections::BTreeMap,
     env, fs,
+    io::{self, Write},
     path::{Path, PathBuf},
     process::ExitCode,
 };
 fn execute() -> Result<i64, String> {
     let mut args = env::args().skip(1);
     let command = args.next().ok_or(
-        "usage: gneiss check [--root <dir> | -I <dir>]... <file> | gneiss run [--root <dir> | -I <dir>]... <file> [-- args...] | gneiss emit-core [--root <dir> | -I <dir>]... <file> | gneiss verify-core <core-file> | gneiss run-core [--entry <def-id>] <core-file> [--entry <def-id>] [-- args...]",
+        "usage: gneiss check [--root <dir> | -I <dir>]... <file> | gneiss run [--root <dir> | -I <dir>]... <file> [-- args...] | gneiss emit-core [--root <dir> | -I <dir>]... <file> | gneiss verify-core <core-file> | gneiss run-core [--entry <def-id>] <core-file> [--entry <def-id>] [-- args...] | gneiss serve (--stdio | --listen <addr>) [--root <dir> | -I <dir>]... [--manifest <dir>] [<entry.gneiss>]",
     )?;
+    if command == "serve" {
+        return execute_serve(args);
+    }
     if command == "verify-core" || command == "run-core" {
         return execute_core(&command, args);
     }
     if command != "check" && command != "run" && command != "emit-core" {
         return Err(format!(
-            "unknown command {command:?}; expected check, run, emit-core, verify-core, or run-core"
+            "unknown command {command:?}; expected check, run, emit-core, verify-core, run-core, or serve"
         ));
     }
     let mut roots = Vec::new();
@@ -60,6 +66,92 @@ fn execute() -> Result<i64, String> {
     vm.live_io = true;
     vm.run(&DefId(format!("{}.main", resolved.entry)), &program_args)
         .map_err(|e| e.to_string())
+}
+fn execute_serve(mut args: impl Iterator<Item = String>) -> Result<i64, String> {
+    let mut stdio = false;
+    let mut listen = None;
+    let mut roots = Vec::new();
+    let mut manifest = None;
+    let mut entry = None;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--stdio" => {
+                if stdio {
+                    return Err("duplicate --stdio option".into());
+                }
+                stdio = true;
+            }
+            "--listen" | "--root" | "-I" | "--manifest" => {
+                let value = args
+                    .next()
+                    .filter(|value| !value.starts_with('-'))
+                    .ok_or_else(|| format!("missing argument for {arg}"))?;
+                match arg.as_str() {
+                    "--listen" => {
+                        if listen.replace(value).is_some() {
+                            return Err("duplicate --listen option".into());
+                        }
+                    }
+                    "--manifest" => {
+                        if manifest.replace(ManifestStore::new(value)).is_some() {
+                            return Err("duplicate --manifest option".into());
+                        }
+                    }
+                    _ => roots.push(PathBuf::from(value)),
+                }
+            }
+            flag if flag.starts_with('-') => return Err(format!("unknown flag {flag:?}")),
+            _ => {
+                if entry.replace(arg).is_some() {
+                    return Err("serve accepts at most one entry file".into());
+                }
+            }
+        }
+    }
+    if stdio == listen.is_some() {
+        return Err("serve requires exactly one of --stdio or --listen <addr>".into());
+    }
+    let restored = manifest
+        .as_ref()
+        .map(ManifestStore::load)
+        .transpose()
+        .map_err(|error| error.to_string())?
+        .flatten();
+    let session = match restored {
+        Some(session) => session,
+        None => {
+            let sources = match entry {
+                Some(entry) => resolve::load_with_roots(Path::new(&entry), &roots)
+                    .map_err(|error| error.to_string())?
+                    .sources
+                    .into_iter()
+                    .map(|source| (source.path.to_string_lossy().into_owned(), source.text))
+                    .collect(),
+                None => BTreeMap::from([("user".into(), "(module user)\n".into())]),
+            };
+            let session = LiveSession::from_sources(sources).map_err(|error| error.to_string())?;
+            if let Some(manifest) = &manifest {
+                manifest.save(&session).map_err(|error| error.to_string())?;
+            }
+            session
+        }
+    };
+    let mut server = match manifest {
+        Some(manifest) => LiveServer::with_manifest(session, manifest),
+        None => LiveServer::new(session),
+    };
+    if let Some(addr) = listen {
+        server
+            .serve_tcp(&addr, |address| {
+                let mut stdout = io::stdout().lock();
+                let _ = writeln!(stdout, "(server-ready (port {}))", address.port())
+                    .and_then(|()| stdout.flush());
+            })
+            .map_err(|error| error.to_string())?;
+    } else {
+        server.serve_stdio().map_err(|error| error.to_string())?;
+    }
+    Ok(0)
 }
 fn execute_core(command: &str, mut args: impl Iterator<Item = String>) -> Result<i64, String> {
     let mut file = None;
