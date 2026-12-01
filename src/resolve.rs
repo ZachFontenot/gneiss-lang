@@ -53,7 +53,7 @@ pub fn resolve_source(source: &str) -> Result<Program> {
     resolve(
         vec![module],
         entry,
-        vec![SourceFile {
+        &mut vec![SourceFile {
             path: "<source>".into(),
             text: source.into(),
         }],
@@ -64,9 +64,36 @@ pub fn load(path: &Path) -> Result<Program> {
 }
 /// Load modules using entry-derived roots first, then distinct extra roots in order.
 pub fn load_with_roots(path: &Path, extra_roots: &[PathBuf]) -> Result<Program> {
+    load_with_sources(path, extra_roots, &mut Vec::new())
+}
+
+fn parse_source(sources: &mut Vec<SourceFile>, source: SourceFile) -> Result<Module> {
+    let id = sources.len() as u32;
+    sources.push(source);
+    parser::parse(id, &sources[id as usize].text).map_err(|mut diagnostic| {
+        // An empty list of forms has no token from which to recover its file id.
+        diagnostic.span.file_id = id;
+        diagnostic
+    })
+}
+
+/// On success the program owns its sources. On failure the caller retains
+/// every file read so far, including the file whose parsing failed.
+pub fn load_with_sources(
+    path: &Path,
+    extra_roots: &[PathBuf],
+    sources: &mut Vec<SourceFile>,
+) -> Result<Program> {
+    sources.clear();
     let text = std::fs::read_to_string(path)
         .map_err(|e| Diagnostic::new(Span::default(), format!("{}: {e}", path.display())))?;
-    let entry = parser::parse(0, &text)?;
+    let entry = parse_source(
+        sources,
+        SourceFile {
+            path: path.into(),
+            text,
+        },
+    )?;
     let mut roots = vec![path.parent().unwrap_or(Path::new(".")).to_path_buf()];
     let mut root = roots[0].clone();
     for _ in 1..entry.name.split('.').count() {
@@ -82,10 +109,6 @@ pub fn load_with_roots(path: &Path, extra_roots: &[PathBuf]) -> Result<Program> 
             roots.push(root.clone());
         }
     }
-    let mut sources = vec![SourceFile {
-        path: path.into(),
-        text,
-    }];
     let mut modules = vec![];
     let mut active = BTreeSet::new();
     let mut done = BTreeSet::new();
@@ -118,19 +141,16 @@ pub fn load_with_roots(path: &Path, extra_roots: &[PathBuf]) -> Result<Program> 
                 .iter()
                 .map(|r| r.join(&relative))
                 .find(|p| p.is_file())
-                .ok_or_else(|| {
-                    Diagnostic::new(i.span, format!("module file not found: {relative}"))
-                })?;
+                .ok_or_else(|| missing_module(i, roots, &relative))?;
             let text = std::fs::read_to_string(&file)
                 .map_err(|e| Diagnostic::new(i.span, e.to_string()))?;
-            let sub = parser::parse(sources.len() as u32, &text)?;
+            let sub = parse_source(sources, SourceFile { path: file, text })?;
             if sub.name != i.module {
                 return Err(Diagnostic::new(
                     sub.span,
                     format!("expected module {}, found {}", i.module, sub.name),
                 ));
             }
-            sources.push(SourceFile { path: file, text });
             visit(sub, roots, sources, modules, active, done)?;
         }
         active.remove(&m.name);
@@ -139,14 +159,7 @@ pub fn load_with_roots(path: &Path, extra_roots: &[PathBuf]) -> Result<Program> 
         Ok(())
     }
     let name = entry.name.clone();
-    visit(
-        entry,
-        &roots,
-        &mut sources,
-        &mut modules,
-        &mut active,
-        &mut done,
-    )?;
+    visit(entry, &roots, sources, &mut modules, &mut active, &mut done)?;
     resolve(modules, name, sources)
 }
 /// Resolve an in-memory project in deterministic dependency order.
@@ -154,14 +167,16 @@ pub fn resolve_sources(sources: &BTreeMap<String, String>) -> Result<Program> {
     let mut files = Vec::new();
     let mut modules = BTreeMap::new();
     for (path, text) in sources {
-        let module = parser::parse(files.len() as u32, text)?;
+        let module = parse_source(
+            &mut files,
+            SourceFile {
+                path: path.into(),
+                text: text.clone(),
+            },
+        )?;
         if modules.contains_key(&module.name) {
             return Err(Diagnostic::new(module.span, "duplicate module"));
         }
-        files.push(SourceFile {
-            path: path.into(),
-            text: text.clone(),
-        });
         modules.insert(module.name.clone(), module);
     }
     fn visit(
@@ -180,9 +195,12 @@ pub fn resolve_sources(sources: &BTreeMap<String, String>) -> Result<Program> {
         }
         for import in &module.imports {
             if !modules.contains_key(&import.module) {
-                return Err(Diagnostic::new(
+                return Err(unknown_name(
                     import.span,
+                    "UNKNOWN MODULE",
                     format!("module not found: {}", import.module),
+                    &import.module,
+                    modules.keys().map(String::as_str),
                 ));
             }
             visit(&import.module, modules, active, done, ordered)?;
@@ -199,15 +217,15 @@ pub fn resolve_sources(sources: &BTreeMap<String, String>) -> Result<Program> {
         visit(name, &modules, &mut active, &mut done, &mut ordered)?;
     }
     // Live projects have no CLI entry-point restriction.
-    resolve(ordered, String::new(), files)
+    resolve(ordered, String::new(), &mut files)
 }
 
-fn resolve(modules: Vec<Module>, entry: String, sources: Vec<SourceFile>) -> Result<Program> {
+fn resolve(modules: Vec<Module>, entry: String, sources: &mut Vec<SourceFile>) -> Result<Program> {
     let mut program = Program {
         modules: vec![],
         types: prims::prelude_types(),
         entry,
-        sources,
+        sources: vec![],
     };
     let mut exports: BTreeMap<String, Exports> = BTreeMap::new();
     for mut m in modules {
@@ -272,9 +290,12 @@ fn resolve(modules: Vec<Module>, entry: String, sources: Vec<SourceFile>) -> Res
                             }
                         }
                         if !found {
-                            return Err(Diagnostic::new(
+                            return Err(unknown_name(
                                 i.span,
+                                "UNKNOWN EXPORT",
                                 format!("item {name} is not exported"),
+                                name,
+                                e.values.keys().chain(e.types.keys()).map(String::as_str),
                             ));
                         }
                     }
@@ -421,7 +442,16 @@ fn resolve(modules: Vec<Module>, entry: String, sources: Vec<SourceFile>) -> Res
                     restricted.values.insert(n.clone(), v.clone());
                 }
                 if !found {
-                    return Err(Diagnostic::new(m.span, format!("unknown export {n}")));
+                    return Err(unknown_name(
+                        m.span,
+                        "UNKNOWN EXPORT",
+                        format!("unknown export {n}"),
+                        n,
+                        own.values
+                            .keys()
+                            .chain(own.types.keys())
+                            .map(String::as_str),
+                    ));
                 }
             }
             own = restricted;
@@ -434,6 +464,7 @@ fn resolve(modules: Vec<Module>, entry: String, sources: Vec<SourceFile>) -> Res
             types,
         });
     }
+    program.sources = std::mem::take(sources);
     Ok(program)
 }
 fn type_names_in(t: &Type, n: &mut BTreeSet<String>) {
@@ -485,6 +516,97 @@ fn hash(s: &str) -> u64 {
     }
     h | 1 << 63
 }
+pub(crate) const BUILTIN_TYPE_NAMES: [&str; 8] = [
+    "Int", "Bool", "Unit", "Char", "String", "Vec", "IntMap", "StrMap",
+];
+
+pub(crate) fn unknown_name<'a>(
+    span: Span,
+    title: &str,
+    message: String,
+    name: &str,
+    candidates: impl IntoIterator<Item = &'a str>,
+) -> Diagnostic {
+    let best = candidates
+        .into_iter()
+        .filter_map(|candidate| {
+            let short = if !name.contains('.') {
+                candidate.rsplit('.').next().unwrap_or(candidate)
+            } else {
+                candidate
+            };
+            edit_distance(name.as_bytes(), short.as_bytes())
+                .map(|distance| (distance, candidate != short, candidate))
+        })
+        .min();
+    let diag = Diagnostic::new(span, message).with_title(title);
+    match best {
+        Some((_, _, candidate)) => diag.with_hint(format!("Did you mean `{candidate}`?")),
+        None => diag,
+    }
+}
+
+// Identifiers are ASCII. Only the five diagonals within two edits of
+// the main diagonal can contribute to an accepted distance.
+fn edit_distance(a: &[u8], b: &[u8]) -> Option<usize> {
+    if a.len().abs_diff(b.len()) > 2 {
+        return None;
+    }
+    let mut prev = [3, 3, 0, 1, 2];
+    for (row, &ch) in a.iter().enumerate() {
+        let i = row + 1;
+        let mut next = [3; 5];
+        for (k, &diagonal) in prev.iter().enumerate() {
+            let j = (i + k).checked_sub(2);
+            let Some(j) = j.filter(|&j| j <= b.len()) else {
+                continue;
+            };
+            next[k] = if j == 0 {
+                i
+            } else {
+                (diagonal + usize::from(ch != b[j - 1]))
+                    .min(prev.get(k + 1).unwrap_or(&3) + 1)
+                    .min(if k > 0 { next[k - 1] + 1 } else { 3 })
+            };
+        }
+        if next.iter().all(|&v| v > 2) {
+            return None;
+        }
+        prev = next;
+    }
+    let result = prev[b.len() + 2 - a.len()];
+    (result <= 2).then_some(result)
+}
+
+fn missing_module(import: &Import, roots: &[PathBuf], relative: &str) -> Diagnostic {
+    let (prefix, _) = import.module.rsplit_once('.').unwrap_or(("", ""));
+    let mut names = Vec::new();
+    for root in roots {
+        let Ok(entries) = std::fs::read_dir(root.join(prefix.replace('.', "/"))) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().is_some_and(|ext| ext == "gneiss") {
+                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                    names.push(if prefix.is_empty() {
+                        stem.into()
+                    } else {
+                        format!("{prefix}.{stem}")
+                    });
+                }
+            }
+        }
+    }
+    unknown_name(
+        import.span,
+        "UNKNOWN MODULE",
+        format!("module file not found: {relative}"),
+        &import.module,
+        names.iter().map(String::as_str),
+    )
+}
+
 pub fn resolve_type(
     t: &Type,
     types: &BTreeMap<String, (TypeId, usize)>,
@@ -549,9 +671,16 @@ pub fn resolve_type(
         "Char" => PrimType::Char,
         "String" => PrimType::String,
         _ => {
-            return Err(Diagnostic::new(
-                t.span,
+            return Err(unknown_name(
+                head.span,
+                "UNKNOWN TYPE",
                 format!("unknown type or unbound type variable {n}"),
+                n,
+                types
+                    .keys()
+                    .chain(vars.keys())
+                    .map(String::as_str)
+                    .chain(BUILTIN_TYPE_NAMES),
             ))
         }
     };
@@ -630,6 +759,7 @@ fn record_defs(t: &TypeDecl, fields: &[String]) -> Vec<Definition> {
             span: s,
         };
         defs.push(Definition {
+            decl_span: None,
             name: format!("{prefix}-{f}"),
             annotation: Some(arrow(record_ty.clone(), t.ctors[0].fields[i].clone())),
             value: Expr {
@@ -657,6 +787,7 @@ fn record_defs(t: &TypeDecl, fields: &[String]) -> Vec<Definition> {
             span: s,
         };
         defs.push(Definition {
+            decl_span: None,
             name: format!("{prefix}-with-{f}"),
             annotation: Some(arrow(
                 t.ctors[0].fields[i].clone(),

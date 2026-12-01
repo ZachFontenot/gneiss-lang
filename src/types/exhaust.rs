@@ -72,8 +72,40 @@ impl Compiler<'_> {
             })
     }
     pub fn compile(&mut self, cols: Vec<(CoreExpr, CoreType)>, rows: Vec<Row>) -> Result<CoreExpr> {
+        self.compile_matrix(cols, rows).map_err(|missing| {
+            let mut examples = missing
+                .iter()
+                .take(4)
+                .map(|columns| {
+                    if columns.len() == 1 {
+                        format!("`{}`", columns[0])
+                    } else {
+                        format!("`({})`", columns.join(" "))
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            if missing.len() > 4 {
+                examples.push_str(", ...");
+            }
+            Diagnostic::new(
+                self.span,
+                format!("non-exhaustive patterns: missing {examples}"),
+            )
+            .with_title("NON-EXHAUSTIVE MATCH")
+            .with_hint("Add a matching clause or a wildcard `_` fallback.")
+        })
+    }
+
+    // A missing row describes the current columns. Undo each specialization
+    // on the way up to reconstruct patterns in source argument order.
+    fn compile_matrix(
+        &mut self,
+        cols: Vec<(CoreExpr, CoreType)>,
+        rows: Vec<Row>,
+    ) -> std::result::Result<CoreExpr, Vec<Vec<String>>> {
         if rows.is_empty() {
-            return Err(Diagnostic::new(self.span, "non-exhaustive patterns"));
+            return Err(vec![vec!["_".to_string(); cols.len()]]);
         }
         if rows[0].pats.iter().all(Pat::wild) {
             let mut row = rows[0].clone();
@@ -117,6 +149,7 @@ impl Compiler<'_> {
             ),
         };
         let mut arms = vec![];
+        let mut missing = Vec::new();
         for head in heads {
             let fields = match head {
                 Head::Ctor(id) => self.fields(id, &ty),
@@ -159,7 +192,39 @@ impl Compiler<'_> {
                 row.pats = leading;
                 selected.push(row)
             }
-            let body = self.compile(newcols, selected)?;
+            let body = match self.compile_matrix(newcols, selected) {
+                Ok(body) => body,
+                Err(witnesses) => {
+                    for mut witness in witnesses {
+                        let args = witness.drain(..fields.len()).collect::<Vec<_>>();
+                        let name = match &head {
+                            Head::Ctor(id) => self.types[&id.ty]
+                                .ctors
+                                .iter()
+                                .find(|ctor| ctor.id == *id)
+                                .unwrap()
+                                .name
+                                .clone(),
+                            Head::Lit(Literal::Bool(b)) => b.to_string(),
+                            Head::Lit(Literal::Unit) => "()".into(),
+                            Head::Lit(Literal::Int(n)) => n.to_string(),
+                            Head::Lit(Literal::String(s)) => format!("{s:?}"),
+                            Head::Lit(Literal::Char(c)) => format!("#\\u{{{:x}}}", *c as u32),
+                        };
+                        let pattern = if args.is_empty() {
+                            name
+                        } else {
+                            format!("({name} {})", args.join(" "))
+                        };
+                        witness.insert(col, pattern);
+                        missing.push(witness);
+                        if missing.len() == 5 {
+                            return Err(missing);
+                        }
+                    }
+                    continue;
+                }
+            };
             arms.push(match head {
                 Head::Ctor(ctor) => CoreCaseArm::Ctor {
                     ctor,
@@ -189,8 +254,20 @@ impl Compiler<'_> {
                 .filter(|(i, _)| *i != col)
                 .map(|(_, x)| x)
                 .collect();
-            Some(Box::new(self.compile(cols, selected)?))
+            match self.compile_matrix(cols, selected) {
+                Ok(body) => Some(Box::new(body)),
+                Err(witnesses) => {
+                    for mut witness in witnesses.into_iter().take(5 - missing.len()) {
+                        witness.insert(col, "_".into());
+                        missing.push(witness);
+                    }
+                    None
+                }
+            }
         };
+        if !missing.is_empty() {
+            return Err(missing);
+        }
         Ok(CoreExpr::Case {
             scrutinee: Box::new(scrutinee),
             scrutinee_ty: ty,

@@ -284,6 +284,26 @@ fn l10_stdio_updates_info_inspection_and_output_isolation() {
     ]);
     let mut wire = process.wire();
     wire.ok("status").contains("(gen 1)");
+    wire.eval("None", "None");
+    wire.eval(r"#\a", r"#\a");
+    wire.eval(r#"(int-map-insert 1 "a" int-map-empty)"#, r#"{1 => "a"}"#);
+    let expression = "(+\n \"x\" 1)";
+    let err = wire.request(&format!("eval (expr {})", quote(expression)));
+    assert_eq!(
+        err.error("invalid-request"),
+        "The 1st argument to `+` has the wrong type: expected `Int`, got `String`"
+    );
+    assert_eq!(string(err.field("title")), "TYPE MISMATCH");
+    assert_eq!(string(err.field("label")), "expected `Int`, got `String`");
+    assert_eq!(
+        string(err.field("hint")),
+        "Parse a `String` as an `Int` with `str->int` (returns `Option Int`)."
+    );
+    let location = err.field("location");
+    assert_eq!(number(find(location, "line").unwrap()), 2);
+    assert_eq!(number(find(location, "col").unwrap()), 2);
+    assert_eq!((err.number("start"), err.number("end")), (4, 7));
+
     let output = wire.ok(&format!(
         "eval (module \"app\") (expr {})",
         quote("(let [] (io-println \"hi\") (io-eprintln \"diagnostic\") 7)")
@@ -448,8 +468,8 @@ fn repair_conditions_resolve_candidate_files_and_readable_types() {
         assert_eq!(number(find(location, "line").unwrap()), 3);
         let start = number(find(location, "start").unwrap()) as usize;
         let end = number(find(location, "end").unwrap()) as usize;
-        assert_eq!(&edited[start..end], "(+ (f x) 1)");
-        assert_eq!(number(find(location, "col").unwrap()), 15);
+        assert_eq!(&edited[start..end], "(f x)");
+        assert_eq!(number(find(location, "col").unwrap()), 18);
     };
     assert_caller(&candidate);
     assert_caller(&wire.ok(&format!("candidate-status (candidate {id})")));
@@ -472,21 +492,44 @@ fn repair_conditions_resolve_candidate_files_and_readable_types() {
         "repair-discard (candidate {id}) (expected-gen {base})"
     ));
 
-    let broken = "(module app)\n; λ ensures offsets count bytes\n(define (bad x) (+ x true))";
+    let broken =
+        "(module app)\n; λ ensures offsets count bytes\n(define (bad x) (if true 7 false))";
     let candidate = wire.ok(&format!(
         "load-module (path {}) (source {})",
         quote(path),
         quote(broken)
     ));
     candidate.contains("compile-error");
-    candidate.contains("cannot unify");
+    assert_eq!(string(candidate.field("title")), "TYPE MISMATCH");
+    assert_eq!(
+        string(candidate.field("message")),
+        "The branches of `if` disagree: `then` has type `Int`, `else` has type `Bool`"
+    );
+    assert_eq!(
+        string(candidate.field("label")),
+        "expected `Int`, got `Bool`"
+    );
     let location = candidate.field("location");
     assert_eq!(string(find(location, "path").unwrap()), path);
     assert_eq!(number(find(location, "line").unwrap()), 3);
-    assert_eq!(number(find(location, "col").unwrap()), 17);
+    assert_eq!(number(find(location, "col").unwrap()), 28);
     let start = number(find(location, "start").unwrap()) as usize;
     let end = number(find(location, "end").unwrap()) as usize;
-    assert_eq!(&broken[start..end], "(+ x true)");
+    assert_eq!(&broken[start..end], "false");
+    let notes = list(candidate.field("notes"));
+    assert_eq!(notes.len(), 1);
+    assert_eq!(list(&notes[0])[0].atom(), Some("note"));
+    assert_eq!(
+        string(find(&notes[0], "label").unwrap()),
+        "The `then` branch has type `Int`"
+    );
+    let related = find(&notes[0], "location").unwrap();
+    assert_eq!(string(find(related, "path").unwrap()), path);
+    assert_eq!(number(find(related, "line").unwrap()), 3);
+    assert_eq!(number(find(related, "col").unwrap()), 26);
+    let start = number(find(related, "start").unwrap()) as usize;
+    let end = number(find(related, "end").unwrap()) as usize;
+    assert_eq!(&broken[start..end], "7");
     wire.ok(&format!(
         "repair-discard (candidate {}) (expected-gen {base})",
         candidate.number("candidate")
@@ -758,10 +801,10 @@ fn broken_entry_opens_located_candidate_and_repairs_into_generation_two() {
     for (broken, reason, offending, line, col) in [
         (
             "(module app)\n(define answer (+ 1 true))",
-            "cannot unify",
-            "(+ 1 true)",
+            "2nd argument to `+` has the wrong type",
+            "true",
             2,
-            16,
+            21,
         ),
         (
             "(module app)\n(import missing [answer])",

@@ -2,3 +2,4 @@
 pub mod exhaust;
 pub mod infer;
 pub mod lower;
+pub(crate) mod fmt;

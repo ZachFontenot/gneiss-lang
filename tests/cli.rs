@@ -53,7 +53,7 @@ fn check_does_not_execute_initializers() {
 }
 #[test]
 fn errors_and_usage_fail_cleanly() {
-    let file = File::new("(module cli) (define (main args) (+ true 1))");
+    let file = File::new("(module cli)\n(decl say : String -> Unit)\n(define (say s) (io-println s))\n(define bad (say 42))");
     let output = Command::new(env!("CARGO_BIN_EXE_gneiss"))
         .arg("check")
         .arg(&file.0)
@@ -61,13 +61,17 @@ fn errors_and_usage_fail_cleanly() {
         .unwrap();
     assert_eq!(output.status.code(), Some(1));
     let error = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        error.contains("cannot unify")
-            && error.contains("Prim(Bool)")
-            && error.contains("Prim(Int)"),
-        "{error}"
-    );
-    assert!(error.contains("file 0:"), "{error}");
+    assert!(error.starts_with("-- TYPE MISMATCH ----"), "{error}");
+    for part in [
+        format!("{}:4:18", file.0.display()).as_str(),
+        "4 | (define bad (say 42))",
+        "|                  ^^ expected `String`, got `Int`",
+        "The 1st argument to `say` has the wrong type",
+        "2 | (decl say : String -> Unit)",
+        "Hint: Convert an `Int` to a `String` with `int->str`.",
+    ] {
+        assert!(error.contains(part), "{part:?} missing from {error}");
+    }
     let unknown = Command::new(env!("CARGO_BIN_EXE_gneiss"))
         .arg("unknown")
         .output()
@@ -559,4 +563,30 @@ fn run_core_validates_and_disambiguates_entries() {
         .unwrap();
     assert_eq!(output.status.code(), Some(23), "{output:?}");
     assert!(output.stdout.is_empty() && output.stderr.is_empty());
+}
+
+#[test]
+fn imported_parse_failures_retain_the_imported_source() {
+    let imported = File::new("(module broken)\n(define bad [");
+    // File owns a unique filename. Its stem is a legal module identifier.
+    let name = imported.0.file_stem().unwrap().to_str().unwrap();
+    let entry = File::new(&format!("(module app) (import {name})"));
+    for command in ["check", "run", "emit-core"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_gneiss"))
+            .arg(command)
+            .arg(&entry.0)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        let text = String::from_utf8(output.stderr).unwrap();
+        for part in [
+            format!("{}:2:14", imported.0.display()).as_str(),
+            "-- SYNTAX ERROR",
+            "2 | (define bad [",
+            "unclosed delimiter",
+            "|             ^ opened here",
+        ] {
+            assert!(text.contains(part), "{part:?} missing from {text}");
+        }
+    }
 }

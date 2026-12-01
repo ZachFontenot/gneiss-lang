@@ -356,7 +356,7 @@ fn s3_n3_n4_diagnostic_reasons_and_exact_spans() {
         (3, "non-exhaustive patterns"),
         (4, "refutable"),
         (5, "unreachable pattern clause"),
-        (6, "Prim(Unit)"),
+        (6, "Unit"),
         (8, "duplicate pattern variable"),
     ]
     .into_iter()

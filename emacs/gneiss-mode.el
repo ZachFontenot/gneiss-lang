@@ -29,6 +29,7 @@
 
 ;;; Code:
 
+(require 'cl-lib)
 (require 'compile)
 (require 'lisp-mode)
 (require 'prog-mode)
@@ -52,6 +53,12 @@
 (defcustom gneiss-source-roots '("lib")
   "Relative or absolute source roots passed via `--root' when checking/running."
   :type '(repeat string)
+  :group 'gneiss)
+
+(defcustom gneiss-stdlib-dir nil
+  "Directory containing the gneiss standard library modules (the lib root).
+When unset, use the GNEISS_LIB environment variable."
+  :type '(choice (const :tag "Use GNEISS_LIB" nil) directory)
   :group 'gneiss)
 
 ;;; Syntax table & character-literal propertization
@@ -311,14 +318,18 @@ standard Lisp argument alignment otherwise."
   "Return shell command prefix to invoke the Gneiss CLI."
   (shell-quote-argument (gneiss-mode--resolve-executable)))
 
+(defun gneiss-mode--source-directories (root)
+  "Return existing source directories for ROOT in lookup order."
+  (let ((stdlib (or gneiss-stdlib-dir (getenv "GNEISS_LIB"))))
+    (delete-dups
+     (cl-loop for entry in (append gneiss-source-roots (and stdlib (list stdlib)))
+              for path = (directory-file-name (expand-file-name entry root))
+              when (file-directory-p path) collect path))))
+
 (defun gneiss-mode--root-args (root)
-  "Build `--root <dir>' flags from `gneiss-source-roots' relative to ROOT."
-  (let (args)
-    (dolist (entry gneiss-source-roots)
-      (let ((path (expand-file-name entry root)))
-        (when (file-directory-p path)
-          (push (concat "--root " (shell-quote-argument path)) args))))
-    (mapconcat #'identity (nreverse args) " ")))
+  "Build shell-quoted source root arguments for ROOT."
+  (mapconcat (lambda (path) (concat "--root " (shell-quote-argument path)))
+             (gneiss-mode--source-directories root) " "))
 
 (defun gneiss-mode--run-cli (subcommand &optional extra-args)
   "Run Gneiss SUBCOMMAND on the current buffer's file with EXTRA-ARGS."

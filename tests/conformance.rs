@@ -87,7 +87,7 @@ fn negative_conformance_has_precise_reasons_and_spans() {
         (
             "N6",
             include_str!("fixtures/negative/n6.gneiss"),
-            "Prim(Unit)",
+            "Unit",
             "(+ x 1)",
         ),
         (
@@ -240,13 +240,13 @@ fn record_updaters_preserve_type_parameters() {
     let err = checked(invalid).expect_err("type-changing updater");
     assert!(
         err.message
-            .contains("cannot unify Prim(Bool) with Prim(Int)"),
+            .contains("expected `Box Bool`, got `Box Int`"),
         "{err}"
     );
     assert_eq!(err.span.file_id, 0);
     assert_eq!(
         &invalid[err.span.start as usize..err.span.end as usize],
-        "(box-with-value true (Box 1))"
+        "(Box 1)"
     );
 }
 
@@ -299,7 +299,7 @@ fn wrong_typed_main_is_rejected_at_definition() {
     let source = "(module wrong) (define (main args) ())";
     let err = checked(source).expect_err("Unit main");
     assert!(
-        err.message.contains("Prim(Unit)") && err.message.contains("Prim(Int)"),
+        err.message.contains("Unit") && err.message.contains("Int"),
         "{err}"
     );
     assert_eq!(err.span.file_id, 0);

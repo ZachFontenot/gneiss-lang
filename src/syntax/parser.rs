@@ -326,7 +326,7 @@ fn definitions(xs: &[Sexp]) -> Result<Vec<Definition>> {
                 return Err(err(s, "expected (decl name : Type)"));
             }
             let n = named(&x[1], false)?;
-            if decls.insert(n, parse_type(&x[3..])?).is_some() {
+            if decls.insert(n, (parse_type(&x[3..])?, s.span)).is_some() {
                 return Err(err(s, "duplicate decl"));
             }
             continue;
@@ -392,6 +392,7 @@ fn definitions(xs: &[Sexp]) -> Result<Vec<Definition>> {
             return Err(err(s, "duplicate definition"));
         }
         defs.push(Definition {
+            decl_span: None,
             name,
             annotation,
             value,
@@ -399,14 +400,15 @@ fn definitions(xs: &[Sexp]) -> Result<Vec<Definition>> {
         })
     }
     for d in &mut defs {
-        if let Some(t) = decls.remove(&d.name) {
+        if let Some((t, span)) = decls.remove(&d.name) {
             if d.annotation.is_some() {
                 return Err(Diagnostic::new(d.span, "both decl and inline annotation"));
             }
+            d.decl_span = Some(span);
             d.annotation = Some(t)
         }
     }
-    if let Some((n, t)) = decls.into_iter().next() {
+    if let Some((n, (t, _))) = decls.into_iter().next() {
         return Err(Diagnostic::new(t.span, format!("orphaned decl {n}")));
     }
     Ok(defs)

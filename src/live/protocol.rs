@@ -17,11 +17,11 @@ impl WireError {
             details: String::new(),
         }
     }
-    fn diagnostic(code: &'static str, d: crate::diag::Diagnostic) -> Self {
+    fn diagnostic(code: &'static str, d: Diagnostic, locate: impl Fn(Span) -> String) -> Self {
         Self {
             code,
+            details: diagnostic_fields(&d, locate),
             message: d.message,
-            details: field("span", span(d.span)),
         }
     }
 }
@@ -218,7 +218,12 @@ pub fn handle(session: &mut LiveSession, line: &str) -> (String, bool) {
         Ok(f) => f,
         Err(d) => {
             return (
-                response(0, Err(WireError::diagnostic("parse-error", d))),
+                response(
+                    0,
+                    Err(WireError::diagnostic("parse-error", d, |at| {
+                        text_location(None, line, at)
+                    })),
+                ),
                 false,
             )
         }
@@ -270,7 +275,12 @@ fn inspect_error(e: InspectError) -> WireError {
         }
     }
 }
-fn repair_error(session: &LiveSession, e: RepairError) -> WireError {
+fn repair_error(
+    session: &LiveSession,
+    candidate: CandidateId,
+    request: &Request,
+    e: RepairError,
+) -> WireError {
     let details = match &e {
         RepairError::StaleGeneration { expected, active } => format!(
             "{} {}",
@@ -288,9 +298,32 @@ fn repair_error(session: &LiveSession, e: RepairError) -> WireError {
                 conditions(session, &session.candidates[candidate].sources, c)
             )
         ),
-        RepairError::InvalidReplacement { diagnostic, .. }
-        | RepairError::RuntimeTrap(diagnostic)
-        | RepairError::SpliceFailed(diagnostic) => field("span", span(diagnostic.span)),
+        RepairError::InvalidReplacement { diagnostic, root } => {
+            let candidate = &session.candidates[&candidate];
+            let expr = if request.text("root").ok() == Some(root) {
+                request.text("expr").ok()
+            } else {
+                None
+            }
+            .or_else(|| match candidate.root_plan.get(root) {
+                Some(repair::RootPlan::Replace { expr, .. }) => Some(expr.as_str()),
+                _ => None,
+            });
+            diagnostic_fields(diagnostic, |at| {
+                if at.file_id as usize >= candidate.sources.len() {
+                    expr.map_or_else(|| "nil".into(), |source| text_location(None, source, at))
+                } else {
+                    condition_location(session, &candidate.sources, at)
+                }
+            })
+        }
+        RepairError::SpliceFailed(d) | RepairError::RuntimeTrap(d) => diagnostic_fields(d, |at| {
+            if let Ok(source) = request.text("source") {
+                text_location(None, source, at)
+            } else {
+                condition_location(session, &session.candidates[&candidate].sources, at)
+            }
+        }),
         _ => String::new(),
     };
     let (code, message) = match e {
@@ -352,10 +385,19 @@ fn number(n: u64) -> String {
 fn strings(xs: impl IntoIterator<Item = String>) -> String {
     list(xs.into_iter().map(|s| quote(&s)))
 }
-fn publish_result(session: &LiveSession, p: PublishOutcome) -> WireResult<String> {
+fn publish_result(
+    session: &LiveSession,
+    p: PublishOutcome,
+    fragment: Option<&str>,
+) -> WireResult<String> {
     match p {
         PublishOutcome::Rejected { diagnostic } => {
-            Err(WireError::diagnostic("invalid-request", diagnostic))
+            Err(WireError::diagnostic("invalid-request", diagnostic, |at| {
+                fragment.map_or_else(
+                    || active_location(session, at),
+                    |source| text_location(None, source, at),
+                )
+            }))
         }
         other => Ok(publish(session, &other)),
     }
@@ -377,11 +419,18 @@ fn evaluate(s: &mut LiveSession, r: &Request, expr: &str) -> WireResult<String> 
         require_module(s, m)?;
     }
     let bind = r.optional("bind-root")?;
+    let locate = |s: &LiveSession, at: Span| {
+        if at.file_id == s.active_gen.modules.len() as u32 {
+            text_location(None, expr, at)
+        } else {
+            active_location(s, at)
+        }
+    };
     s.eval_checked(module, expr, bind, true)
-        .map_err(|d| WireError::diagnostic("invalid-request", d))?;
+        .map_err(|d| WireError::diagnostic("invalid-request", d, |at| locate(s, at)))?;
     let out = s
         .eval(module, expr, bind)
-        .map_err(|d| WireError::diagnostic("runtime-trap", d))?;
+        .map_err(|d| WireError::diagnostic("runtime-trap", d, |at| locate(s, at)))?;
     let preview = s.preview(out.value);
     Ok(format!(
         "{} {} {} {} {} {} {} {}",
@@ -447,8 +496,9 @@ fn dispatch(s: &mut LiveSession, r: &Request) -> WireResult<String> {
                 }
             }
             for arg in &args {
-                let forms = lexer::read(0, source(arg)?)
-                    .map_err(|d| WireError::diagnostic("invalid-request", d))?;
+                let forms = lexer::read(0, source(arg)?).map_err(|d| {
+                    WireError::diagnostic("invalid-request", d, |at| text_location(None, arg, at))
+                })?;
                 if forms.len() != 1 {
                     return Err(invalid("each argument must be one expression"));
                 }
@@ -486,26 +536,27 @@ fn dispatch(s: &mut LiveSession, r: &Request) -> WireResult<String> {
         "define-form" | "undefine" => {
             let module = r.text("module")?;
             require_module(s, module)?;
-            let p = if r.op == "define-form" {
-                s.define_form(module, source(r.text("source")?)?)
-            } else {
-                let name = r.text("name")?;
-                s.describe_symbol(module, name).map_err(info_error)?;
-                s.undefine(module, name)
-            };
-            return publish_result(s, p);
+            if r.op == "define-form" {
+                let fragment = source(r.text("source")?)?;
+                let p = s.define_form(module, fragment);
+                return publish_result(s, p, Some(fragment));
+            }
+            let name = r.text("name")?;
+            s.describe_symbol(module, name).map_err(info_error)?;
+            let p = s.undefine(module, name);
+            return publish_result(s, p, None);
         }
         "load-module" => {
             let outcome = s.load_module(r.optional("path")?, source(r.text("source")?)?);
-            return publish_result(s, outcome);
+            return publish_result(s, outcome, None);
         }
         "load-project" => {
             let outcome = s.load_project(r.map("sources")?);
-            return publish_result(s, outcome);
+            return publish_result(s, outcome, None);
         }
         "apply-edits" => {
             let outcome = s.apply_edits(r.map("edits")?);
-            return publish_result(s, outcome);
+            return publish_result(s, outcome, None);
         }
         "candidate-status" => {
             let id = CandidateId(r.number("candidate")?);
@@ -643,6 +694,8 @@ fn repair_request(s: &mut LiveSession, r: &Request) -> WireResult<String> {
             _ => return Err(invalid(format!("unknown operation {}", r.op))),
         }
     };
-    let outcome = s.repair(action).map_err(|error| repair_error(s, error))?;
+    let outcome = s
+        .repair(action)
+        .map_err(|error| repair_error(s, candidate, r, error))?;
     Ok(repair_outcome(s, &outcome))
 }

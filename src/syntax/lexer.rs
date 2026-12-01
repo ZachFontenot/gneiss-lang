@@ -82,19 +82,22 @@ impl Reader<'_> {
             .and_then(char::from_u32)
             .ok_or_else(|| self.err(start, "invalid Unicode scalar"))
     }
-    fn forms(&mut self, close: Option<char>) -> Result<Vec<Sexp>> {
+    fn forms(&mut self, close: Option<(char, Span)>) -> Result<Vec<Sexp>> {
         let mut out = Vec::new();
         loop {
             self.ws();
             let start = self.i;
             let Some(c) = self.bump() else {
-                return if close.is_some() {
-                    Err(self.err(start, "unclosed delimiter"))
+                return if let Some((_, opening)) = close {
+                    Err(self
+                        .err(start, "unclosed delimiter")
+                        .with_title("SYNTAX ERROR")
+                        .with_note(opening, "opened here"))
                 } else {
                     Ok(out)
                 };
             };
-            if Some(c) == close {
+            if close.is_some_and(|(expected, _)| c == expected) {
                 return Ok(out);
             }
             let kind = match c {
@@ -104,9 +107,20 @@ impl Reader<'_> {
                     } else {
                         Delimiter::Bracket
                     },
-                    self.forms(Some(if c == '(' { ')' } else { ']' }))?,
+                    self.forms(Some((
+                        if c == '(' { ')' } else { ']' },
+                        Span::new(self.file, start, self.i),
+                    )))?,
                 ),
-                ')' | ']' => return Err(self.err(start, "mismatched closing delimiter")),
+                ')' | ']' => {
+                    let diag = self
+                        .err(start, "mismatched closing delimiter")
+                        .with_title("SYNTAX ERROR");
+                    return Err(match close {
+                        Some((_, opening)) => diag.with_note(opening, "opened here"),
+                        None => diag,
+                    });
+                }
                 '"' => {
                     let mut text = String::new();
                     loop {

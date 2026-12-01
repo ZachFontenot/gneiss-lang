@@ -55,6 +55,7 @@ pub struct Body {
 }
 #[derive(Clone, Debug)]
 pub struct Definition {
+    pub decl_span: Option<Span>,
     pub name: String,
     pub annotation: Option<Type>,
     pub value: Expr,

@@ -311,39 +311,67 @@ pub(super) fn inspected(v: &InspectedValue) -> String {
 }
 // Candidate file ids follow resolve_sources' sorted source keys, including files
 // that have not yet been installed in the active generation.
-fn condition_location(
+pub(super) fn condition_location(
     session: &LiveSession,
     sources: &BTreeMap<String, String>,
     at: Span,
 ) -> String {
-    let source = sources
-        .iter()
-        .nth(at.file_id as usize)
-        .map(|(path, source)| (Some(path.clone()), source.as_str()))
-        .or_else(|| {
-            session
-                .active_gen
-                .modules
-                .values()
-                .find(|module| module.file_id == at.file_id)
-                .map(|module| (module.path.clone(), module.source.as_str()))
-        });
-    let Some((path, source)) = source else {
-        return "nil".into();
-    };
+    if let Some((path, source)) = sources.iter().nth(at.file_id as usize) {
+        text_location(Some(path), source, at)
+    } else {
+        active_location(session, at)
+    }
+}
+
+pub(super) fn active_location(session: &LiveSession, at: Span) -> String {
+    session
+        .active_gen
+        .modules
+        .values()
+        .find(|module| module.file_id == at.file_id)
+        .map_or_else(
+            || "nil".into(),
+            |module| text_location(module.path.as_deref(), &module.source, at),
+        )
+}
+
+pub(super) fn text_location(path: Option<&str>, source: &str, at: Span) -> String {
     if source.get(at.start as usize..at.end as usize).is_none() {
         return "nil".into();
     }
-    let Some(prefix) = source.get(..at.start as usize) else {
-        return "nil".into();
-    };
+    let prefix = &source[..at.start as usize];
     location(&SourceLocation {
-        path,
+        path: path.map(str::to_owned),
         file_id: at.file_id,
         span: at,
         line: prefix.bytes().filter(|byte| *byte == b'\n').count() + 1,
         col: prefix.rsplit('\n').next().unwrap_or("").chars().count() + 1,
     })
+}
+
+pub(super) fn diagnostic_fields(d: &Diagnostic, locate: impl Fn(Span) -> String) -> String {
+    let mut fields = vec![
+        field("span", span(d.span)),
+        field("location", locate(d.span)),
+    ];
+    for (key, value) in [("title", &d.title), ("label", &d.label), ("hint", &d.hint)] {
+        if let Some(text) = value {
+            fields.push(field(key, quote(text)));
+        }
+    }
+    if !d.notes.is_empty() {
+        fields.push(field(
+            "notes",
+            list(d.notes.iter().map(|n| {
+                format!(
+                    "(note {} {})",
+                    field("location", locate(n.span)),
+                    field("label", quote(&n.label))
+                )
+            })),
+        ));
+    }
+    fields.join(" ")
 }
 pub(super) fn conditions(
     session: &LiveSession,
@@ -367,13 +395,9 @@ pub(super) fn conditions(
         .unwrap_or(&session.active_gen.types);
     list(cs.iter().map(|c| match c {
         Condition::CompileError { diagnostic } => format!(
-            "(compile-error {} {} {})",
+            "(compile-error {} {})",
             field("message", quote(&diagnostic.message)),
-            field("span", span(diagnostic.span)),
-            field(
-                "location",
-                condition_location(session, sources, diagnostic.span)
-            )
+            diagnostic_fields(diagnostic, |at| condition_location(session, sources, at))
         ),
         Condition::IncompatibleCaller {
             def_id,
