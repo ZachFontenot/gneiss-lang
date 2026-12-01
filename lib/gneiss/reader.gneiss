@@ -37,6 +37,7 @@
 (define-type CstKind
   (CstAtom String)
   (CstLit Literal)
+  (CstMultilineString String)
   (CstList Delimiter [CstNode])
   (CstComment String Bool)
   CstBlank)
@@ -125,12 +126,16 @@
           (token-end s (+ i (width b)) string-stop))))))
 
 ; Clamp accumulation above the Unicode range, avoiding overflow even for huge escapes.
-(define (unicode file s start i)
-  (if (not (int= (byte s i) 123))
-    (error file start (advance s i) "expected { in Unicode escape")
+(define (unicode-until file s start i limit)
+  (if (or (int= i limit) (not (int= (byte s i) 123)))
+    (error
+      file
+      start
+      (if (int= i limit) i (advance s i))
+      "expected { in Unicode escape")
     (let [begin (+ i 1)]
       (define (scan p value)
-        (if (int= p (str-byte-len s))
+        (if (int= p limit)
           (error file start p "invalid Unicode escape")
           (match (char.hex-digit-value (scalar s p))
             [(Some digit)
@@ -151,6 +156,118 @@
                         "invalid Unicode scalar")
                       (int->char value)))))])))
       (scan begin 0))))
+
+(define (unicode file s start i)
+  (unicode-until file s start i (str-byte-len s)))
+
+; Raw line ranges retain source offsets through dedent and escape decoding.
+(define (horizontal? b) (or (int= b 32) (int= b 9)))
+(define (triple? s i)
+  (and
+    (int= (byte s i) 34)
+    (and (int= (byte s (+ i 1)) 34) (int= (byte s (+ i 2)) 34))))
+(define (horizontal-end s i limit)
+  (if (and (int< i limit) (horizontal? (byte s i)))
+    (horizontal-end s (+ i 1) limit)
+    i))
+(define (multiline-decode file s begin end out)
+  (define (scan i out)
+    (if (int= i end)
+      (Ok out)
+      (let [next (advance s i)]
+        (if (int= (byte s i) 92)
+          (if (int= next end)
+            (error file i end "invalid string escape")
+            (let [after (advance s next)]
+              (if (int= (byte s next) 117)
+                (match (unicode-until file s i after end)
+                  [(Err diag) (Err diag)]
+                  [(Ok (Pair finish decoded))
+                    (scan finish (str.builder-push-char decoded out))])
+                (match (byte s next)
+                  [92 (scan after (str.builder-push "\\" out))]
+                  [34 (scan after (str.builder-push "\"" out))]
+                  [110 (scan after (str.builder-push "\n" out))]
+                  [114 (scan after (str.builder-push "\r" out))]
+                  [116 (scan after (str.builder-push "\t" out))]
+                  [48 (scan after (str.builder-push "\0" out))]
+                  [_ (error file i after "invalid string escape")]))))
+          (scan next (str.builder-push-char (scalar s i) out))))))
+  (scan begin out))
+(define (multiline-lines file s lines indent-start indent-end)
+  (define (prefix line-start line-end offset)
+    (if (int= (+ indent-start offset) indent-end)
+      true
+      (and
+        (int< (+ line-start offset) line-end)
+        (and
+          (int= (byte s (+ line-start offset)) (byte s (+ indent-start offset)))
+          (prefix line-start line-end (+ offset 1))))))
+  (define (decode i out)
+    (if (int= i (vec-len lines))
+      (Ok (str.builder-finish out))
+      (let [(Pair begin end) (vec-get i lines)
+            matches (prefix begin end 0)
+            stripped (if matches
+                       (+ begin (- indent-end indent-start))
+                       (horizontal-end s begin end))]
+        (if (and (not matches) (not (int= stripped end)))
+          (error
+            file
+            begin
+            end
+            "multiline string line has insufficient indentation")
+          (match (multiline-decode
+                   file
+                   s
+                   stripped
+                   end
+                   (if (int= i 0) out (str.builder-push "\n" out)))
+            [(Err diag) (Err diag)]
+            [(Ok next) (decode (+ i 1) next)])))))
+  (decode 0 str.builder-empty))
+(define (multiline-string file s start)
+  (define size (str-byte-len s))
+  (define (scan-line begin i lines)
+    (if (int= i size)
+      (error file start size "unterminated multiline string")
+      (if (int= (byte s i) 10)
+        (let [end (if (and (int> i begin) (int= (byte s (- i 1)) 13))
+                    (- i 1)
+                    i)]
+          (scan-lines (+ i 1) (vec.builder-push (Pair begin end) lines)))
+        (if (triple? s i)
+          (error file i (+ i 3) "closing \"\"\" must appear on its own line")
+          (let [next (advance s i)]
+            (scan-line
+              begin
+              (if (and
+                    (int= (byte s i) 92)
+                    (and
+                      (int< next size)
+                      (and
+                        (not (int= (byte s next) 13))
+                        (not (int= (byte s next) 10)))))
+                (advance s next)
+                next)
+              lines))))))
+  (define (scan-lines begin lines)
+    (let [quotes (horizontal-end s begin size)]
+      (if (triple? s quotes)
+        (result.map
+          (fn [text] (Pair (+ quotes 3) (CstMultilineString text)))
+          (multiline-lines file s (vec.builder-finish lines) begin quotes))
+        (scan-line begin quotes lines))))
+  (let [newline (horizontal-end s (+ start 3) size)]
+    (if (int= (byte s newline) 10)
+      (scan-lines (+ newline 1) vec.builder-empty)
+      (if (and (int= (byte s newline) 13) (int= (byte s (+ newline 1)) 10))
+        (scan-lines (+ newline 2) vec.builder-empty)
+        (error
+          file
+          start
+          (+ start 3)
+          "multiline string opening delimiter must be followed by a newline")))))
 
 (define (string-literal file s start)
   (define (scan i out)
@@ -334,11 +451,13 @@
                   (if (or (int= b 44) (or (int= b 123) (int= b 125)))
                     (error file i (+ i 1) "reserved punctuation")
                     (match (if (int= b 34)
-                             (result.map
-                               (fn [pair]
-                                 (let [(Pair end lit) pair]
-                                   (Pair end (CstLit lit))))
-                               (string-literal file s i))
+                             (if (triple? s i)
+                               (multiline-string file s i)
+                               (result.map
+                                 (fn [pair]
+                                   (let [(Pair end lit) pair]
+                                     (Pair end (CstLit lit))))
+                                 (string-literal file s i)))
                              (if (int= b 35)
                                (result.map
                                  (fn [pair]
@@ -386,6 +505,12 @@
               nodes
               (+ i 1)
               (vec.builder-push (Sexp (SexpLit lit) location) out)
+              stack)]
+          [(CstMultilineString text)
+            (walk
+              nodes
+              (+ i 1)
+              (vec.builder-push (Sexp (SexpLit (LitString text)) location) out)
               stack)]
           [(CstList delim children)
             (walk

@@ -84,17 +84,21 @@ const HARNESS: &str = r##"(module test)
       (io-println (match delim [r.Paren "paren"] [r.Bracket "bracket"]))
       (nodes xs)
       (io-println "end")]))
+(define (read-source mode source)
+  (if (str= mode "cst")
+    (match (r.read-cst 37 source)
+      [(Ok cst) (Ok (r.cst->sexps cst))]
+      [(Err diag) (Err diag)])
+    (r.read 37 source)))
 (define (main args)
   (let [mode (vec-get 0 args) source (vec-get 1 args)]
     (if (str= mode "format")
       (match (f.format-source 37 source)
         [(Ok text) (io-print text) 0]
         [(Err diag) (io-print (s.format-diagnostic (s.source-file 37 "input.gneiss" source) diag)) 1])
-      (match (r.read 37 source)
+      (match (read-source mode source)
         [(Ok xs)
-          (if (str= mode "cst")
-            (match (r.read-cst 37 source) [(Ok cst) (nodes (r.cst->sexps cst))] [(Err _) (panic "CST disagrees")])
-            (if (str= mode "count") (io-println (int->str (vec-len xs))) (nodes xs)))
+          (if (str= mode "count") (io-println (int->str (vec-len xs))) (nodes xs))
           0]
         [(Err diag)
           (io-println (span-text (s.diagnostic-span diag)))
@@ -228,6 +232,191 @@ fn s2_n3_errors_match_byte_spans_and_render_scalar_columns() {
         }
     }
 }
+#[test]
+fn multiline_reader_matches_values_tokens_and_spans() {
+    let cases = [
+        ("\"\"", ""),
+        ("\"raw\nnewline\"", "raw\nnewline"),
+        ("\"\"\"\n\"\"\"", ""),
+        ("\"\"\"\nhello\n\"\"\"", "hello"),
+        ("\"\"\"\nhello\nworld\n\"\"\"", "hello\nworld"),
+        ("\"\"\"\nhello\n\n\"\"\"", "hello\n"),
+        ("\"\"\"\n\n\n\"\"\"", "\n"),
+        ("\"\"\" \t\r\n\tα😀\r\n\tβ\r\n\t\"\"\"", "α😀\nβ"),
+        (
+            "\"\"\"\n  a\n\n \n\t\n    \n  b\n  \"\"\"",
+            "a\n\n\n\n  \nb",
+        ),
+        (
+            "\"\"\"\n  \\tstart\\nend\\r\\0\\\\\n  \"\"\"",
+            "\tstart\nend\r\0\\",
+        ),
+        (
+            "\"\"\"\n  one \" two \"\" ; () []\n  \"\"\"",
+            "one \" two \"\" ; () []",
+        ),
+        ("\"\"\"\n  \\\"\\\"\\\" \"\"\\\"\n  \"\"\"", "\"\"\" \"\"\""),
+        ("\"\"\"\n  \\u{3bb}\\u{1f600}\n  \"\"\"", "λ😀"),
+        ("\"\"\"\n  raw\rreturn\n  \"\"\"", "raw\rreturn"),
+    ];
+    for (literal, value) in cases {
+        let nodes = lexer::read(37, literal).unwrap();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].kind, SexpKind::Lit(Literal::String(value.into())));
+        assert_eq!(nodes[0].span, Span::new(37, 0, literal.len()));
+        // Adjacent closing delimiters and comments must remain outer tokens.
+        for source in [
+            literal.to_owned(),
+            format!("; λ😀\n([{literal}]) ; after\nnext"),
+        ] {
+            let expected = canonical(&lexer::read(37, &source).unwrap());
+            for mode in ["read", "cst"] {
+                let (code, vm) = run(mode, &source);
+                assert_eq!(code, 0, "{source:?}: {}", vm.stdout);
+                assert_eq!(vm.stdout, expected, "{mode}: {source:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn multiline_reader_errors_match_exact_reasons_and_spans() {
+    let mut cases = vec![
+        (
+            "\"\"\"hello\"\"\"".to_owned(),
+            "multiline string opening delimiter must be followed by a newline",
+            0,
+            3,
+        ),
+        (
+            "\"\"\" \t".to_owned(),
+            "multiline string opening delimiter must be followed by a newline",
+            0,
+            3,
+        ),
+        (
+            "\"\"\"\r".to_owned(),
+            "multiline string opening delimiter must be followed by a newline",
+            0,
+            3,
+        ),
+        (
+            "\"\"\"\nhello".to_owned(),
+            "unterminated multiline string",
+            0,
+            9,
+        ),
+        ("\"\"\"\n".to_owned(), "unterminated multiline string", 0, 4),
+        (
+            "\"\"\"\nhello \"\"\"\n\"\"\"".to_owned(),
+            "closing \"\"\" must appear on its own line",
+            10,
+            13,
+        ),
+        (
+            "\"\"\"\n\\\\\"\"\"\n\"\"\"".to_owned(),
+            "closing \"\"\" must appear on its own line",
+            6,
+            9,
+        ),
+        (
+            "\"\"\"\n x\n  \"\"\"".to_owned(),
+            "multiline string line has insufficient indentation",
+            4,
+            6,
+        ),
+        (
+            "\"\"\"\n\tx\n  \"\"\"".to_owned(),
+            "multiline string line has insufficient indentation",
+            4,
+            6,
+        ),
+        (
+            "\"\"\"\r\n λ😀\r\n  \"\"\"".to_owned(),
+            "multiline string line has insufficient indentation",
+            5,
+            12,
+        ),
+    ];
+    for (escape, reason) in [
+        ("\\q", "invalid string escape"),
+        ("\\", "invalid string escape"),
+        ("\\λ", "invalid string escape"),
+        ("\\u", "expected { in Unicode escape"),
+        ("\\uλ", "expected { in Unicode escape"),
+        ("\\u{}", "invalid Unicode escape"),
+        ("\\u{z", "invalid Unicode escape"),
+        ("\\u{123", "invalid Unicode escape"),
+        ("\\u{d800}", "invalid Unicode scalar"),
+        ("\\u{110000}", "invalid Unicode scalar"),
+        ("\\u{ffffffffffffffff}", "invalid Unicode scalar"),
+    ] {
+        let source = format!("\"\"\"\n  λ😀{escape}\n  \"\"\"");
+        let start = source.find('\\').unwrap();
+        cases.push((source, reason, start, start + escape.len()));
+    }
+    for (bad, reason, start, end) in cases {
+        for prefix in ["", "; λ😀\r\n  "] {
+            let source = format!("{prefix}{bad}");
+            let expected_span = Span::new(37, prefix.len() + start, prefix.len() + end);
+            let error = lexer::read(37, &source).unwrap_err();
+            assert_eq!(error.message, reason, "{source:?}");
+            assert_eq!(error.span, expected_span, "{source:?}");
+            for mode in ["read", "cst"] {
+                let (code, vm) = run(mode, &source);
+                assert_eq!(code, 1, "{source:?}");
+                let (span, rendered) = vm.stdout.split_once('\n').unwrap();
+                assert_eq!(
+                    span,
+                    format!("37:{}..{}", expected_span.start, expected_span.end),
+                    "{source:?}"
+                );
+                assert!(rendered.contains(reason), "{source:?}: {rendered}");
+            }
+        }
+    }
+}
+
+#[test]
+fn multiline_formatter_preserves_style_values_and_comments() {
+    let literals = [
+        "\"\"\"\n\"\"\"", "\"\"\"\n\n\n\"\"\"", "\"\"\"\nhello\n\n\"\"\"",
+        "\"\"\"\n  a\n\n \n\t\n    \n  b\n  \"\"\"",
+        "\"\"\" \t\r\n\tλ😀\r\n\tβ\r\n\t\"\"\"",
+        "\"\"\"\n  \" \"\" \"\"\\\" \\\"\\\"\\\" ; () []\n  \\t\\r\\0\\\\\\u{1}\\u{7f}\\u{85}\\u{9f}\n  \"\"\"",
+        "\"\"\"\n  raw\rreturn\n  \"\"\"",
+        "\"\"\"\n  \"\"\\\"\"\"\\\"\"\n  \"\"\"",
+    ];
+    for literal in literals {
+        for source in [
+            literal.to_owned(),
+            format!("; before\n(define s {literal}) ; after\n; eof"),
+            format!("(let [s {literal} other 1] ; body\n(use s other))"),
+            format!("[{literal}] ; vector"),
+            format!("(use {literal} ; argument\n42)"),
+        ] {
+            let output = format(&source);
+            assert!(output.contains("\"\"\"\n"), "{output:?}");
+            assert_eq!(format(&output), output, "{source:?}");
+            assert_eq!(semantics(&output), semantics(&source), "{source:?}");
+            assert_eq!(comments(&output), comments(&source), "{source:?}");
+        }
+    }
+    assert_eq!(
+        format("[\"\"\"\n  hello\n\n  \"\"\"]"),
+        "[\"\"\"\n hello\n\n \"\"\"]\n"
+    );
+    assert_eq!(format("\"\"\"\n\"\"\""), "\"\"\"\n\"\"\"\n");
+    assert_eq!(
+        format("\"\"\"\n\"\"\\\"\n\"\"\""),
+        "\"\"\"\n\"\"\\\"\n\"\"\"\n"
+    );
+    assert_eq!(
+        comments("\"\"\"\n\" ; inside\n\"\"\" ; outside\n"),
+        vec!["; outside"]
+    );
+}
+
 fn format(source: &str) -> String {
     let (code, vm) = run("format", source);
     assert_eq!(code, 0, "{}", vm.stdout);
@@ -256,11 +445,39 @@ fn comments(source: &str) -> Vec<String> {
     while let Some(c) = chars.next() {
         match c {
             '"' => {
-                while let Some(c) = chars.next() {
-                    if c == '\\' {
-                        chars.next();
-                    } else if c == '"' {
-                        break;
+                let mut lookahead = chars.clone();
+                if lookahead.next() == Some('"') && lookahead.next() == Some('"') {
+                    chars.next();
+                    chars.next();
+                    // Closing triples are recognized only after a newline and
+                    // horizontal whitespace, independent of content quotes.
+                    let mut line_prefix = false;
+                    while let Some(c) = chars.next() {
+                        if c == '\n' {
+                            line_prefix = true;
+                        } else if line_prefix && matches!(c, ' ' | '\t') {
+                            continue;
+                        } else {
+                            let mut lookahead = chars.clone();
+                            if line_prefix
+                                && c == '"'
+                                && lookahead.next() == Some('"')
+                                && lookahead.next() == Some('"')
+                            {
+                                chars.next();
+                                chars.next();
+                                break;
+                            }
+                            line_prefix = false;
+                        }
+                    }
+                } else {
+                    while let Some(c) = chars.next() {
+                        if c == '\\' {
+                            chars.next();
+                        } else if c == '"' {
+                            break;
+                        }
                     }
                 }
             }

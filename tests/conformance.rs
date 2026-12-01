@@ -378,3 +378,39 @@ fn missing_module_with_extra_roots_has_exact_import_span() {
         "{error}"
     );
 }
+
+#[test]
+fn multiline_strings_work_in_bindings_arguments_and_patterns() {
+    let source = r#"(module multiline)
+(define greeting
+  """
+  hello
+  λ😀
+  """)
+(define (classify text)
+  (match text
+    ["""
+     hello
+     λ😀
+     """ 42]
+    [_ 0]))
+(define (main _)
+  (io-println greeting)
+  (io-println
+    """
+    quotes: " "" \"\"\" ; ()
+    """)
+  (+ (classify greeting)
+     (classify
+       """
+       hello
+       λ😀
+       """)))"#;
+    let (result, stdout) = run(source);
+    assert_eq!(result, 84);
+    assert_eq!(stdout, "hello\nλ😀\nquotes: \" \"\" \"\"\" ; ()\n");
+    // Source syntax lowers to ordinary strings, including string patterns.
+    let core = checked(source).unwrap();
+    let encoded = gneiss::core::sexp::format_core(&core);
+    assert_eq!(gneiss::core::sexp::parse_core(0, &encoded).unwrap(), core);
+}

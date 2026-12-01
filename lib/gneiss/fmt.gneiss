@@ -72,6 +72,7 @@
                             rest))))
                     width
                     acc)))]
+            [(reader.CstMultilineString _) None]
             [(reader.CstComment _ _) None]
             [reader.CstBlank None])])))
   (go (FlatNode node FlatDone) 0 str.builder-empty))
@@ -100,6 +101,49 @@
   (if (int= (output-column out) 0)
     (put (str.repeat amount " ") out)
     out))
+
+; Escape every third quote in a run; one scalar pass preserves CR and blank lines.
+(define (multiline-part c quotes)
+  (match c
+    [#\\ "\\\\"]
+    [#\return "\\r"]
+    [#\tab "\\t"]
+    [#\u{0} "\\0"]
+    [#\u{22} (if (int= quotes 2) "\\\"" "\"")]
+    [_
+      (let [code (char->int c)]
+        (if (or (int< code 32) (and (int>= code 127) (int<= code 159)))
+          (let [quoted (str.escape-string (chars->str [c]))]
+            (str-slice-bytes 1 (- (str-byte-len quoted) 1) quoted))
+          (chars->str [c])))]))
+(define (put-multiline start text out)
+  (let [padding (str.repeat start " ")
+        parts (str->chars text)
+        size (vec-len parts)]
+    (define (scan i quotes line-start chunks)
+      (if (int= i size)
+        (let [chunks (if (int= size 0)
+                       chunks
+                       (str.builder-push "\n" chunks))]
+          (Output
+            (str.builder-push "\"\"\"" (str.builder-push padding chunks))
+            (+ start 3)
+            0))
+        (let [c (vec-get i parts)]
+          (if (char= c #\newline)
+            (scan (+ i 1) 0 true (str.builder-push "\n" chunks))
+            (scan
+              (+ i 1)
+              (if (and (char= c #\u{22}) (int< quotes 2))
+                (+ quotes 1)
+                0)
+              false
+              (str.builder-push
+                (multiline-part c quotes)
+                (if line-start
+                  (str.builder-push padding chunks)
+                  chunks)))))))
+    (scan 0 0 true (str.builder-push "\"\"\"\n" (output-chunks out)))))
 
 (define (semantic-at wanted nodes)
   (define (go i count)
@@ -210,6 +254,8 @@
         (match (reader.cst-node-kind node)
           [(reader.CstAtom text) (go rest (put text out))]
           [(reader.CstLit value) (go rest (put (literal-text value) out))]
+          [(reader.CstMultilineString text)
+            (go rest (put-multiline start text out))]
           [(reader.CstComment text inline)
             (go
               rest

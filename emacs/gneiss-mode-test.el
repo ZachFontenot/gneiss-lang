@@ -122,6 +122,116 @@
       (should (eq (funcall face-at "Int") 'font-lock-type-face))
       (should (eq (funcall face-at "42") gneiss-mode--number-face)))))
 
+(defconst gneiss-test--multiline-form
+  (concat "(define text\n"
+          "  \"\"\" \t\n"
+          "  single \" double \"\" and escaped \\\"\\\"\\\"\n"
+          "  ; (define Fake [()]) #\\\"\n"
+          "  \"\"\\\" still content\n"
+          "  \"\"\") ; outer comment\n")
+  "Multiline literal containing syntax significant to Emacs.")
+
+(ert-deftest gneiss-mode-multiline-strings-syntax-and-navigation ()
+  (with-temp-buffer
+    (insert gneiss-test--multiline-form)
+    (gneiss-mode)
+    (syntax-propertize (point-max))
+    (goto-char (point-min))
+    (search-forward "\"\"\"")
+    (let ((opening (match-beginning 0)))
+      (should (equal (get-text-property opening 'syntax-table)
+                     (string-to-syntax "|")))
+      (goto-char opening)
+      (forward-sexp)
+      (should (eq (char-after) ?\)))
+      (backward-sexp)
+      (should (= (point) opening)))
+    (dolist (needle '("single" "double" "escaped" "; (define" "Fake" "still content"))
+      (goto-char (point-min))
+      (search-forward needle)
+      (let ((state (syntax-ppss (match-beginning 0))))
+        (should (eq (nth 3 state) t))
+        (should-not (nth 4 state))))
+    (goto-char (point-min))
+    (forward-sexp)
+    (should (looking-at " ; outer comment"))
+    (search-forward "outer comment")
+    (should (nth 4 (syntax-ppss)))
+    (let ((state (syntax-ppss (point-max))))
+      (should (= (nth 0 state) 0))
+      (should-not (nth 3 state))
+      (should-not (nth 4 state)))))
+
+(ert-deftest gneiss-mode-multiline-strings-font-lock ()
+  (with-temp-buffer
+    (insert gneiss-test--multiline-form)
+    (gneiss-mode)
+    (font-lock-ensure)
+    (dolist (needle '("single" "\" double" "\"\" and" "escaped" "; (define" "Fake" "#\\\""))
+      (goto-char (point-min))
+      (search-forward needle)
+      (should (eq (get-text-property (match-beginning 0) 'face)
+                  'font-lock-string-face)))
+    (search-forward "outer comment")
+    (should (eq (get-text-property (match-beginning 0) 'face)
+                'font-lock-comment-face))))
+
+(ert-deftest gneiss-mode-multiline-strings-indent ()
+  ;; Content and closing indentation are semantic: preserve both verbatim.
+  (let ((input (concat "(define (f)\n"
+                       "(consume [\n"
+                       "\"\"\"\n"
+                       "  a \" and \"\" and \\\"\\\"\\\"\n"
+                       "  ; ()\n\n"
+                       "  \"\"\"]\n"
+                       "value))\n"))
+        (expected (concat "(define (f)\n"
+                          "  (consume [\n"
+                          "            \"\"\"\n"
+                          "  a \" and \"\" and \\\"\\\"\\\"\n"
+                          "  ; ()\n\n"
+                          "  \"\"\"]\n"
+                          "           value))\n")))
+    (should (equal (gneiss-test--indent input) expected))
+    (should (equal (gneiss-test--indent expected) expected))))
+
+(ert-deftest gneiss-mode-multiline-strings-do-not-confuse-other-literals ()
+  (with-temp-buffer
+    (insert "[#\\\" \"\" \"normal \\\"\\\"\\\"\" ; \"\"\"\n"
+            " \"\"\"\r\n"
+            " content\r\n"
+            " \"\"\"]\n")
+    (gneiss-mode)
+    (syntax-propertize (point-max))
+    (goto-char (point-min))
+    (search-forward "normal")
+    (should (eq (nth 3 (syntax-ppss)) ?\"))
+    (search-forward "content")
+    (should (eq (nth 3 (syntax-ppss)) t))
+    (goto-char (point-min))
+    (forward-sexp)
+    (should (= (point) (1- (point-max))))))
+
+(ert-deftest gneiss-mode-multiline-strings-repropertize-edits ()
+  (with-temp-buffer
+    (insert "(define s\n  \"\"\"\n  first\n  \"\"\")\n")
+    (gneiss-mode)
+    (font-lock-ensure)
+    ;; Turn a content line into an earlier closing delimiter.
+    (goto-char (point-min))
+    (search-forward "first")
+    (replace-match "\"\"\"" t t)
+    (syntax-propertize (point-max))
+    (should-not (nth 3 (syntax-ppss (point))))
+    ;; Restore the content and ensure the original closing fence is restored.
+    (delete-region (- (point) 3) (point))
+    (insert "first")
+    (syntax-propertize (point-max))
+    (should (eq (nth 3 (syntax-ppss (point))) t))
+    (goto-char (point-min))
+    (forward-sexp)
+    (should (= (point) (1- (point-max))))))
+
 (defconst gneiss-test--dir
   (file-name-directory (or load-file-name buffer-file-name default-directory))
   "Directory containing `gneiss-mode-test.el'.")

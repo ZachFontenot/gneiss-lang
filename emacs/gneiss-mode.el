@@ -95,18 +95,45 @@ When unset, use the GNEISS_LIB environment variable."
     table)
   "Syntax table for `gneiss-mode'.")
 
-(defun gneiss-mode--propertize-char-literal (start end)
-  "Apply symbol syntax to a `#\\...' character literal from START to END.
-Skips matches inside strings or comments."
-  (unless (nth 8 (save-excursion (parse-partial-sexp (point-min) start)))
-    (put-text-property start end 'syntax-table (string-to-syntax "_"))))
-
-(defconst gneiss-mode--syntax-propertize-function
-  (syntax-propertize-rules
-   (gneiss-mode--char-literal-regexp
-    (0 (ignore (gneiss-mode--propertize-char-literal
-                (match-beginning 0) (match-end 0))))))
-  "Syntax propertize function handling Gneiss `#\\...' character literals.")
+(defun gneiss-mode--syntax-propertize-function (start end)
+  "Propertize character literals and multiline string fences from START to END.
+Carry parser state between matches so scanning a region is linear.  Ordinary
+quotes inside a generic string fence retain their literal string meaning."
+  (goto-char start)
+  (let ((parsed start)
+        (state (save-excursion (parse-partial-sexp (point-min) start))))
+    (while (re-search-forward
+            (concat gneiss-mode--char-literal-regexp "\\|\"\"\"") end t)
+      (let ((begin (match-beginning 0))
+            (finish (match-end 0)))
+        (setq state (save-excursion
+                      (parse-partial-sexp parsed begin nil nil state))
+              parsed begin)
+        (cond
+         ((eq (char-after begin) ?#)
+          (unless (nth 8 state)
+            (put-text-property begin finish 'syntax-table
+                               (string-to-syntax "_"))))
+         ((eq (nth 3 state) t)
+          (when (save-excursion
+                  (goto-char begin)
+                  (skip-chars-backward " \t")
+                  (bolp))
+            (put-text-property begin (+ begin 2) 'syntax-table
+                               (string-to-syntax "."))
+            (put-text-property (+ begin 2) finish 'syntax-table
+                               (string-to-syntax "|"))
+            (put-text-property (nth 8 state) finish 'syntax-multiline t)))
+         ((and (not (nth 8 state)) (not (nth 5 state))
+               (looking-at "[ \t]*\r?\n"))
+          (put-text-property begin (1+ begin) 'syntax-table
+                             (string-to-syntax "|"))
+          (put-text-property (1+ begin) finish 'syntax-table
+                             (string-to-syntax "."))))))
+    ;; Also extend reparsing back to an unfinished opening fence during edits.
+    (setq state (parse-partial-sexp parsed end nil nil state))
+    (when (eq (nth 3 state) t)
+      (put-text-property (nth 8 state) end 'syntax-multiline t))))
 
 ;;; Font-lock
 
@@ -428,7 +455,11 @@ standard Lisp argument alignment otherwise."
   (setq-local comment-add 0)
 
   ;; Syntax propertization & font-lock
-  (setq-local syntax-propertize-function gneiss-mode--syntax-propertize-function)
+  (setq-local syntax-propertize-function #'gneiss-mode--syntax-propertize-function)
+  (add-hook 'syntax-propertize-extend-region-functions
+            #'syntax-propertize-multiline nil t)
+  (add-hook 'syntax-propertize-extend-region-functions
+            #'syntax-propertize-wholelines nil t)
   (setq-local font-lock-defaults '(gneiss-mode-font-lock-keywords))
 
   ;; Indentation (2-space Lisp/Gneiss rules)
