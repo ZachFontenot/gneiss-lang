@@ -1,0 +1,73 @@
+(module gneiss.ord)
+(export
+  Ordering
+  compare-int
+  compare-str
+  compare-char
+  compare-bool
+  reverse
+  by
+  then
+  is-lt?
+  is-eq?
+  is-gt?)
+
+(define-type Ordering
+  Lt
+  Eq
+  Gt)
+
+(decl compare-int : Int -> Int -> Ordering)
+(define (compare-int a b)
+  (if (int< a b)
+    Lt
+    (if (int= a b) Eq Gt)))
+
+(decl compare-str : String -> String -> Ordering)
+(define (compare-str a b)
+  (if (str< a b)
+    Lt
+    (if (str= a b) Eq Gt)))
+
+(decl compare-char : Char -> Char -> Ordering)
+(define (compare-char a b)
+  (if (char< a b)
+    Lt
+    (if (char= a b) Eq Gt)))
+
+(decl compare-bool : Bool -> Bool -> Ordering)
+(define (compare-bool a b)
+  (if (bool= a b)
+    Eq
+    (if a Gt Lt)))
+
+(decl reverse : (a -> a -> Ordering) -> a -> a -> Ordering)
+(define (reverse cmp a b)
+  (match (cmp a b)
+    [Lt Gt]
+    [Eq Eq]
+    [Gt Lt]))
+
+(decl by : (a -> b) -> (b -> b -> Ordering) -> a -> a -> Ordering)
+(define (by proj cmp a b) (cmp (proj a) (proj b)))
+
+(decl then : (a -> a -> Ordering) -> (a -> a -> Ordering) -> a -> a -> Ordering)
+(define (then first second a b)
+  (match (first a b)
+    [Eq (second a b)]
+    [other other]))
+
+(decl is-lt? : Ordering -> Bool)
+(define-fn is-lt?
+  [(Lt) true]
+  [(_) false])
+
+(decl is-eq? : Ordering -> Bool)
+(define-fn is-eq?
+  [(Eq) true]
+  [(_) false])
+
+(decl is-gt? : Ordering -> Bool)
+(define-fn is-gt?
+  [(Gt) true]
+  [(_) false])
