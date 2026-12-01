@@ -522,6 +522,53 @@ fn s2_p6_formatter_is_idempotent_semantic_and_comment_preserving() {
     assert_eq!(format("( define x 1_000 )"), "(define x 1000)\n");
 }
 #[test]
+fn formatter_preserves_function_body_newlines_only() {
+    let cases = [
+        ("(define (inc x) (+ x 1))", "(define (inc x) (+ x 1))\n"),
+        (
+            "(define (inc x)\n  (+ x 1))",
+            "(define (inc x)\n  (+ x 1))\n",
+        ),
+        ("(define\n  (inc x) (+ x 1))", "(define (inc x) (+ x 1))\n"),
+        ("(define x\n  42)", "(define x 42)\n"),
+        ("(fn [x]\n  (+ x 1))", "(fn [x] (+ x 1))\n"),
+        (
+            "(define (outer x)\n  (define (inner y)\n    (+ x y))\n  (inner x))",
+            "(define (outer x)\n  (define (inner y)\n    (+ x y))\n  (inner x))\n",
+        ),
+        // Atoms and brackets carry the same source-start metadata as parens.
+        ("(define (identity x)\n x)", "(define (identity x)\n  x)\n"),
+        ("(define (wrap x)\n [x])", "(define (wrap x)\n  [x])\n"),
+        ("(define [x]\n 42)", "(define [x] 42)\n"),
+        // A newline inside the body must not become a newline before it.
+        ("(define (inc x) (+ x\n 1))", "(define (inc x) (+ x 1))\n"),
+        (
+            "(wrap (define (inc x)\n (+ x 1)))",
+            "(wrap\n  (define (inc x)\n    (+ x 1)))\n",
+        ),
+        (
+            "(define (inc x) ; header\n ; body\n (+ x 1)) ; trailing",
+            "(define (inc x) ; header\n  ; body\n  (+ x 1)) ; trailing\n",
+        ),
+    ];
+    for (source, expected) in cases {
+        for (source, expected) in [
+            (source.to_owned(), expected.to_owned()),
+            (
+                format!("; before\n{source}\n; after"),
+                format!("; before\n{expected}; after\n"),
+            ),
+        ] {
+            let output = format(&source);
+            assert_eq!(output, expected, "{source}");
+            assert_eq!(format(&output), output, "{source}");
+            assert_eq!(semantics(&output), semantics(&source), "{source}");
+            assert_eq!(comments(&output), comments(&source), "{source}");
+        }
+    }
+}
+
+#[test]
 fn formatter_structural_breaks_are_mandatory_and_propagate_to_parents() {
     let cases = [
         (

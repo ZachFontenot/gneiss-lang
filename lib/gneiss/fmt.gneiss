@@ -211,10 +211,20 @@
 ; Only a bounded prefix of immediate children is inspected; never a subtree.
 (define (definition-break? nodes)
   (or (has-child? 3 nodes) (child-block? body-form? 2 nodes)))
+(define (function-body-newline? nodes)
+  (match (semantic-at 1 nodes)
+    [(Some header)
+      (match (reader.cst-node-kind header)
+        [(reader.CstList reader.Paren _)
+          (match (semantic-at 2 nodes)
+            [(Some body) (reader.cst-node-newline body)]
+            [None false])]
+        [_ false])]
+    [None false]))
 (define (must-break? head nodes)
   (match head
     ["let" true]
-    ["define" (definition-break? nodes)]
+    ["define" (or (definition-break? nodes) (function-body-newline? nodes))]
     ["fn" (definition-break? nodes)]
     ["match" (has-child? 2 nodes)]
     ["define-fn" (has-child? 2 nodes)]

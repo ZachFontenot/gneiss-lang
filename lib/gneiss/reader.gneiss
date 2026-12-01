@@ -43,11 +43,12 @@
   CstBlank)
 (define-record CstNode
   [kind : CstKind]
-  [span : span.Span])
+  [span : span.Span]
+  [newline : Bool])
 (define-record CstFile [nodes : [CstNode]])
 (define-type Frames
   NoFrames
-  (Frame Delimiter Int (vec.VecBuilder CstNode) Frames))
+  (Frame Delimiter Int Bool (vec.VecBuilder CstNode) Frames))
 (define-type Projections
   NoProjections
   (Projection
@@ -403,13 +404,13 @@
           (if (int= b 10) (+ newlines 1) newlines))
         (let [out (if (int>= newlines 2)
                     (vec.builder-push
-                      (CstNode CstBlank (span.Span file i i))
+                      (CstNode CstBlank (span.Span file i i) (int> newlines 0))
                       out)
                     out)]
           (if (int= b -1)
             (match frames
               [NoFrames (Ok (CstFile (vec.builder-finish out)))]
-              [(Frame _ _ _ _) (error file i i "unclosed delimiter")])
+              [(Frame _ _ _ _ _) (error file i i "unclosed delimiter")])
             (if (int= b 59)
               (let [end (comment-end i)]
                 (scan
@@ -417,7 +418,8 @@
                   (vec.builder-push
                     (CstNode
                       (CstComment (str-slice-bytes i end s) line-has)
-                      (span.Span file i end))
+                      (span.Span file i end)
+                      (int> newlines 0))
                     out)
                   frames
                   true
@@ -426,14 +428,19 @@
                 (scan
                   (+ i 1)
                   vec.builder-empty
-                  (Frame (if (int= b 40) Paren Bracket) i out frames)
+                  (Frame
+                    (if (int= b 40) Paren Bracket)
+                    i
+                    (int> newlines 0)
+                    out
+                    frames)
                   true
                   0)
                 (if (or (int= b 41) (int= b 93))
                   (match frames
                     [NoFrames
                       (error file i (+ i 1) "mismatched closing delimiter")]
-                    [(Frame delim start parent rest)
+                    [(Frame delim start newline parent rest)
                       (if (match delim
                             [Paren (int= b 41)]
                             [Bracket (int= b 93)])
@@ -442,7 +449,8 @@
                           (vec.builder-push
                             (CstNode
                               (CstList delim (vec.builder-finish out))
-                              (span.Span file start (+ i 1)))
+                              (span.Span file start (+ i 1))
+                              newline)
                             parent)
                           rest
                           true
@@ -470,7 +478,10 @@
                         (scan
                           end
                           (vec.builder-push
-                            (CstNode kind (span.Span file i end))
+                            (CstNode
+                              kind
+                              (span.Span file i end)
+                              (int> newlines 0))
                             out)
                           frames
                           true
