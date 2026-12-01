@@ -1,5 +1,5 @@
 //! Source-preserving edits to the named forms in a live module.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
     diag::{Diagnostic, Result},
@@ -7,7 +7,7 @@ use crate::{
     syntax::lexer::{self, Delimiter, Sexp, SexpKind},
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Kind {
     Decl,
     Value,
@@ -81,32 +81,40 @@ pub fn docs(file: FileId, source: &str) -> Result<BTreeMap<String, String>> {
     Ok(result)
 }
 
-/// Replace one named item, or its declaration/body pair, without rewriting siblings.
+/// Replace a batch of named items atomically without rewriting siblings.
 /// Incoming diagnostic spans refer to `form_source`; the frontend subsequently
 /// validates the complete resulting module with its normal source spans.
 pub fn define_form(file: FileId, source: &str, form_source: &str) -> Result<String> {
     let incoming = lexer::read(file, form_source)?;
-    let error_span = incoming.first().map_or(Span::new(file, 0, 0), |f| f.span);
-    let invalid = || {
-        Diagnostic::new(
-            error_span,
-            "expected one named top-level form or a paired decl and define",
-        )
-    };
-    if incoming.is_empty() || incoming.len() > 2 {
-        return Err(invalid());
+    if incoming.is_empty() {
+        return Err(Diagnostic::new(
+            Span::new(file, 0, 0),
+            "expected at least one named top-level form",
+        ));
     }
-    let names = incoming
-        .iter()
-        .map(item)
-        .collect::<Option<Vec<_>>>()
-        .ok_or_else(invalid)?;
-    if names.len() == 2
-        && !(names[0].0 == names[1].0 && names[0].1 == Kind::Decl && names[1].1 == Kind::Value)
-    {
-        return Err(invalid());
+    let mut seen = BTreeSet::new();
+    let mut names = Vec::with_capacity(incoming.len());
+    for form in &incoming {
+        let key = item(form)
+            .ok_or_else(|| Diagnostic::new(form.span, "expected a named top-level form"))?;
+        if !seen.insert(key) {
+            return Err(Diagnostic::new(
+                form.span,
+                format!(
+                    "duplicate named top-level form for {} with the same kind",
+                    key.0
+                ),
+            ));
+        }
+        names.push(key);
     }
     let existing = lexer::read(file, source)?;
+    let mut existing_by_name = BTreeMap::new();
+    for form in &existing {
+        if let Some(key) = item(form) {
+            existing_by_name.entry(key).or_insert(form);
+        }
+    }
     let mut edits = Vec::new();
     let mut additions = Vec::new();
     for (form, (name, kind)) in incoming.iter().zip(names) {
@@ -115,7 +123,7 @@ pub fn define_form(file: FileId, source: &str, form_source: &str) -> Result<Stri
             .as_ref()
             .map_or(form.span.start as usize, |(start, _)| *start);
         let replacement = &form_source[start..form.span.end as usize];
-        if let Some(old) = existing.iter().find(|old| item(old) == Some((name, kind))) {
+        if let Some(old) = existing_by_name.get(&(name, kind)) {
             let old_start = if doc.is_some() {
                 leading_doc(source, old.span.start as usize)
                     .map_or(old.span.start as usize, |(start, _)| start)
@@ -198,11 +206,56 @@ mod tests {
     }
 
     #[test]
-    fn unrelated_forms_are_rejected_at_the_incoming_span() {
-        let incoming = "(define a 1) (define b 2)";
-        let error = define_form(7, "(module app)", incoming).unwrap_err();
-        assert!(error.message.contains("paired decl and define"));
-        assert_eq!(error.span, Span::new(7, 0, 12));
+    fn batch_replaces_pairs_in_place_and_appends_new_forms_in_order() {
+        let source = "(module app)\n; old f docs\n(decl f : Int -> Int)\n(define (f x) x)\n(define sibling 42)\n(decl g : Int -> Int)\n(define (g x) (f x))\n";
+        let incoming = "; new g docs\n(decl g : Bool -> Bool)\n(define (g x) (f x))\n(define-type Flag Off On)\n(define (f x) (not x))\n; new f docs\n(decl f : Bool -> Bool)\n(define (enabled flag) (match flag [Off false] [On true]))";
+        assert_eq!(
+            define_form(0, source, incoming).unwrap(),
+            "(module app)\n; new f docs\n(decl f : Bool -> Bool)\n(define (f x) (not x))\n(define sibling 42)\n; new g docs\n(decl g : Bool -> Bool)\n(define (g x) (f x))\n(define-type Flag Off On)\n(define (enabled flag) (match flag [Off false] [On true]))\n"
+        );
+    }
+
+    #[test]
+    fn non_definitions_are_rejected_at_each_offending_form() {
+        for offending in [
+            "(+ 1 2)",
+            "(module other)",
+            "(import other)",
+            "(define)",
+            "42",
+        ] {
+            let incoming = format!("(define a 1) {offending} (define b 2)");
+            let error = define_form(7, "(module app)", &incoming).unwrap_err();
+            assert!(error.message.contains("expected a named top-level form"));
+            assert_eq!(error.span, Span::new(7, 13, 13 + offending.len()));
+        }
+    }
+
+    #[test]
+    fn empty_batch_is_rejected_at_zero_span() {
+        let error = define_form(7, "(module app)", "; only a comment\n").unwrap_err();
+        assert!(error
+            .message
+            .contains("expected at least one named top-level form"));
+        assert_eq!(error.span, Span::new(7, 0, 0));
+    }
+
+    #[test]
+    fn duplicate_name_and_kind_is_rejected_at_duplicate_form() {
+        for (first, duplicate) in [
+            ("(define a 1)", "(define a 2)"),
+            ("(decl f : Int)", "(decl f : Bool)"),
+            (
+                "(define-type Box Empty)",
+                "(define-record Box [value : Int])",
+            ),
+            ("(define (f x) x)", "(define-fn f [x x])"),
+        ] {
+            let incoming = format!("{first} {duplicate}");
+            let error = define_form(7, "(module app)", &incoming).unwrap_err();
+            assert!(error.message.contains("duplicate named top-level form"));
+            assert_eq!(error.span, Span::new(7, first.len() + 1, incoming.len()));
+        }
     }
 
     #[test]

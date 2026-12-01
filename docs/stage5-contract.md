@@ -102,11 +102,12 @@ All four update granularities flow through the **exact same** resolve → infer 
    - Parses, type-checks, and verifies `expr` in the target module's full scope (including module-private definitions and, when `module` matches the session scope, optionally referencing named roots via explicit `call-root` or root bindings).
    - Compiles under its own anonymous `Revision` (capturing its `deps` and `SourceSnapshot`), executes coherently against a snapshot `Rc<GenTable>` of `active_gen`, and returns `{ value_summary, ty, stdout, stderr, gen_id, revision_id }`.
    - If `bind_root` is `Some(name)`, binds `roots[name]` to the resulting `LiveRoot` (which becomes visible to obstacle detection, inspection, and GC).
-2. **Single Top-Level Form (`define-form` / `undefine` — Emacs `C-c C-c`):**
-   - Inputs for `define-form`: `module: String`, `source: String` (one top-level form: `define`, `define-fn`, `decl`, `define-type`, `define-record`, or a paired `(decl name : T)` + `(define ...)`), optional `origin: Option<SourceOrigin>` (file path + line/byte offset for editor diagnostics).
+2. **Named Top-Level Forms (`define-form` / `undefine` — Emacs `C-c C-c`):**
+   - Inputs for `define-form`: `module: String`, `source: String` (one or more named top-level forms: `define`, `define-fn`, `decl`, `define-type`, or `define-record`, in any valid order), optional `origin: Option<SourceOrigin>` (file path + line/byte offset for editor diagnostics).
    - **Deterministic splice semantics** against the module's current source text:
-     - Parses the incoming form(s) and inspects the declared item name(s).
-     - Replaces the existing top-level form(s) with the same name in `module` (preserving all other imports, exports, types, and definitions in `module`), or appends the new form at the end of `module` if no definition/type with that name exists yet.
+     - Parses the entire incoming batch before splicing. Empty input is rejected at byte span `0..0`; expressions, `module`, `import`, and other unnamed forms are rejected at the exact offending form span. Duplicate `(name, kind)` keys are rejected at the duplicate form span, where declaration, value (`define`/`define-fn`), and type (`define-type`/`define-record`) are distinct kinds.
+     - Replaces existing forms with matching `(name, kind)` in place, preserving sibling order, imports, exports, and unrelated definitions. New forms are appended in incoming source order. Incoming leading doc comments replace the old attached doc block; without incoming docs the old comments remain.
+     - The complete batch is checked and published as one atomic update with one generation bump. Multiple declaration/body pairs, mutually recursive functions, or a type and its helpers may be sent together; changing `f`'s signature and repairing caller `g` in the same batch never exposes an intermediate generation.
      - **Paired `decl` rule:** Sending `(define (f x) ...)` alone preserves an existing `(decl f : ...)` for `f` in that module (so editing a function body checks against its existing `decl`); sending `(decl f : ...)` + `(define (f x) ...)` replaces both; sending `(decl f : ...)` alone updates `f`'s `decl` (rechecking `f`'s existing body against the new signature!).
      - Sending `(define-type T ...)` or `(define-record R ...)` replaces the existing type/record declaration of `T`/`R` (generating a new `TypeId` if its definition changed).
    - Inputs for `undefine`: `module: String`, `name: String` — removes the named top-level definition (and any paired `decl`) or type declaration from `module` and runs the full impact/obstacle check.
@@ -247,6 +248,17 @@ Canonical S-expressions (one complete S-expr per message, newline-delimited, usi
 - **Repair protocol:** `candidate-status`, `repair-define-form`, `repair-edit`, `repair-replace-root`, `repair-release-root`, `repair-retry`, `repair-rebase`, `repair-shelve`, `repair-discard`
 - **Editor / agent info layer:** `describe-symbol`, `type-at`, `find-references`, `list-modules`, `list-module`, `completions`
 - **Introspection & GC:** `inspect-root`, `inspect-gc`, `why-live`, `gc-revisions`
+
+Repair `compile-error` and `incompatible-caller` conditions retain their existing
+`span` and scheme fields and additionally carry `location`: a record of `path`,
+`file-id`, `span`, one-based `line`, and one-based `col`, or `nil` when unresolved.
+Candidate diagnostics use candidate source keys in sorted order for file IDs
+(`0, 1, ...`), matching resolution, rather than assuming active file IDs are
+unchanged. If no candidate source matches, active module metadata is the fallback.
+`incompatible-caller` also carries human-readable `expected-ty` and `actual-ty`
+strings; `actual-ty` is `nil` for a removed target. These fields appear consistently
+in initial repair responses, candidate status, updated/rebased outcomes, and
+`conditions-remain` errors. All responses remain canonical readable S-expressions.
 
 ### 6.3 CLI Entrypoint (`gneiss serve`)
 - `gneiss serve --stdio [--root <dir>]... [<entry.gneiss>]` — reads S-expr requests from stdin, writes S-expr responses to stdout (flushed per response; program `io-println` output is captured into the `eval` response's `stdout` field rather than corrupting the protocol stream!).
@@ -407,10 +419,33 @@ edits must be published before querying their positions.
 
 The REPL supports evaluation and comma commands; `gneiss-live-mode` adds form and
 module publication, inspection, documentation, completion, ElDoc and xref. Form
-publication includes an immediately preceding matching declaration and leading
-doc comments. Repair actions retain the original base-generation guard until an
+publication includes a matching adjacent declaration/body pair in either direction
+and leading doc comments, or the entire active multi-form region. An open repair
+candidate routes form publication and module loading directly into staged edits,
+without confirmation prompts; ordinary expressions still evaluate in the active
+generation. Repair actions retain the original base-generation guard until an
 explicit rebase. Failed commits refresh conditions without silently committing.
-`C-c C-p` is a prefix: `C-c C-p C-p` displays repair and `C-c C-p d` stages a form.
+
+`*gneiss-repair*` is a human-readable checklist of callers/compile errors and live
+roots, with formatted types, file locations and retaining paths. `n`/`p` move among
+items; `RET` or a click visits a real source file and pulses its offending span.
+`C-c C-p n` steps through source conditions from source buffers. Edit normally and
+stage with `C-c C-c` (or stage the module with `C-c C-k`); zero remaining items shows
+`READY TO COMMIT`. `c` / `C-c C-p c` atomically commits and buries the checklist.
+The live-mode lighter displays the open candidate ID and remaining count or READY.
+
+Root action `x` releases the root at point; `r` opens a Gneiss replacement-expression
+buffer containing comments with inspected value/type and staging/cancel keys.
+Replacement expressions are never entered in a minibuffer. Shelving with `s`
+clears the active candidate and buries the checklist, restoring normal publication;
+shelved IDs are tracked separately. `b` / `C-c C-p b` resumes the most recently
+shelved candidate when none is open. Discard with `k` clears active repair state.
+`C-c C-p C-p` displays repair and `C-c C-p d` explicitly stages a form.
+
+Acceptance covers multi-pair atomic region publication; readable repair types and
+exact real-file navigation; prompt-free staging, READY and commit; shelving followed
+by independent publication and rebase; and root-at-point release. No repair action
+creates an empty scratch editing buffer.
 
 `emacs/gneiss-repl-test.el` owns native-client acceptance: canonical escaping,
 chunked framing, timeout cleanup, Unicode offsets and declaration extraction;

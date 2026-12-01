@@ -119,6 +119,27 @@ fn l8_splice_preserves_declarations_siblings_and_revision_code_identity() {
 }
 
 #[test]
+fn l8_multiple_decl_define_pairs_publish_signature_and_caller_atomically() {
+    let mut live = session(
+        "(decl f : Int -> Int)\n(define (f x) (+ x 1))\n(decl g : Int -> Int)\n(define (g x) (+ (f x) 1))",
+    );
+    assert_eq!(value(&mut live, "(g 1)"), Value::Int(3));
+    let before = live.active_gen.clone();
+    published(
+        live.define_form(
+            "app",
+            "(decl f : Bool -> Bool)\n(define (f x) (not x))\n(decl g : Bool -> Int)\n(define (g x) (if (f x) 42 0))",
+        ),
+        2,
+    );
+    assert_eq!(before.id, GenId(1));
+    assert_eq!(live.active_gen.id, GenId(2));
+    assert_eq!(value(&mut live, "(g false)"), Value::Int(42));
+    assert_eq!(value(&mut live, "(g true)"), Value::Int(0));
+    assert!(live.candidates().is_empty());
+}
+
+#[test]
 fn l8_append_types_records_and_remove_unused_definition() {
     let mut live = session("(define (inc x) (+ x 1))");
     published(live.define_form("app", "(define (twice x) (* x 2))"), 2);

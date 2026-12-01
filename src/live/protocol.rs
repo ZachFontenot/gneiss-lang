@@ -259,7 +259,7 @@ fn inspect_error(e: InspectError) -> WireError {
         format!("{e:?}"),
     )
 }
-fn repair_error(e: RepairError) -> WireError {
+fn repair_error(session: &LiveSession, e: RepairError) -> WireError {
     let code = match &e {
         RepairError::StaleGeneration { .. } => "stale-generation",
         RepairError::UnknownCandidate(_) => "unknown-candidate",
@@ -282,7 +282,10 @@ fn repair_error(e: RepairError) -> WireError {
         } => format!(
             "{} {}",
             field("candidate", number(candidate.0)),
-            field("conditions", conditions(c))
+            field(
+                "conditions",
+                conditions(session, &session.candidates[candidate].sources, c)
+            )
         ),
         RepairError::InvalidReplacement { diagnostic, .. }
         | RepairError::RuntimeTrap(diagnostic)
@@ -305,12 +308,12 @@ fn number(n: u64) -> String {
 fn strings(xs: impl IntoIterator<Item = String>) -> String {
     list(xs.into_iter().map(|s| quote(&s)))
 }
-fn publish_result(p: PublishOutcome) -> WireResult<String> {
+fn publish_result(session: &LiveSession, p: PublishOutcome) -> WireResult<String> {
     match p {
         PublishOutcome::Rejected { diagnostic } => {
             Err(WireError::diagnostic("invalid-request", diagnostic))
         }
-        other => Ok(publish(&other)),
+        other => Ok(publish(session, &other)),
     }
 }
 fn require_module(s: &LiveSession, module: &str) -> WireResult<()> {
@@ -443,13 +446,20 @@ fn dispatch(s: &mut LiveSession, r: &Request) -> WireResult<String> {
                 s.describe_symbol(module, name).map_err(info_error)?;
                 s.undefine(module, name)
             };
-            return publish_result(p);
+            return publish_result(s, p);
         }
         "load-module" => {
-            return publish_result(s.load_module(r.optional("path")?, source(r.text("source")?)?))
+            let outcome = s.load_module(r.optional("path")?, source(r.text("source")?)?);
+            return publish_result(s, outcome);
         }
-        "load-project" => return publish_result(s.load_project(r.map("sources")?)),
-        "apply-edits" => return publish_result(s.apply_edits(r.map("edits")?)),
+        "load-project" => {
+            let outcome = s.load_project(r.map("sources")?);
+            return publish_result(s, outcome);
+        }
+        "apply-edits" => {
+            let outcome = s.apply_edits(r.map("edits")?);
+            return publish_result(s, outcome);
+        }
         "candidate-status" => {
             let id = CandidateId(r.number("candidate")?);
             let c = s.candidate(id).ok_or_else(|| {
@@ -460,7 +470,7 @@ fn dispatch(s: &mut LiveSession, r: &Request) -> WireResult<String> {
                 field("candidate", number(id.0)),
                 field("base-gen", number(c.base_gen.0)),
                 field("status", status(c.status)),
-                field("conditions", conditions(&c.conditions))
+                field("conditions", conditions(s, &c.sources, &c.conditions))
             )
         }
         "describe-symbol" => symbol(
@@ -586,5 +596,6 @@ fn repair_request(s: &mut LiveSession, r: &Request) -> WireResult<String> {
             _ => return Err(invalid(format!("unknown operation {}", r.op))),
         }
     };
-    Ok(repair_outcome(&s.repair(action).map_err(repair_error)?))
+    let outcome = s.repair(action).map_err(|error| repair_error(s, error))?;
+    Ok(repair_outcome(s, &outcome))
 }

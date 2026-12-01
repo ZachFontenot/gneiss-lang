@@ -409,6 +409,102 @@ fn l10_wire_atomic_repairs_stale_generation_and_rebase() {
 }
 
 #[test]
+fn repair_conditions_resolve_candidate_files_and_readable_types() {
+    let _timing = Timing::new("wire repair locations");
+    let dir = TempDir::new();
+    let entry = dir.0.join("z-app.gneiss");
+    let path = entry.to_str().unwrap();
+    let source = "(module app)\n(define (f x) (+ x 1))\n(define (g x) (+ (f x) 1))";
+    fs::write(&entry, source).unwrap();
+    let mut process = Process::spawn(&["--stdio", path]);
+    let mut wire = process.wire();
+    let edited = source.replace("(+ x 1)", "(int->str x)");
+    // The new file sorts before app: resolving against the active generation
+    // would select the wrong file id and the old byte offsets.
+    let earlier = dir.0.join("a-extra.gneiss");
+    let candidate = wire.ok(&format!(
+        "apply-edits (edits (({} {}) ({} {})))",
+        quote(path),
+        quote(&edited),
+        quote(earlier.to_str().unwrap()),
+        quote("(module extra) (define marker 0)")
+    ));
+    let id = candidate.number("candidate");
+    let base = candidate.number("base-gen");
+    let assert_caller = |response: &Response| {
+        response.contains("incompatible-caller");
+        response.contains("(expected-ty \"Int -> Int\")");
+        response.contains("(actual-ty \"Int -> String\")");
+        response.contains("expected-scheme");
+        response.contains("actual-scheme");
+        let location = response.field("location");
+        assert_eq!(string(find(location, "path").unwrap()), path);
+        assert_eq!(number(find(location, "file-id").unwrap()), 1);
+        assert_eq!(number(find(location, "line").unwrap()), 3);
+        let start = number(find(location, "start").unwrap()) as usize;
+        let end = number(find(location, "end").unwrap()) as usize;
+        assert_eq!(&edited[start..end], "(+ (f x) 1)");
+        assert_eq!(number(find(location, "col").unwrap()), 15);
+    };
+    assert_caller(&candidate);
+    assert_caller(&wire.ok(&format!("candidate-status (candidate {id})")));
+    let remaining = wire.request(&format!(
+        "repair-retry (candidate {id}) (expected-gen {base})"
+    ));
+    remaining.error("conditions-remain");
+    assert_caller(&remaining);
+    assert_caller(&wire.ok(&format!("repair-rebase (candidate {id})")));
+    assert_caller(&wire.ok(&format!(
+        "repair-define-form (candidate {id}) (expected-gen {base}) (module \"app\") (source \"(define helper 2)\")"
+    )));
+    wire.ok(&format!(
+        "repair-discard (candidate {id}) (expected-gen {base})"
+    ));
+
+    let broken = "(module app)\n; λ ensures offsets count bytes\n(define (bad x) (+ x true))";
+    let candidate = wire.ok(&format!(
+        "load-module (path {}) (source {})",
+        quote(path),
+        quote(broken)
+    ));
+    candidate.contains("compile-error");
+    candidate.contains("cannot unify");
+    let location = candidate.field("location");
+    assert_eq!(string(find(location, "path").unwrap()), path);
+    assert_eq!(number(find(location, "line").unwrap()), 3);
+    assert_eq!(number(find(location, "col").unwrap()), 17);
+    let start = number(find(location, "start").unwrap()) as usize;
+    let end = number(find(location, "end").unwrap()) as usize;
+    assert_eq!(&broken[start..end], "(+ x true)");
+    wire.ok(&format!(
+        "repair-discard (candidate {}) (expected-gen {base})",
+        candidate.number("candidate")
+    ));
+    let nominal = "(module app)\n(define-type Box (Box Int))\n(define (f x) (Box x))\n(define (g x) (+ (f x) 1))";
+    let candidate = wire.ok(&format!(
+        "load-module (path {}) (source {})",
+        quote(path),
+        quote(nominal)
+    ));
+    candidate.contains("(actual-ty \"Int -> Box\")");
+    candidate.contains("(expected-ty \"Int -> Int\")");
+    wire.ok(&format!(
+        "repair-discard (candidate {}) (expected-gen {base})",
+        candidate.number("candidate")
+    ));
+    let removed = wire.ok("undefine (module \"app\") (name \"f\")");
+    removed.contains("incompatible-caller");
+    removed.contains("(actual-ty nil)");
+    removed.contains("(actual-scheme nil)");
+    assert_eq!(
+        string(find(removed.field("location"), "path").unwrap()),
+        path
+    );
+    wire.ok("shutdown");
+    process.finish();
+}
+
+#[test]
 fn ln7_invalid_requests_preserve_session_and_return_exact_codes() {
     let _timing = Timing::new("invalid wire requests");
     let mut process = Process::spawn(&["--stdio"]);

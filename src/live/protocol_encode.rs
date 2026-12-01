@@ -309,12 +309,71 @@ pub(super) fn inspected(v: &InspectedValue) -> String {
     }
     list(fields)
 }
-pub(super) fn conditions(cs: &[Condition]) -> String {
+// Candidate file ids follow resolve_sources' sorted source keys, including files
+// that have not yet been installed in the active generation.
+fn condition_location(
+    session: &LiveSession,
+    sources: &BTreeMap<String, String>,
+    at: Span,
+) -> String {
+    let source = sources
+        .iter()
+        .nth(at.file_id as usize)
+        .map(|(path, source)| (Some(path.clone()), source.as_str()))
+        .or_else(|| {
+            session
+                .active_gen
+                .modules
+                .values()
+                .find(|module| module.file_id == at.file_id)
+                .map(|module| (module.path.clone(), module.source.as_str()))
+        });
+    let Some((path, source)) = source else {
+        return "nil".into();
+    };
+    if source.get(at.start as usize..at.end as usize).is_none() {
+        return "nil".into();
+    }
+    let Some(prefix) = source.get(..at.start as usize) else {
+        return "nil".into();
+    };
+    location(&SourceLocation {
+        path,
+        file_id: at.file_id,
+        span: at,
+        line: prefix.bytes().filter(|byte| *byte == b'\n').count() + 1,
+        col: prefix.rsplit('\n').next().unwrap_or("").chars().count() + 1,
+    })
+}
+pub(super) fn conditions(
+    session: &LiveSession,
+    sources: &BTreeMap<String, String>,
+    cs: &[Condition],
+) -> String {
+    // Resolution provides names for new nominal types without running inference
+    // or executing candidate code. Do it once, only for caller conditions.
+    let candidate_types = cs
+        .iter()
+        .any(|c| matches!(c, Condition::IncompatibleCaller { .. }))
+        .then(|| resolve::resolve_sources(sources).ok())
+        .flatten()
+        .map(|program| {
+            let mut types = session.active_gen.types.clone();
+            types.extend(program.types.into_iter().map(|ty| (ty.id, ty)));
+            types
+        });
+    let actual_types = candidate_types
+        .as_ref()
+        .unwrap_or(&session.active_gen.types);
     list(cs.iter().map(|c| match c {
         Condition::CompileError { diagnostic } => format!(
-            "(compile-error {} {})",
+            "(compile-error {} {} {})",
             field("message", quote(&diagnostic.message)),
-            field("span", span(diagnostic.span))
+            field("span", span(diagnostic.span)),
+            field(
+                "location",
+                condition_location(session, sources, diagnostic.span)
+            )
         ),
         Condition::IncompatibleCaller {
             def_id,
@@ -323,7 +382,7 @@ pub(super) fn conditions(cs: &[Condition]) -> String {
             actual_scheme,
             span: s,
         } => format!(
-                "(incompatible-caller {} {} {} {} {})",
+                "(incompatible-caller {} {} {} {} {} {} {} {})",
                 field("def", quote(&def_id.0)),
                 field("changed-target", quote(&changed_target.0)),
                 field("expected-scheme", scheme(expected_scheme)),
@@ -334,7 +393,22 @@ pub(super) fn conditions(cs: &[Condition]) -> String {
                         .map(scheme)
                         .unwrap_or_else(|| "nil".into())
                 ),
-                field("span", span(*s))
+                field("span", span(*s)),
+                field("location", condition_location(session, sources, *s)),
+                field(
+                    "expected-ty",
+                    quote(&info::format_type(
+                        &expected_scheme.body,
+                        &session.active_gen.types
+                    ))
+                ),
+                field(
+                    "actual-ty",
+                    actual_scheme
+                        .as_ref()
+                        .map(|s| quote(&info::format_type(&s.body, actual_types)))
+                        .unwrap_or_else(|| "nil".into())
+                )
             ),
         Condition::LiveClosureObstacle {
             root,
@@ -390,7 +464,7 @@ pub(super) fn status(s: CandidateStatus) -> &'static str {
         CandidateStatus::Discarded => "discarded",
     }
 }
-pub(super) fn publish(p: &PublishOutcome) -> String {
+pub(super) fn publish(session: &LiveSession, p: &PublishOutcome) -> String {
     match p {
         PublishOutcome::Published {
             new_gen,
@@ -406,7 +480,7 @@ pub(super) fn publish(p: &PublishOutcome) -> String {
             candidate,
             base_gen,
             conditions: cs,
-        } => candidate_result("needs-repair", *candidate, *base_gen, cs),
+        } => candidate_result(session, "needs-repair", *candidate, *base_gen, cs),
         PublishOutcome::Rejected { diagnostic } => format!(
             "(rejected {} {})",
             field("message", quote(&diagnostic.message)),
@@ -415,6 +489,7 @@ pub(super) fn publish(p: &PublishOutcome) -> String {
     }
 }
 fn candidate_result(
+    session: &LiveSession,
     tag: &str,
     candidate: CandidateId,
     base_gen: GenId,
@@ -424,21 +499,24 @@ fn candidate_result(
         "({tag} {} {} {})",
         field("candidate", unsigned(candidate.0)),
         field("base-gen", unsigned(base_gen.0)),
-        field("conditions", conditions(cs))
+        field(
+            "conditions",
+            conditions(session, &session.candidates[&candidate].sources, cs)
+        )
     )
 }
-pub(super) fn repair_outcome(r: &RepairOutcome) -> String {
+pub(super) fn repair_outcome(session: &LiveSession, r: &RepairOutcome) -> String {
     match r {
         RepairOutcome::Updated {
             candidate,
             base_gen,
             conditions,
-        } => candidate_result("updated", *candidate, *base_gen, conditions),
+        } => candidate_result(session, "updated", *candidate, *base_gen, conditions),
         RepairOutcome::Rebased {
             candidate,
             base_gen,
             conditions,
-        } => candidate_result("rebased", *candidate, *base_gen, conditions),
+        } => candidate_result(session, "rebased", *candidate, *base_gen, conditions),
         RepairOutcome::Shelved(c) => field("shelved", field("candidate", unsigned(c.0))),
         RepairOutcome::Discarded(c) => field("discarded", field("candidate", unsigned(c.0))),
         RepairOutcome::Committed {
