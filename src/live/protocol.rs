@@ -242,34 +242,35 @@ pub fn handle(session: &mut LiveSession, line: &str) -> (String, bool) {
     (response(request.id, result), shutdown)
 }
 fn info_error(e: InfoError) -> WireError {
-    let code = match &e {
-        InfoError::UnknownModule(_) => "unknown-module",
-        InfoError::UnknownSymbol { .. } => "unknown-symbol",
-        InfoError::OffsetOutOfRange { .. } => "offset-out-of-range",
-        InfoError::NoExpressionAtOffset { .. } => "no-expression",
-    };
-    WireError::new(code, format!("{e:?}"))
+    match e {
+        InfoError::UnknownModule(module) => {
+            WireError::new("unknown-module", format!("unknown module {module}"))
+        }
+        InfoError::UnknownSymbol { module, name } => WireError::new(
+            "unknown-symbol",
+            format!("unknown symbol {name} in module {module}"),
+        ),
+        InfoError::OffsetOutOfRange { offset, len, .. } => WireError::new(
+            "offset-out-of-range",
+            format!("offset {offset} out of range (len {len})"),
+        ),
+        InfoError::NoExpressionAtOffset { module, offset } => WireError::new(
+            "no-expression",
+            format!("no expression at offset {offset} in module {module}"),
+        ),
+    }
 }
 fn inspect_error(e: InspectError) -> WireError {
-    WireError::new(
-        match &e {
-            InspectError::UnknownRoot(_) => "unknown-root",
-            InspectError::UnknownGcId(_) => "unknown-gc-id",
-        },
-        format!("{e:?}"),
-    )
+    match e {
+        InspectError::UnknownRoot(root) => {
+            WireError::new("unknown-root", format!("unknown root {root}"))
+        }
+        InspectError::UnknownGcId(id) => {
+            WireError::new("unknown-gc-id", format!("unknown gc-id {}", id.0))
+        }
+    }
 }
 fn repair_error(session: &LiveSession, e: RepairError) -> WireError {
-    let code = match &e {
-        RepairError::StaleGeneration { .. } => "stale-generation",
-        RepairError::UnknownCandidate(_) => "unknown-candidate",
-        RepairError::UnknownModule(_) => "unknown-module",
-        RepairError::UnknownRoot(_) => "unknown-root",
-        RepairError::InvalidReplacement { .. } => "invalid-replacement",
-        RepairError::ConditionsRemain { .. } => "conditions-remain",
-        RepairError::RuntimeTrap(_) => "runtime-trap",
-        _ => "invalid-request",
-    };
     let details = match &e {
         RepairError::StaleGeneration { expected, active } => format!(
             "{} {}",
@@ -292,9 +293,52 @@ fn repair_error(session: &LiveSession, e: RepairError) -> WireError {
         | RepairError::SpliceFailed(diagnostic) => field("span", span(diagnostic.span)),
         _ => String::new(),
     };
+    let (code, message) = match e {
+        RepairError::StaleGeneration { expected, active } => (
+            "stale-generation",
+            format!(
+                "stale generation: expected {}, active is {} (rebase candidate first)",
+                expected.0, active.0
+            ),
+        ),
+        RepairError::UnknownCandidate(id) => {
+            ("unknown-candidate", format!("unknown candidate #{}", id.0))
+        }
+        RepairError::CandidateNotOpen {
+            candidate,
+            status: state,
+        } => (
+            "invalid-request",
+            format!("candidate #{} is {}, not open", candidate.0, status(state)),
+        ),
+        RepairError::UnknownModule(module) => {
+            ("unknown-module", format!("unknown module {module}"))
+        }
+        RepairError::UnknownRoot(root) => ("unknown-root", format!("unknown root {root}")),
+        RepairError::SpliceFailed(diagnostic) => ("invalid-request", diagnostic.message),
+        RepairError::InvalidReplacement { root, diagnostic } => (
+            "invalid-replacement",
+            format!(
+                "invalid replacement for root {root}: {}",
+                diagnostic.message
+            ),
+        ),
+        RepairError::ConditionsRemain {
+            candidate,
+            conditions,
+        } => (
+            "conditions-remain",
+            format!(
+                "candidate #{} still has {} unresolved condition(s)",
+                candidate.0,
+                conditions.len()
+            ),
+        ),
+        RepairError::RuntimeTrap(diagnostic) => ("runtime-trap", diagnostic.message),
+    };
     WireError {
         code,
-        message: format!("{e:?}"),
+        message,
         details,
     }
 }
@@ -359,19 +403,22 @@ fn evaluate(s: &mut LiveSession, r: &Request, expr: &str) -> WireResult<String> 
 }
 fn dispatch(s: &mut LiveSession, r: &Request) -> WireResult<String> {
     Ok(match r.op {
-        "status" => format!(
-            "{} {} {} {}",
-            field("gen", number(s.active_gen.id.0)),
-            field("modules", s.active_gen.modules.len()),
-            field("roots", s.roots.len()),
-            field(
-                "candidates",
-                s.candidates()
-                    .values()
-                    .filter(|c| c.status == CandidateStatus::Open)
-                    .count()
+        "status" => {
+            let open_candidates: Vec<_> = s
+                .candidates()
+                .iter()
+                .filter(|(_, candidate)| candidate.status == CandidateStatus::Open)
+                .map(|(id, _)| number(id.0))
+                .collect();
+            format!(
+                "{} {} {} {} {}",
+                field("gen", number(s.active_gen.id.0)),
+                field("modules", s.active_gen.modules.len()),
+                field("roots", s.roots.len()),
+                field("candidates", open_candidates.len()),
+                field("open-candidates", list(open_candidates))
             )
-        ),
+        }
         "shutdown" => "(shutdown true)".into(),
         "eval" => return evaluate(s, r, r.text("expr")?),
         "call-root" => {

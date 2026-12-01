@@ -203,11 +203,13 @@ impl Response {
             self.text
         );
     }
-    fn error(&self, code: &str) {
+    fn error(&self, code: &str) -> &str {
         let body = list(&list(&self.tree)[2]);
         assert_eq!(body[0].atom(), Some("err"), "{}", self.text);
         assert_eq!(body[1].atom(), Some(code), "{}", self.text);
-        assert!(!string(&body[2]).is_empty());
+        let message = string(&body[2]);
+        assert!(!message.is_empty());
+        message
     }
 }
 fn list(sexp: &Sexp) -> &[Sexp] {
@@ -374,10 +376,13 @@ fn l10_wire_atomic_repairs_stale_generation_and_rebase() {
         &format!("repair-retry (candidate {id}) (expected-gen {base})"),
         "conditions-remain",
     );
-    wire.error(
-        &format!("repair-retry (candidate {id}) (expected-gen 0)"),
-        "stale-generation",
+    let stale = wire.request(&format!("repair-retry (candidate {id}) (expected-gen 0)"));
+    assert_eq!(
+        stale.error("stale-generation"),
+        format!("stale generation: expected 0, active is {base} (rebase candidate first)")
     );
+    assert_eq!(stale.number("expected-gen"), 0);
+    assert_eq!(stale.number("gen"), base);
     wire.ok(&format!("repair-define-form (candidate {id}) (expected-gen \"{base}\") (module \"app\") (source \"(define (g x) (str-byte-len (f x)))\")"));
     wire.ok("define-form (module \"app\") (source \"(define sibling 99)\")");
     wire.error(
@@ -451,7 +456,13 @@ fn repair_conditions_resolve_candidate_files_and_readable_types() {
     let remaining = wire.request(&format!(
         "repair-retry (candidate {id}) (expected-gen {base})"
     ));
-    remaining.error("conditions-remain");
+    let count = list(remaining.field("conditions")).len();
+    let message = remaining.error("conditions-remain");
+    assert_eq!(
+        message,
+        format!("candidate #{id} still has {count} unresolved condition(s)")
+    );
+    assert!(!message.contains("CompileError {") && !message.contains("Diagnostic {"));
     assert_caller(&remaining);
     assert_caller(&wire.ok(&format!("repair-rebase (candidate {id})")));
     assert_caller(&wire.ok(&format!(
@@ -704,4 +715,114 @@ fn wire_repair_edit_release_shelve_and_discard_dispatch() {
     wire.eval("answer", "42");
     wire.ok("shutdown");
     process.finish();
+}
+
+#[test]
+fn no_entry_load_module_discovers_search_root_imports() {
+    let _timing = Timing::new("no-entry root imports");
+    let dir = TempDir::new();
+    fs::create_dir(dir.0.join("helpers")).unwrap();
+    fs::write(
+        dir.0.join("helpers/math.gneiss"),
+        "(module helpers.math) (export answer) (define answer 42)",
+    )
+    .unwrap();
+    let mut process = Process::spawn(&["--stdio", "--root", dir.0.to_str().unwrap()]);
+    let mut wire = process.wire();
+    let status = wire.ok("status");
+    status.contains("(gen 1)");
+    status.contains("(modules 1)");
+    status.contains("(open-candidates ())");
+    wire.ok(&format!(
+        "load-module (source {})",
+        quote("(module app) (import helpers.math [answer]) (define result (+ answer 1))")
+    ))
+    .contains("published");
+    assert_eq!(
+        string(
+            wire.ok("eval (module \"app\") (expr \"result\")")
+                .field("value")
+        ),
+        "43"
+    );
+    wire.ok("shutdown");
+    process.finish();
+}
+
+#[test]
+fn broken_entry_opens_located_candidate_and_repairs_into_generation_two() {
+    let _timing = Timing::new("broken entry startup");
+    let dir = TempDir::new();
+    let entry = dir.0.join("broken.gneiss");
+    let path = entry.to_str().unwrap();
+    for (broken, reason, offending, line, col) in [
+        (
+            "(module app)\n(define answer (+ 1 true))",
+            "cannot unify",
+            "(+ 1 true)",
+            2,
+            16,
+        ),
+        (
+            "(module app)\n(import missing [answer])",
+            "module not found: missing",
+            "(import missing [answer])",
+            2,
+            1,
+        ),
+        (
+            "(module app)\n(define)",
+            "incomplete definition",
+            "(define)",
+            2,
+            1,
+        ),
+    ] {
+        fs::write(&entry, broken).unwrap();
+        let mut process = Process::spawn(&["--stdio", path]);
+        let mut wire = process.wire();
+        let status = wire.ok("status");
+        status.contains("(gen 1)");
+        status.contains("(candidates 1) (open-candidates (1))");
+        wire.eval("(+ 1 2)", "3");
+        let candidate = wire.ok("candidate-status (candidate 1)");
+        candidate.contains("compile-error");
+        candidate.contains(reason);
+        let location = candidate.field("location");
+        assert_eq!(string(find(location, "path").unwrap()), path);
+        assert_eq!(number(find(location, "line").unwrap()), line);
+        assert_eq!(number(find(location, "col").unwrap()), col);
+        let start = number(find(location, "start").unwrap()) as usize;
+        let end = number(find(location, "end").unwrap()) as usize;
+        assert_eq!(&broken[start..end], offending);
+        wire.ok(&format!(
+            "repair-edit (candidate 1) (expected-gen 1) (edits (({} {})))",
+            quote(path),
+            quote("(module app) (define answer 42)")
+        ));
+        wire.ok("repair-retry (candidate 1) (expected-gen 1)")
+            .contains("committed");
+        let status = wire.ok("status");
+        status.contains("(gen 2)");
+        status.contains("(candidates 0) (open-candidates ())");
+        wire.eval("answer", "42");
+        wire.ok("shutdown");
+        process.finish();
+    }
+}
+
+#[test]
+fn nonexistent_entry_is_a_startup_error() {
+    let _timing = Timing::new("missing entry startup");
+    let dir = TempDir::new();
+    let entry = dir.0.join("nonexistent.gneiss");
+    let output = Command::new(env!("CARGO_BIN_EXE_gneiss"))
+        .args(["serve", "--stdio", entry.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains(entry.to_str().unwrap()), "{stderr}");
+    assert!(stderr.contains("No such file"), "{stderr}");
 }

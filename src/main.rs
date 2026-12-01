@@ -117,25 +117,45 @@ fn execute_serve(mut args: impl Iterator<Item = String>) -> Result<i64, String> 
         .transpose()
         .map_err(|error| error.to_string())?
         .flatten();
-    let session = match restored {
+    let mut session = match restored {
         Some(session) => session,
         None => {
-            let sources = match entry {
-                Some(entry) => resolve::load_with_roots(Path::new(&entry), &roots)
-                    .map_err(|error| error.to_string())?
-                    .sources
-                    .into_iter()
-                    .map(|source| (source.path.to_string_lossy().into_owned(), source.text))
-                    .collect(),
-                None => BTreeMap::from([("user".into(), "(module user)\n".into())]),
+            let default_sources = || BTreeMap::from([("user".into(), "(module user)\n".into())]);
+            let session = match entry {
+                Some(entry) => {
+                    // Unreadable entry files are CLI errors; readable but broken
+                    // programs belong in the live repair workflow.
+                    let entry_text =
+                        fs::read_to_string(&entry).map_err(|error| format!("{entry}: {error}"))?;
+                    let sources = match resolve::load_with_roots(Path::new(&entry), &roots) {
+                        Ok(program) => program
+                            .sources
+                            .into_iter()
+                            .map(|source| (source.path.to_string_lossy().into_owned(), source.text))
+                            .collect(),
+                        Err(_) => BTreeMap::from([(entry, entry_text)]),
+                    };
+                    match LiveSession::from_sources(sources.clone()) {
+                        Ok(session) => session,
+                        Err(_) => {
+                            let mut session = LiveSession::from_sources(default_sources())
+                                .map_err(|error| error.to_string())?;
+                            session.set_search_roots(roots.clone());
+                            session.load_project(sources);
+                            session
+                        }
+                    }
+                }
+                None => LiveSession::from_sources(default_sources())
+                    .map_err(|error| error.to_string())?,
             };
-            let session = LiveSession::from_sources(sources).map_err(|error| error.to_string())?;
             if let Some(manifest) = &manifest {
                 manifest.save(&session).map_err(|error| error.to_string())?;
             }
             session
         }
     };
+    session.set_search_roots(roots);
     let mut server = match manifest {
         Some(manifest) => LiveServer::with_manifest(session, manifest),
         None => LiveServer::new(session),

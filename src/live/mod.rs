@@ -33,6 +33,7 @@ use crate::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
     rc::Rc,
 };
 pub use store::*;
@@ -91,6 +92,7 @@ pub struct LiveSession {
     next_candidate: u64,
     core: CoreProgram,
     sources: BTreeMap<String, String>,
+    search_roots: Vec<PathBuf>,
     next_snapshot: u64,
     transient_roots: Vec<Value>,
     pinned_generations: BTreeMap<GenId, Rc<Generation>>,
@@ -140,6 +142,7 @@ impl LiveSession {
             next_candidate: 1,
             core: CoreProgram::default(),
             sources: BTreeMap::new(),
+            search_roots: Vec::new(),
             next_snapshot: 1,
             transient_roots: Vec::new(),
             pinned_generations: BTreeMap::new(),
@@ -162,6 +165,13 @@ impl LiveSession {
     }
     pub fn load_project(&mut self, sources: BTreeMap<String, String>) -> PublishOutcome {
         self.publish(sources)
+    }
+    pub fn set_search_roots(&mut self, roots: Vec<PathBuf>) {
+        self.search_roots = roots;
+    }
+    pub fn with_search_roots(mut self, roots: Vec<PathBuf>) -> Self {
+        self.set_search_roots(roots);
+        self
     }
     pub fn apply_edits(&mut self, edits: BTreeMap<String, String>) -> PublishOutcome {
         let mut sources = self.sources.clone();
@@ -196,7 +206,51 @@ impl LiveSession {
             .get(&module.name)
             .and_then(|m| m.path.clone())
             .unwrap_or_else(|| path.unwrap_or(&module.name).to_owned());
-        self.apply_edits(BTreeMap::from([(key, source.to_owned())]))
+        let mut edits = BTreeMap::from([(key, source.to_owned())]);
+        let roots: Vec<_> = path
+            .and_then(|path| Path::new(path).parent())
+            .map(Path::to_path_buf)
+            .into_iter()
+            .chain(self.search_roots.iter().cloned())
+            .collect();
+        let mut visited = BTreeSet::from([module.name.clone()]);
+        let mut pending = vec![module];
+        while let Some(module) = pending.pop() {
+            for import in module.imports {
+                if self.active_gen.modules.contains_key(&import.module)
+                    || !visited.insert(import.module.clone())
+                {
+                    continue;
+                }
+                let relative = format!("{}.gneiss", import.module.replace('.', "/"));
+                let Some(file) = roots
+                    .iter()
+                    .map(|root| root.join(&relative))
+                    .find(|p| p.is_file())
+                else {
+                    continue;
+                };
+                let key = file.to_string_lossy().into_owned();
+                if edits.contains_key(&key) || self.sources.contains_key(&key) {
+                    continue;
+                }
+                let Ok(text) = std::fs::read_to_string(file) else {
+                    continue;
+                };
+                if let Ok(imported) = parser::parse(0, &text) {
+                    // A mismatched disk module must not replace a loaded or pending module.
+                    if self.active_gen.modules.contains_key(&imported.name)
+                        || (imported.name != import.module
+                            && !visited.insert(imported.name.clone()))
+                    {
+                        continue;
+                    }
+                    pending.push(imported);
+                }
+                edits.insert(key, text);
+            }
+        }
+        self.apply_edits(edits)
     }
     pub fn define_form(&mut self, module: &str, source: &str) -> PublishOutcome {
         let outcome = self.splice_update(module, |m| {

@@ -33,11 +33,20 @@
    'value (gneiss-repl-request-sync
            'eval `((expr . ,expression) (module . ,(or module "app"))))))
 
+(defun gneiss-repl-test--press-and-echo (key)
+  "Press KEY interactively and capture the final echo for batch assertions."
+  (let (echo)
+    (cl-letf (((symbol-function 'message)
+               (lambda (format &rest args)
+                 (setq echo (and format (apply #'format format args))))))
+      (call-interactively (key-binding (kbd key))))
+    echo))
+
 (defun gneiss-repl-test--cleanup ()
   "Close the test session and its presentation buffers."
   (ignore-errors (gneiss-disconnect))
   (dolist (name '("*gneiss-repl*" "*gneiss-doc*" "*gneiss-inspect*"
-                  "*gneiss-repair*"))
+                  "*gneiss-repair*" "*gneiss-errors*"))
     (when-let* ((buffer (get-buffer name)))
       (with-current-buffer buffer (set-buffer-modified-p nil))
       (kill-buffer buffer))))
@@ -142,7 +151,7 @@
          (gneiss-executable gneiss-repl-test--binary)
          (gneiss-source-roots (list directory))
          (default-directory (file-name-as-directory directory))
-         buffer process)
+         buffer consumer-buffer process)
     (unwind-protect
         (progn
           (with-temp-file file (insert source))
@@ -279,14 +288,38 @@
           (with-current-buffer buffer
             (should (string-match-p "Repair #.*left" (gneiss-live--lighter))))
           (should (equal (gneiss-repl-test--eval "(use 123)") "126"))
-          (with-current-buffer "*gneiss-repair*"
-            (let ((inhibit-read-only t)) (erase-buffer) (insert "stale rendering")))
-          (let ((error (should-error (gneiss-repair-retry) :type 'gneiss-repl-error)))
+          (let* ((s gneiss-repl--session)
+                 (id (gneiss-repl--session-candidate s))
+                 (error (should-error
+                         (gneiss-repl-request-sync
+                          'repair-retry `((candidate . ,id)
+                                          (expected-gen . ,(gneiss-repl--session-base-gen s))))
+                         :type 'gneiss-repl-error))
+                 (count (length (gneiss-repl-test--field 'conditions (nthcdr 3 error)))))
             (should (eq (cadr error) 'conditions-remain))
-            (should (gneiss-repl-test--field 'conditions (nthcdr 3 error))))
-          (with-current-buffer "*gneiss-repair*"
-            (should-not (string-match-p "stale rendering" (buffer-string)))
-            (should (string-match-p "app.use" (buffer-string))))
+            (should (> count 0))
+            (pop-to-buffer "*gneiss-repair*")
+            (let ((inhibit-read-only t)) (erase-buffer) (insert "stale rendering"))
+            (let ((window (selected-window))
+                  (echo (gneiss-repl-test--press-and-echo "c")))
+              (should (string-match-p (format "Cannot commit yet — %d condition" count) echo))
+              (should-not (string-match-p "\n" echo))
+              (should (eq window (selected-window)))
+              (should (eq (window-buffer window) (get-buffer "*gneiss-repair*")))
+              (should-not (string-match-p "stale rendering" (buffer-string)))
+              (should (string-match-p (regexp-quote echo) (buffer-string)))
+              (should (string-match-p "app.use" (buffer-string))))
+            (should (string-match-p (format "Repair candidate #%s is still open" id)
+                                    (gneiss-repl-test--press-and-echo "q")))
+            (should-not (get-buffer-window "*gneiss-repair*" t))
+            (should (equal (gneiss-repl-test--field 'open-candidates (gneiss-repl-request-sync 'status))
+                           (list id)))
+            (with-current-buffer buffer
+              (should (eq (key-binding (kbd "C-c C-p s")) #'gneiss-repair-shelve))
+              (should (eq (key-binding (kbd "C-c C-p k")) #'gneiss-repair-discard))
+              (call-interactively (key-binding (kbd "C-c C-p C-p"))))
+            (should (get-buffer-window "*gneiss-repair*" t))
+            (should (equal (gneiss-repl--session-candidate s) id)))
           (with-current-buffer buffer
             (goto-char (point-min))
             (search-forward "(define (use x) (+ (bump x) 1))")
@@ -315,6 +348,34 @@
           (should (equal (gneiss-repl-test--eval "sibling") "99"))
           (should (equal (gneiss-repl-test--eval "(use 123)") "3"))
           (should (equal (gneiss-repl-test--eval "(call 123)" "consumer") "\"123\""))
+          ;; Reverse the type change, and repair the caller entirely via g.
+          (with-current-buffer buffer
+            (goto-char (point-min))
+            (search-forward "(decl bump : Int -> String)")
+            (replace-match "(decl bump : Int -> Int)" t t)
+            (search-forward "(define (bump x) (int->str x))")
+            (replace-match "(define (bump x) (+ x 1))" t t)
+            (backward-char)
+            (should (eq (car (call-interactively (key-binding (kbd "C-c C-c")))) 'needs-repair))
+            (search-forward "(str-byte-len (bump x))")
+            (replace-match "(+ (bump x) 1)" t t))
+          ;; consumer is loaded but absent from the checklist.  Another file
+          ;; in the project has never been loaded and must stay out of it.
+          (setq consumer-buffer (find-file-noselect consumer))
+          (with-current-buffer consumer-buffer
+            (gneiss-mode)
+            (goto-char (point-max))
+            (insert "(define from-buffer 17)\n"))
+          (with-temp-buffer
+            (setq buffer-file-name (expand-file-name "unloaded.gneiss" directory))
+            (gneiss-mode)
+            (insert "(module unloaded)\n(define broken missing)\n")
+            (with-current-buffer "*gneiss-repair*"
+              (call-interactively (key-binding "g"))
+              (should (string-match-p "READY TO COMMIT" (buffer-string)))))
+          (with-current-buffer "*gneiss-repair*" (call-interactively (key-binding "c")))
+          (should (equal (gneiss-repl-test--eval "(use 123)") "125"))
+          (should (equal (gneiss-repl-test--eval "from-buffer" "consumer") "17"))
           (gneiss-repl-request-sync
            'eval '((module . "app") (expr . "(let [captured 9] (fn [x] (+ captured x)))")
                    (bind-root . "saved")))
@@ -337,9 +398,10 @@
           (should (= (process-exit-status process) 0)))
       (gneiss-repl-test--cleanup)
       (when (and process (process-live-p process)) (delete-process process))
-      (when (buffer-live-p buffer)
-        (with-current-buffer buffer (set-buffer-modified-p nil))
-        (kill-buffer buffer))
+      (dolist (edited (list buffer consumer-buffer))
+        (when (buffer-live-p edited)
+          (with-current-buffer edited (set-buffer-modified-p nil))
+          (kill-buffer edited)))
       (delete-directory directory t))))
 
 (defun gneiss-repl-test--repair-roots ()
@@ -506,8 +568,10 @@
               ;; Whole-buffer staging shares the same open candidate.
               (goto-char (point-max)) (insert "\n(define staged 7)\n")
               (should (eq (car (call-interactively (key-binding (kbd "C-c C-k")))) 'updated))
+              ;; A staged edit from another client survives an untouched open buffer.
+              (gneiss-repair-define-form "app" "(define staged 40)")
               (call-interactively (key-binding (kbd "C-c C-p c")))
-              (should (equal (gneiss-repl-test--eval "(g staged)") "9")))))
+              (should (equal (gneiss-repl-test--eval "(g staged)") "42")))))
       (gneiss-repl-test--cleanup)
       (when (buffer-live-p buffer)
         (with-current-buffer buffer (set-buffer-modified-p nil)) (kill-buffer buffer))
@@ -562,6 +626,153 @@
               (gneiss-repair-previous-item)
               (should (= (point) first))))))
     (when-let* ((buffer (get-buffer "*gneiss-repair*"))) (kill-buffer buffer))))
+
+(defmacro gneiss-repl-test--with-startup-project (&rest body)
+  "Run BODY with a broken app buffer and a separate import root."
+  (declare (indent 0) (debug t))
+  `(let* ((directory (make-temp-file (format "gneiss-startup-%s-" (emacs-pid)) t))
+          (file (expand-file-name "app.gneiss" directory))
+          (imports (expand-file-name "imports" directory))
+          (gneiss-executable gneiss-repl-test--binary)
+          (gneiss-source-roots (list imports))
+          (default-directory (file-name-as-directory directory))
+          buffer)
+     (unwind-protect
+         (save-window-excursion
+           (make-directory imports)
+           (with-temp-file file (insert "(module app)\n(define answer missing)\n"))
+           (with-temp-file (expand-file-name "helper.gneiss" imports)
+             (insert "(module helper)\n(define answer 42)\n"))
+           (setq buffer (find-file-noselect file))
+           (with-current-buffer buffer (gneiss-mode))
+           ,@body)
+       (gneiss-repl-test--cleanup)
+       (when (buffer-live-p buffer)
+         (with-current-buffer buffer (set-buffer-modified-p nil))
+         (kill-buffer buffer))
+       (when-let* ((stderr (get-buffer "*gneiss-server-stderr*"))) (kill-buffer stderr))
+       (delete-directory directory t))))
+
+(defun gneiss-repl-test--assert-startup-repair (file)
+  "Assert Candidate #1 has a clickable FILE location for the missing name."
+  (should (= (gneiss-repl--session-candidate gneiss-repl--session) 1))
+  (should (get-buffer-window "*gneiss-repair*" t))
+  (with-current-buffer "*gneiss-repair*"
+    (should (string-match-p (regexp-quote (concat file ":2:16")) (buffer-string)))
+    (goto-char (point-min))
+    (gneiss-repair-next-item)
+    (let* ((item (get-text-property (point) 'gneiss-repair-item))
+           (location (gneiss-repl--field 'location (cdr item))))
+      (should (eq (car item) 'compile-error))
+      (should (string-match-p "missing" (gneiss-repl--field 'message (cdr item))))
+      (should (equal (gneiss-repl--field 'path location) file))
+      (should (= (gneiss-repl--field 'line location) 2))
+      (should (= (gneiss-repl--field 'col location) 16)))
+    (gneiss-repair-visit-item))
+  (with-current-buffer (window-buffer (selected-window))
+    (should (equal buffer-file-name file))
+    (should (looking-at "missing"))))
+
+(ert-deftest gneiss-jack-in-clean-user-and-on-demand-buffer-loading ()
+  (gneiss-repl-test--with-startup-project
+    (with-current-buffer (get-buffer-create "*gneiss-server-stderr*") (insert "stale stderr"))
+    (with-current-buffer buffer
+      (let ((current-prefix-arg nil)) (call-interactively #'gneiss-jack-in)))
+    (should (equal (gneiss-repl--session-module gneiss-repl--session) "user"))
+    (with-current-buffer "*gneiss-repl*"
+      (should (string-match-p (regexp-quote "user[g1]> ") (buffer-string))))
+    (with-current-buffer "*gneiss-server-stderr*" (should (= (buffer-size) 0)))
+    (with-current-buffer buffer
+      (goto-char (point-max)) (backward-char 2)
+      (let ((error (should-error (call-interactively (key-binding (kbd "C-c C-c")))
+                                 :type 'gneiss-repl-error)))
+        (should (eq (cadr error) 'unknown-module))
+        (should (string-match-p "app" (error-message-string error))))
+      (should (= (gneiss-repl--session-generation gneiss-repl--session) 1))
+      (should-not (gneiss-repl--session-candidate gneiss-repl--session))
+      (erase-buffer)
+      (insert "(module app)\n(import helper)\n(define answer helper.answer)\n")
+      (should (eq (car (call-interactively (key-binding (kbd "C-c C-k")))) 'published)))
+    (should (equal (gneiss-repl-test--eval "answer") "42"))
+    (should (equal (gneiss-repl--session-module gneiss-repl--session) "app"))
+    (dolist (key '("C-c C-k" "C-c C-c"))
+      (with-current-buffer buffer
+        (goto-char (point-min))
+        (re-search-forward "^(define answer .*)")
+        (replace-match "(define answer missing)" t t)
+        (backward-char)
+        (let* ((result (call-interactively (key-binding (kbd key))))
+               (id (gneiss-repl-test--field 'candidate (cdr result))))
+          (should (eq (car result) 'compile-errors))
+          (should (eq (gneiss-repl-test--field 'status (gneiss-repl-request-sync
+                                                        'candidate-status `((candidate . ,id))))
+                      'discarded)))
+        (should (equal (gneiss-live--lighter) " Gneiss-Live")))
+      (should-not (gneiss-repl--session-candidate gneiss-repl--session))
+      (should-not (gneiss-repl-test--field 'open-candidates (gneiss-repl-request-sync 'status)))
+      (should-not (get-buffer-window "*gneiss-repair*" t))
+      (select-window (get-buffer-window "*gneiss-errors*" t))
+      (should (derived-mode-p 'gneiss-errors-mode))
+      (should (string-match-p "unknown value `missing`" (buffer-string)))
+      (goto-char (point-min))
+      (search-forward (concat file ":3:16"))
+      (backward-char)
+      (call-interactively (key-binding (kbd "RET")))
+      (should (eq (current-buffer) buffer))
+      (should (looking-at "missing"))
+      ;; Exercise explicit quit once, then publication with errors still visible.
+      (when (equal key "C-c C-k")
+        (pop-to-buffer "*gneiss-errors*")
+        (call-interactively (key-binding "q"))
+        (should-not (get-buffer-window "*gneiss-errors*" t)))
+      (with-current-buffer buffer
+        (search-forward "missing")
+        (replace-match (if (equal key "C-c C-k") "(+ helper.answer 1)" "(+ helper.answer 2)") t t)
+        (should (eq (car (call-interactively (key-binding (kbd "C-c C-k")))) 'published)))
+      (should-not (get-buffer-window "*gneiss-errors*" t))
+      (should (equal (gneiss-repl-test--eval "answer") (if (equal key "C-c C-k") "43" "44"))))))
+
+(ert-deftest gneiss-jack-in-broken-explicit-and-prefix-entry ()
+  (gneiss-repl-test--with-startup-project
+    (dolist (prefix '(nil t))
+      (with-current-buffer buffer
+        (if prefix
+            (let ((current-prefix-arg '(4))) (call-interactively #'gneiss-jack-in))
+          (gneiss-jack-in directory file)))
+      (should (= (gneiss-repl--session-generation gneiss-repl--session) 1))
+      (gneiss-repl-test--assert-startup-repair file)
+      (when prefix
+        (let ((s gneiss-repl--session))
+          ;; R explicitly restores the unchanged file over a staged server fix.
+          (gneiss-repl-request-sync
+           'repair-edit `((candidate . ,(gneiss-repl--session-candidate s))
+                          (expected-gen . ,(gneiss-repl--session-base-gen s))
+                          (edits . ((,file "(module app)\n(define answer 1)\n")))))
+          (should-not (gneiss-repl--session-conditions s))
+          (with-current-buffer "*gneiss-repair*"
+            (call-interactively (key-binding "R")))
+          (should (eq (caar (gneiss-repl--session-conditions s)) 'compile-error))
+          (with-current-buffer buffer
+            (goto-char (point-min)) (search-forward "missing") (replace-match "42" t t))
+          ;; Commit directly, without saving, staging the form, or rechecking.
+          (with-current-buffer "*gneiss-repair*" (call-interactively (key-binding "c")))
+          (should-not (gneiss-repl--session-candidate s))
+          (should-not (get-buffer-window "*gneiss-repair*" t))
+          (should (equal (gneiss-repl-test--eval "answer") "42"))))
+      (gneiss-repl-test--cleanup))))
+
+(ert-deftest gneiss-jack-in-missing-entry-displays-stderr ()
+  (gneiss-repl-test--with-startup-project
+    (let ((missing (expand-file-name "nonexistent.gneiss" directory)))
+      (with-current-buffer (get-buffer-create "*gneiss-server-stderr*") (insert "stale stderr"))
+      (with-current-buffer buffer
+        (let ((error (should-error (gneiss-jack-in directory missing))))
+          (should (string-match-p "nonexistent.gneiss" (error-message-string error)))
+          (should-not (string-match-p "stale stderr" (error-message-string error)))))
+      (should (get-buffer-window "*gneiss-server-stderr*" t))
+      (with-current-buffer "*gneiss-server-stderr*"
+        (should (string-match-p "nonexistent.gneiss" (buffer-string)))
+        (should-not (string-match-p "stale stderr" (buffer-string)))))))
 
 (provide 'gneiss-repl-test)
 ;;; gneiss-repl-test.el ends here

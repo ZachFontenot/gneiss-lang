@@ -18,10 +18,13 @@
   :type 'number :group 'gneiss)
 (cl-defstruct (gneiss-repl--session (:constructor gneiss-repl--make-session))
   process root (module "user") (generation 0) candidate base-gen shelved-candidates conditions repair-index
+  module-list module-list-generation repair-sources repair-sources-candidate
   owned (next-id 0) (pending (make-hash-table :test #'eql)) (input ""))
 (defvar gneiss-repl--session nil)
 (defvar gneiss-repl--sending-input nil)
 (defvar-local gneiss-repl--buffer-session nil)
+(defvar-local gneiss-repl--last-synced-tick nil
+  "Character modification tick when this buffer last sent source.")
 (define-error 'gneiss-repl-error "Gneiss server error")
 
 (defun gneiss-repl--field (key fields)
@@ -100,8 +103,6 @@
           (unless done (signal 'gneiss-repl-error '(timeout "Request timed out")))
           (if (eq (car response) 'ok)
               (cadr response)
-            (when (eq (cadr response) 'conditions-remain)
-              (gneiss-live-show-repair))
             (signal 'gneiss-repl-error (cdr response))))
       (remhash id (gneiss-repl--session-pending s)))))
 (defun gneiss-repl--observe (s payload)
@@ -110,12 +111,17 @@
          (gen (gneiss-repl--field 'gen fields)))
     (when gen (setf (gneiss-repl--session-generation s) gen))
     (when (memq tag '(needs-repair updated rebased))
-      (let ((id (gneiss-repl--field 'candidate fields)))
+      (let ((id (gneiss-repl--field 'candidate fields))
+            (temporary (and (eq tag 'needs-repair)
+                            (not (gneiss-repl--session-candidate s))
+                            (gneiss-repl--compile-errors-p fields))))
         (setf (gneiss-repl--session-candidate s) id
               (gneiss-repl--session-base-gen s) (gneiss-repl--field 'base-gen fields)
               (gneiss-repl--session-shelved-candidates s)
               (delete id (gneiss-repl--session-shelved-candidates s)))
-        (gneiss-repl--repair-buffer s fields)))
+        (if temporary
+            (setf (gneiss-repl--session-conditions s) (gneiss-repl--field 'conditions fields))
+          (gneiss-repl--repair-buffer s fields))))
     (when (memq tag '(committed discarded shelved))
       (let ((id (or (gneiss-repl--field 'candidate fields)
                     (gneiss-repl--session-candidate s))))
@@ -129,19 +135,24 @@
         (when-let* ((buffer (get-buffer "*gneiss-repair*")))
           (quit-windows-on buffer)
           (bury-buffer buffer))))
+    (when (eq tag 'published)
+      (when-let* ((buffer (get-buffer "*gneiss-errors*")))
+        (quit-windows-on buffer)
+        (bury-buffer buffer)))
     (force-mode-line-update t)
     (when (and gen (not gneiss-repl--sending-input))
       (gneiss-repl--refresh-prompt s))))
 (defun gneiss-repl--command ()
   "Return command list for the configured Gneiss executable."
   (list (gneiss-mode--resolve-executable)))
-(defun gneiss-live--module ()
-  "Return the current buffer's module name, or the REPL scope."
+(defun gneiss-live--module (&optional explicit-only)
+  "Return the current module, falling back to REPL scope unless EXPLICIT-ONLY."
   (save-excursion
     (goto-char (point-min))
     (if (re-search-forward "^[ \t]*(module[ \t\n]+\\([^ \t\n()]+\\)" nil t)
         (match-string-no-properties 1)
-      (if gneiss-repl--session (gneiss-repl--session-module gneiss-repl--session) "user"))))
+      (unless explicit-only
+        (if gneiss-repl--session (gneiss-repl--session-module gneiss-repl--session) "user")))))
 (defun gneiss-repl--attach (s process)
   (setf (gneiss-repl--session-process s) process)
   (setq gneiss-repl--session s)
@@ -156,23 +167,40 @@
     (set-process-buffer process (current-buffer))
     (set-marker (process-mark process) (point-max)))
   (condition-case err
-      (progn (gneiss-repl-request-sync 'status nil s)
-             (dolist (b (buffer-list))
-               (with-current-buffer b (gneiss-repl--maybe-enable)))
-             (pop-to-buffer "*gneiss-repl*") s)
-    (error (delete-process process) (signal (car err) (cdr err)))))
+      (let* ((status (gneiss-repl-request-sync 'status nil s))
+             (open-candidates (gneiss-repl--field 'open-candidates status)))
+        (dolist (b (buffer-list))
+          (with-current-buffer b (gneiss-repl--maybe-enable)))
+        (pop-to-buffer "*gneiss-repl*")
+        (when open-candidates
+          (setf (gneiss-repl--session-candidate s) (car open-candidates))
+          (gneiss-live-show-repair))
+        s)
+    (error
+     ;; Stderr uses a separate pipe; drain pending output before reporting exit.
+     (accept-process-output nil 0.05)
+     (delete-process process)
+     (let ((stderr (and (gneiss-repl--session-owned s)
+                        (get-buffer "*gneiss-server-stderr*"))))
+       (if (and stderr (with-current-buffer stderr (> (buffer-size) 0)))
+           (let ((message (with-current-buffer stderr (string-trim (buffer-string)))))
+             (display-buffer stderr)
+             (signal (car err) (append (cdr err) (list message))))
+         (signal (car err) (cdr err)))))))
 ;;;###autoload
 (defun gneiss-jack-in (&optional root file)
-  "Start a stdio server for ROOT and FILE (defaulting to this buffer)."
-  (interactive)
-  (let* ((file (or file buffer-file-name))
-         (root (file-name-as-directory (expand-file-name (or root (gneiss-mode--project-root file)))))
-         (module (gneiss-live--module)) (default-directory root)
+  "Start a stdio server for ROOT, optionally loading FILE.
+Interactively start in user; with a prefix argument load the current file."
+  (interactive (list nil (and current-prefix-arg buffer-file-name)))
+  (let* ((root (file-name-as-directory (expand-file-name (or root (gneiss-mode--project-root (or file buffer-file-name))))))
+         (module (if file (gneiss-live--module) "user")) (default-directory root)
          (s (gneiss-repl--make-session :root root :module module :owned t))
          (args (cl-loop for r in gneiss-source-roots
                         for path = (expand-file-name r root)
                         when (file-directory-p path) append (list "--root" path))))
     (when gneiss-repl--session (gneiss-disconnect))
+    (with-current-buffer (get-buffer-create "*gneiss-server-stderr*")
+      (let ((inhibit-read-only t)) (erase-buffer)))
     (gneiss-repl--attach s
                          (make-process :name "gneiss" :command (append (gneiss-repl--command)
                                                                        '("serve" "--stdio") args (and file (list file)))
@@ -239,11 +267,34 @@
     (goto-char (point-min))
     (forward-comment (point-max))
     (looking-at "(\\(?:define\\|define-fn\\|define-type\\|define-record\\|decl\\)[ \t\n([]")))
+(defun gneiss-repl--compile-errors-p (fields)
+  (let ((conditions (gneiss-repl--field 'conditions fields)))
+    (and conditions (cl-every (lambda (item) (eq (car item) 'compile-error)) conditions))))
+
+(defun gneiss-repl--publish (s op fields)
+  "Submit a fresh publication and present compile-only failures as diagnostics."
+  (let* ((fresh (not (gneiss-repl--session-candidate s)))
+         (result (gneiss-repl-request-sync op fields s))
+         (data (cdr result)))
+    (cond ((and fresh (eq (car result) 'needs-repair) (gneiss-repl--compile-errors-p data))
+           (gneiss-repl-request-sync 'repair-discard
+                                     `((candidate . ,(gneiss-repl--field 'candidate data))
+                                       (expected-gen . ,(gneiss-repl--field 'base-gen data))) s)
+           (gneiss-errors--display s (gneiss-repl--field 'conditions data))
+           (cons 'compile-errors data))
+          (t
+           (when (eq (car result) 'needs-repair) (gneiss-repair--refresh-modules s))
+           result))))
+
 (defun gneiss-repl--publish-text (payload)
   "Format a live publication or repair PAYLOAD for display."
   (let* ((tag (car-safe payload))
          (fields (if (symbolp tag) (cdr payload) payload)))
     (pcase tag
+      ('compile-errors
+       (let ((first (car (gneiss-repl--field 'conditions fields))))
+         (format "%s: %s" (gneiss-repair--location-text first)
+                 (gneiss-repl--field 'message (cdr first)))))
       ('published
        (let ((gen (gneiss-repl--field 'gen fields))
              (updated (gneiss-repl--field 'updated-defs fields)))
@@ -290,8 +341,7 @@
                                           (user-error "Unknown meta-command: %s" command)) nil s))))))
                 ((gneiss-repl--top-level-form-p input)
                  (gneiss-repl--publish-text
-                  (gneiss-repl-request-sync 'define-form
-                                            `((module . ,module) (source . ,input)) s)))
+                  (gneiss-repl--publish s 'define-form `((module . ,module) (source . ,input)))))
                 (t
                  (gneiss-repl--eval-text
                   (gneiss-repl-request-sync 'eval
@@ -356,24 +406,22 @@
   "Send SOURCE as top-level definition(s) or an expression in this module."
   (let ((module (gneiss-live--module)))
     (if (gneiss-repl--top-level-form-p source)
-        (let* ((s (gneiss-repl--current))
-               (fields `((module . ,module) (source . ,source)))
-               (result (if (or repair (gneiss-repl--session-candidate s))
-                           (gneiss-repair--request 'repair-define-form fields)
-                         (gneiss-repl-request-sync 'define-form fields))))
-          (message "%s" (gneiss-repl--publish-text result))
-          result)
+        (gneiss-live--send-definition source repair)
       (let ((result (gneiss-repl-request-sync 'eval `((module . ,module) (expr . ,source)))))
         (message "%s" (gneiss-repl--eval-text result))
         result))))
 (defun gneiss-live-define-form (&optional repair)
   "Publish the top-level form at point; stage it if REPAIR is non-nil."
   (interactive)
+  (gneiss-live--send-definition (gneiss-live--form-source) repair))
+(defun gneiss-live--send-definition (source repair)
   (let* ((s (gneiss-repl--current))
-         (fields `((module . ,(gneiss-live--module)) (source . ,(gneiss-live--form-source))))
+         (tick (buffer-chars-modified-tick))
+         (fields `((module . ,(gneiss-live--module)) (source . ,source)))
          (result (if (or repair (gneiss-repl--session-candidate s))
                      (gneiss-repair--request 'repair-define-form fields)
-                   (gneiss-repl-request-sync 'define-form fields))))
+                   (gneiss-repl--publish s 'define-form fields))))
+    (setq gneiss-repl--last-synced-tick tick)
     (message "%s" (gneiss-repl--publish-text result))
     result))
 (defun gneiss-live-eval-region (start end)
@@ -387,14 +435,18 @@
   "Publish the entire current buffer, retaining its file path."
   (interactive)
   (let* ((s (gneiss-repl--current))
+         (tick (buffer-chars-modified-tick))
          (source (save-restriction (widen) (buffer-substring-no-properties (point-min) (point-max))))
          (key (or buffer-file-name (gneiss-live--module)))
          (result (if (gneiss-repl--session-candidate s)
                      (gneiss-repair--request 'repair-edit `((edits . ((,key ,source)))))
-                   (gneiss-repl-request-sync
-                    'load-module
+                   (gneiss-repl--publish s 'load-module
                     (append (and buffer-file-name `((path . ,buffer-file-name)))
                             `((source . ,source)))))))
+    (setq gneiss-repl--last-synced-tick tick)
+    (when (eq (car result) 'published)
+      (setf (gneiss-repl--session-module s) (gneiss-live--module))
+      (gneiss-repl--refresh-prompt s))
     (message "%s" (gneiss-repl--publish-text result))
     result))
 (defun gneiss-live-eval-last-sexp ()
@@ -540,50 +592,95 @@ Top-level definitions route to `define-form' (or the active repair candidate)."
         (format "%s:%s:%s" (gneiss-repl--field 'path loc)
                 (gneiss-repl--field 'line loc) (gneiss-repl--field 'col loc))
       "source location unavailable")))
+(defun gneiss-repair--insert-location (item)
+  (let ((text (gneiss-repair--location-text item)))
+    (if (gneiss-repl--field 'path (gneiss-repl--field 'location (cdr item)))
+        (insert-text-button text 'face 'link 'follow-link t
+                            'action (lambda (_) (gneiss-repair--visit (gneiss-repl--current) item)))
+      (insert (propertize text 'face 'shadow)))))
+
 (defun gneiss-repair--insert-item (item)
   (let ((start (point)) (fields (cdr item)))
+    (insert "  [ ] ")
     (pcase (car item)
       ('incompatible-caller
-       (insert (format "  [ ] %s  %s\n      %s: %s  ->  %s\n"
-                       (gneiss-repl--field 'def fields) (gneiss-repair--location-text item)
-                       (gneiss-repl--field 'changed-target fields)
-                       (or (gneiss-repl--field 'expected-ty fields) "unknown")
-                       (or (gneiss-repl--field 'actual-ty fields) "removed"))))
+       (insert (propertize (gneiss-repl--field 'def fields) 'face 'font-lock-function-name-face) "  ")
+       (gneiss-repair--insert-location item)
+       (insert "\n      " (propertize (gneiss-repl--field 'changed-target fields)
+                                    'face 'font-lock-function-name-face) ": "
+               (propertize (format "%s  ->  %s"
+                                   (or (gneiss-repl--field 'expected-ty fields) "unknown")
+                                   (or (gneiss-repl--field 'actual-ty fields) "removed"))
+                           'face 'font-lock-type-face)))
       ('compile-error
-       (insert (format "  [ ] %s\n      %s\n" (gneiss-repair--location-text item)
-                       (gneiss-repl--field 'message fields))))
-      (_ (insert (format "  [ ] root %S  %s  (%s)\n"
-                         (gneiss-repl--field 'root fields)
-                         (if (eq (car item) 'live-value-obstacle)
-                             (concat "changed type " (gneiss-repl--field 'type-name fields))
-                           (gneiss-repl--field 'reason fields))
-                         (gneiss-repair--path-text (gneiss-repl--field 'path fields))))))
+       (gneiss-repair--insert-location item)
+       (insert "\n      " (propertize (gneiss-repl--field 'message fields) 'face 'error)))
+      (_ (insert (format "root %S  " (gneiss-repl--field 'root fields))
+                 (if (eq (car item) 'live-value-obstacle)
+                     (concat "changed type " (propertize (gneiss-repl--field 'type-name fields)
+                                                         'face 'font-lock-type-face))
+                   (gneiss-repl--field 'reason fields))
+                 "  (" (gneiss-repair--path-text (gneiss-repl--field 'path fields)) ")")))
+    (insert "\n")
     (add-text-properties start (point)
                          (list 'gneiss-repair-item item 'mouse-face 'highlight
                                'help-echo "RET or mouse-1: visit repair item"))))
-(defun gneiss-repl--repair-buffer (s fields)
+
+(defun gneiss-errors--display (s conditions)
+  (with-current-buffer (get-buffer-create "*gneiss-errors*")
+    (gneiss-errors-mode)
+    (setq gneiss-repl--buffer-session s)
+    (let ((inhibit-read-only t))
+      (erase-buffer)
+      (insert (propertize "Gneiss compile errors" 'face 'bold)
+              (propertize "     RET visit source   q close\n\n" 'face 'shadow))
+      (dolist (item conditions)
+        (let ((start (point)))
+          (gneiss-repair--insert-location item)
+          (insert "  " (propertize (gneiss-repl--field 'message (cdr item)) 'face 'error) "\n")
+          (put-text-property start (point) 'gneiss-repair-item item)))
+      (goto-char (point-min))
+      (forward-line 2)
+      (set-buffer-modified-p nil))
+    (display-buffer (current-buffer))))
+
+(defun gneiss-repair--pending-line ()
+  (when-let* ((s gneiss-repl--buffer-session)
+              (buffers (gneiss-repair--open-buffers s)))
+    (propertize (concat " Modified buffers ready to sync on g/c: "
+                        (mapconcat #'buffer-name buffers ", ")) 'face 'warning)))
+
+(defun gneiss-repl--repair-buffer (s fields &optional notice)
   (let ((conds (gneiss-repl--field 'conditions fields)))
+    (gneiss-repair--remember-sources s conds)
     (setf (gneiss-repl--session-conditions s) conds
           (gneiss-repl--session-repair-index s) nil)
     (with-current-buffer (get-buffer-create "*gneiss-repair*")
-      (let ((old-point (point)))
-        (gneiss-repair-mode)
-        (setq gneiss-repl--buffer-session s)
-        (let ((inhibit-read-only t))
-          (erase-buffer)
-          (insert (format "Gneiss repair candidate #%s (base gen %s) — %s\n\n"
-                          (gneiss-repl--session-candidate s) (gneiss-repl--session-base-gen s)
-                          (if conds (format "%d items remaining" (length conds))
-                            "READY TO COMMIT (0 items remaining)")))
-          (insert "n/p: next/prev   RET: visit file   r: replace root   x: release root   c: commit   b: rebase   s: shelve   k: discard   g: refresh\n\n")
-          (dolist (section '(("Callers & Compile Errors" incompatible-caller compile-error)
-                             ("Live Roots" live-value-obstacle live-closure-obstacle)))
-            (let ((items (cl-remove-if-not (lambda (item) (memq (car item) (cdr section))) conds)))
-              (when items
-                (insert (car section) "\n")
-                (mapc #'gneiss-repair--insert-item items)
-                (insert "\n"))))
-          (goto-char (min old-point (point-max)))))))
+      (unless (derived-mode-p 'gneiss-repair-mode) (gneiss-repair-mode))
+      (setq gneiss-repl--buffer-session s)
+      (let ((old-point (point)) (inhibit-read-only t))
+        (erase-buffer)
+        (insert (propertize (format "Gneiss repair candidate #%s (base gen %s)"
+                                    (gneiss-repl--session-candidate s)
+                                    (gneiss-repl--session-base-gen s)) 'face 'bold)
+                " — " (if conds (propertize (format "%d item%s remaining" (length conds)
+                                                    (if (cdr conds) "s" "")) 'face 'warning)
+                        (propertize "READY TO COMMIT (0 items remaining)" 'face 'success)) "\n")
+        (when notice (insert (propertize notice 'face 'warning) "\n"))
+        (insert (if conds "Visit items with RET, edit your .gneiss files, then press g to recheck or c to commit."
+                  "All conditions resolved — press c to commit atomically.") "\n\n")
+        (dolist (section '(("Callers & Compile Errors" incompatible-caller compile-error)
+                           ("Live Roots" live-value-obstacle live-closure-obstacle)))
+          (let ((items (cl-remove-if-not (lambda (item) (memq (car item) (cdr section))) conds)))
+            (when items
+              (insert (propertize (car section) 'face 'bold) "\n")
+              (mapc #'gneiss-repair--insert-item items)
+              (insert "\n"))))
+        (insert (propertize (concat "n/p move   RET visit   r replace root   x release root   q quit\n"
+                                    "g recheck   R reload buffers   c commit   b rebase   s shelve   k discard\n")
+                            'face 'shadow))
+        (goto-char (min old-point (point-max)))
+        (set-buffer-modified-p nil))))
   (force-mode-line-update t)
   (display-buffer "*gneiss-repair*"))
 (defun gneiss-repair-next-item (&optional backward)
@@ -662,11 +759,108 @@ Top-level definitions route to `define-form' (or the active repair candidate)."
     (let ((index (mod (1+ (or (gneiss-repl--session-repair-index s) -1)) (length items))))
       (setf (gneiss-repl--session-repair-index s) index)
       (gneiss-repair--visit s (nth index items)))))
+(defun gneiss-repair--refresh-modules (s)
+  "Cache the names and source paths published in S's current generation."
+  (unless (equal (gneiss-repl--session-module-list-generation s)
+                 (gneiss-repl--session-generation s))
+    (let ((modules (gneiss-repl-request-sync 'list-modules nil s)))
+      (setf (gneiss-repl--session-module-list s)
+            (mapcar (lambda (module)
+                      (cons (gneiss-repl--field 'name (cdr module))
+                            (gneiss-repl--field 'path (cdr module))))
+                    modules)
+            (gneiss-repl--session-module-list-generation s)
+            (gneiss-repl--session-generation s)))))
+
+(defun gneiss-repair--remember-sources (s conditions)
+  "Remember source keys from CONDITIONS while S's candidate remains open.
+A broken startup module may lose its last condition before it is published."
+  (let* ((id (gneiss-repl--session-candidate s))
+         (sources (and (equal id (gneiss-repl--session-repair-sources-candidate s))
+                       (gneiss-repl--session-repair-sources s))))
+    (dolist (condition conditions)
+      (let* ((fields (cdr condition))
+             (path (gneiss-repl--field 'path (gneiss-repl--field 'location fields))))
+        (when path (cl-pushnew (cons path path) sources :test #'equal))
+        (dolist (field '(def changed-target))
+          (when-let* ((name (gneiss-repl--field field fields))
+                      ((string-match "\\`\\(.+\\)\\.[^.]+\\'" name)))
+            (cl-pushnew (cons (match-string 1 name) nil) sources :test #'equal)))))
+    (setf (gneiss-repl--session-repair-sources-candidate s) id
+          (gneiss-repl--session-repair-sources s) sources)))
+
+(defun gneiss-repair--buffer-key (root sources)
+  "Return this project buffer's wire source key in ROOT, using SOURCES."
+  (when (and (derived-mode-p 'gneiss-mode)
+             (file-in-directory-p (or buffer-file-name default-directory) root))
+    (save-restriction
+      (widen)
+      (or (and buffer-file-name
+               (cl-loop for (_ . path) in sources
+                        when (and path (equal (expand-file-name path root) buffer-file-name))
+                        return path))
+          (when-let* ((module (gneiss-live--module t)))
+            (car (assoc module sources)))))))
+
+(defun gneiss-repair--open-sources (s force)
+  "Find (BUFFER . KEY) pairs with edits for S, or all matches when FORCE."
+  (let ((root (gneiss-repl--session-root s))
+        (sources (append (gneiss-repl--session-repair-sources s)
+                         (gneiss-repl--session-module-list s))))
+    (cl-loop for buffer in (buffer-list)
+             for key = (with-current-buffer buffer
+                         (when (or force
+                                   (if gneiss-repl--last-synced-tick
+                                       (/= gneiss-repl--last-synced-tick (buffer-chars-modified-tick))
+                                     (buffer-modified-p)))
+                           (gneiss-repair--buffer-key root sources)))
+             when key collect (cons buffer key))))
+
+(defun gneiss-repair--open-buffers (s)
+  "Return project buffers with source edits awaiting sync into S."
+  (mapcar #'car (gneiss-repair--open-sources s nil)))
+
+(defun gneiss-repair--sync-open-buffers (s &optional force)
+  "Stage edited project buffers in S's open candidate, or all when FORCE.
+Return non-nil when the server supplied an updated checklist."
+  (when-let* ((id (gneiss-repl--session-candidate s)))
+    (gneiss-repair--refresh-modules s)
+    (let (edits ticks)
+      (dolist (entry (gneiss-repair--open-sources s force))
+        (with-current-buffer (car entry)
+          (save-restriction
+            (widen)
+            (push (list (cdr entry) (buffer-substring-no-properties (point-min) (point-max))) edits)
+            (push (cons (current-buffer) (buffer-chars-modified-tick)) ticks))))
+      (when edits
+        (gneiss-repl-request-sync 'repair-edit
+                                  `((candidate . ,id)
+                                    (expected-gen . ,(gneiss-repl--session-base-gen s))
+                                    (edits . ,edits)) s)
+        (dolist (entry ticks)
+          (when (buffer-live-p (car entry))
+            (with-current-buffer (car entry)
+              (setq gneiss-repl--last-synced-tick (cdr entry)))))
+        t))))
+
+(defun gneiss-repair-recheck (&optional force)
+  "Stage edited buffers and refresh the repair checklist; FORCE reloads all."
+  (interactive)
+  (if (gneiss-repair--sync-open-buffers (gneiss-repl--current) force)
+      (pop-to-buffer "*gneiss-repair*")
+    (gneiss-live-show-repair)))
+
+(defun gneiss-repair-reload-buffers ()
+  "Replace staged sources with the contents of all matching open buffers."
+  (interactive)
+  (gneiss-repair-recheck t))
+
 (defun gneiss-live-show-repair ()
   "Refresh and display the active repair candidate."
   (interactive)
   (let* ((s (gneiss-repl--current)) (id (gneiss-repl--session-candidate s)))
     (unless id (user-error "No active repair candidate"))
+    (gneiss-repair--refresh-modules s)
     (let ((fields (gneiss-repl-request-sync 'candidate-status `((candidate . ,id)))))
       (setf (gneiss-repl--session-base-gen s) (gneiss-repl--field 'base-gen fields))
       (gneiss-repl--repair-buffer s fields))
@@ -734,7 +928,31 @@ Top-level definitions route to `define-form' (or the active repair candidate)."
   (interactive)
   (gneiss-repair--request 'repair-release-root
                           `((root . ,(or root (gneiss-repair--root-at-point) (gneiss-repl--read-root))))))
-(defun gneiss-repair-retry () "Atomically commit the repaired candidate." (interactive) (gneiss-repair--request 'repair-retry))
+(defun gneiss-repair-retry (&optional interactive)
+  "Sync edited buffers and atomically commit the repaired candidate."
+  (interactive (list t))
+  (let ((s (gneiss-repl--current)))
+    (gneiss-repair--sync-open-buffers s)
+    (condition-case err
+        (gneiss-repair--request 'repair-retry)
+      (gneiss-repl-error
+       (unless (eq (cadr err) 'conditions-remain) (signal (car err) (cdr err)))
+       (let* ((fields (nthcdr 3 err))
+              (count (length (gneiss-repl--field 'conditions fields)))
+              (notice (format "Cannot commit yet — %d condition%s remain%s"
+                              count (if (= count 1) "" "s") (if (= count 1) "s" ""))))
+         (gneiss-repl--repair-buffer s fields notice)
+         (unless interactive (signal (car err) (cdr err)))
+         (message "%s" notice)
+         'conditions-remain)))))
+(defun gneiss-repair-quit ()
+  "Bury the repair checklist, preserving the open candidate."
+  (interactive)
+  (let ((id (and gneiss-repl--buffer-session
+                 (gneiss-repl--session-candidate gneiss-repl--buffer-session))))
+    (quit-window)
+    (when id
+      (message "Repair candidate #%s is still open — C-c C-p C-p to reopen, C-c C-p c to commit, C-c C-p k to discard." id))))
 (defun gneiss-repair-rebase ()
   "Rebase the open candidate or resume the most recently shelved one."
   (interactive)
@@ -748,11 +966,20 @@ Top-level definitions route to `define-form' (or the active repair candidate)."
   (let ((map (make-sparse-keymap)))
     (dolist (binding '(("n" . gneiss-repair-next-item) ("p" . gneiss-repair-previous-item)
                        ("RET" . gneiss-repair-visit-item) ("<mouse-1>" . gneiss-repair-mouse-visit)
-                       ("d" . gneiss-repair-define-form) ("r" . gneiss-repair-replace-root)
+                       ("q" . gneiss-repair-quit) ("d" . gneiss-repair-define-form) ("r" . gneiss-repair-replace-root)
                        ("x" . gneiss-repair-release-root) ("c" . gneiss-repair-retry) ("b" . gneiss-repair-rebase)
-                       ("s" . gneiss-repair-shelve) ("k" . gneiss-repair-discard) ("g" . gneiss-live-show-repair)))
+                       ("s" . gneiss-repair-shelve) ("k" . gneiss-repair-discard)
+                       ("g" . gneiss-repair-recheck) ("R" . gneiss-repair-reload-buffers)))
       (define-key map (kbd (car binding)) (cdr binding))) map))
-(define-derived-mode gneiss-repair-mode special-mode "Gneiss-Repair" "Repair an incompatible live edit.")
+(define-derived-mode gneiss-repair-mode special-mode "Gneiss-Repair"
+  "Repair an incompatible live edit."
+  (setq-local header-line-format '(:eval (gneiss-repair--pending-line))))
+(defvar gneiss-errors-mode-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map (kbd "RET") #'gneiss-repair-visit-item)
+    map))
+(define-derived-mode gneiss-errors-mode special-mode "Gneiss-Errors"
+  "Visit diagnostics from a failed source publication.")
 (defvar gneiss-live-mode-map
   (let ((map (make-sparse-keymap)))
     (dolist (binding '(("C-c C-c" . gneiss-live-define-form) ("C-c C-r" . gneiss-live-eval-region)
@@ -762,6 +989,7 @@ Top-level definitions route to `define-form' (or the active repair candidate)."
                        ("C-c C-d t" . gneiss-live-type-at-point) ("C-c C-i" . gneiss-live-inspect-root)
                        ("C-c C-p C-p" . gneiss-live-show-repair) ("C-c C-p d" . gneiss-live-repair-define-form)
                        ("C-c C-p n" . gneiss-live-repair-next) ("C-c C-p c" . gneiss-repair-retry) ("C-c C-p b" . gneiss-repair-rebase)
+                       ("C-c C-p s" . gneiss-repair-shelve) ("C-c C-p k" . gneiss-repair-discard)
                        ("C-c C-g" . gneiss-live-gc-revisions)))
       (define-key map (kbd (car binding)) (cdr binding))) map))
 (defun gneiss-live--lighter ()
@@ -777,7 +1005,13 @@ Top-level definitions route to `define-form' (or the active repair candidate)."
   :lighter (:eval (gneiss-live--lighter)) :keymap gneiss-live-mode-map
   (if gneiss-live-mode
       (progn
-        (setq gneiss-repl--buffer-session (gneiss-repl--current))
+        (let ((s (gneiss-repl--current)))
+          (unless (eq gneiss-repl--buffer-session s)
+            ;; A clean file starts at its on-disk snapshot.  Pre-existing
+            ;; unsaved edits are pending even if saved before the first recheck.
+            (setq gneiss-repl--last-synced-tick
+                  (if (buffer-modified-p) 0 (buffer-chars-modified-tick))))
+          (setq gneiss-repl--buffer-session s))
         (add-hook 'eldoc-documentation-functions #'gneiss-live-eldoc-function nil t)
         (add-hook 'completion-at-point-functions #'gneiss-live-completion-at-point nil t)
         (add-hook 'xref-backend-functions #'gneiss-live--xref-backend nil t))

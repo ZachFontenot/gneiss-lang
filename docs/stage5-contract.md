@@ -261,6 +261,10 @@ in initial repair responses, candidate status, updated/rebased outcomes, and
 `conditions-remain` errors. All responses remain canonical readable S-expressions.
 
 ### 6.3 CLI Entrypoint (`gneiss serve`)
+- Sessions retain ordered search roots (`set_search_roots` / `with_search_roots`, empty by default). `load-module` discovers missing imports transitively using `a.b.c` → `a/b/c.gneiss`, searching the submitted path's parent before configured roots. The incoming buffer and discovered sources publish atomically; disk sources never replace loaded live modules. Cycles and missing imports retain normal resolver diagnostics and spans.
+- Every startup mode retains `--root` / `-I` for subsequent loads. An unreadable explicit entry is a CLI error; a readable but broken entry starts on `(module user)` at generation 1 and opens Candidate #1 with its source locations. Repairing that candidate publishes generation 2.
+- `status` preserves `gen`, `modules`, `roots`, and `candidates`, appending `(open-candidates (<id>...))` in ascending order (or `(open-candidates ())`).
+- Emacs `gneiss-jack-in` defaults to no entry and `user[g1]>`, even from a broken buffer. A prefix argument or explicit programmatic file opts into entry loading; startup candidates immediately display the repair buffer. True startup failures display fresh server stderr. `C-c C-k` loads buffers and missing imports; `C-c C-c` only splices definitions and reports `unknown-module` for unloaded buffers.
 - `gneiss serve --stdio [--root <dir>]... [<entry.gneiss>]` — reads S-expr requests from stdin, writes S-expr responses to stdout (flushed per response; program `io-println` output is captured into the `eval` response's `stdout` field rather than corrupting the protocol stream!).
 - `gneiss serve --listen 127.0.0.1:<port> [--root <dir>]... [<entry.gneiss>]` — binds localhost TCP (port `0` prints the bound `(server-ready (port <N>))` line to stdout for zero-race Emacs/harness startup!) and handles sequential session requests on a connection.
 
@@ -433,6 +437,15 @@ items; `RET` or a click visits a real source file and pulses its offending span.
 stage with `C-c C-c` (or stage the module with `C-c C-k`); zero remaining items shows
 `READY TO COMMIT`. `c` / `C-c C-p c` atomically commits and buries the checklist.
 The live-mode lighter displays the open candidate ID and remaining count or READY.
+
+For a fresh source publication with only compile errors, the editor discards the
+temporary candidate and opens clickable diagnostics in `*gneiss-errors*`. The next
+successful publication buries those diagnostics. An explicitly loaded broken entry
+still opens its startup candidate. Within a repair, `g` rechecks and `c` attempts a
+commit after staging edited buffers for affected or loaded modules in the session
+root. Unchanged buffers preserve directly staged edits. `R` explicitly reloads
+all matching buffers. If conditions remain, an interactive commit displays their
+count in the checklist. `q` buries the checklist and preserves the open candidate.
 
 Root action `x` releases the root at point; `r` opens a Gneiss replacement-expression
 buffer containing comments with inspected value/type and staging/cancel keys.

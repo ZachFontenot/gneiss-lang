@@ -497,3 +497,118 @@ fn polymorphic_roots_instantiate_independently_and_capture_values() {
     published(live.define_form("app", "(define (inc x) (+ x 10))"), 2);
     assert_eq!(value(&mut live, "(wrapped 2)"), Value::Int(12));
 }
+
+struct ImportDir(std::path::PathBuf);
+impl ImportDir {
+    fn new() -> Self {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "gneiss-live-import-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+}
+impl Drop for ImportDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn load_module_discovers_transitive_imports_and_preserves_live_sources() {
+    let dir = ImportDir::new();
+    std::fs::create_dir(dir.0.join("pkg")).unwrap();
+    std::fs::write(
+        dir.0.join("pkg/base.gneiss"),
+        "(module pkg.base) (export n) (define n 40)",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.0.join("pkg/helper.gneiss"),
+        "(module pkg.helper) (import pkg.base [n]) (export answer) (define answer (+ n 2))",
+    )
+    .unwrap();
+    let mut live =
+        LiveSession::from_sources(BTreeMap::from([("user".into(), "(module user)".into())]))
+            .unwrap()
+            .with_search_roots(vec![dir.0.clone()]);
+    published(
+        live.load_module(
+            None,
+            "(module app) (import pkg.helper [answer]) (define result answer)",
+        ),
+        2,
+    );
+    assert_eq!(value(&mut live, "result"), Value::Int(42));
+    assert_eq!(live.active_gen.modules.len(), 4);
+    published(live.define_form("pkg.base", "(define n 50)"), 3);
+    // Disk still has 40: importing from a new buffer must retain the live edit.
+    published(
+        live.load_module(
+            None,
+            "(module other) (import pkg.base [n]) (define result n)",
+        ),
+        4,
+    );
+    assert_eq!(
+        live.eval(Some("other"), "result", None).unwrap().value,
+        Value::Int(50)
+    );
+    assert!(live.active_gen.modules["pkg.base"]
+        .source
+        .contains("(define n 50)"));
+}
+
+#[test]
+fn load_module_searches_path_parent_before_roots() {
+    let local = ImportDir::new();
+    let root = ImportDir::new();
+    for (dir, n) in [(&local, 42), (&root, 99)] {
+        std::fs::write(
+            dir.0.join("helper.gneiss"),
+            format!("(module helper) (export n) (define n {n})"),
+        )
+        .unwrap();
+    }
+    let mut live = session("").with_search_roots(vec![root.0.clone()]);
+    published(
+        live.load_module(
+            local.0.join("app.gneiss").to_str(),
+            "(module app) (import helper [n]) (define answer n)",
+        ),
+        2,
+    );
+    assert_eq!(value(&mut live, "answer"), Value::Int(42));
+}
+
+#[test]
+fn load_module_missing_and_cyclic_imports_keep_precise_diagnostics() {
+    let dir = ImportDir::new();
+    let mut live = session("").with_search_roots(vec![dir.0.clone()]);
+    let source = "(module app) (import missing [n])";
+    let diagnostic = rejected(live.load_module(None, source));
+    assert!(
+        diagnostic.message.contains("module not found: missing"),
+        "{diagnostic}"
+    );
+    assert_span(&diagnostic, 0, source, "(import missing [n])");
+    let helper = "(module helper) (import app [n]) (export answer) (define answer 1)";
+    std::fs::write(dir.0.join("helper.gneiss"), helper).unwrap();
+    let source = "(module app) (import helper [answer]) (export n) (define n 1)";
+    let diagnostic = rejected(live.load_module(None, source));
+    assert!(
+        diagnostic.message.contains("module import cycle"),
+        "{diagnostic}"
+    );
+    // File IDs follow source paths; cycle traversal begins at module app.
+    assert_eq!(
+        diagnostic.span,
+        gneiss::syntax::parser::parse(1, source).unwrap().span
+    );
+    assert_eq!(live.active_gen.id, GenId(1));
+    assert_eq!(live.active_gen.modules.len(), 1);
+}
