@@ -1,0 +1,89 @@
+(module gneiss.int)
+(export
+  abs
+  min
+  max
+  clamp
+  signum
+  even?
+  odd?
+  div-euclid
+  mod-euclid
+  gcd
+  lcm
+  pow
+  parse
+  to-string)
+
+(decl abs : Int -> Int)
+(define (abs x)
+  (if (int< x 0) (- 0 x) x))
+
+(decl min : Int -> Int -> Int)
+(define (min a b)
+  (if (int< a b) a b))
+
+(decl max : Int -> Int -> Int)
+(define (max a b)
+  (if (int> a b) a b))
+
+(decl clamp : Int -> Int -> Int -> Int)
+(define (clamp lo hi x) (max lo (min hi x)))
+
+(decl signum : Int -> Int)
+(define (signum x)
+  (if (int< x 0)
+    -1
+    (if (int> x 0) 1 0)))
+
+(decl even? : Int -> Bool)
+(define (even? x) (int= (mod x 2) 0))
+
+(decl odd? : Int -> Bool)
+(define (odd? x) (not (even? x)))
+
+; Round toward negative infinity, including for a negative divisor.
+(decl div-euclid : Int -> Int -> Int)
+(define (div-euclid d x)
+  (let [q (/ x d)]
+    (if (and (not (bool= (int< x 0) (int< d 0))) (not (int= (mod x d) 0)))
+      (- q 1)
+      q)))
+
+; Subtract a negative divisor directly so its magnitude need not fit in Int.
+(decl mod-euclid : Int -> Int -> Int)
+(define (mod-euclid m x)
+  (if (int= m -1)
+    0
+    (let [r (mod x m)]
+      (if (int< r 0)
+        (if (int< m 0) (- r m) (+ r m))
+        r))))
+
+(decl gcd : Int -> Int -> Int)
+(define (gcd a b)
+  (if (int= b 0) (abs a) (gcd b (mod-euclid b a))))
+
+(decl lcm : Int -> Int -> Int)
+(define (lcm a b)
+  (if (or (int= a 0) (int= b 0))
+    0
+    (abs (* (/ a (gcd a b)) b))))
+
+(decl pow : Int -> Int -> Int)
+(define (pow exp base)
+  (define (loop exponent factor acc)
+    (let [next (if (odd? exponent) (* acc factor) acc)
+          half (/ exponent 2)]
+      (if (int= half 0)
+        next
+        (loop half (* factor factor) next))))
+  (if (int< exp 0)
+    (panic "negative exponent")
+    (loop exp base 1)))
+
+(decl parse : String -> Option Int)
+(define parse str->int)
+
+(decl to-string : Int -> String)
+(define to-string int->str)

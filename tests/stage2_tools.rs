@@ -52,7 +52,6 @@ fn modules() -> Vec<PathBuf> {
         .filter(|p| p.extension().is_some_and(|x| x == "gneiss"))
         .collect();
     paths.sort();
-    assert_eq!(paths.len(), 10);
     paths
 }
 fn checked(path: &Path) -> gneiss::core::ir::CoreProgram {
@@ -154,7 +153,7 @@ fn canonical(nodes: &[Sexp]) -> String {
     out
 }
 #[test]
-fn all_ten_modules_cross_the_trust_boundary() {
+fn all_library_modules_cross_the_trust_boundary() {
     for path in modules() {
         compile::compile(&checked(&path)).unwrap();
     }

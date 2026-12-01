@@ -1,7 +1,20 @@
 (module gneiss.str)
-(import gneiss.char as char)
 (import gneiss.vec as vec)
 (export
+  chars
+  from-chars
+  trim-start
+  trim-end
+  strip-prefix
+  strip-suffix
+  index-of
+  contains?
+  split
+  split-char
+  split-once
+  split-whitespace
+  replace
+  parse-ints
   empty
   is-empty?
   byte-len
@@ -159,20 +172,32 @@
     ""
     (go count text "")))
 
+(decl chars : String -> [Char])
+(define chars str->chars)
+(decl from-chars : [Char] -> String)
+(define from-chars chars->str)
+
+; Preserve the lexer whitespace class used by trim.
+(define (trim-space? byte)
+  (or (int= byte 32) (or (int= byte 9) (or (int= byte 10) (int= byte 13)))))
+(define (trim-left text i)
+  (if (and (int< i (str-byte-len text)) (trim-space? (str-byte-at i text)))
+    (trim-left text (+ i 1))
+    i))
+(define (trim-right text start end)
+  (if (and (int> end start) (trim-space? (str-byte-at (- end 1) text)))
+    (trim-right text start (- end 1))
+    end))
+(decl trim-start : String -> String)
+(define (trim-start text)
+  (str-slice-bytes (trim-left text 0) (str-byte-len text) text))
+(decl trim-end : String -> String)
+(define (trim-end text)
+  (str-slice-bytes 0 (trim-right text 0 (str-byte-len text)) text))
 (decl trim : String -> String)
 (define (trim text)
-  (let [chars (str->chars text)
-        n (vec-len chars)]
-    (define (left i)
-      (if (and (int< i n) (char.is-whitespace? (vec-get i chars)))
-        (left (+ i 1))
-        i))
-    (define (right start end)
-      (if (and (int> end start) (char.is-whitespace? (vec-get (- end 1) chars)))
-        (right start (- end 1))
-        end))
-    (let [start (left 0)]
-      (chars->str (vec-slice start (right start n) chars)))))
+  (let [start (trim-left text 0)]
+    (str-slice-bytes start (trim-right text start (str-byte-len text)) text)))
 
 (define (control? code)
   (or (int< code 32) (and (int>= code 127) (int<= code 159))))
@@ -241,3 +266,197 @@
             (or (unicode-space? (char->int c)) (contains-char? c "()[];\"{}")))
         (str-concat "#" (unicode-escape c))
         (str-concat "#\\" (chars->str [c])))]))
+
+(decl strip-prefix : String -> String -> Option String)
+(define (strip-prefix prefix text)
+  (if (starts-with? prefix text)
+    (Some (str-slice-bytes (str-byte-len prefix) (str-byte-len text) text))
+    None))
+(decl strip-suffix : String -> String -> Option String)
+(define (strip-suffix suffix text)
+  (if (ends-with? suffix text)
+    (Some
+      (str-slice-bytes 0 (- (str-byte-len text) (str-byte-len suffix)) text))
+    None))
+
+; Two-way substring search. The maximal suffix under each byte ordering gives
+; a critical cut and period, both computed in linear time and constant space.
+(define (maximal-suffix less? needle)
+  (define (loop best candidate offset period)
+    (if (int>= (+ candidate offset) (str-byte-len needle))
+      (Pair (+ best 1) period)
+      (let [a (str-byte-at (+ candidate offset) needle)
+            b (str-byte-at (+ best offset) needle)]
+        (if (int= a b)
+          (if (int= offset period)
+            (loop best (+ candidate period) 1 period)
+            (loop best candidate (+ offset 1) period))
+          (if (less? a b)
+            (let [next (+ candidate offset)]
+              (loop best next 1 (- next best)))
+            (loop candidate (+ candidate 1) 1 1))))))
+  (loop -1 0 1 1))
+
+(define (critical-cut needle)
+  (let [(Pair forward fp) (maximal-suffix int< needle)
+        (Pair backward bp) (maximal-suffix int> needle)]
+    (if (int>= forward backward)
+      (Pair forward fp)
+      (Pair backward bp))))
+
+; Prepare once even when split or replace resumes after many matches.
+(define (substring-finder needle text)
+  (let [size (str-byte-len needle)
+        end (str-byte-len text)
+        last-start (- end size)]
+    (if (int<= size 1)
+      (fn [start]
+        (define (loop i)
+          (if (int>= i end)
+            None
+            (if (int= (str-byte-at 0 needle) (str-byte-at i text))
+              (Some i)
+              (loop (+ i 1)))))
+        (if (int= size 0) (Some start) (loop start)))
+      (let [(Pair cut period) (critical-cut needle)]
+        (define (periodic? i)
+          (or
+            (int= i cut)
+            (and
+              (int= (str-byte-at i needle) (str-byte-at (+ period i) needle))
+              (periodic? (+ i 1)))))
+        (let [periodic (and (int<= (+ period cut) size) (periodic? 0))
+               ; On a right-half match, periodic needles can reuse the overlap.
+              overlap (if periodic (- size period) 0)
+              shift (if periodic
+                      period
+                      (+
+                        1
+                        (if (int> (- cut 1) (- size cut))
+                          (- cut 1)
+                          (- size cut))))]
+          (define (forward pos i)
+            (if (and
+                  (int< i size)
+                  (int= (str-byte-at i needle) (str-byte-at (+ pos i) text)))
+              (forward pos (+ i 1))
+              i))
+          (define (left-matches? pos i known)
+            (if (int<= i known)
+              true
+              (and
+                (int=
+                  (str-byte-at (- i 1) needle)
+                  (str-byte-at (+ pos (- i 1)) text))
+                (left-matches? pos (- i 1) known))))
+          (define (search pos known)
+            (if (int> pos last-start)
+              None
+              (let [i (forward pos (if (int> known cut) known cut))]
+                (if (int< i size)
+                  (search (+ pos (+ 1 (- i cut))) 0)
+                  (if (left-matches? pos cut known)
+                    (Some pos)
+                    (search (+ pos shift) overlap))))))
+          (fn [start] (search start 0)))))))
+
+(decl index-of : String -> String -> Option Int)
+(define (index-of needle text) ((substring-finder needle text) 0))
+(decl contains? : String -> String -> Bool)
+(define (contains? needle text)
+  (match (index-of needle text)
+    [None false]
+    [(Some _) true]))
+
+; Only completed fields are sliced. Advancing by the whole separator consumes
+; non-overlapping matches and keeps leading, interior, and trailing empty fields.
+(define (fold-fields separator text between finish initial)
+  (let [find-next (substring-finder separator text)
+        width (str-byte-len separator)]
+    (define (loop start acc)
+      (match (find-next start)
+        [None (finish (str-slice-bytes start (str-byte-len text) text) acc)]
+        [(Some pos)
+          (loop (+ pos width) (between (str-slice-bytes start pos text) acc))]))
+    (loop 0 initial)))
+
+(decl split : String -> String -> [String])
+(define (split separator text)
+  (if (is-empty? separator)
+    [text]
+    (vec.builder-finish
+      (fold-fields
+        separator
+        text
+        vec.builder-push
+        vec.builder-push
+        vec.builder-empty))))
+(decl split-char : Char -> String -> [String])
+(define (split-char separator text) (split (chars->str [separator]) text))
+(decl split-once : String -> String -> Option (Pair String String))
+(define (split-once separator text)
+  (match (index-of separator text)
+    [None None]
+    [(Some pos)
+      (Some
+        (Pair
+          (str-slice-bytes 0 pos text)
+          (str-slice-bytes
+            (+ pos (str-byte-len separator))
+            (str-byte-len text)
+            text)))]))
+(decl replace : String -> String -> String -> String)
+(define (replace from to text)
+  (if (is-empty? from)
+    text
+    (builder-finish
+      (fold-fields
+        from
+        text
+        (fn [field acc] (builder-push to (builder-push field acc)))
+        builder-push
+        builder-empty))))
+
+(define (ascii-space? byte)
+  (or (int= byte 32) (and (int>= byte 9) (int<= byte 13))))
+(decl split-whitespace : String -> [String])
+(define (split-whitespace text)
+  (let [end (str-byte-len text)]
+    (define (push-word start i acc)
+      (if (int< start i)
+        (vec.builder-push (str-slice-bytes start i text) acc)
+        acc))
+    (define (loop start i acc)
+      (if (int= i end)
+        (vec.builder-finish (push-word start i acc))
+        (if (ascii-space? (str-byte-at i text))
+          (loop (+ i 1) (+ i 1) (push-word start i acc))
+          (loop start (+ i 1) acc))))
+    (loop 0 0 vec.builder-empty)))
+
+(define (digit-byte? byte) (and (int>= byte 48) (int<= byte 57)))
+(decl parse-ints : String -> [Int])
+(define (parse-ints text)
+  (let [end (str-byte-len text)]
+    (define (digits-end i)
+      (if (and (int< i end) (digit-byte? (str-byte-at i text)))
+        (digits-end (+ i 1))
+        i))
+    (define (loop i acc)
+      (if (int= i end)
+        (vec.builder-finish acc)
+        (let [byte (str-byte-at i text)]
+          (if (digit-byte? byte)
+            (let [start (if (and
+                              (int> i 0)
+                              (int= 45 (str-byte-at (- i 1) text)))
+                          (- i 1)
+                          i)
+                  next (digits-end (+ i 1))]
+              (loop
+                next
+                (match (str->int (str-slice-bytes start next text))
+                  [None acc]
+                  [(Some value) (vec.builder-push value acc)])))
+            (loop (+ i 1) acc)))))
+    (loop 0 vec.builder-empty)))

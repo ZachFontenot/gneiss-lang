@@ -1,0 +1,29 @@
+(module gneiss.pair)
+(export make first second swap map-first map-second both)
+
+(decl make : a -> b -> Pair a b)
+(define make Pair)
+
+(decl first : Pair a b -> a)
+(define-fn first
+  [((Pair a _)) a])
+
+(decl second : Pair a b -> b)
+(define-fn second
+  [((Pair _ b)) b])
+
+(decl swap : Pair a b -> Pair b a)
+(define-fn swap
+  [((Pair a b)) (Pair b a)])
+
+(decl map-first : (a -> c) -> Pair a b -> Pair c b)
+(define-fn map-first
+  [(f (Pair a b)) (Pair (f a) b)])
+
+(decl map-second : (b -> c) -> Pair a b -> Pair a c)
+(define-fn map-second
+  [(f (Pair a b)) (Pair a (f b))])
+
+(decl both : (a -> c) -> (b -> d) -> Pair a b -> Pair c d)
+(define-fn both
+  [(f g (Pair a b)) (Pair (f a) (g b))])

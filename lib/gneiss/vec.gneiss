@@ -1,5 +1,6 @@
 (module gneiss.vec)
 (import gneiss.list as list)
+(import gneiss.ord as ord)
 (export
   empty
   is-empty?
@@ -31,7 +32,33 @@
   builder-empty
   builder-push
   builder-push-all
-  builder-finish)
+  builder-finish
+  sort-by
+  sort-ints
+  sort-strs
+  binary-search-by
+  find-index
+  contains-by?
+  take
+  drop
+  take-while
+  drop-while
+  chunks
+  windows
+  zip-with
+  enumerate
+  count
+  partition
+  min-by
+  max-by
+  sum
+  product
+  scan
+  transpose
+  unique-ints
+  unique-strs
+  set
+  update)
 
 ; Buckets are newest first, with strictly increasing power-of-two sizes.
 ; Each carry merges an older bucket before the newer one. An element is
@@ -151,13 +178,15 @@
     []
     (vec-from-fn (- end start) (fn [i] (+ start i)))))
 ; Zip truncates to the shorter input.
-(decl zip : [a] -> [b] -> [Pair a b])
-(define (zip xs ys)
+(decl zip-with : (a -> b -> c) -> [a] -> [b] -> [c])
+(define (zip-with f xs ys)
   (vec-from-fn
     (if (int< (vec-len xs) (vec-len ys))
       (vec-len xs)
       (vec-len ys))
-    (fn [i] (Pair (vec-get i xs) (vec-get i ys)))))
+    (fn [i] (f (vec-get i xs) (vec-get i ys)))))
+(decl zip : [a] -> [b] -> [Pair a b])
+(define (zip xs ys) (zip-with Pair xs ys))
 (decl from-list : list.List a -> [a])
 (define (from-list xs)
   (builder-finish (list.foldl (fn [b x] (builder-push x b)) builder-empty xs)))
@@ -168,3 +197,171 @@
       acc
       (loop (- i 1) (list.Cons (vec-get i xs) acc))))
   (loop (- (vec-len xs) 1) list.Nil))
+
+; Split the input by index. Merge lists in linear time per level, sharing
+; the unconsumed suffix. Only the final run goes through the vector builder.
+(define (merge-runs cmp left right)
+  (define (finish suffix prefix)
+    (list.foldl (fn [rest x] (list.Cons x rest)) suffix prefix))
+  (define (merge left right prefix)
+    (match left
+      [list.Nil (finish right prefix)]
+      [(list.Cons x xs)
+        (match right
+          [list.Nil (finish left prefix)]
+          [(list.Cons y ys)
+            (match (cmp x y)
+              [ord.Gt (merge left ys (list.Cons y prefix))]
+              [_ (merge xs right (list.Cons x prefix))])])]))
+  (merge left right list.Nil))
+
+(decl sort-by : (a -> a -> ord.Ordering) -> [a] -> [a])
+(define (sort-by cmp xs)
+  (define (run lo hi)
+    (if (int= (+ lo 1) hi)
+      (list.Cons (vec-get lo xs) list.Nil)
+      (let [mid (+ lo (/ (- hi lo) 2))]
+        (merge-runs cmp (run lo mid) (run mid hi)))))
+  (if (int<= (vec-len xs) 1)
+    xs
+    (from-list (run 0 (vec-len xs)))))
+(decl sort-ints : [Int] -> [Int])
+(define (sort-ints xs) (sort-by ord.compare-int xs))
+(decl sort-strs : [String] -> [String])
+(define (sort-strs xs) (sort-by ord.compare-str xs))
+
+(decl binary-search-by : (a -> ord.Ordering) -> [a] -> Option Int)
+(define (binary-search-by cmp xs)
+  (define (search lo hi)
+    (if (int>= lo hi)
+      None
+      (let [mid (+ lo (/ (- hi lo) 2))]
+        (match (cmp (vec-get mid xs))
+          [ord.Lt (search (+ mid 1) hi)]
+          [ord.Eq (Some mid)]
+          [ord.Gt (search lo mid)]))))
+  (search 0 (vec-len xs)))
+(decl find-index : (a -> Bool) -> [a] -> Option Int)
+(define (find-index pred xs)
+  (define (search i)
+    (if (int= i (vec-len xs))
+      None
+      (if (pred (vec-get i xs))
+        (Some i)
+        (search (+ i 1)))))
+  (search 0))
+(decl contains-by? : (a -> a -> Bool) -> a -> [a] -> Bool)
+(define (contains-by? equal target xs) (any? (equal target) xs))
+
+(define (bounded-count n size)
+  (if (int< n 0)
+    0
+    (if (int> n size) size n)))
+(decl take : Int -> [a] -> [a])
+(define (take n xs) (vec-slice 0 (bounded-count n (vec-len xs)) xs))
+(decl drop : Int -> [a] -> [a])
+(define (drop n xs) (vec-slice (bounded-count n (vec-len xs)) (vec-len xs) xs))
+(define (prefix-len pred xs)
+  (match (find-index (fn [x] (not (pred x))) xs)
+    [None (vec-len xs)]
+    [(Some i) i]))
+(decl take-while : (a -> Bool) -> [a] -> [a])
+(define (take-while pred xs) (take (prefix-len pred xs) xs))
+(decl drop-while : (a -> Bool) -> [a] -> [a])
+(define (drop-while pred xs) (drop (prefix-len pred xs) xs))
+
+(decl chunks : Int -> [a] -> [[a]])
+(define (chunks size xs)
+  (let [n (vec-len xs)]
+    (if (or (int<= size 0) (int= n 0))
+      empty
+      (vec-from-fn
+        (+ 1 (/ (- n 1) size))
+        (fn [i]
+          (let [start (* i size)]
+            (vec-slice start (+ start (bounded-count size (- n start))) xs)))))))
+(decl windows : Int -> [a] -> [[a]])
+(define (windows size xs)
+  (let [n (vec-len xs)]
+    (if (or (int<= size 0) (int> size n))
+      empty
+      (vec-from-fn (+ 1 (- n size)) (fn [i] (vec-slice i (+ i size) xs))))))
+
+(decl enumerate : [a] -> [Pair Int a])
+(define (enumerate xs) (map-indexed Pair xs))
+(decl count : (a -> Bool) -> [a] -> Int)
+(define (count pred xs)
+  (vec-fold
+    (fn [n x]
+      (if (pred x) (+ n 1) n))
+    0
+    xs))
+(decl partition : (a -> Bool) -> [a] -> Pair [a] [a])
+(define (partition pred xs)
+  (define (loop i yes no)
+    (if (int= i (vec-len xs))
+      (Pair (builder-finish yes) (builder-finish no))
+      (let [x (vec-get i xs)]
+        (if (pred x)
+          (loop (+ i 1) (builder-push x yes) no)
+          (loop (+ i 1) yes (builder-push x no))))))
+  (loop 0 builder-empty builder-empty))
+
+(decl min-by : (a -> a -> ord.Ordering) -> [a] -> Option a)
+(define (min-by cmp xs)
+  (define (loop i best)
+    (if (int= i (vec-len xs))
+      (Some best)
+      (let [x (vec-get i xs)]
+        (loop (+ i 1) (if (ord.is-lt? (cmp x best)) x best)))))
+  (if (is-empty? xs) None (loop 1 (vec-get 0 xs))))
+(decl max-by : (a -> a -> ord.Ordering) -> [a] -> Option a)
+(define (max-by cmp xs) (min-by (ord.reverse cmp) xs))
+(decl sum : [Int] -> Int)
+(define (sum xs) (vec-fold + 0 xs))
+(decl product : [Int] -> Int)
+(define (product xs) (vec-fold * 1 xs))
+(decl scan : (b -> a -> b) -> b -> [a] -> [b])
+(define (scan f initial xs)
+  (define (loop i acc output)
+    (let [next-output (builder-push acc output)]
+      (if (int= i (vec-len xs))
+        (builder-finish next-output)
+        (loop (+ i 1) (f acc (vec-get i xs)) next-output))))
+  (loop 0 initial builder-empty))
+
+(decl transpose : [[a]] -> [[a]])
+(define (transpose rows)
+  (match (first rows)
+    [None empty]
+    [(Some row)
+      (let [width (vec-len row)]
+        (if (all? (fn [r] (int= width (vec-len r))) rows)
+          (vec-from-fn width (fn [col] (vec-map (vec-get col) rows)))
+          (panic "transpose requires rectangular rows")))]))
+
+(define (unique-with lookup insert seen xs)
+  (define (loop i seen output)
+    (if (int= i (vec-len xs))
+      (builder-finish output)
+      (let [x (vec-get i xs)]
+        (match (lookup x seen)
+          [(Some _) (loop (+ i 1) seen output)]
+          [None (loop (+ i 1) (insert x () seen) (builder-push x output))]))))
+  (loop 0 seen builder-empty))
+(decl unique-ints : [Int] -> [Int])
+(define (unique-ints xs)
+  (unique-with int-map-get int-map-insert int-map-empty xs))
+(decl unique-strs : [String] -> [String])
+(define (unique-strs xs)
+  (unique-with str-map-get str-map-insert str-map-empty xs))
+
+(decl update : Int -> (a -> a) -> [a] -> [a])
+(define (update index f xs)
+  (let [replacement (f (vec-get index xs))]
+    (vec-from-fn
+      (vec-len xs)
+      (fn [i]
+        (if (int= i index) replacement (vec-get i xs))))))
+(decl set : Int -> a -> [a] -> [a])
+(define (set index value xs) (update index (fn [_] value) xs))

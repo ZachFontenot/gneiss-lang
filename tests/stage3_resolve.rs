@@ -793,6 +793,8 @@ mod library_entries {
         fmt_cli => "lib/gneiss/fmt-cli.gneiss",
         list => "lib/gneiss/list.gneiss",
         option => "lib/gneiss/option.gneiss",
+        int => "lib/gneiss/int.gneiss",
+        pair => "lib/gneiss/pair.gneiss",
         ord => "lib/gneiss/ord.gneiss",
         reader => "lib/gneiss/reader.gneiss",
         result => "lib/gneiss/result.gneiss",
