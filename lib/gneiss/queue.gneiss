@@ -1,0 +1,71 @@
+(module gneiss.queue)
+(import gneiss.list as list)
+(export
+  Queue
+  empty
+  singleton
+  is-empty?
+  len
+  push
+  push-all
+  pop
+  peek
+  from-vec
+  to-vec)
+
+; A nonempty queue always has a front element. The rear is newest first.
+(define-record (Queue a)
+  [front : list.List a]
+  [rear : list.List a]
+  [size : Int])
+(decl empty : Queue a)
+(define empty (Queue list.Nil list.Nil 0))
+(decl singleton : a -> Queue a)
+(define (singleton x) (Queue (list.Cons x list.Nil) list.Nil 1))
+(decl len : Queue a -> Int)
+(define len queue-size)
+(decl is-empty? : Queue a -> Bool)
+(define (is-empty? q) (int= (len q) 0))
+(decl push : a -> Queue a -> Queue a)
+(define (push x q)
+  (if (is-empty? q)
+    (singleton x)
+    (Queue (queue-front q) (list.Cons x (queue-rear q)) (+ (len q) 1))))
+(decl push-all : [a] -> Queue a -> Queue a)
+(define (push-all xs q) (vec-fold (fn [acc x] (push x acc)) q xs))
+(decl from-vec : [a] -> Queue a)
+(define (from-vec xs) (push-all xs empty))
+(decl peek : Queue a -> Option a)
+(define (peek q)
+  (match (queue-front q)
+    [list.Nil None]
+    [(list.Cons x _) (Some x)]))
+(decl pop : Queue a -> Option (Pair a (Queue a)))
+(define (pop q)
+  (match (queue-front q)
+    [list.Nil None]
+    [(list.Cons x rest)
+      (let [size (- (len q) 1)
+            next (if (list.is-empty? rest)
+                   (Queue (list.rev (queue-rear q)) list.Nil size)
+                   (Queue rest (queue-rear q) size))]
+        (Some (Pair x next)))]))
+
+; Consume exactly n cells. Joining equal-sized halves bounds vector copies
+; to one per element per level and keeps call depth logarithmic.
+(decl read-chunk : Int -> Queue a -> Pair [a] (Queue a))
+(define (read-chunk n queue)
+  (if (int= n 1)
+    (match (pop queue)
+      [None (panic "queue size exceeds its contents")]
+      [(Some (Pair x rest)) (Pair [x] rest)])
+    (let [half (/ n 2)
+          (Pair left middle) (read-chunk half queue)
+          (Pair right rest) (read-chunk (- n half) middle)]
+      (Pair (vec-concat left right) rest))))
+(decl to-vec : Queue a -> [a])
+(define (to-vec q)
+  (if (is-empty? q)
+    []
+    (let [(Pair items _) (read-chunk (len q) q)]
+      items)))

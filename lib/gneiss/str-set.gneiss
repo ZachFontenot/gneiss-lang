@@ -1,0 +1,91 @@
+(module gneiss.str-set)
+(import gneiss.str-map as map)
+(export
+  StrSet
+  empty
+  singleton
+  from-vec
+  to-vec
+  len
+  is-empty?
+  contains?
+  insert
+  remove
+  union
+  intersection
+  difference
+  is-subset?
+  fold
+  filter)
+
+; Exporting a record also exports its constructor. Keep its payload private so
+; callers can name the set type while only this module can build its contents.
+(define-type Contents (Members (StrMap Unit) Int))
+(define-record StrSet [contents : Contents])
+
+(decl empty : StrSet)
+(define empty (StrSet (Members map.empty 0)))
+
+(decl singleton : String -> StrSet)
+(define (singleton key) (StrSet (Members (map.singleton key ()) 1)))
+
+(decl len : StrSet -> Int)
+(define-fn len
+  [((StrSet (Members _ size))) size])
+
+(decl is-empty? : StrSet -> Bool)
+(define (is-empty? set) (int= 0 (len set)))
+
+(decl contains? : String -> StrSet -> Bool)
+(define-fn contains?
+  [(key (StrSet (Members members _))) (map.contains? key members)])
+
+(decl insert : String -> StrSet -> StrSet)
+(define (insert key set)
+  (let [(StrSet (Members members size)) set]
+    (if (map.contains? key members)
+      set
+      (StrSet (Members (map.insert key () members) (+ size 1))))))
+
+(decl remove : String -> StrSet -> StrSet)
+(define (remove key set)
+  (let [(StrSet (Members members size)) set]
+    (if (map.contains? key members)
+      (StrSet (Members (map.remove key members) (- size 1)))
+      set)))
+
+(decl to-vec : StrSet -> [String])
+(define-fn to-vec
+  [((StrSet (Members members _))) (map.keys members)])
+
+(decl from-vec : [String] -> StrSet)
+(define (from-vec keys) (vec-fold (fn [acc key] (insert key acc)) empty keys))
+
+(decl fold : (b -> String -> b) -> b -> StrSet -> b)
+(define-fn fold
+  [(step initial (StrSet (Members members _)))
+    (map.fold (fn [acc key _] (step acc key)) initial members)])
+
+(decl filter : (String -> Bool) -> StrSet -> StrSet)
+(define (filter pred set)
+  (fold
+    (fn [acc key]
+      (if (pred key) acc (remove key acc)))
+    set
+    set))
+
+(decl union : StrSet -> StrSet -> StrSet)
+(define (union other set) (fold (fn [acc key] (insert key acc)) set other))
+
+(decl intersection : StrSet -> StrSet -> StrSet)
+(define (intersection other set) (filter (fn [key] (contains? key other)) set))
+
+(decl difference : StrSet -> StrSet -> StrSet)
+(define (difference excluded set)
+  (fold (fn [acc key] (remove key acc)) set excluded))
+
+(decl is-subset? : StrSet -> StrSet -> Bool)
+(define (is-subset? superset candidate)
+  (and
+    (int<= (len candidate) (len superset))
+    (fold (fn [ok key] (and ok (contains? key superset))) true candidate)))

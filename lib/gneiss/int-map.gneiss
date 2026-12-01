@@ -1,0 +1,119 @@
+(module gneiss.int-map)
+(import gneiss.option as option)
+(export
+  empty
+  singleton
+  from-entries
+  entries
+  keys
+  values
+  len
+  is-empty?
+  contains?
+  get
+  get-or
+  insert
+  remove
+  update
+  insert-with
+  map-values
+  filter
+  fold
+  union-with)
+
+(decl empty : IntMap v)
+(define empty int-map-empty)
+
+(decl entries : IntMap v -> [Pair Int v])
+(define entries int-map-entries)
+
+(decl get : Int -> IntMap v -> Option v)
+(define get int-map-get)
+
+(decl insert : Int -> v -> IntMap v -> IntMap v)
+(define insert int-map-insert)
+
+(decl remove : Int -> IntMap v -> IntMap v)
+(define remove int-map-remove)
+
+(decl singleton : Int -> v -> IntMap v)
+(define (singleton key value) (insert key value empty))
+
+(decl from-entries : [Pair Int v] -> IntMap v)
+(define (from-entries pairs)
+  (vec-fold
+    (fn [acc pair]
+      (let [(Pair key value) pair]
+        (insert key value acc)))
+    empty
+    pairs))
+
+(decl keys : IntMap v -> [Int])
+(define (keys table)
+  (vec-map
+    (fn [pair]
+      (let [(Pair key _) pair]
+        key))
+    (entries table)))
+
+(decl values : IntMap v -> [v])
+(define (values table)
+  (vec-map
+    (fn [pair]
+      (let [(Pair _ value) pair]
+        value))
+    (entries table)))
+
+; The native interface exposes cardinality only through its sorted entries.
+(decl len : IntMap v -> Int)
+(define (len table) (vec-len (entries table)))
+
+(decl is-empty? : IntMap v -> Bool)
+(define (is-empty? table) (int= 0 (len table)))
+
+(decl contains? : Int -> IntMap v -> Bool)
+(define (contains? key table) (option.is-some? (get key table)))
+
+(decl get-or : v -> Int -> IntMap v -> v)
+(define (get-or fallback key table) (option.unwrap-or fallback (get key table)))
+
+(decl update : Int -> (Option v -> Option v) -> IntMap v -> IntMap v)
+(define (update key change table)
+  (match (change (get key table))
+    [None (remove key table)]
+    [(Some value) (insert key value table)]))
+
+; On collision combine receives the incoming value, then the existing value.
+(decl insert-with : (v -> v -> v) -> Int -> v -> IntMap v -> IntMap v)
+(define (insert-with combine key incoming table)
+  (insert
+    key
+    (match (get key table)
+      [None incoming]
+      [(Some existing) (combine incoming existing)])
+    table))
+
+(decl fold : (b -> Int -> v -> b) -> b -> IntMap v -> b)
+(define (fold step initial table)
+  (vec-fold
+    (fn [acc pair]
+      (let [(Pair key value) pair]
+        (step acc key value)))
+    initial
+    (entries table)))
+
+(decl map-values : (v -> w) -> IntMap v -> IntMap w)
+(define (map-values f table)
+  (fold (fn [acc key value] (insert key (f value) acc)) empty table))
+
+(decl filter : (Int -> v -> Bool) -> IntMap v -> IntMap v)
+(define (filter pred table)
+  (fold
+    (fn [acc key value]
+      (if (pred key value) acc (remove key acc)))
+    table
+    table))
+
+(decl union-with : (v -> v -> v) -> IntMap v -> IntMap v -> IntMap v)
+(define (union-with combine left right)
+  (fold (fn [acc key value] (insert-with combine key value acc)) right left))
