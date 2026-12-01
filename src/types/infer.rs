@@ -244,12 +244,17 @@ impl Infer {
     fn env_free(&self, env: &Env) -> BTreeSet<TyVarId> {
         let mut all = BTreeSet::new();
         for b in env.values() {
+            if !matches!(b.target, Target::Local(_)) {
+                continue;
+            }
             let mut fv = BTreeSet::new();
-            lower::free(&self.zonk(&b.scheme.body), &mut fv);
+            lower::free(&b.scheme.body, &mut fv);
             for v in &b.scheme.vars {
                 fv.remove(v);
             }
-            all.extend(fv)
+            for v in fv {
+                lower::free(&self.zonk(&CoreType::Var(v)), &mut all);
+            }
         }
         all
     }
@@ -1346,8 +1351,32 @@ pub fn infer_with_globals(
     program: &Program,
     globals: &BTreeMap<DefId, TypeScheme>,
 ) -> Result<CoreProgram> {
+    fn record_free(ty: &CoreType, max_ty: &mut u32) {
+        let mut vars = BTreeSet::new();
+        lower::free(ty, &mut vars);
+        for v in vars {
+            *max_ty = (*max_ty).max(v.0);
+        }
+    }
+    let mut max_ty = 99u32;
+    for scheme in globals.values() {
+        for v in &scheme.vars {
+            max_ty = max_ty.max(v.0);
+        }
+        record_free(&scheme.body, &mut max_ty);
+    }
+    for decl in &program.types {
+        for v in &decl.params {
+            max_ty = max_ty.max(v.0);
+        }
+        for ctor in &decl.ctors {
+            for field in &ctor.fields {
+                record_free(field, &mut max_ty);
+            }
+        }
+    }
     let mut inference = Infer {
-        next_ty: 100,
+        next_ty: max_ty + 1,
         next_local: 0,
         sub: BTreeMap::new(),
         rigid: BTreeSet::new(),
