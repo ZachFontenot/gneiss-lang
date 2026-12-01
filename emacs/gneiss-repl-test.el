@@ -144,7 +144,7 @@
 (ert-deftest gneiss-live-external-stdlib-discovery ()
   (let* ((process-environment (copy-sequence process-environment))
          (root (file-name-directory gneiss-repl-test--binary))
-         (library (expand-file-name "../../lib" root))
+         (library (expand-file-name "../../stdlib" root))
          (gneiss-source-roots nil)
          (gneiss-stdlib-dir nil))
     (setenv "GNEISS_LIB" library)
@@ -152,6 +152,58 @@
     (let ((gneiss-stdlib-dir temporary-file-directory))
       (should (equal (gneiss-mode--source-directories root)
                      (list (directory-file-name temporary-file-directory)))))))
+
+(ert-deftest gneiss-live-other-project-load-prompts ()
+  (let* ((root (make-temp-file "gneiss-active-project-" t))
+         (other (make-temp-file "gneiss-other-project-" t))
+         (process (make-pipe-process :name "gneiss-project-test" :noquery t))
+         (gneiss-repl--session (gneiss-repl--make-session :root root :process process))
+         prompted)
+    (unwind-protect
+        (progn
+          (write-region "(project (name \"other\"))" nil
+                        (expand-file-name "gneiss-project.sexp" other) nil 'silent)
+          (with-temp-buffer
+            (setq buffer-file-name (expand-file-name "main.gneiss" other))
+            (gneiss-mode)
+            (should-not (bound-and-true-p gneiss-live-mode))
+            (cl-letf (((symbol-function 'y-or-n-p)
+                       (lambda (prompt) (setq prompted prompt) nil)))
+              (call-interactively (key-binding (kbd "C-c C-k")))
+              (should (string-match-p (regexp-quote other) prompted)))
+            (setq buffer-file-name (expand-file-name "main.gneiss" root))
+            (gneiss-repl--maybe-enable)
+            (should gneiss-live-mode)
+            (should (eq (key-binding (kbd "C-c C-k")) #'gneiss-live-load-module))))
+      (delete-process process)
+      (delete-directory root t)
+      (delete-directory other t))))
+
+(ert-deftest gneiss-jack-in-sysroot-and-legacy-arguments ()
+  (dolist (config '(automatic environment custom legacy))
+    (let* ((process-environment (copy-sequence process-environment))
+           (gneiss-source-roots nil)
+           (gneiss-stdlib-dir (and (eq config 'legacy) temporary-file-directory))
+           (gneiss-sysroot-dir (and (eq config 'custom) "/custom"))
+           (gneiss-repl--session nil)
+           command directory)
+      (setenv "GNEISS_HOME" (and (memq config '(environment custom)) "/environment"))
+      (setenv "GNEISS_LIB" nil)
+      (cl-letf (((symbol-function 'gneiss-repl--command) (lambda () '("gneiss")))
+                ((symbol-function 'gneiss-repl--attach) (lambda (&rest _) nil))
+                ((symbol-function 'make-process)
+                 (lambda (&rest options)
+                   (setq command (plist-get options :command)
+                         directory default-directory))))
+        (gneiss-jack-in temporary-file-directory)
+        (should (equal directory (file-name-as-directory temporary-file-directory)))
+        (should (equal command
+                       (append '("gneiss" "serve" "--stdio")
+                               (pcase config
+                                 ('automatic nil)
+                                 ('environment '("--sysroot" "/environment"))
+                                 ('custom '("--sysroot" "/custom"))
+                                 ('legacy (list "--root" (directory-file-name temporary-file-directory)))))))))))
 
 (ert-deftest gneiss-disconnect-after-session-reload ()
   (let* ((process (make-pipe-process :name "gneiss-stale" :noquery t))
@@ -777,6 +829,20 @@
   (with-current-buffer (window-buffer (selected-window))
     (should (equal buffer-file-name file))
     (should (looking-at "missing"))))
+
+(ert-deftest gneiss-jack-in-manifest-default-entry-scope ()
+  (gneiss-repl-test--with-startup-project
+    (with-temp-file file
+      (insert "(module app)\n(import gneiss.str as str)\n(define answer 42)\n"))
+    (with-temp-file (expand-file-name "gneiss-project.sexp" directory)
+      (insert "(project (name \"external\") (roots [\".\"]) (entry \"app.gneiss\"))"))
+    (with-current-buffer buffer
+      (revert-buffer t t)
+      (let ((current-prefix-arg nil)) (call-interactively #'gneiss-jack-in)))
+    (should (equal (gneiss-repl--session-module gneiss-repl--session) "app"))
+    (should (equal (gneiss-repl-test--eval "answer" (gneiss-repl--session-module gneiss-repl--session)) "42"))
+    (with-current-buffer "*gneiss-repl*"
+      (should (string-match-p (regexp-quote "app[g1]> ") (buffer-string))))))
 
 (ert-deftest gneiss-jack-in-clean-user-and-on-demand-buffer-loading ()
   (gneiss-repl-test--with-startup-project

@@ -2,7 +2,7 @@ use gneiss::{
     core::{ir::DefId, sexp, verify},
     diag::{render_diagnostic, Diagnostic},
     live::{LiveServer, LiveSession, ManifestStore},
-    resolve,
+    project, resolve,
     types::infer,
     vm::{compile, vm::Vm},
 };
@@ -16,8 +16,11 @@ use std::{
 fn execute() -> Result<i64, String> {
     let mut args = env::args().skip(1);
     let command = args.next().ok_or(
-        "usage: gneiss check [--root <dir> | -I <dir>]... <file> | gneiss run [--root <dir> | -I <dir>]... <file> [-- args...] | gneiss emit-core [--root <dir> | -I <dir>]... <file> | gneiss verify-core <core-file> | gneiss run-core [--entry <def-id>] <core-file> [--entry <def-id>] [-- args...] | gneiss serve (--stdio | --listen <addr>) [--root <dir> | -I <dir>]... [--manifest <dir>] [<entry.gneiss>]",
+        "usage: source commands accept --sysroot <dir> and --no-stdlib; gneiss fmt [--sysroot <dir>] [<file> | --check <file>... | --write <file>...]; gneiss check [--root <dir> | -I <dir>]... <file> | gneiss run [--root <dir> | -I <dir>]... <file> [-- args...] | gneiss emit-core [--root <dir> | -I <dir>]... <file> | gneiss verify-core <core-file> | gneiss run-core [--entry <def-id>] <core-file> [--entry <def-id>] [-- args...] | gneiss serve (--stdio | --listen <addr>) [--root <dir> | -I <dir>]... [--manifest <dir>] [<entry.gneiss>]",
     )?;
+    if command == "fmt" {
+        return execute_fmt(args);
+    }
     if command == "serve" {
         return execute_serve(args);
     }
@@ -26,31 +29,50 @@ fn execute() -> Result<i64, String> {
     }
     if command != "check" && command != "run" && command != "emit-core" {
         return Err(format!(
-            "unknown command {command:?}; expected check, run, emit-core, verify-core, run-core, or serve"
+            "unknown command {command:?}; expected check, run, emit-core, verify-core, run-core, serve, or fmt (--sysroot <dir>)"
         ));
     }
     let mut roots = Vec::new();
-    let file = loop {
-        let arg = args.next().ok_or("missing entry file")?;
+    let mut sysroot_path = None;
+    let mut include_stdlib = true;
+    let mut file = None;
+    let mut program_args = Vec::new();
+    while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--root" | "-I" => {
-                let root = args
+            "--root" | "-I" | "--sysroot" => {
+                let value = args
                     .next()
                     .filter(|p| !p.starts_with('-'))
                     .ok_or_else(|| format!("missing path argument for {arg}"))?;
-                roots.push(PathBuf::from(root));
+                if arg == "--sysroot" {
+                    if sysroot_path.replace(PathBuf::from(value)).is_some() {
+                        return Err("duplicate --sysroot option".into());
+                    }
+                } else {
+                    roots.push(PathBuf::from(value));
+                }
+            }
+            "--no-stdlib" => include_stdlib = false,
+            "--" if command == "run" => {
+                program_args.extend(args);
+                break;
             }
             flag if flag.starts_with('-') => return Err(format!("unknown flag {flag:?}")),
-            _ => break arg,
+            _ if file.is_none() => file = Some(PathBuf::from(arg)),
+            _ => return Err("program arguments must follow -- with the run command".into()),
         }
-    };
-    let mut program_args: Vec<String> = args.collect();
-    if !program_args.is_empty() {
-        if command != "run" || program_args[0] != "--" {
-            return Err("program arguments must follow -- with the run command".into());
-        }
-        program_args.remove(0);
     }
+    let sysroot = project::discover_sysroot(sysroot_path.as_deref())?;
+    let cwd = env::current_dir().map_err(|error| error.to_string())?;
+    let project = project::resolve_roots(
+        file.as_deref(),
+        &cwd,
+        &roots,
+        Some(&sysroot),
+        include_stdlib,
+    )?;
+    let file = file.or(project.entry).ok_or("missing entry file")?;
+    let roots = project.roots;
     let mut sources = Vec::new();
     let resolved = resolve::load_with_sources(Path::new(&file), &roots, &mut sources)
         .map_err(|e| render_diagnostic(&e, &sources))?;
@@ -75,6 +97,8 @@ fn execute_serve(mut args: impl Iterator<Item = String>) -> Result<i64, String> 
     let mut stdio = false;
     let mut listen = None;
     let mut roots = Vec::new();
+    let mut sysroot_path = None;
+    let mut include_stdlib = true;
     let mut manifest = None;
     let mut entry = None;
     while let Some(arg) = args.next() {
@@ -85,7 +109,8 @@ fn execute_serve(mut args: impl Iterator<Item = String>) -> Result<i64, String> 
                 }
                 stdio = true;
             }
-            "--listen" | "--root" | "-I" | "--manifest" => {
+            "--no-stdlib" => include_stdlib = false,
+            "--listen" | "--root" | "-I" | "--manifest" | "--sysroot" => {
                 let value = args
                     .next()
                     .filter(|value| !value.starts_with('-'))
@@ -94,6 +119,11 @@ fn execute_serve(mut args: impl Iterator<Item = String>) -> Result<i64, String> 
                     "--listen" => {
                         if listen.replace(value).is_some() {
                             return Err("duplicate --listen option".into());
+                        }
+                    }
+                    "--sysroot" => {
+                        if sysroot_path.replace(PathBuf::from(value)).is_some() {
+                            return Err("duplicate --sysroot option".into());
                         }
                     }
                     "--manifest" => {
@@ -115,6 +145,21 @@ fn execute_serve(mut args: impl Iterator<Item = String>) -> Result<i64, String> 
     if stdio == listen.is_some() {
         return Err("serve requires exactly one of --stdio or --listen <addr>".into());
     }
+    let sysroot = project::discover_sysroot(sysroot_path.as_deref())?;
+    let cwd = env::current_dir().map_err(|error| error.to_string())?;
+    let project = project::resolve_roots(
+        entry.as_deref().map(Path::new),
+        &cwd,
+        &roots,
+        Some(&sysroot),
+        include_stdlib,
+    )?;
+    let roots = project.roots;
+    let entry = entry.or_else(|| {
+        project
+            .entry
+            .map(|path| path.to_string_lossy().into_owned())
+    });
     let restored = manifest
         .as_ref()
         .map(ManifestStore::load)
@@ -176,6 +221,38 @@ fn execute_serve(mut args: impl Iterator<Item = String>) -> Result<i64, String> 
         server.serve_stdio().map_err(|error| error.to_string())?;
     }
     Ok(0)
+}
+fn execute_fmt(args: impl Iterator<Item = String>) -> Result<i64, String> {
+    let mut args = args.peekable();
+    let sysroot_path = if args.peek().is_some_and(|arg| arg == "--sysroot") {
+        args.next();
+        Some(PathBuf::from(
+            args.next()
+                .filter(|arg| !arg.starts_with('-'))
+                .ok_or("missing path argument for --sysroot")?,
+        ))
+    } else {
+        None
+    };
+    let sysroot = project::discover_sysroot(sysroot_path.as_deref())?;
+    let tools = sysroot
+        .tools
+        .ok_or("sysroot package tools is unavailable")?;
+    let entry = tools.join("gneiss/fmt-cli.gneiss");
+    let mut sources = Vec::new();
+    let resolved = resolve::load_with_sources(&entry, &[tools, sysroot.stdlib], &mut sources)
+        .map_err(|error| render_diagnostic(&error, &sources))?;
+    let render = |error: Diagnostic| render_diagnostic(&error, &resolved.sources);
+    let core = infer::infer(&resolved).map_err(render)?;
+    verify::verify(&core).map_err(render)?;
+    let program = compile::compile(&core).map_err(render)?;
+    let mut vm = Vm::new(program);
+    vm.live_io = true;
+    vm.run(
+        &DefId("gneiss.fmt-cli.main".into()),
+        &args.collect::<Vec<_>>(),
+    )
+    .map_err(|trap| render(Diagnostic::new(trap.span, trap.message).with_title("RUNTIME TRAP")))
 }
 fn execute_core(command: &str, mut args: impl Iterator<Item = String>) -> Result<i64, String> {
     let mut file = None;

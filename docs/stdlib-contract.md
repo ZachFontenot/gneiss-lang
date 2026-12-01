@@ -1,11 +1,11 @@
 # Gneiss Standard Library Extension Contract
 
-This contract specifies the general-purpose standard library extensions under `lib/gneiss/` designed for real-world algorithmic problem solving (e.g. Advent of Code) without adding VM primitives or language features.
+This contract specifies the general-purpose standard library extensions under `stdlib/gneiss/` designed for real-world algorithmic problem solving (e.g. Advent of Code) without adding VM primitives or language features.
 
 All modules MUST obey:
 - **Gneiss conventions:** curried, **data-last**, explicit `(export ...)`, explicit `(decl ...)` on every exported binding, formatted canonically (`gneiss.fmt-cli --check`).
 - **VM cost model (`AGENTS.md` §2):** zero hidden $O(N^2)$ `vec-slice`/`vec-concat`/`str-slice-bytes` loops, zero per-call constant allocations, tail-recursive loops (bounded call stack), $O(\log N)$ map/set/heap operations, and $O(N \log N)$ builders/sorting.
-- **Corpus completeness:** every new `lib/gneiss/<mod>.gneiss` MUST be registered in `tests/stage3_compiler.rs` (`stdlib_differentials!`) and `tests/stage3_resolve.rs` (`entries!`).
+- **Corpus completeness:** every new `stdlib/gneiss/<mod>.gneiss` MUST be registered in `tests/stage3_compiler.rs` (`stdlib_differentials!`) and `tests/stage3_resolve.rs` (`entries!`).
 
 **Explicit non-goals:** No `gneiss.grid` module (left to users), no new VM primitives, no typeclasses or macros.
 
@@ -38,7 +38,7 @@ Layer 2 (depends on Layer 0–1):
 
 ## 2. Core Foundations (`stdlib-core` slice)
 
-### 2.1 `gneiss.ord` (`lib/gneiss/ord.gneiss`) — *pre-landed on `main`*
+### 2.1 `gneiss.ord` (`stdlib/gneiss/ord.gneiss`) — *pre-landed on `main`*
 - `(define-type Ordering Lt Eq Gt)`
 - `compare-int : Int -> Int -> Ordering`
 - `compare-str : String -> String -> Ordering`
@@ -49,7 +49,7 @@ Layer 2 (depends on Layer 0–1):
 - `then : (a -> a -> Ordering) -> (a -> a -> Ordering) -> a -> a -> Ordering`
 - `is-lt?`, `is-eq?`, `is-gt? : Ordering -> Bool`
 
-### 2.2 `gneiss.int` (`lib/gneiss/int.gneiss`)
+### 2.2 `gneiss.int` (`stdlib/gneiss/int.gneiss`)
 - `abs : Int -> Int`
 - `min : Int -> Int -> Int`
 - `max : Int -> Int -> Int`
@@ -64,7 +64,7 @@ Layer 2 (depends on Layer 0–1):
 - `parse : String -> Option Int` (wrapper over `str->int`)
 - `to-string : Int -> String` (wrapper over `int->str`)
 
-### 2.3 `gneiss.pair` (`lib/gneiss/pair.gneiss`)
+### 2.3 `gneiss.pair` (`stdlib/gneiss/pair.gneiss`)
 - `make : a -> b -> Pair a b`
 - `first : Pair a b -> a`
 - `second : Pair a b -> b`
@@ -73,7 +73,7 @@ Layer 2 (depends on Layer 0–1):
 - `map-second : (b -> c) -> Pair a b -> Pair a c`
 - `both : (a -> c) -> (b -> d) -> Pair a b -> Pair c d`
 
-### 2.4 `gneiss.str` Extensions (`lib/gneiss/str.gneiss`)
+### 2.4 `gneiss.str` Extensions (`stdlib/gneiss/str.gneiss`)
 Preserve all existing exports; add:
 - `chars : String -> [Char]`
 - `from-chars : [Char] -> String`
@@ -90,7 +90,7 @@ Preserve all existing exports; add:
 - `replace : String -> String -> String -> String` (`replace from to s` — single-pass with `StrBuilder`)
 - `parse-ints : String -> [Int]` (extracts all signed base-10 integers from arbitrary text, e.g. `"x=2, y=-18"` -> `[2 -18]`; ignores lone `-` not followed by a digit; skips out-of-range integers safely or returns all valid `i64`s)
 
-### 2.5 `gneiss.vec` Extensions (`lib/gneiss/vec.gneiss`)
+### 2.5 `gneiss.vec` Extensions (`stdlib/gneiss/vec.gneiss`)
 Preserve all existing exports; add:
 - `sort-by : (a -> a -> ord.Ordering) -> [a] -> [a]` (stable $O(N \log N)$ bottom-up or top-down merge sort using index bounds + `VecBuilder`, never quadratic)
 - `sort-ints : [Int] -> [Int]`
@@ -215,7 +215,7 @@ Purely functional leftist or pairing min-heap carrying `cmp : a -> a -> ord.Orde
 
 ## 4. Acceptance & Scale Criteria
 
-- **All new/modified `lib/gneiss/*.gneiss` files** pass `gneiss.fmt-cli --check`, `s3_p4_stdlib_*` differential compiler tests, and `stage3_resolve` library entry tests.
+- **All new/modified `stdlib/gneiss/*.gneiss` files** pass `gneiss.fmt-cli --check`, `s3_p4_stdlib_*` differential compiler tests, and `stage3_resolve` library entry tests.
 - **Core tests (`tests/stdlib_core.rs`):** unit & edge-case coverage for `ord`, `int` (including negative `mod-euclid`/`div-euclid`, `gcd`/`lcm` with 0 & negatives, `pow`), `pair`, `str` (`split`, `split-whitespace`, `split-once`, `replace`, `parse-ints` on messy AoC lines), and `vec` (stability & scale of `sort-by` on 2,000+ elements, `binary-search-by`, `windows`/`chunks`, `transpose`, `scan`, `unique-ints`).
 - **Container tests (`tests/stdlib_containers.rs`):** unit, invariant, and scale tests for `int-map`, `str-map`, `int-set`, `str-set`, `queue` (5,000 push/pop FIFO), `map`/`set` (1,000+ inserts/deletes with custom record keys verifying sorted order & balance), `heap` (2,000 elements heap-sort + Dijkstra shortest-path end-to-end test on a weighted graph using custom record keys with `gneiss.map` + `gneiss.heap`!).
 - Every single test MUST complete well under the 2s debug / 0.25s release budget.

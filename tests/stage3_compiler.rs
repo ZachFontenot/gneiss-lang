@@ -1,3 +1,5 @@
+#[path = "support/library.rs"]
+mod library;
 use gneiss::{
     core::{ir::*, sexp, verify},
     resolve,
@@ -119,7 +121,15 @@ fn harness() -> &'static Program {
     [(Err error) (encode error)] [(Ok _) "unexpected success"])])))
 "#,
         );
-        let resolved = resolve::load_with_roots(&path, &[root().join("lib")]).unwrap();
+        let resolved = resolve::load_with_roots(
+            &path,
+            &[
+                root().join("compiler"),
+                root().join("tools"),
+                root().join("stdlib"),
+            ],
+        )
+        .unwrap();
         let core = infer::infer(&resolved).unwrap();
         verify::verify(&core).unwrap();
         let program = compile::compile(&core).unwrap();
@@ -254,58 +264,63 @@ fn s3_p4_modules_and_records() {
 }
 
 macro_rules! stdlib_differentials {
-    ($($test:ident => $module:literal),+ $(,)?) => {
-        const STDLIB_MODULES: &[&str] = &[$($module),+];
+    ($($test:ident => $module:literal => $tier:literal),+ $(,)?) => {
+        const STDLIB_MODULES: &[(&str, &str)] = &[$(($tier, $module)),+];
         $(#[test]
         fn $test() {
             differential(
-                &root().join(concat!("lib/gneiss/", $module, ".gneiss")),
-                &[root().join("lib")],
+                &root().join(concat!($tier, "/gneiss/", $module, ".gneiss")),
+                &[root().join("compiler"), root().join("tools"), root().join("stdlib")],
                 None,
             );
         })+
     };
 }
 stdlib_differentials! {
-    s3_p4_stdlib_option => "option",
-    s3_p4_stdlib_result => "result",
-    s3_p4_stdlib_list => "list",
-    s3_p4_stdlib_char => "char",
-    s3_p4_stdlib_int => "int",
-    s3_p4_stdlib_pair => "pair",
-    s3_p4_stdlib_ord => "ord",
-    s3_p4_stdlib_int_map => "int-map",
-    s3_p4_stdlib_str_map => "str-map",
-    s3_p4_stdlib_int_set => "int-set",
-    s3_p4_stdlib_str_set => "str-set",
-    s3_p4_stdlib_queue => "queue",
-    s3_p4_stdlib_map => "map",
-    s3_p4_stdlib_set => "set",
-    s3_p4_stdlib_heap => "heap",
-    s3_p4_stdlib_vec => "vec",
-    s3_p4_stdlib_str => "str",
-    s3_p4_stdlib_span => "span",
-    s3_p4_stdlib_reader => "reader",
-    s3_p4_stdlib_fmt => "fmt",
+    s3_p4_stdlib_option => "option" => "stdlib",
+    s3_p4_stdlib_result => "result" => "stdlib",
+    s3_p4_stdlib_list => "list" => "stdlib",
+    s3_p4_stdlib_char => "char" => "stdlib",
+    s3_p4_stdlib_int => "int" => "stdlib",
+    s3_p4_stdlib_pair => "pair" => "stdlib",
+    s3_p4_stdlib_ord => "ord" => "stdlib",
+    s3_p4_stdlib_int_map => "int-map" => "stdlib",
+    s3_p4_stdlib_str_map => "str-map" => "stdlib",
+    s3_p4_stdlib_int_set => "int-set" => "stdlib",
+    s3_p4_stdlib_str_set => "str-set" => "stdlib",
+    s3_p4_stdlib_queue => "queue" => "stdlib",
+    s3_p4_stdlib_map => "map" => "stdlib",
+    s3_p4_stdlib_set => "set" => "stdlib",
+    s3_p4_stdlib_heap => "heap" => "stdlib",
+    s3_p4_stdlib_vec => "vec" => "stdlib",
+    s3_p4_stdlib_str => "str" => "stdlib",
+    s3_p4_stdlib_span => "span" => "tools",
+    s3_p4_stdlib_reader => "reader" => "tools",
+    s3_p4_stdlib_fmt => "fmt" => "tools",
 }
 
 #[test]
 fn s3_p4_stdlib_inventory_has_differential_coverage() {
-    let actual: std::collections::BTreeSet<_> = fs::read_dir(root().join("lib/gneiss"))
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .filter(|path| {
-            path.extension()
-                .is_some_and(|extension| extension == "gneiss")
-        })
-        .map(|path| path.file_stem().unwrap().to_str().unwrap().to_owned())
+    let actual: std::collections::BTreeSet<_> = ["stdlib", "tools", "compiler"]
+        .into_iter()
+        .flat_map(|tier| library::sources(&root().join(tier).join("gneiss")))
+        .map(|path| path.strip_prefix(root()).unwrap().to_path_buf())
         .collect();
-    let expected = STDLIB_MODULES
+    let mut expected: std::collections::BTreeSet<_> = STDLIB_MODULES
         .iter()
-        .copied()
-        .chain(["fmt-cli"])
-        .map(str::to_owned)
+        .map(|(tier, module)| PathBuf::from(format!("{tier}/gneiss/{module}.gneiss")))
+        .chain([PathBuf::from("tools/gneiss/fmt-cli.gneiss")])
         .collect();
+    // Compiler definitions are checked together by stage3_parser_sexp's seed
+    // graph and compiled through three generations by bootstrap. Keep their
+    // inventory explicit without duplicating the expensive fixed-point work.
+    expected.extend(
+        [
+            "ast", "cli", "core", "exhaust", "hash", "infer", "parser", "prims", "resolve", "sexp",
+            "uf",
+        ]
+        .map(|module| PathBuf::from(format!("compiler/gneiss/compiler/{module}.gneiss"))),
+    );
     assert_eq!(
         actual, expected,
         "each library module needs differential coverage"
@@ -320,8 +335,12 @@ fn s3_p4_stdlib_formatter_executes() {
         "(module formatted)\n\n(define value 42)\n",
     );
     differential(
-        &root().join("lib/gneiss/fmt-cli.gneiss"),
-        &[root().join("lib")],
+        &root().join("tools/gneiss/fmt-cli.gneiss"),
+        &[
+            root().join("compiler"),
+            root().join("tools"),
+            root().join("stdlib"),
+        ],
         Some(&[formatted.display().to_string()]),
     );
 }
@@ -541,8 +560,12 @@ fn compiler_cli_subprocess_and_import_root() {
     let fixture = root().join("tests/fixtures/positive/p3.gneiss");
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_gneiss"))
         .args(["run", "--root"])
-        .arg(root().join("lib"))
-        .arg(root().join("lib/gneiss/compiler/cli.gneiss"))
+        .arg(root().join("compiler"))
+        .arg("--root")
+        .arg(root().join("tools"))
+        .arg("--root")
+        .arg(root().join("stdlib"))
+        .arg(root().join("compiler/gneiss/compiler/cli.gneiss"))
         .args(["--", "emit-core"])
         .arg(&fixture)
         .output()

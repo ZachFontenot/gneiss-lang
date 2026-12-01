@@ -8,9 +8,11 @@
 Read these before making architectural or language changes:
 - [docs/language-and-bootstrap.md](docs/language-and-bootstrap.md) — design philosophy, ownership boundaries, live-environment architecture, and bootstrap stages.
 - [docs/core-contract.md](docs/core-contract.md) — Stage 0 specification: lexical rules, grammar, static/dynamic semantics, implicit prelude (`Option`, `Result e a`, `Pair`), primitives, explicitly-typed Core IR schema, Rust verifier rules, live-state acceptance scenarios, and `P1`–`P6` / `N1`–`N9` conformance cases.
-- [docs/stage2-contract.md](docs/stage2-contract.md) — Stage 2 specification: canonical S-expr Core IR interchange (`emit-core`/`verify-core`/`run-core`), `lib/gneiss/*` stdlib contracts, Gneiss reader/CST, and deterministic formatter.
-- [docs/stage3-contract.md](docs/stage3-contract.md) — Stage 3–4 specification: self-hosted `lib/gneiss/compiler/*` front end, bit-exact `TypeId` hashing, purely functional Union-Find, differential parity, and Stage 1 → 2 → 3 fixed-point bootstrap.
+- [docs/stage2-contract.md](docs/stage2-contract.md) — Stage 2 specification: canonical S-expr Core IR interchange (`emit-core`/`verify-core`/`run-core`), `stdlib/gneiss/*` stdlib contracts, Gneiss reader/CST, and deterministic formatter.
+- [docs/stage3-contract.md](docs/stage3-contract.md) — Stage 3–4 specification: self-hosted `compiler/gneiss/compiler/*` front end, bit-exact `TypeId` hashing, purely functional Union-Find, differential parity, and Stage 1 → 2 → 3 fixed-point bootstrap.
 - [docs/stage5-contract.md](docs/stage5-contract.md) — Stage 5–6 specification: Slynk/nREPL-style live server, reclaimable `CodeStore`, multi-granularity updates (`eval`, `define-form`, `load-module`, `load-project`), incompatible-change repair protocol, editor/agent info layer, closure inspection, revision GC, and S-expr wire protocol.
+
+- [docs/projects-contract.md](docs/projects-contract.md) — external project manifests, three-tier sysroots, launcher discovery, formatter command, and Emacs project UX.
 
 ### Bootstrap Roadmap
 | Stage | Deliverable | Status |
@@ -40,8 +42,8 @@ Read these before making architectural or language changes:
 - **No silent spec drift:** Do not add deferred features (macros, type classes, structural/row-polymorphic records, built-in n-ary tuples, guards, or-patterns, mutable refs, concurrency) or alter surface/primitive semantics without updating `docs/core-contract.md`.
 - **Baseline file:** Leave `examples/basic.gneiss` untouched unless explicitly requested.
 
-### Gneiss Implementation Standards (`lib/gneiss/**`)
-Gneiss runs on an unoptimized bytecode VM with no constant hoisting, allocation elision, or slice fusion. Every Gneiss module in `lib/gneiss/` must respect the VM cost model:
+### Gneiss Implementation Standards (`stdlib/`, `tools/`, `compiler/`)
+Gneiss runs on an unoptimized bytecode VM with no constant hoisting, allocation elision, or slice fusion. Every Gneiss module in `stdlib/`, `tools/`, and `compiler/` must respect the VM cost model:
 - **No hidden $O(N^2)$ sequence or tree traps:**
   - Never call `vec-slice`, `vec-concat`, or `str-slice-bytes` inside a loop or recursion to shrink/grow a sequence — pass `(vec, start, end)` indices or accumulate with `vec.VecBuilder` / `str.StrBuilder` / `list.List`.
   - Never run a whole-subtree validation or traversal pass (`check-linear`, `free-vars`, `zonk`, `deps`) inside every recursive AST/IR node — run it once at the boundary or thread an accumulator single-pass.
@@ -60,6 +62,7 @@ Gneiss runs on an unoptimized bytecode VM with no constant hoisting, allocation 
 - `src/types/` — rank-1 HM inference with rigid skolem scoped type variables (`infer.rs`), pattern-matrix exhaustiveness and flat decision-tree compilation (`exhaust.rs`), Core lowering helpers (`lower.rs`).
 - `src/core/` — Core IR (`ir.rs`) and independent verifier (`verify.rs`).
 - `src/vm/` — bytecode (`bytecode.rs`), compiler (`compile.rs`), GC heap (`heap.rs`), primitive signatures (`prims.rs`), primitive execution (`runtime_prims.rs`), VM loop (`vm.rs`).
+- `src/project.rs` — launcher-only manifest parsing, dependency roots, and sysroot discovery; resolver APIs remain pure.
 - `src/main.rs` — CLI (`gneiss check <file>`, `gneiss run <file> [-- args...]`); runs Gneiss's `main : [String] -> Int` and maps the returned `i64` cleanly to OS `ExitCode`.
 - `tests/` — end-to-end conformance (`conformance.rs`, `fixtures/`), trust-boundary verification (`core_verify.rs`), primitives (`primitives.rs`), GC (`gc.rs`), CLI (`cli.rs`).
 

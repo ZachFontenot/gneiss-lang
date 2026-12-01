@@ -264,7 +264,7 @@ in initial repair responses, candidate status, updated/rebased outcomes, and
 - Sessions retain ordered search roots (`set_search_roots` / `with_search_roots`, empty by default). `load-module` discovers missing imports transitively using `a.b.c` → `a/b/c.gneiss`, searching the submitted path's parent before configured roots. The incoming buffer and discovered sources publish atomically; disk sources never replace loaded live modules. Cycles and missing imports retain normal resolver diagnostics and spans.
 - Every startup mode retains `--root` / `-I` for subsequent loads. An unreadable explicit entry is a CLI error; a readable but broken entry starts on `(module user)` at generation 1 and opens Candidate #1 with its source locations. Repairing that candidate publishes generation 2.
 - `status` preserves `gen`, `modules`, `roots`, and `candidates`, appending `(open-candidates (<id>...))` in ascending order (or `(open-candidates ())`).
-- Emacs `gneiss-jack-in` defaults to no entry and `user[g1]>`, even from a broken buffer. A prefix argument or explicit programmatic file opts into entry loading; startup candidates immediately display the repair buffer. True startup failures display fresh server stderr. `C-c C-k` loads buffers and missing imports; `C-c C-c` only splices definitions and reports `unknown-module` for unloaded buffers.
+- Emacs `gneiss-jack-in` passes no explicit entry; project discovery uses a manifest default entry when present, otherwise starts `user[g1]>`, even from a broken buffer. A prefix argument or explicit programmatic file opts into entry loading; startup candidates immediately display the repair buffer. True startup failures display fresh server stderr. `C-c C-k` loads buffers and missing imports; `C-c C-c` only splices definitions and reports `unknown-module` for unloaded buffers.
 - `gneiss serve --stdio [--root <dir>]... [<entry.gneiss>]` — reads S-expr requests from stdin, writes S-expr responses to stdout (flushed per response; program `io-println` output is captured into the `eval` response's `stdout` field rather than corrupting the protocol stream!).
 - `gneiss serve --listen 127.0.0.1:<port> [--root <dir>]... [<entry.gneiss>]` — binds localhost TCP (port `0` prints the bound `(server-ready (port <N>))` line to stdout for zero-race Emacs/harness startup!) and handles sequential session requests on a connection.
 
@@ -397,7 +397,7 @@ response before terminating the server.
 
 The CLI requires exactly one of `--stdio` or `--listen <loopback-address:port>`.
 Repeated `--root` / `-I` directories resolve an optional entry's complete module
-graph. Without an entry or committed manifest, `(module user)` provides an
+graph. Without an explicit/project-default entry or committed manifest, `(module user)` provides an
 immediately usable session. `--manifest <dir>` restores committed sources when
 present; otherwise startup loads the entry or default module. Successful live
 publications and repair commits persist through atomic manifest saves. Transient

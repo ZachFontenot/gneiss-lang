@@ -46,8 +46,9 @@ fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 fn modules() -> Vec<PathBuf> {
-    let mut paths: Vec<_> = fs::read_dir(root().join("lib/gneiss"))
-        .unwrap()
+    let mut paths: Vec<_> = ["stdlib", "tools"]
+        .into_iter()
+        .flat_map(|tier| fs::read_dir(root().join(tier).join("gneiss")).unwrap())
         .map(|p| p.unwrap().path())
         .filter(|p| p.extension().is_some_and(|x| x == "gneiss"))
         .collect();
@@ -55,7 +56,15 @@ fn modules() -> Vec<PathBuf> {
     paths
 }
 fn checked(path: &Path) -> gneiss::core::ir::CoreProgram {
-    let resolved = resolve::load_with_roots(path, &[root().join("lib")]).unwrap();
+    let resolved = resolve::load_with_roots(
+        path,
+        &[
+            root().join("compiler"),
+            root().join("tools"),
+            root().join("stdlib"),
+        ],
+    )
+    .unwrap();
     let core = infer::infer(&resolved).unwrap();
     verify::verify(&core).unwrap();
     core
@@ -709,8 +718,12 @@ fn formatter_deep_structural_inputs_use_bounded_vm_frames() {
 fn cli(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_gneiss"))
         .args(["run", "--root"])
-        .arg(root().join("lib"))
-        .arg(root().join("lib/gneiss/fmt-cli.gneiss"))
+        .arg(root().join("compiler"))
+        .arg("--root")
+        .arg(root().join("tools"))
+        .arg("--root")
+        .arg(root().join("stdlib"))
+        .arg(root().join("tools/gneiss/fmt-cli.gneiss"))
         .arg("--")
         .args(args)
         .output()

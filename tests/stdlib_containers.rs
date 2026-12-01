@@ -37,7 +37,7 @@ fn run(name: &str, imports: &str, definitions: &str, body: &str) -> usize {
         NEXT.fetch_add(1, Ordering::Relaxed)
     )));
     fs::write(&input.0, &source).unwrap();
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("lib");
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("stdlib");
     let program = resolve::load_with_roots(&input.0, &[root]).unwrap();
     let core = infer::infer(&program).unwrap();
     let mut vm = Vm::new(compile::compile(&core).unwrap());

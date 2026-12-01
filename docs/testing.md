@@ -175,3 +175,33 @@ connecting; they never guess a free port or use startup sleeps. Wire tests own
 transport framing and operation routing while the in-process suites above remain
 the detailed owners of kernel semantics. Inspect individual server/CLI test times;
 these small cases should remain below 0.5 seconds without timing assertions.
+
+## External projects and three-tier sysroot checkpoint
+
+`tests/projects.rs` owns PRJ-P1–P6 / PRJ-N1–N5: external scripts and projects,
+manifest diagnostics with exact spans, path dependency graphs, package isolation,
+root precedence, installed/environment/development sysroot discovery, formatter
+commands, and stdio import discovery. Fixtures live outside the repository with
+RAII cleanup; environment overrides are confined to subprocesses. Existing
+resolver and compiler inventory guards cover all 32 modules across the three
+roots. The span utility behavior tests remain in `tests/stdlib.rs` with an explicit
+tools root; their assertions are unchanged.
+
+The verification run used `cargo test -- --test-threads=1 --nocapture` with no
+concurrent build/test process: 345 tests passed, with 67.60 seconds summed test
+binary execution time (build time excluded). A serial-output observer measured
+per-case wall time, including any shared harness initialization. The only cases
+above the 2-second debug review threshold were:
+
+- S3-N6: 23.73 seconds, including the shared three-generation compiler bootstrap.
+- S3-P5/P6: 5.98 seconds, including the full Stage 2 compiler self-check.
+- Self-hosted formatter CLI compilation and artifact execution: 2.0003 seconds.
+
+These retain the existing fixed-point/trust-boundary and actual-entry execution
+coverage described above; no tests were removed or assertions weakened. The new
+project acceptance cases took at most 0.52 seconds. All 32 Gneiss source files
+are byte-identical moves, so the migration introduces no sequence-copy loops,
+repeated subtree passes, hot constant allocations, or duplicated Gneiss branches.
+Manifest traversal uses canonical directory identities and visits each completed
+dependency once; ordered sets preserve deterministic root precedence. Rust and
+Gneiss language resolver implementations remain unchanged.

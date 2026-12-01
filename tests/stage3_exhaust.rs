@@ -57,7 +57,8 @@ fn inferred(source: &str) -> Result<CoreProgram, gneiss::diag::Diagnostic> {
     let temp = Temp::new();
     let resolved = resolve::load_with_roots(
         &temp.write(source),
-        &[PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("lib")],
+        &["compiler", "tools", "stdlib"]
+            .map(|tier| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(tier)),
     )
     .unwrap();
     infer::infer(&resolved)
@@ -507,9 +508,12 @@ fn s3_n3_and_n5_diagnostics_match_reason_and_exact_span() {
         let (actual, _) = call(&format!("negative{i}"));
         let s = n.error.span;
         let expected_span = format!("{}:{}:{}:", s.file_id, s.start, s.end);
-        let actual_reason = actual
-            .strip_prefix(&expected_span)
-            .unwrap_or_else(|| panic!("span mismatch for {}: got {actual}, want {expected_span}", n.source));
+        let actual_reason = actual.strip_prefix(&expected_span).unwrap_or_else(|| {
+            panic!(
+                "span mismatch for {}: got {actual}, want {expected_span}",
+                n.source
+            )
+        });
         assert!(
             n.error.message.starts_with(actual_reason),
             "{}: self-hosted reason {:?} not a prefix of Rust diagnostic {:?}",

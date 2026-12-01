@@ -237,15 +237,68 @@
   "Directory containing `gneiss-mode-test.el'.")
 
 (ert-deftest gneiss-mode-parses-all-stdlib-files ()
-  (let* ((stdlib-dir (expand-file-name "../lib/gneiss" gneiss-test--dir))
-         (files (directory-files stdlib-dir t "\\.gneiss\\'")))
-    (should (>= (length files) 7))
+  (let ((files (cl-loop for root in '("stdlib" "tools" "compiler")
+                        append (directory-files-recursively
+                                (expand-file-name (concat "../" root) gneiss-test--dir)
+                                "\\.gneiss\\'"))))
+    (should (= (length files) 32))
     (dolist (file files)
       (with-temp-buffer
         (insert-file-contents file)
         (gneiss-mode)
         (font-lock-ensure)
         (check-parens)))))
+
+(ert-deftest gneiss-mode-project-manifest-priority ()
+  (let* ((root (make-temp-file "gneiss-project-" t))
+         (nested (expand-file-name "nested/src" root)))
+    (unwind-protect
+        (progn
+          (make-directory nested t)
+          (write-region "" nil (expand-file-name "gneiss-project.sexp" root) nil 'silent)
+          (write-region "" nil (expand-file-name "nested/Cargo.toml" root) nil 'silent)
+          (should (equal (gneiss-mode--project-root (expand-file-name "main.gneiss" nested))
+                         (file-name-as-directory root))))
+      (delete-directory root t))))
+
+(ert-deftest gneiss-mode-unconnected-load-prompt ()
+  (dolist (accept '(nil t))
+    (with-temp-buffer
+      (gneiss-mode)
+      (setq buffer-file-name (expand-file-name "main.gneiss" temporary-file-directory))
+      (let ((source (current-buffer)) prompt started loaded)
+        (cl-letf (((symbol-function 'y-or-n-p)
+                   (lambda (text) (setq prompt text) accept))
+                  ((symbol-function 'gneiss-jack-in)
+                   (lambda (root &optional _file)
+                     (setq started root)
+                     (set-buffer (get-buffer-create " *gneiss-test-repl*"))))
+                  ((symbol-function 'gneiss-live-load-module)
+                   (lambda () (interactive) (setq loaded (current-buffer)))))
+          (unwind-protect
+              (progn
+                (call-interactively (key-binding (kbd "C-c C-k")))
+                (should (string-match-p "No live Gneiss REPL for project .*Jack in now?" prompt))
+                (if accept
+                    (progn (should started) (should (eq loaded source)))
+                  (should-not started) (should-not loaded)))
+            (when-let* ((buffer (get-buffer " *gneiss-test-repl*")))
+              (kill-buffer buffer))))))))
+
+(ert-deftest gneiss-mode-format-uses-first-class-command ()
+  (with-temp-buffer
+    (gneiss-mode)
+    (setq buffer-file-name (expand-file-name "with spaces.gneiss" temporary-file-directory))
+    (let ((gneiss-sysroot-dir "/a sysroot") called reverted)
+      (cl-letf (((symbol-function 'gneiss-mode--resolve-executable) (lambda () "/bin/gneiss"))
+                ((symbol-function 'call-process)
+                 (lambda (program _in _out _display &rest args)
+                   (setq called (cons program args)) 0))
+                ((symbol-function 'revert-buffer) (lambda (&rest _) (setq reverted t))))
+        (gneiss-format-buffer)
+        (should (equal called (list "/bin/gneiss" "fmt" "--sysroot" "/a sysroot"
+                                    "--write" buffer-file-name)))
+        (should reverted)))))
 
 (provide 'gneiss-mode-test)
 ;;; gneiss-mode-test.el ends here

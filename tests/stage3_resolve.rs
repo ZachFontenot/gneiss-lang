@@ -343,7 +343,15 @@ impl Harness {
     fn new(source: &str) -> Self {
         let temp = Temp::new();
         let path = temp.write("test.gneiss", source);
-        let resolved = resolve::load_with_roots(&path, &[root().join("lib")]).unwrap();
+        let resolved = resolve::load_with_roots(
+            &path,
+            &[
+                root().join("compiler"),
+                root().join("tools"),
+                root().join("stdlib"),
+            ],
+        )
+        .unwrap();
         let core = infer::infer(&resolved).unwrap();
         verify::verify(&core).unwrap();
         let ctors = core
@@ -414,6 +422,7 @@ const RESOLVER_HARNESS: &str = r#"(module test)
 (define join r.path-join)
 (define (load path roots) (report (r.load-with-roots path [roots])))
 (define (load-roots path first second) (report (r.load-with-roots path [first second])))
+(define (load-three-roots path first second third) (report (r.load-with-roots path [first second third])))
 (define (groups text)
  (match (r.resolve-source text)
   [(Pair _ (Ok program)) (vec.map (fn [m] (r.groups (r.resolved-module-defs m))) (r.resolved-program-modules program))]
@@ -473,10 +482,11 @@ fn assert_load(path: &Path, roots: &[PathBuf]) {
         .collect::<Vec<_>>();
     assert_nodes(
         &resolver().call(
-            if roots.len() == 1 {
-                "load"
-            } else {
-                "load-roots"
+            match roots.len() {
+                1 => "load",
+                2 => "load-roots",
+                3 => "load-three-roots",
+                count => panic!("unsupported root count: {count}"),
             },
             &args,
         ),
@@ -783,48 +793,52 @@ mod library_entries {
             $(#[test]
             fn $name() {
                 let _time = Timing::new(concat!("resolve ", $path));
-                assert_load(&root().join($path), &[root().join("lib")]);
+                assert_load(&root().join($path), &[root().join("compiler"), root().join("tools"), root().join("stdlib")]);
             })+
         };
     }
     entries! {
-        char => "lib/gneiss/char.gneiss",
-        fmt => "lib/gneiss/fmt.gneiss",
-        fmt_cli => "lib/gneiss/fmt-cli.gneiss",
-        list => "lib/gneiss/list.gneiss",
-        option => "lib/gneiss/option.gneiss",
-        int => "lib/gneiss/int.gneiss",
-        pair => "lib/gneiss/pair.gneiss",
-        ord => "lib/gneiss/ord.gneiss",
-        reader => "lib/gneiss/reader.gneiss",
-        result => "lib/gneiss/result.gneiss",
-        span => "lib/gneiss/span.gneiss",
-        str => "lib/gneiss/str.gneiss",
-        vec => "lib/gneiss/vec.gneiss",
-        int_map => "lib/gneiss/int-map.gneiss",
-        str_map => "lib/gneiss/str-map.gneiss",
-        int_set => "lib/gneiss/int-set.gneiss",
-        str_set => "lib/gneiss/str-set.gneiss",
-        queue => "lib/gneiss/queue.gneiss",
-        map => "lib/gneiss/map.gneiss",
-        set => "lib/gneiss/set.gneiss",
-        heap => "lib/gneiss/heap.gneiss",
-        compiler_ast => "lib/gneiss/compiler/ast.gneiss",
-        compiler_cli => "lib/gneiss/compiler/cli.gneiss",
-        compiler_core => "lib/gneiss/compiler/core.gneiss",
-        compiler_exhaust => "lib/gneiss/compiler/exhaust.gneiss",
-        compiler_hash => "lib/gneiss/compiler/hash.gneiss",
-        compiler_infer => "lib/gneiss/compiler/infer.gneiss",
-        compiler_parser => "lib/gneiss/compiler/parser.gneiss",
-        compiler_prims => "lib/gneiss/compiler/prims.gneiss",
-        compiler_resolve => "lib/gneiss/compiler/resolve.gneiss",
-        compiler_sexp => "lib/gneiss/compiler/sexp.gneiss",
-        compiler_uf => "lib/gneiss/compiler/uf.gneiss",
+        char => "stdlib/gneiss/char.gneiss",
+        fmt => "tools/gneiss/fmt.gneiss",
+        fmt_cli => "tools/gneiss/fmt-cli.gneiss",
+        list => "stdlib/gneiss/list.gneiss",
+        option => "stdlib/gneiss/option.gneiss",
+        int => "stdlib/gneiss/int.gneiss",
+        pair => "stdlib/gneiss/pair.gneiss",
+        ord => "stdlib/gneiss/ord.gneiss",
+        reader => "tools/gneiss/reader.gneiss",
+        result => "stdlib/gneiss/result.gneiss",
+        span => "tools/gneiss/span.gneiss",
+        str => "stdlib/gneiss/str.gneiss",
+        vec => "stdlib/gneiss/vec.gneiss",
+        int_map => "stdlib/gneiss/int-map.gneiss",
+        str_map => "stdlib/gneiss/str-map.gneiss",
+        int_set => "stdlib/gneiss/int-set.gneiss",
+        str_set => "stdlib/gneiss/str-set.gneiss",
+        queue => "stdlib/gneiss/queue.gneiss",
+        map => "stdlib/gneiss/map.gneiss",
+        set => "stdlib/gneiss/set.gneiss",
+        heap => "stdlib/gneiss/heap.gneiss",
+        compiler_ast => "compiler/gneiss/compiler/ast.gneiss",
+        compiler_cli => "compiler/gneiss/compiler/cli.gneiss",
+        compiler_core => "compiler/gneiss/compiler/core.gneiss",
+        compiler_exhaust => "compiler/gneiss/compiler/exhaust.gneiss",
+        compiler_hash => "compiler/gneiss/compiler/hash.gneiss",
+        compiler_infer => "compiler/gneiss/compiler/infer.gneiss",
+        compiler_parser => "compiler/gneiss/compiler/parser.gneiss",
+        compiler_prims => "compiler/gneiss/compiler/prims.gneiss",
+        compiler_resolve => "compiler/gneiss/compiler/resolve.gneiss",
+        compiler_sexp => "compiler/gneiss/compiler/sexp.gneiss",
+        compiler_uf => "compiler/gneiss/compiler/uf.gneiss",
     }
 
     #[test]
     fn every_library_entry_has_a_case() {
-        let actual = library::sources(&root().join("lib/gneiss"));
+        let mut actual = ["stdlib", "tools", "compiler"]
+            .into_iter()
+            .flat_map(|tier| library::sources(&root().join(tier).join("gneiss")))
+            .collect::<Vec<_>>();
+        actual.sort();
         let mut expected: Vec<_> = PATHS.iter().map(|path| root().join(path)).collect();
         expected.sort();
         assert_eq!(
