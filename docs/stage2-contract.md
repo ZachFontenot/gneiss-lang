@@ -5,7 +5,7 @@ This document specifies **Stage 2** of the Gneiss bootstrap roadmap (see [langua
 1. Stage 1 foundation hardening (pre-flight fixes before building Stage 2)
 2. Repository layout, source roots, and `gneiss.*` module naming
 3. Canonical S-expression Core IR interchange format and CLI commands
-4. Gneiss standard library (`lib/gneiss/*.gneiss`) and complexity invariants
+4. Gneiss standard library (`stdlib/gneiss/*.gneiss`) and complexity invariants
 5. Gneiss reader (`gneiss.reader`) and deterministic formatter (`gneiss.fmt`, `gneiss.fmt-cli`)
 6. Concrete positive and negative acceptance cases (`S2-P1`–`S2-P6`, `S2-N1`–`S2-N5`)
 
@@ -35,20 +35,20 @@ Before building Stage 2 modules on top of the Rust seed, fix the following found
 
 ## 2. Repository Layout & Module Naming
 
-All Stage 2 Gneiss modules live under the `lib/` source root with the `gneiss.` module prefix:
+Stage 2 Gneiss modules live under the `stdlib/` and opt-in `tools/` source roots with the `gneiss.` module prefix:
 
 | Module | File | Role |
 | --- | --- | --- |
-| `gneiss.option` | `lib/gneiss/option.gneiss` | Option combinators |
-| `gneiss.result` | `lib/gneiss/result.gneiss` | Result combinators |
-| `gneiss.list` | `lib/gneiss/list.gneiss` | Immutable singly-linked `List a` |
-| `gneiss.char` | `lib/gneiss/char.gneiss` | ASCII/lexical character classification & hex parsing |
-| `gneiss.vec` | `lib/gneiss/vec.gneiss` | Vector utilities & $O(N \log N)$ `VecBuilder` |
-| `gneiss.str` | `lib/gneiss/str.gneiss` | UTF-8 string utilities, escaping & $O(N \log N)$ `StrBuilder` |
-| `gneiss.span` | `lib/gneiss/span.gneiss` | `Span`, `Pos`, $O(\log L)$ `LineIndex`, span-rendered `Diagnostic` |
-| `gneiss.reader` | `lib/gneiss/reader.gneiss` | Delimiter-preserving S-expr & comment-preserving CST reader |
-| `gneiss.fmt` | `lib/gneiss/fmt.gneiss` | Deterministic comment-preserving source formatter |
-| `gneiss.fmt-cli` | `lib/gneiss/fmt-cli.gneiss` | CLI entrypoint (`main : [String] -> Int`) for formatting files |
+| `gneiss.option` | `stdlib/gneiss/option.gneiss` | Option combinators |
+| `gneiss.result` | `stdlib/gneiss/result.gneiss` | Result combinators |
+| `gneiss.list` | `stdlib/gneiss/list.gneiss` | Immutable singly-linked `List a` |
+| `gneiss.char` | `stdlib/gneiss/char.gneiss` | ASCII/lexical character classification & hex parsing |
+| `gneiss.vec` | `stdlib/gneiss/vec.gneiss` | Vector utilities & $O(N \log N)$ `VecBuilder` |
+| `gneiss.str` | `stdlib/gneiss/str.gneiss` | UTF-8 string utilities, escaping & $O(N \log N)$ `StrBuilder` |
+| `gneiss.span` | `tools/gneiss/span.gneiss` | `Span`, `Pos`, $O(\log L)$ `LineIndex`, span-rendered `Diagnostic` |
+| `gneiss.reader` | `tools/gneiss/reader.gneiss` | Delimiter-preserving S-expr & comment-preserving CST reader |
+| `gneiss.fmt` | `tools/gneiss/fmt.gneiss` | Deterministic comment-preserving source formatter |
+| `gneiss.fmt-cli` | `tools/gneiss/fmt-cli.gneiss` | CLI entrypoint (`main : [String] -> Int`) for formatting files |
 
 Module dependencies must remain strictly acyclic (matching [core-contract.md §4](core-contract.md)):
 
@@ -148,7 +148,7 @@ CoreDefault  ::= "(none)" | "(some" CoreExpr ")"
 
 ---
 
-## 4. Gneiss Standard Library (`lib/gneiss/*.gneiss`)
+## 4. Gneiss Standard Library (`stdlib/gneiss/*.gneiss`)
 
 All stdlib APIs follow Gneiss conventions: **curried**, **data-last**, explicit `export` lists, and explicit `decl` signatures on exported functions.
 
@@ -221,10 +221,10 @@ One shared lexer/reader implementation serves both the Stage 2 formatter and the
   1. **Idempotence:** `format-source 0 (format-source 0 src) == format-source 0 src`.
   2. **Semantic equivalence:** `read 0 (format-source 0 src)` produces the exact same `Sexp` structure (delimiters, atoms, literals) as `read 0 src` modulo spans.
   3. **Comment preservation:** Every `;` comment in `src` is preserved in order in the formatted output.
-- **CLI (`lib/gneiss/fmt-cli.gneiss`):**
-  - `gneiss run --root lib lib/gneiss/fmt-cli.gneiss -- <file>` — prints formatted source to stdout (exit 0), or prints rendered span diagnostic to stderr (exit 1).
-  - `gneiss run --root lib lib/gneiss/fmt-cli.gneiss -- --check <file>...` — exits 0 if all files are already canonically formatted; exits 1 and reports unformatted paths on stderr otherwise.
-  - `gneiss run --root lib lib/gneiss/fmt-cli.gneiss -- --write <file>...` — formats each file in place if changed; on parse error, does not overwrite the file and exits 1.
+- **CLI (`tools/gneiss/fmt-cli.gneiss`):**
+  - `gneiss fmt <file>` — prints formatted source to stdout (exit 0), or prints rendered span diagnostic to stderr (exit 1).
+  - `gneiss fmt --check <file>...` — exits 0 if all files are already canonically formatted; exits 1 and reports unformatted paths on stderr otherwise.
+  - `gneiss fmt --write <file>...` — formats each file in place if changed; on parse error, does not overwrite the file and exits 1.
 
 ---
 
@@ -234,14 +234,14 @@ One shared lexer/reader implementation serves both the Stage 2 formatter and the
 
 - **S2-P1 (Core S-expr exact round-trip & execution):** For every Stage 0 positive conformance fixture (`P1`–`P6`) and multi-module program, `emit-core` → `parse_core` equals the in-memory `CoreProgram`, `format_core` is idempotent, `verify-core` exits 0, and `run-core` produces the identical stdout and exit code as `run`.
 - **S2-P2 (High-bit `TypeId(u64)` interchange):** A `CoreProgram` containing an ADT with `TypeId(0xfedc_ba98_7654_3210)` (top bit set, exceeding `i64::MAX`) round-trips losslessly through `format_core` / `parse_core` and passes `core::verify`.
-- **S2-P3 (Source-root loading):** A Gneiss file located outside `lib/` imports `(import gneiss.vec as vec)` and `(import gneiss.str as str)` and runs cleanly via `gneiss run --root lib <file>`.
+- **S2-P3 (Source-root loading):** A Gneiss file located outside `stdlib/` imports `(import gneiss.vec as vec)` and `(import gneiss.str as str)` and runs cleanly via `gneiss run --root stdlib <file>` (or automatic stdlib discovery).
 - **S2-P4 (Non-quadratic scale tests):** Running on the seed VM completes well within test budgets without stack overflow:
   - Building a 10,000-element vector via `gneiss.vec.builder-*`
   - Building a 10,000-chunk string via `gneiss.str.builder-*`
   - Scanning a 50,000-byte string via `str-byte-at`
   - Performing 5,000 lookups in a 2,000-entry `IntMap` / `StrMap`
-- **S2-P5 (Differential reader parity):** `gneiss.reader.read` produces the exact same tokens, delimiters, literals (including `i64::MIN`, `#\u{1f600}`, UTF-8 strings, operator identifiers), and UTF-8 byte spans as Rust's `src/syntax/lexer.rs` on all Stage 0 fixtures, all `lib/gneiss/*.gneiss` files, and `emit-core` outputs.
-- **S2-P6 (Formatter self-hosting dogfood):** `gneiss.fmt-cli --check` passes on every file in `lib/gneiss/*.gneiss` (formatting its own source!), preserves all comments, satisfies `fmt(fmt(x)) == fmt(x)`, and preserves exact `read` semantics.
+- **S2-P5 (Differential reader parity):** `gneiss.reader.read` produces the exact same tokens, delimiters, literals (including `i64::MIN`, `#\u{1f600}`, UTF-8 strings, operator identifiers), and UTF-8 byte spans as Rust's `src/syntax/lexer.rs` on all Stage 0 fixtures, all `stdlib/gneiss/*.gneiss` and `tools/gneiss/*.gneiss` files, and `emit-core` outputs.
+- **S2-P6 (Formatter self-hosting dogfood):** `gneiss.fmt-cli --check` passes on every file in `stdlib/gneiss/*.gneiss` and `tools/gneiss/*.gneiss` (formatting its own source!), preserves all comments, satisfies `fmt(fmt(x)) == fmt(x)`, and preserves exact `read` semantics.
 
 ### 6.2 Negative Cases (`S2-N1`–`S2-N5`)
 

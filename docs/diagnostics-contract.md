@@ -56,7 +56,7 @@ Add one shared Gneiss type printer (`format_core_type(ty, types)` or `src/types/
 - Functions: right-associative `a -> b -> c`, parenthesizing arrows on the left: `(a -> b) -> c`
 - ADTs: `Option Int`, `Result String Int`, `Pair Int Bool`, parenthesizing applied ADT args when nested (`Option (Option Int)`)
 - Type variables: deterministic readable names (`a`, `b`, `c`, ..., `t1`, ...) per formatted diagnostic; rigid type variables preserve their user-written annotation name where available (or `a` with rigid explanation).
-- Update `lib/gneiss/compiler/infer.gneiss` to also render readable Gneiss primitive/type names (`Int`, `Bool`, `Unit`, `Char`, `String`, `[...]`, `... -> ...`) instead of `Prim(...)` so Stage 1 and Stage 3 stay aligned.
+- Update `compiler/gneiss/compiler/infer.gneiss` to also render readable Gneiss primitive/type names (`Int`, `Bool`, `Unit`, `Char`, `String`, `[...]`, `... -> ...`) instead of `Prim(...)` so Stage 1 and Stage 3 stay aligned.
 
 ---
 

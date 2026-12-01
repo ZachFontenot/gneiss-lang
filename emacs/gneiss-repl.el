@@ -206,6 +206,18 @@ errors to Lisp callers."
   (condition-case err
       (let* ((status (gneiss-repl-request-sync 'status nil s))
              (open-candidates (gneiss-repl--field 'open-candidates status)))
+        (gneiss-repair--refresh-modules s)
+        (let* ((modules (gneiss-repl--session-module-list s))
+               (source-module (gneiss-live--module t)))
+          (unless (assoc (gneiss-repl--session-module s) modules)
+            ;; A manifest entry may replace the default user module entirely.
+            (setf (gneiss-repl--session-module s)
+                  (or (car (assoc source-module modules))
+                      (car (cl-find-if (lambda (module)
+                                         (not (string-prefix-p "gneiss." (car module))))
+                                       modules))
+                      (caar modules) "user"))
+            (gneiss-repl--refresh-prompt s)))
         (dolist (b (buffer-list))
           (with-current-buffer b (gneiss-repl--maybe-enable)))
         (pop-to-buffer "*gneiss-repl*")
@@ -227,14 +239,15 @@ errors to Lisp callers."
 ;;;###autoload
 (defun gneiss-jack-in (&optional root file)
   "Start a stdio server for ROOT, optionally loading FILE.
-Interactively start in user; with a prefix argument load the current file."
+Use the project default entry or user; with a prefix load the current file."
   (interactive (list nil (and current-prefix-arg buffer-file-name)))
   (gneiss-live--with-error-report
     (let* ((root (file-name-as-directory (expand-file-name (or root (gneiss-mode--project-root (or file buffer-file-name))))))
            (module (if file (gneiss-live--module) "user")) (default-directory root)
            (s (gneiss-repl--make-session :root root :module module :owned t))
-           (args (cl-loop for path in (gneiss-mode--source-directories root)
-                          append (list "--root" path))))
+           (args (append (gneiss-mode--sysroot-args)
+                         (cl-loop for path in (gneiss-mode--source-directories root)
+                                  append (list "--root" path)))))
       (when gneiss-repl--session (gneiss-disconnect))
       (with-current-buffer (get-buffer-create "*gneiss-server-stderr*")
         (let ((inhibit-read-only t)) (erase-buffer)))

@@ -52,11 +52,21 @@ fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 fn modules() -> Vec<PathBuf> {
-    library::sources(&root().join("lib/gneiss"))
+    ["stdlib", "tools", "compiler"]
+        .into_iter()
+        .flat_map(|tier| library::sources(&root().join(tier).join("gneiss")))
+        .collect()
 }
 fn checked(path: &Path) -> CoreProgram {
-    let resolved = resolve::load_with_roots(path, &[root().join("lib")])
-        .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let resolved = resolve::load_with_roots(
+        path,
+        &[
+            root().join("compiler"),
+            root().join("tools"),
+            root().join("stdlib"),
+        ],
+    )
+    .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     let core = infer::infer(&resolved).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     verify::verify(&core).unwrap();
     core
@@ -268,7 +278,7 @@ fn parser_harness() -> &'static Harness {
 fn compiler_modules() -> Vec<PathBuf> {
     modules()
         .into_iter()
-        .filter(|p| p.starts_with(root().join("lib/gneiss/compiler")))
+        .filter(|p| p.starts_with(root().join("compiler/gneiss/compiler")))
         .collect()
 }
 #[test]
@@ -281,7 +291,7 @@ fn all_compiler_modules_cross_the_trust_boundary() {
     // covered by their dedicated suites.
     let mut source = String::from("(module test)\n");
     for (index, path) in paths.iter().enumerate() {
-        let relative = path.strip_prefix(root().join("lib")).unwrap();
+        let relative = path.strip_prefix(root().join("compiler")).unwrap();
         let module = relative
             .with_extension("")
             .to_str()
@@ -290,7 +300,15 @@ fn all_compiler_modules_cross_the_trust_boundary() {
         source.push_str(&format!("(import {module} as dependency{index})\n"));
     }
     let temp = Temp::new();
-    let resolved = resolve::load_with_roots(&temp.write(&source), &[root().join("lib")]).unwrap();
+    let resolved = resolve::load_with_roots(
+        &temp.write(&source),
+        &[
+            root().join("compiler"),
+            root().join("tools"),
+            root().join("stdlib"),
+        ],
+    )
+    .unwrap();
     let loaded: std::collections::BTreeSet<_> = resolved
         .sources
         .iter()
@@ -314,8 +332,12 @@ fn all_compiler_modules_are_self_formatted() {
     let paths = compiler_modules();
     let output = Command::new(env!("CARGO_BIN_EXE_gneiss"))
         .args(["run", "--root"])
-        .arg(root().join("lib"))
-        .arg(root().join("lib/gneiss/fmt-cli.gneiss"))
+        .arg(root().join("compiler"))
+        .arg("--root")
+        .arg(root().join("tools"))
+        .arg("--root")
+        .arg(root().join("stdlib"))
+        .arg(root().join("tools/gneiss/fmt-cli.gneiss"))
         .args(["--", "--check"])
         .args(&paths)
         .output()

@@ -2,7 +2,7 @@
 
 This document specifies **Stages 3–4** of the Gneiss bootstrap roadmap (see [language-and-bootstrap.md](language-and-bootstrap.md), [core-contract.md](core-contract.md), and [stage2-contract.md](stage2-contract.md)):
 
-1. Architecture & module layout (`lib/gneiss/compiler/*.gneiss`)
+1. Architecture & module layout (`compiler/gneiss/compiler/*.gneiss`)
 2. Bit-exact `TypeId` hashing, purely functional Union-Find & Core dependency invariants
 3. Compiler pass contracts (parser, Core IR + S-expr emitter, resolver, pattern matrix, HM inference, CLI)
 4. Implementation slices (`3.1`–`3.4`, `4.0`)
@@ -14,21 +14,21 @@ This document specifies **Stages 3–4** of the Gneiss bootstrap roadmap (see [l
 
 ## 1. Architecture & Module Layout
 
-All self-hosted compiler modules live under `lib/gneiss/compiler/` with the `gneiss.compiler.*` module prefix, reusing Stage 2's stdlib (`gneiss.{option,result,list,char,vec,str,span}`) and reader (`gneiss.reader`).
+All self-hosted compiler modules live under `compiler/gneiss/compiler/` with the `gneiss.compiler.*` module prefix, reusing Stage 2's stdlib (`gneiss.{option,result,list,char,vec,str}`) and tools (`gneiss.span`, `gneiss.reader`).
 
 | Module | File | Responsibility |
 | --- | --- | --- |
-| `gneiss.compiler.core` | `lib/gneiss/compiler/core.gneiss` | Shared 5-variant `Literal` (including `LitUnit`), Core IR ADTs (`TypeId` as 16-char hex `String`, `CoreType`, `CoreExpr`, `CoreDef`, `CoreProgram`) + `substitute` / `free` / `map-expr` helpers |
-| `gneiss.compiler.ast` | `lib/gneiss/compiler/ast.gneiss` | Surface AST types mirroring `src/syntax/ast.rs` (sharing `core.Literal` and `span.Span`) |
-| `gneiss.compiler.parser` | `lib/gneiss/compiler/parser.gneiss` | S-expr → AST surface parser over `gneiss.reader`, including pattern linearity (`N8`) and syntactic `let`-pattern checks |
-| `gneiss.compiler.prims` | `lib/gneiss/compiler/prims.gneiss` | Canonical prelude `CoreTypeDecl`s (`Option`, `Result`, `Pair`) and primitive `TypeScheme` table matching `src/vm/prims.rs` |
-| `gneiss.compiler.sexp` | `lib/gneiss/compiler/sexp.gneiss` | Canonical Core S-expr emitter (`format-core`) matching `src/core/sexp.rs` byte-for-byte |
-| `gneiss.compiler.hash` | `lib/gneiss/compiler/hash.gneiss` | Bit-exact 4-limb unsigned 64-bit FNV-1a (`hash->hex16`, `hash->u64-dec`, `hex16->dec`) matching `src/resolve.rs` |
-| `gneiss.compiler.resolve` | `lib/gneiss/compiler/resolve.gneiss` | Acyclic multi-file loader (`io-is-file?` + `io-read-file`), exports/record bundles, SCC-aware `TypeId` hashing, `define-record` desugaring, function-only value-cycle checks |
-| `gneiss.compiler.exhaust` | `lib/gneiss/compiler/exhaust.gneiss` | Ordered pattern-matrix specialization, exhaustiveness (`N3`), reachability (`N5`), and flat Core `Case` decision trees |
-| `gneiss.compiler.uf` | `lib/gneiss/compiler/uf.gneiss` | Purely functional Union-Find / substitution store over persistent $O(\log N)$ `IntMap` with path compression |
-| `gneiss.compiler.infer` | `lib/gneiss/compiler/infer.gneiss` | Rank-1 HM inference, rigid scoped skolem type variables, SCC generalization, minimal `CoreDef.deps`, Core lowering |
-| `gneiss.compiler.cli` | `lib/gneiss/compiler/cli.gneiss` | Self-hosted CLI entrypoint (`check` and `emit-core` with `--root` / `-I` and `span.format-diagnostic-in`) |
+| `gneiss.compiler.core` | `compiler/gneiss/compiler/core.gneiss` | Shared 5-variant `Literal` (including `LitUnit`), Core IR ADTs (`TypeId` as 16-char hex `String`, `CoreType`, `CoreExpr`, `CoreDef`, `CoreProgram`) + `substitute` / `free` / `map-expr` helpers |
+| `gneiss.compiler.ast` | `compiler/gneiss/compiler/ast.gneiss` | Surface AST types mirroring `src/syntax/ast.rs` (sharing `core.Literal` and `span.Span`) |
+| `gneiss.compiler.parser` | `compiler/gneiss/compiler/parser.gneiss` | S-expr → AST surface parser over `gneiss.reader`, including pattern linearity (`N8`) and syntactic `let`-pattern checks |
+| `gneiss.compiler.prims` | `compiler/gneiss/compiler/prims.gneiss` | Canonical prelude `CoreTypeDecl`s (`Option`, `Result`, `Pair`) and primitive `TypeScheme` table matching `src/vm/prims.rs` |
+| `gneiss.compiler.sexp` | `compiler/gneiss/compiler/sexp.gneiss` | Canonical Core S-expr emitter (`format-core`) matching `src/core/sexp.rs` byte-for-byte |
+| `gneiss.compiler.hash` | `compiler/gneiss/compiler/hash.gneiss` | Bit-exact 4-limb unsigned 64-bit FNV-1a (`hash->hex16`, `hash->u64-dec`, `hex16->dec`) matching `src/resolve.rs` |
+| `gneiss.compiler.resolve` | `compiler/gneiss/compiler/resolve.gneiss` | Acyclic multi-file loader (`io-is-file?` + `io-read-file`), exports/record bundles, SCC-aware `TypeId` hashing, `define-record` desugaring, function-only value-cycle checks |
+| `gneiss.compiler.exhaust` | `compiler/gneiss/compiler/exhaust.gneiss` | Ordered pattern-matrix specialization, exhaustiveness (`N3`), reachability (`N5`), and flat Core `Case` decision trees |
+| `gneiss.compiler.uf` | `compiler/gneiss/compiler/uf.gneiss` | Purely functional Union-Find / substitution store over persistent $O(\log N)$ `IntMap` with path compression |
+| `gneiss.compiler.infer` | `compiler/gneiss/compiler/infer.gneiss` | Rank-1 HM inference, rigid scoped skolem type variables, SCC generalization, minimal `CoreDef.deps`, Core lowering |
+| `gneiss.compiler.cli` | `compiler/gneiss/compiler/cli.gneiss` | Self-hosted CLI entrypoint (`check` and `emit-core` with `--root` / `-I` and `span.format-diagnostic-in`) |
 
 Module dependencies must remain strictly acyclic:
 
@@ -46,7 +46,7 @@ gneiss.compiler.hash (imports str)
   -> gneiss.compiler.cli (imports resolve, infer, sexp, span, str, vec)
 ```
 
-All `lib/gneiss/compiler/*.gneiss` files must also stay canonically formatted under `lib/gneiss/fmt-cli.gneiss --check`.
+All `compiler/gneiss/compiler/*.gneiss` files must also stay canonically formatted under `tools/gneiss/fmt-cli.gneiss --check`.
 
 ---
 
@@ -86,7 +86,7 @@ All `lib/gneiss/compiler/*.gneiss` files must also stay canonically formatted un
 
 ### 2.3 Determinism, Complexity Budgets & Minimal `CoreDef.deps`
 
-- All `lib/gneiss/compiler/*.gneiss` passes must follow the **Gneiss Implementation Standards** in `AGENTS.md` (no `vec-slice`/`vec-concat` in recursive loops, no repeated per-node subtree traversals, no per-call constant lookup allocations, `StrMap`/`IntMap` instead of linear scans, carried indents/accumulators). Expected pass budgets:
+- All `compiler/gneiss/compiler/*.gneiss` passes must follow the **Gneiss Implementation Standards** in `AGENTS.md` (no `vec-slice`/`vec-concat` in recursive loops, no repeated per-node subtree traversals, no per-call constant lookup allocations, `StrMap`/`IntMap` instead of linear scans, carried indents/accumulators). Expected pass budgets:
   - `parser`: $O(N \log N)$ single-pass AST construction (index-sliced `parse-type` without `vec-slice`, single-boundary `check-linear` rather than per-node, `match` for reserved words, zero-slice identifier casing).
   - `sexp`: $O(N \log N)$ formatting via explicit work stack, carried `indent : String`, and `str.StrBuilder`.
   - `resolve`: $O((V + E) \log V)$ symbol resolution, free-name collection, and Tarjan SCCs over `StrMap`/`IntMap` tables.
@@ -143,7 +143,7 @@ All `lib/gneiss/compiler/*.gneiss` files must also stay canonically formatted un
 - Every `CoreProgram` emitted by `gneiss.compiler.infer` MUST pass Rust's independent `core::verify::verify`.
 
 ### 3.6 Self-Hosted Compiler CLI (`gneiss.compiler.cli`)
-- Invoked on the Rust seed VM via `gneiss run --root lib lib/gneiss/compiler/cli.gneiss -- <subcommand> ...` (or via `gneiss run-core stage1.core -- <subcommand> ...`):
+- Invoked on the Rust seed VM via `gneiss run --root compiler --root tools --root stdlib compiler/gneiss/compiler/cli.gneiss -- <subcommand> ...` (or via `gneiss run-core stage1.core -- <subcommand> ...`):
   - `check [--root <dir> | -I <dir>]... <file>` — resolves, infers, exits `0` on success; on error prints `span.format-diagnostic-in` to stderr and exits `1`.
   - `emit-core [--root <dir> | -I <dir>]... <file>` — resolves, infers, writes `sexp.format-core` to stdout via `io-print`, exits `0`; on error prints `span.format-diagnostic-in` to stderr and exits `1`.
 - Rejects 0-argument invocations, unknown commands, unknown flags, missing or flag-like (`-*`) path arguments for `--root`/`-I`, missing entry file, and extra trailing arguments after `<file>` cleanly on stderr with exit code `1` (matching `src/main.rs`).
@@ -158,25 +158,25 @@ All `lib/gneiss/compiler/*.gneiss` files must also stay canonically formatted un
 | **3.2** | `hash`, `resolve` + `tests/stage3_resolve.rs` | Bit-exact 4-limb FNV-1a `TypeId` hashing, multi-file loader, record desugaring, SCCs, and function-only cycle checks matching `src/resolve.rs` |
 | **3.3** | `exhaust` + `tests/stage3_exhaust.rs` | Ordered pattern-matrix exhaustiveness, reachability, and flat Core `Case` compilation matching `src/types/exhaust.rs` |
 | **3.4** | `uf`, `infer`, `cli` + `tests/stage3_compiler.rs` | Full HM inferencer, scoped skolems, Core lowering, CLI `check`/`emit-core`, and full differential corpus against Rust Stage 0 |
-| **4.0** | `tests/bootstrap.rs` | Stage 0 → Stage 1 → Stage 2 → Stage 3 fixed-point bootstrap (`stage2.core == stage3.core` byte-for-byte) + self-formatting check across all `lib/gneiss/**/*.gneiss` |
+| **4.0** | `tests/bootstrap.rs` | Stage 0 → Stage 1 → Stage 2 → Stage 3 fixed-point bootstrap (`stage2.core == stage3.core` byte-for-byte) + self-formatting check across all `stdlib/gneiss/*.gneiss`, `tools/gneiss/*.gneiss`, and `compiler/gneiss/compiler/*.gneiss` |
 
 ---
 
 ## 5. Acceptance Cases (`S3-P1`–`S3-P6`, `S3-N1`–`S3-N6`)
 
 ### 5.1 Positive Cases
-- **S3-P1 (Parser differential parity):** `gneiss.compiler.parser` parses all Stage 0 positive fixtures (`P1`–`P6`) and every file in `lib/gneiss/**/*.gneiss`, matching Rust `src/syntax/parser.rs` on module headers, imports, exports, type/record declarations, expressions, patterns, types, and spans.
+- **S3-P1 (Parser differential parity):** `gneiss.compiler.parser` parses all Stage 0 positive fixtures (`P1`–`P6`) and every file in `stdlib/gneiss/*.gneiss`, `tools/gneiss/*.gneiss`, and `compiler/gneiss/compiler/*.gneiss`, matching Rust `src/syntax/parser.rs` on module headers, imports, exports, type/record declarations, expressions, patterns, types, and spans.
 - **S3-P2 (Core S-expr byte parity):** `gneiss.compiler.sexp.format-core` emits canonical Core S-expr identical to Rust's `src/core/sexp.rs` (including high-bit `TypeId`s, `i64::MIN`, tricky `Char`/`String` escapes, multiline vs. single-line breaking, and all `CoreExpr`/`CoreType`/`CoreCaseArm` variants) and passes Rust `parse_core` + `verify-core`.
 - **S3-P3 (Bit-exact `TypeId` & resolver parity):** `gneiss.compiler.resolve` produces the **exact same 16-char hex `TypeId`s**, record desugarings, export/import bundles, and SCC groupings as Rust `src/resolve.rs` across single-module, mutually-recursive-type, and multi-module `--root` programs.
-- **S3-P4 (Full Stage 0 differential conformance):** On every positive fixture (`P1`–`P6`), multi-module programs, and all Stage 2 `lib/gneiss/*.gneiss` modules, `gneiss.compiler.cli emit-core` emits Core that:
+- **S3-P4 (Full Stage 0 differential conformance):** On every positive fixture (`P1`–`P6`), multi-module programs, and all Stage 2 `stdlib/gneiss/*.gneiss` and `tools/gneiss/*.gneiss` modules, `gneiss.compiler.cli emit-core` emits Core that:
   1. passes Rust `gneiss verify-core`,
   2. executes via Rust `gneiss run-core` with identical stdout and exit code to Rust Stage 0 `gneiss run`, and
   3. matches Rust Stage 0's inferred top-level `TypeScheme`s up to canonical alpha-renaming of `TyVarId`s by order of first appearance in `scheme.body`.
 - **S3-P5 (Self-hosting Stage 1 builds Stage 2):**
-  1. Stage 0 (Rust `gneiss emit-core --root lib lib/gneiss/compiler/cli.gneiss`) produces `stage1.core` (verified by Rust `verify-core`).
-  2. Stage 1 (`gneiss run-core stage1.core -- emit-core --root lib lib/gneiss/compiler/cli.gneiss`) compiles the entire compiler and emits `stage2.core`, which passes Rust `verify-core`.
+  1. Stage 0 (Rust `gneiss emit-core --root compiler --root tools --root stdlib compiler/gneiss/compiler/cli.gneiss`) produces `stage1.core` (verified by Rust `verify-core`).
+  2. Stage 1 (`gneiss run-core stage1.core -- emit-core --root compiler --root tools --root stdlib compiler/gneiss/compiler/cli.gneiss`) compiles the entire compiler and emits `stage2.core`, which passes Rust `verify-core`.
 - **S3-P6 (Bootstrap fixed point — Stage 2 builds Stage 3 identically):**
-  - Stage 2 (`gneiss run-core stage2.core -- emit-core --root lib lib/gneiss/compiler/cli.gneiss`) emits `stage3.core`, and **`stage2.core == stage3.core` byte-for-byte** (reproducible from a fresh checkout with no private cache). *(Because Stage 1 is emitted by the Rust front end with different `TyVarId`/`LocalId` numbering, `stage2.core == stage3.core` is the true self-hosting fixed point.)* All `lib/gneiss/**/*.gneiss` files pass `fmt-cli --check`.
+  - Stage 2 (`gneiss run-core stage2.core -- emit-core --root compiler --root tools --root stdlib compiler/gneiss/compiler/cli.gneiss`) emits `stage3.core`, and **`stage2.core == stage3.core` byte-for-byte** (reproducible from a fresh checkout with no private cache). *(Because Stage 1 is emitted by the Rust front end with different `TyVarId`/`LocalId` numbering, `stage2.core == stage3.core` is the true self-hosting fixed point.)* All `stdlib/gneiss/*.gneiss`, `tools/gneiss/*.gneiss`, and `compiler/gneiss/compiler/*.gneiss` files pass `fmt-cli --check`.
 
 ### 5.2 Negative Cases
 - **S3-N1 (Parser error parity):** Malformed syntax (odd `let` bindings, reserved module segments, invalid import/export items, missing body expr, duplicate `decl`, mismatched `define-fn` clause arities, invalid casing `N7`) is rejected by `gneiss.compiler.parser` with both expected diagnostic reason substring and exact offending `Span` matching `src/syntax/parser.rs`.

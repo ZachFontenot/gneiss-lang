@@ -30,7 +30,7 @@ fn compile_test(body: &str) -> (Vm, Vec<resolve::SourceFile>) {
     let temp = Temp(dir);
     let entry = temp.0.join("test.gneiss");
     fs::write(&entry, body).unwrap();
-    let lib = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("lib");
+    let lib = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("stdlib");
     let resolved = resolve::load_with_roots(&entry, &[lib]).unwrap();
     let core = infer::infer(&resolved).unwrap();
     let program = compile::compile(&core).unwrap();

@@ -50,15 +50,21 @@
   :type 'string
   :group 'gneiss)
 
-(defcustom gneiss-source-roots '("lib")
+(defcustom gneiss-source-roots nil
   "Relative or absolute source roots passed via `--root' when checking/running."
   :type '(repeat string)
   :group 'gneiss)
 
 (defcustom gneiss-stdlib-dir nil
-  "Directory containing the gneiss standard library modules (the lib root).
+  "Directory containing the gneiss standard library modules (the stdlib root).
 When unset, use the GNEISS_LIB environment variable."
   :type '(choice (const :tag "Use GNEISS_LIB" nil) directory)
+  :group 'gneiss)
+
+(defcustom gneiss-sysroot-dir nil
+  "Full Gneiss sysroot directory containing stdlib, tools and compiler.
+When unset, use GNEISS_HOME or let the executable discover its sysroot."
+  :type '(choice (const :tag "Automatic discovery" nil) directory)
   :group 'gneiss)
 
 ;;; Syntax table & character-literal propertization
@@ -321,8 +327,10 @@ standard Lisp argument alignment otherwise."
 (defun gneiss-mode--project-root (&optional file)
   "Return the Gneiss project root directory for FILE or `default-directory'."
   (let ((dir (if file (file-name-directory file) default-directory)))
-    (or (locate-dominating-file dir "Cargo.toml")
+    (or (locate-dominating-file dir "gneiss-project.sexp")
+        (locate-dominating-file dir "Cargo.toml")
         (locate-dominating-file dir "lib")
+        (locate-dominating-file dir ".git")
         dir)))
 
 (defun gneiss-mode--resolve-executable ()
@@ -353,6 +361,11 @@ standard Lisp argument alignment otherwise."
               for path = (directory-file-name (expand-file-name entry root))
               when (file-directory-p path) collect path))))
 
+(defun gneiss-mode--sysroot-args ()
+  "Return explicit sysroot arguments, or nil for automatic discovery."
+  (when-let* ((root (or gneiss-sysroot-dir (getenv "GNEISS_HOME"))))
+    (list "--sysroot" (expand-file-name root))))
+
 (defun gneiss-mode--root-args (root)
   "Build shell-quoted source root arguments for ROOT."
   (mapconcat (lambda (path) (concat "--root " (shell-quote-argument path)))
@@ -372,6 +385,8 @@ standard Lisp argument alignment otherwise."
          (cmd (string-join
                (delq nil
                      (list prefix subcommand
+                           (when-let* ((args (gneiss-mode--sysroot-args)))
+                             (mapconcat #'shell-quote-argument args " "))
                            (unless (string-empty-p roots) roots)
                            (shell-quote-argument file)
                            extra-args))
@@ -397,37 +412,40 @@ standard Lisp argument alignment otherwise."
 
 ;;;###autoload
 (defun gneiss-format-buffer ()
-  "Format the current Gneiss buffer using `lib/gneiss/fmt-cli.gneiss'."
+  "Format the current Gneiss buffer using `gneiss fmt --write'."
   (interactive)
   (unless buffer-file-name
     (user-error "Buffer is not visiting a file"))
+  (when (buffer-modified-p)
+    (save-buffer))
   (let* ((file (expand-file-name buffer-file-name))
-         (root (gneiss-mode--project-root file))
-         (fmt-cli (expand-file-name "lib/gneiss/fmt-cli.gneiss" root)))
-    (unless (file-exists-p fmt-cli)
-      (user-error "Formatter not found at %s (available after Stage 2.3)" fmt-cli))
-    (when (buffer-modified-p)
-      (save-buffer))
-    (let* ((default-directory root)
-           (prefix (gneiss-mode--command-prefix root))
-           (roots (gneiss-mode--root-args root))
-           (cmd (string-join
-                 (delq nil
-                       (list prefix "run"
-                             (unless (string-empty-p roots) roots)
-                             (shell-quote-argument fmt-cli)
-                             "-- --write"
-                             (shell-quote-argument file)))
-                 " "))
-           (out (get-buffer-create "*gneiss-fmt*")))
-      (with-current-buffer out (erase-buffer))
-      (if (zerop (call-process-shell-command cmd nil out))
-          (revert-buffer t t t)
-        (display-buffer out)
-        (user-error "Gneiss formatter failed; see *gneiss-fmt*")))))
+         (default-directory (gneiss-mode--project-root file))
+         (args (append '("fmt") (gneiss-mode--sysroot-args)
+                       (list "--write" file)))
+         (out (get-buffer-create "*gneiss-fmt*")))
+    (with-current-buffer out (erase-buffer))
+    (if (eq 0 (apply #'call-process (gneiss-mode--resolve-executable)
+                     nil out nil args))
+        (revert-buffer t t t)
+      (display-buffer out)
+      (user-error "Gneiss formatter failed; see *gneiss-fmt*"))))
 
 (autoload 'gneiss-switch-to-repl "gneiss-repl" nil t)
 (autoload 'gneiss-jack-in "gneiss-repl" nil t)
+(autoload 'gneiss-live-load-module "gneiss-repl" nil t)
+
+(defun gneiss-mode-load-module-or-jack-in ()
+  "Load this module, offering to start its project's REPL when needed."
+  (interactive)
+  (if (bound-and-true-p gneiss-live-mode)
+      (call-interactively #'gneiss-live-load-module)
+    (let ((root (gneiss-mode--project-root buffer-file-name))
+          (source (current-buffer)))
+      (when (y-or-n-p (format "No live Gneiss REPL for project %s. Jack in now? " root))
+        (gneiss-jack-in root)
+        ;; Jack-in displays the REPL; publication must use the source buffer.
+        (with-current-buffer source
+          (call-interactively #'gneiss-live-load-module))))))
 
 ;;; Keymap & major mode definition
 
@@ -436,6 +454,7 @@ standard Lisp argument alignment otherwise."
     (define-key map (kbd "C-c C-c") #'gneiss-check-file)
     (define-key map (kbd "C-c C-z") #'gneiss-switch-to-repl)
     (define-key map (kbd "C-c C-r") #'gneiss-run-file)
+    (define-key map (kbd "C-c C-k") #'gneiss-mode-load-module-or-jack-in)
     (define-key map (kbd "C-c C-f") #'gneiss-format-buffer)
     map)
   "Keymap for `gneiss-mode'.")

@@ -35,11 +35,13 @@ impl Drop for Source {
     }
 }
 fn root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("lib")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("stdlib")
 }
 fn run(source: &str) -> Vm {
     let file = Source::new(source);
-    let resolved = resolve::load_with_roots(&file.path(), &[root()]).unwrap();
+    // This suite retains the Stage 2 span utility checks, now in tools.
+    let tools = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tools");
+    let resolved = resolve::load_with_roots(&file.path(), &[root(), tools]).unwrap();
     let core = infer::infer(&resolved).unwrap();
     verify::verify(&core).unwrap();
     let mut vm = Vm::new(compile::compile(&core).unwrap());
