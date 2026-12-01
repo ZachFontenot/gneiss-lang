@@ -1,5 +1,6 @@
 use gneiss::{
     core::{ir::DefId, sexp, verify},
+    diag::{render_diagnostic, Diagnostic},
     live::{LiveServer, LiveSession, ManifestStore},
     resolve,
     types::infer,
@@ -50,22 +51,25 @@ fn execute() -> Result<i64, String> {
         }
         program_args.remove(0);
     }
-    let resolved = resolve::load_with_roots(Path::new(&file), &roots).map_err(|e| e.to_string())?;
-    let core = infer::infer(&resolved).map_err(|e| e.to_string())?;
-    verify::verify(&core).map_err(|e| e.to_string())?;
+    let mut sources = Vec::new();
+    let resolved = resolve::load_with_sources(Path::new(&file), &roots, &mut sources)
+        .map_err(|e| render_diagnostic(&e, &sources))?;
+    let render = |e: Diagnostic| render_diagnostic(&e, &resolved.sources);
+    let core = infer::infer(&resolved).map_err(render)?;
+    verify::verify(&core).map_err(render)?;
     if command == "emit-core" {
         print!("{}", sexp::format_core(&core));
         return Ok(0);
     }
     // Compilation independently verifies every Core definition before producing bytecode.
-    let program = compile::compile(&core).map_err(|e| e.to_string())?;
+    let program = compile::compile(&core).map_err(render)?;
     if command == "check" {
         return Ok(0);
     }
     let mut vm = Vm::new(program);
     vm.live_io = true;
     vm.run(&DefId(format!("{}.main", resolved.entry)), &program_args)
-        .map_err(|e| e.to_string())
+        .map_err(|trap| render(Diagnostic::new(trap.span, trap.message).with_title("RUNTIME TRAP")))
 }
 fn execute_serve(mut args: impl Iterator<Item = String>) -> Result<i64, String> {
     let mut stdio = false;

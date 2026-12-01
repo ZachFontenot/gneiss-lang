@@ -16,6 +16,7 @@ type Env = BTreeMap<String, Binding>;
 type Scope = BTreeMap<String, CoreType>;
 #[derive(Clone)]
 struct Binding {
+    declaration: Option<Span>,
     target: Target,
     scheme: TypeScheme,
 }
@@ -26,11 +27,95 @@ enum Target {
     Ctor(CtorId),
     Prim(prims::PrimOp),
 }
+enum Expectation<'a> {
+    General,
+    Argument {
+        name: Option<&'a str>,
+        index: usize,
+        declaration: Option<Span>,
+    },
+    Condition,
+    IfBranches(Span),
+    MatchBranch(usize, Span),
+    Pattern,
+    Declaration(&'a str, Span),
+    Element(usize, Span),
+    Sequence,
+}
+
+fn ordinal(n: usize) -> String {
+    let suffix = match (n % 100, n % 10) {
+        (11..=13, _) => "th",
+        (_, 1) => "st",
+        (_, 2) => "nd",
+        (_, 3) => "rd",
+        _ => "th",
+    };
+    format!("{n}{suffix}")
+}
+
+impl Expectation<'_> {
+    fn mismatch(&self, span: Span, expected: &str, actual: &str) -> Diagnostic {
+        use Expectation::*;
+        let label = format!("expected `{expected}`, got `{actual}`");
+        let message = match self {
+            General => format!("type mismatch: cannot unify `{expected}` with `{actual}`"),
+            Argument { name, index, .. } => format!("The {} argument to {} has the wrong type: {label}", ordinal(*index), name.map_or_else(|| "this function".into(), |n| format!("`{n}`"))),
+            Condition => format!("The condition of `if` must be `Bool`, got `{actual}`"),
+            IfBranches(_) => format!("The branches of `if` disagree: `then` has type `{expected}`, `else` has type `{actual}`"),
+            MatchBranch(index, _) => format!("Branch {index} of `match` has type `{actual}`, expected `{expected}`"),
+            Pattern => format!("Pattern has type `{actual}`, which does not match scrutinee type `{expected}`"),
+            Declaration(name, _) => format!("Declaration type mismatch. Definition `{name}` does not match its `decl`: declared `{expected}`, inferred `{actual}`"),
+            Element(index, _) => format!("Element {index} of vector has type `{actual}`, expected `{expected}`"),
+            Sequence => format!("Non-final expression in body must have type `Unit`, got `{actual}`"),
+        };
+        let mut d = Diagnostic::new(span, message)
+            .with_title("TYPE MISMATCH")
+            .with_label(label);
+        match self {
+            Argument { declaration, .. } => {
+                if let Some(note) = declaration {
+                    d = d.with_note(*note, format!("This argument expects `{expected}` here"));
+                }
+                if let Some(h) = match (expected, actual) {
+                    ("String", "Int") => Some("Convert an `Int` to a `String` with `int->str`."),
+                    ("Int", "String") => {
+                        Some("Parse a `String` as an `Int` with `str->int` (returns `Option Int`).")
+                    }
+                    ("String", "Char") => {
+                        Some("Convert a `Char` to a `String` with `(chars->str [c])`.")
+                    }
+                    ("Int", "Char") => {
+                        Some("Convert a `Char` to its scalar value with `char->int`.")
+                    }
+                    _ => None,
+                } {
+                    d = d.with_hint(h);
+                }
+                d
+            }
+            IfBranches(s) => d.with_note(*s, format!("The `then` branch has type `{expected}`")),
+            MatchBranch(_, s) => d.with_note(*s, format!("Branch 1 has type `{expected}`")),
+            Declaration(_, s) => d.with_note(*s, format!("Declared here as `{expected}`")),
+            Element(_, s) => d.with_note(*s, format!("Element 1 has type `{expected}`")),
+            Sequence => d.with_hint("Bind its value with `let`, or remove it if unused."),
+            _ => d,
+        }
+    }
+}
+
+enum Conflict {
+    Mismatch,
+    Rigid(TyVarId, CoreType),
+    Occurs(TyVarId, CoreType),
+}
+
 struct Infer {
     next_ty: u32,
     next_local: u32,
     sub: BTreeMap<TyVarId, CoreType>,
     rigid: BTreeSet<TyVarId>,
+    annotation_names: BTreeMap<TyVarId, String>,
     types: BTreeMap<TypeId, CoreTypeDecl>,
     names: BTreeMap<String, (TypeId, usize)>,
 }
@@ -62,7 +147,59 @@ impl Infer {
             _ => t.clone(),
         }
     }
-    fn unify(&mut self, a: &CoreType, b: &CoreType, span: Span) -> Result<()> {
+    fn unify(
+        &mut self,
+        expected: &CoreType,
+        actual: &CoreType,
+        span: Span,
+        context: Expectation,
+    ) -> Result<()> {
+        self.solve(expected, actual)
+            .map_err(|conflict| self.conflict_diagnostic(expected, actual, span, context, conflict))
+    }
+
+    fn conflict_diagnostic(
+        &self,
+        expected: &CoreType,
+        actual: &CoreType,
+        span: Span,
+        context: Expectation,
+        conflict: Conflict,
+    ) -> Diagnostic {
+        let (left, right) = match &conflict {
+            Conflict::Mismatch => (self.zonk(expected), self.zonk(actual)),
+            Conflict::Rigid(v, t) | Conflict::Occurs(v, t) => (CoreType::Var(*v), self.zonk(t)),
+        };
+        let mut vars = BTreeSet::new();
+        lower::free(&left, &mut vars);
+        lower::free(&right, &mut vars);
+        let names = vars
+            .into_iter()
+            .filter_map(|v| self.annotation_names.get(&v).map(|n| (v, n.clone())))
+            .collect();
+        let mut printer = super::fmt::TypePrinter::new(&self.types, names);
+        let left = printer.format(&left);
+        let right = printer.format(&right);
+        match conflict {
+            Conflict::Mismatch => context.mismatch(span, &left, &right),
+            Conflict::Rigid(..) => {
+                let diagnostic = Diagnostic::new(span, format!("cannot unify rigid type variable `{left}` with `{right}`"))
+                    .with_title("TYPE MISMATCH")
+                    .with_hint("A type variable introduced by a polymorphic decl or annotation must work for every type.");
+                if let Expectation::Declaration(_, note) = context {
+                    diagnostic.with_note(note, "Polymorphic type declared here")
+                } else {
+                    diagnostic
+                }
+            }
+            Conflict::Occurs(..) => Diagnostic::new(
+                span,
+                format!("infinite type (occurs check): `{left}` occurs inside `{right}`"),
+            )
+            .with_title("INFINITE TYPE"),
+        }
+    }
+    fn solve(&mut self, a: &CoreType, b: &CoreType) -> std::result::Result<(), Conflict> {
         let a = self.zonk(a);
         let b = self.zonk(b);
         if a == b {
@@ -73,38 +210,30 @@ impl Infer {
                 let mut fv = BTreeSet::new();
                 lower::free(&b, &mut fv);
                 if fv.contains(v) {
-                    return Err(Diagnostic::new(span, "infinite type (occurs check)"));
+                    return Err(Conflict::Occurs(*v, b));
                 }
                 self.sub.insert(*v, b);
                 Ok(())
             }
-            (_, CoreType::Var(v)) if !self.rigid.contains(v) => self.unify(&b, &a, span),
+            (_, CoreType::Var(v)) if !self.rigid.contains(v) => self.solve(&b, &a),
             (CoreType::Fun(a, b), CoreType::Fun(c, d)) => {
-                self.unify(a, c, span)?;
-                self.unify(b, d, span)
+                self.solve(a, c)?;
+                self.solve(b, d)
             }
             (CoreType::Vec(a), CoreType::Vec(b))
             | (CoreType::IntMap(a), CoreType::IntMap(b))
-            | (CoreType::StrMap(a), CoreType::StrMap(b)) => self.unify(a, b, span),
+            | (CoreType::StrMap(a), CoreType::StrMap(b)) => self.solve(a, b),
             (CoreType::Adt(id, args), CoreType::Adt(j, bs))
                 if id == j && args.len() == bs.len() =>
             {
                 for (a, b) in args.iter().zip(bs) {
-                    self.unify(a, b, span)?
+                    self.solve(a, b)?
                 }
                 Ok(())
             }
-            _ => Err(Diagnostic::new(
-                span,
-                format!(
-                    "type mismatch: cannot unify {a:?} with {b:?}{}",
-                    if matches!(a, CoreType::Var(_)) || matches!(b, CoreType::Var(_)) {
-                        " (rigid type variable)"
-                    } else {
-                        ""
-                    }
-                ),
-            )),
+            (CoreType::Var(v), _) => Err(Conflict::Rigid(*v, b)),
+            (_, CoreType::Var(v)) => Err(Conflict::Rigid(*v, a)),
+            _ => Err(Conflict::Mismatch),
         }
     }
     fn instantiate(&mut self, s: &TypeScheme) -> (CoreType, Vec<CoreType>) {
@@ -196,6 +325,7 @@ impl Infer {
                     let t = self.fresh();
                     if let CoreType::Var(v) = t {
                         self.rigid.insert(v);
+                        self.annotation_names.insert(v, name.clone());
                     }
                     scope.insert(name.clone(), t.clone());
                     return Ok(t);
@@ -235,10 +365,17 @@ impl Infer {
                         _ => CoreType::StrMap(a),
                     });
                 }
-                let (id, arity) = self
-                    .names
-                    .get(name)
-                    .ok_or_else(|| Diagnostic::new(ty.span, format!("unknown type `{name}`")))?;
+                let (id, arity) = self.names.get(name).ok_or_else(|| {
+                    crate::resolve::unknown_name(
+                        head.span,
+                        "UNKNOWN TYPE",
+                        format!("unknown type `{name}`"),
+                        name,
+                        self.names.keys().map(String::as_str).chain([
+                            "Bool", "Int", "String", "Char", "Unit", "IntMap", "StrMap", "Vec",
+                        ]),
+                    )
+                })?;
                 if args.len() != *arity {
                     return Err(Diagnostic::new(
                         ty.span,
@@ -260,17 +397,28 @@ impl Infer {
                 val.ty(),
             )),
             ExprKind::Var(n) => {
-                let b = env
-                    .get(n)
-                    .ok_or_else(|| Diagnostic::new(span, format!("unknown value `{n}`")))?;
+                let b = env.get(n).ok_or_else(|| {
+                    crate::resolve::unknown_name(
+                        span,
+                        "UNKNOWN VALUE",
+                        format!("unknown value `{n}`"),
+                        n,
+                        env.keys().map(String::as_str),
+                    )
+                })?;
                 Ok(self.reference(b, span))
             }
             ExprKind::Vec(es) => {
                 let elem_ty = self.fresh();
                 let mut elems = vec![];
-                for e in es {
+                for (index, e) in es.iter().enumerate() {
                     let (c, t) = self.expr(e, env, scope)?;
-                    self.unify(&elem_ty, &t, e.span)?;
+                    self.unify(
+                        &elem_ty,
+                        &t,
+                        e.span,
+                        Expectation::Element(index + 1, es[0].span),
+                    )?;
                     elems.push(c)
                 }
                 Ok((
@@ -282,19 +430,69 @@ impl Infer {
                     CoreType::vec(elem_ty),
                 ))
             }
-            ExprKind::App(f, a) => {
-                let (f, ft) = self.expr(f, env, scope)?;
-                let (a, at) = self.expr(a, env, scope)?;
-                let t = self.fresh();
-                self.unify(&ft, &CoreType::fun(at, t.clone()), span)?;
-                Ok((
-                    CoreExpr::App {
-                        func: Box::new(f),
+            ExprKind::App(..) => {
+                let mut args = Vec::new();
+                let mut head = e;
+                while let ExprKind::App(f, a) = &head.kind {
+                    args.push((a.as_ref(), head.span));
+                    head = f;
+                }
+                let name = if let ExprKind::Var(n) = &head.kind {
+                    Some(n.as_str())
+                } else {
+                    None
+                };
+                let declaration = name.and_then(|n| env.get(n)?.declaration);
+                let given = args.len();
+                let (mut func, mut ft) = self.expr(head, env, scope)?;
+                for (index, (arg, call_span)) in args.into_iter().rev().enumerate() {
+                    let (a, at) = self.expr(arg, env, scope)?;
+                    let t = self.fresh();
+                    match self.zonk(&ft) {
+                        CoreType::Fun(param, ret) => {
+                            self.unify(
+                                &param,
+                                &at,
+                                arg.span,
+                                Expectation::Argument {
+                                    name,
+                                    index: index + 1,
+                                    declaration,
+                                },
+                            )?;
+                            self.unify(&ret, &t, call_span, Expectation::General)?;
+                        }
+                        CoreType::Var(_) => self.unify(
+                            &ft,
+                            &CoreType::fun(at, t.clone()),
+                            arg.span,
+                            Expectation::General,
+                        )?,
+                        other => {
+                            let callee =
+                                name.map_or_else(|| "This expression".into(), |n| format!("`{n}`"));
+                            let ty = super::fmt::format_type(&other, &self.types);
+                            let (span, title, message) = if index == 0 {
+                                (
+                                    head.span,
+                                    "NOT A FUNCTION",
+                                    format!("{callee} has type `{ty}` and cannot be called."),
+                                )
+                            } else {
+                                let noun = if index == 1 { "argument" } else { "arguments" };
+                                (arg.span, "TOO MANY ARGUMENTS", format!("{callee} accepts {index} {noun}, but was given {given}. Its result has type `{ty}`."))
+                            };
+                            return Err(Diagnostic::new(span, message).with_title(title));
+                        }
+                    }
+                    func = CoreExpr::App {
+                        func: Box::new(func),
                         arg: Box::new(a),
-                        span,
-                    },
-                    t,
-                ))
+                        span: call_span,
+                    };
+                    ft = t;
+                }
+                Ok((func, ft))
             }
             ExprKind::Fn(params, body) => {
                 let mut env = env.clone();
@@ -314,6 +512,7 @@ impl Infer {
                         env.insert(
                             p.name.clone(),
                             Binding {
+                                declaration: None,
                                 target: Target::Local(id),
                                 scheme: TypeScheme::mono(t.clone()),
                             },
@@ -334,11 +533,17 @@ impl Infer {
                 Ok((c, t))
             }
             ExprKind::If(c, a, b) => {
+                let (condition_span, then_span, else_span) = (c.span, a.span, b.span);
                 let (c, ct) = self.expr(c, env, scope)?;
-                self.unify(&ct, &CoreType::Prim(PrimType::Bool), span)?;
+                self.unify(
+                    &CoreType::Prim(PrimType::Bool),
+                    &ct,
+                    condition_span,
+                    Expectation::Condition,
+                )?;
                 let (a, at) = self.expr(a, env, scope)?;
                 let (b, bt) = self.expr(b, env, scope)?;
-                self.unify(&at, &bt, span)?;
+                self.unify(&at, &bt, else_span, Expectation::IfBranches(then_span))?;
                 Ok((
                     CoreExpr::If {
                         cond: Box::new(c),
@@ -352,7 +557,7 @@ impl Infer {
             ExprKind::Ascribe(e, a) => {
                 let at = self.annotation(a, &mut scope.clone(), false)?;
                 let (c, t) = self.expr(e, env, scope)?;
-                self.unify(&at, &t, span)?;
+                self.unify(&at, &t, span, Expectation::General)?;
                 Ok((c, at))
             }
             ExprKind::Let(bs, body) => self.let_bindings(bs, body, env, scope),
@@ -364,7 +569,12 @@ impl Infer {
                 for stage in &es[1..] {
                     let (f, ft) = self.expr(stage, env, scope)?;
                     let out = self.fresh();
-                    self.unify(&ft, &CoreType::fun(t.clone(), out.clone()), stage.span)?;
+                    self.unify(
+                        &ft,
+                        &CoreType::fun(t.clone(), out.clone()),
+                        stage.span,
+                        Expectation::General,
+                    )?;
                     let rhs = CoreExpr::App {
                         func: Box::new(f),
                         arg: Box::new(CoreExpr::Local {
@@ -477,12 +687,13 @@ impl Infer {
                 }
                 if let Some(a) = ann {
                     let at = self.annotation(a, &mut scope.clone(), false)?;
-                    self.unify(t, &at, p.span)?
+                    self.unify(t, &at, p.span, Expectation::Pattern)?
                 }
                 let id = self.local();
                 env.insert(
                     n.clone(),
                     Binding {
+                        declaration: None,
                         target: Target::Local(id),
                         scheme: TypeScheme::mono(t.clone()),
                     },
@@ -496,13 +707,23 @@ impl Infer {
                         "literal pattern is refutable; use match",
                     ));
                 }
-                self.unify(t, &l.ty(), p.span)?;
+                self.unify(t, &l.ty(), p.span, Expectation::Pattern)?;
                 Ok(Pat::Lit(l.clone()))
             }
             PatternKind::Ctor(n, ps) => {
                 let b = env
                     .get(n)
-                    .ok_or_else(|| Diagnostic::new(p.span, format!("unknown constructor `{n}`")))?
+                    .ok_or_else(|| {
+                        crate::resolve::unknown_name(
+                            p.span,
+                            "UNKNOWN CONSTRUCTOR",
+                            format!("unknown constructor `{n}`"),
+                            n,
+                            env.iter()
+                                .filter(|(_, b)| matches!(b.target, Target::Ctor(_)))
+                                .map(|(n, _)| n.as_str()),
+                        )
+                    })?
                     .clone();
                 let Target::Ctor(id) = b.target else {
                     return Err(Diagnostic::new(p.span, "pattern name is not a constructor"));
@@ -525,7 +746,7 @@ impl Infer {
                         "constructor pattern arity mismatch",
                     ));
                 }
-                self.unify(t, &ct, p.span)?;
+                self.unify(t, &ct, p.span, Expectation::Pattern)?;
                 let pats = ps
                     .iter()
                     .zip(fields)
@@ -557,6 +778,7 @@ impl Infer {
         let result = self.fresh();
         let mut rows = vec![];
         let mut spans = vec![];
+        let first_arm = clauses[0].2;
         for (index, (patterns, body, cspan)) in clauses.into_iter().enumerate() {
             if patterns.len() != cols.len() {
                 return Err(Diagnostic::new(
@@ -572,7 +794,12 @@ impl Infer {
                 .map(|(p, (_, t))| self.pattern(p, t, &mut env, scope, &mut seen, false))
                 .collect::<Result<_>>()?;
             let (body, t) = self.body(body, &env, scope)?;
-            self.unify(&result, &t, cspan)?;
+            self.unify(
+                &result,
+                &t,
+                cspan,
+                Expectation::MatchBranch(index + 1, first_arm),
+            )?;
             rows.push(Row {
                 pats,
                 body,
@@ -653,7 +880,7 @@ impl Infer {
         };
         let (rhs, t) = self.expr(e, env, &binding_scope)?;
         if let Some(a) = annotation {
-            self.unify(&a, &t, span)?
+            self.unify(&a, &t, span, Expectation::General)?
         }
         let outer = self.env_free(env);
         if introduced.iter().any(|v| outer.contains(v)) {
@@ -670,6 +897,7 @@ impl Infer {
             env.insert(
                 n.clone(),
                 Binding {
+                    declaration: None,
                     target: Target::Local(id),
                     scheme: TypeScheme {
                         vars: vars.clone(),
@@ -764,6 +992,7 @@ impl Infer {
             env.insert(
                 name,
                 Binding {
+                    declaration: None,
                     target: Target::Local(id),
                     scheme: TypeScheme {
                         vars: fresh_vars.clone(),
@@ -861,7 +1090,12 @@ impl Infer {
         for (i, e) in b.exprs.iter().enumerate() {
             let (c, t) = self.expr(e, &env, scope)?;
             if i + 1 != b.exprs.len() {
-                self.unify(&t, &CoreType::Prim(PrimType::Unit), e.span)?
+                self.unify(
+                    &CoreType::Prim(PrimType::Unit),
+                    &t,
+                    e.span,
+                    Expectation::Sequence,
+                )?
             }
             result = t.clone();
             expressions.push((c, t, e.span))
@@ -962,6 +1196,7 @@ impl Infer {
                 env.insert(
                     d.name.clone(),
                     Binding {
+                        declaration: d.decl_span,
                         target: target.clone(),
                         scheme: TypeScheme::mono(t.clone()),
                     },
@@ -972,7 +1207,14 @@ impl Infer {
             for (i, target, t, scoped) in checking {
                 let d = &defs[i];
                 let (c, inferred) = self.expr(&d.value, &env, &scoped)?;
-                self.unify(&t, &inferred, d.span)?;
+                self.unify(
+                    &t,
+                    &inferred,
+                    d.span,
+                    d.decl_span.map_or(Expectation::General, |span| {
+                        Expectation::Declaration(&d.name, span)
+                    }),
+                )?;
                 if module.is_some_and(|(_, entry)| entry) && d.name == "main" {
                     self.unify(
                         &t,
@@ -981,6 +1223,7 @@ impl Infer {
                             CoreType::Prim(PrimType::Int),
                         ),
                         d.span,
+                        Expectation::General,
                     )?
                 }
                 let environment = self.env_free(&before);
@@ -998,6 +1241,7 @@ impl Infer {
                 }
                 items.push(Item {
                     name: d.name.clone(),
+                    declaration: d.decl_span,
                     target,
                     scheme: TypeScheme::mono(t),
                     body: c,
@@ -1044,6 +1288,7 @@ impl Infer {
                 env.insert(
                     item.name.clone(),
                     Binding {
+                        declaration: item.declaration,
                         target: item.target.clone(),
                         scheme: item.scheme.clone(),
                     },
@@ -1076,6 +1321,7 @@ impl Infer {
     }
 }
 struct Item {
+    declaration: Option<Span>,
     name: String,
     target: Target,
     scheme: TypeScheme,
@@ -1105,10 +1351,12 @@ pub fn infer_with_globals(
         next_local: 0,
         sub: BTreeMap::new(),
         rigid: BTreeSet::new(),
+        annotation_names: BTreeMap::new(),
         types: program.types.iter().map(|d| (d.id, d.clone())).collect(),
         names: BTreeMap::new(),
     };
     let mut known = globals.clone();
+    let mut declarations = BTreeMap::new();
     let mut defs = vec![];
     for module in &program.modules {
         inference.names = module.types.clone();
@@ -1139,7 +1387,24 @@ pub fn infer_with_globals(
                     (Target::Global(id.clone()), scheme.clone())
                 }
             };
-            env.insert(name.clone(), Binding { target, scheme });
+            let declaration = if let Target::Global(id) = &target {
+                declarations.get(id).copied()
+            } else {
+                None
+            };
+            env.insert(
+                name.clone(),
+                Binding {
+                    declaration,
+                    target,
+                    scheme,
+                },
+            );
+        }
+        for def in &module.defs {
+            if let Some(span) = def.decl_span {
+                declarations.insert(DefId(format!("{}.{}", module.name, def.name)), span);
+            }
         }
         let (_, groups) = inference.definitions(
             &module.defs,

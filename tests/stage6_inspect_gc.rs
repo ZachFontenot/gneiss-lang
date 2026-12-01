@@ -107,7 +107,17 @@ fn inspection_covers_scalars_collections_and_partial_values() {
         ("42", ValueKind::Int, "42"),
         ("true", ValueKind::Bool, "true"),
         ("()", ValueKind::Unit, "()"),
-        ("#\\x", ValueKind::Char, "'x'"),
+        (r"#\x", ValueKind::Char, r"#\x"),
+        (r"#\space", ValueKind::Char, r"#\space"),
+        (r"#\newline", ValueKind::Char, r"#\newline"),
+        (r"#\return", ValueKind::Char, r"#\return"),
+        (r"#\tab", ValueKind::Char, r"#\tab"),
+        (r"#\\", ValueKind::Char, r"#\\"),
+        (r"#\u{1f}", ValueKind::Char, r"#\u{1f}"),
+        ("None", ValueKind::Adt, "None"),
+        ("(Some 42)", ValueKind::Adt, "(Some 42)"),
+        ("int-map-empty", ValueKind::IntMap, "{}"),
+        ("str-map-empty", ValueKind::StrMap, "{}"),
         ("\"hello\"", ValueKind::String, "\"hello\""),
     ] {
         live.eval(None, expr, Some("value")).unwrap();
@@ -116,6 +126,14 @@ fn inspection_covers_scalars_collections_and_partial_values() {
         assert_eq!(inspected.summary, summary);
         assert!(inspected.ty.is_some());
     }
+    let large_map = (0..12).rev().fold("int-map-empty".to_owned(), |map, key| {
+        format!("(int-map-insert {key} {key} {map})")
+    });
+    live.eval(None, &large_map, Some("large")).unwrap();
+    assert_eq!(
+        live.inspect_root("large").unwrap().summary,
+        "{0 => 0, 1 => 1, 2 => 2, 3 => 3, 4 => 4, 5 => 5, 6 => 6, 7 => 7, ... (12 total)}"
+    );
     live.eval(None, "helper", Some("function")).unwrap();
     let inspected = live.inspect_root("function").unwrap();
     assert!(
@@ -154,6 +172,10 @@ fn inspection_covers_scalars_collections_and_partial_values() {
         Some("strings"),
     )
     .unwrap();
+    assert_eq!(
+        live.inspect_root("strings").unwrap().summary,
+        r#"{"a" => 2, "z" => 7}"#
+    );
     assert!(
         matches!(live.inspect_root("strings").unwrap().details, ValueDetails::StrMap { len: 2, entries }
         if entries[0].0 == "a" && entries[1].0 == "z" && entries[1].1.summary == "7")

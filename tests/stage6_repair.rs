@@ -125,7 +125,7 @@ fn l4_signature_and_caller_repair_publish_atomically() {
         "app.g",
         Some(string_function()),
         &live.candidate(candidate).unwrap().sources["app"],
-        "(+ (f x) 1)",
+        "(f x)",
     );
     assert!(Rc::ptr_eq(&before, &live.active_gen));
     assert_eq!(live.vm.code_store.live(), codes);
@@ -152,7 +152,7 @@ fn l3b_static_caller_and_captured_closure_are_reported_together() {
         "app.g",
         Some(string_function()),
         &live.candidate(candidate).unwrap().sources["app"],
-        "(+ (helper x) 1)",
+        "(helper x)",
     );
     let Value::Heap(gc) = closure.value else {
         panic!("closure")
@@ -477,7 +477,13 @@ fn ln5_invalid_replacement_and_runtime_trap_roll_back_everything() {
     {
         RepairError::InvalidReplacement { root, diagnostic } => {
             assert_eq!(root, "saved");
-            assert_diag(&diagnostic, "type mismatch", 1, bad, "(+ true 1)");
+            assert_diag(
+                &diagnostic,
+                "1st argument to `+` has the wrong type",
+                1,
+                bad,
+                "true",
+            );
         }
         other => panic!("{other:?}"),
     }
@@ -628,8 +634,8 @@ fn ln3_compile_conditions_remain_retryable_without_runtime_mutation() {
         ),
         (
             "(module app)\n(define (f x) (+ true 1))",
-            "type mismatch",
-            "(+ true 1)",
+            "1st argument to `+` has the wrong type",
+            "true",
         ),
         (
             "(module app)\n(define side (io-println \"no\"))",

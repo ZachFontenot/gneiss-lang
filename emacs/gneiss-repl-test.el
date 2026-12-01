@@ -91,6 +91,80 @@
         (should (equal (nth 2 error) "Request timed out")))
       (should (= (hash-table-count (gneiss-repl--session-pending session)) 0)))))
 
+(ert-deftest gneiss-live-interactive-errors ()
+  (let ((session (gneiss-repl--make-session :candidate 1 :base-gen 1))
+        (diagnostic '(invalid-request "Expected Int" (title "TYPE MISMATCH")
+                                      (span ((start 3) (end 6))) (hint "Use str->int."))))
+    (with-temp-buffer
+      (gneiss-mode)
+      (use-local-map gneiss-live-mode-map)
+      (insert "wrong")
+      (push-mark (point-min) t t)
+      (cl-letf (((symbol-function 'gneiss-repl--current) (lambda () session))
+                ((symbol-function 'gneiss-repl-request-sync)
+                 (lambda (&rest _) (signal 'gneiss-repl-error diagnostic))))
+        (dolist (key '("C-c C-r" "C-c C-e" "C-c C-d d" "C-c C-d t" "C-c C-i"
+                       "C-c C-k" "C-c C-g" "C-c C-p b" "C-c C-p s" "C-c C-p k"))
+          (should (equal (gneiss-repl-test--press-and-echo key)
+                         "Error [TYPE MISMATCH]: Expected Int  Hint: Use str->int.")))))))
+
+(ert-deftest gneiss-live-diagnostic-note-buttons ()
+  (let* ((s (gneiss-repl--make-session :candidate 1 :base-gen 1))
+         (note '(note (location ((path "app.gneiss") (line 2) (col 1)))
+                      (label "declared here")))
+         (item `(compile-error (location ((path "app.gneiss") (line 4) (col 9)))
+                               (title "TYPE MISMATCH") (message "Expected String")
+                               (notes (,note)) (hint "Use int->str."))))
+    (unwind-protect
+        (save-window-excursion
+          (gneiss-errors--display s (list item))
+          (gneiss-repl--repair-buffer s `((conditions (,item))))
+          (dolist (name '("*gneiss-errors*" "*gneiss-repair*"))
+            (with-current-buffer name
+              (goto-char (point-min))
+              (should (search-forward "app.gneiss:4:9"))
+              (should (search-forward "[TYPE MISMATCH] Expected String"))
+              (should (search-forward "app.gneiss:2:1"))
+              (let ((button (button-at (1- (point)))) visited)
+                (should button)
+                (cl-letf (((symbol-function 'gneiss-repl--current) (lambda () s))
+                          ((symbol-function 'gneiss-repair--visit)
+                           (lambda (session target) (setq visited (list session target)))))
+                  (button-activate button)
+                  (should (equal visited (list s note)))
+                  (setq visited nil)
+                  (search-forward "declared here")
+                  (backward-char)
+                  (call-interactively (key-binding (kbd "RET")))
+                  (should (equal visited (list s note)))))
+              (search-forward "Hint: Use int->str.")
+              (should (eq (get-text-property (1- (point)) 'face) 'shadow)))))
+      (gneiss-repl-test--cleanup))))
+
+(ert-deftest gneiss-live-external-stdlib-discovery ()
+  (let* ((process-environment (copy-sequence process-environment))
+         (root (file-name-directory gneiss-repl-test--binary))
+         (library (expand-file-name "../../lib" root))
+         (gneiss-source-roots nil)
+         (gneiss-stdlib-dir nil))
+    (setenv "GNEISS_LIB" library)
+    (should (equal (gneiss-mode--source-directories temporary-file-directory) (list library)))
+    (let ((gneiss-stdlib-dir temporary-file-directory))
+      (should (equal (gneiss-mode--source-directories root)
+                     (list (directory-file-name temporary-file-directory)))))))
+
+(ert-deftest gneiss-disconnect-after-session-reload ()
+  (let* ((process (make-pipe-process :name "gneiss-stale" :noquery t))
+         (gneiss-repl--session (record 'gneiss-repl--session process default-directory)))
+    (unwind-protect
+        (with-temp-buffer
+          (setq gneiss-repl--buffer-session gneiss-repl--session)
+          (gneiss-disconnect)
+          (should-not (process-live-p process))
+          (should-not gneiss-repl--buffer-session)
+          (should-not gneiss-repl--session))
+      (delete-process process))))
+
 (ert-deftest gneiss-live-offset-is-zero-based-utf8 ()
   (with-temp-buffer
     (insert "λ😀x")
@@ -189,6 +263,37 @@
             (should (equal (gneiss-repl-test--field 'ty result) "Int"))
             (should (equal (gneiss-repl-test--field 'stdout result) "hello\n"))
             (should (equal (gneiss-repl-test--field 'stderr result) "warning\n")))
+          (with-current-buffer "*gneiss-repl*"
+            (goto-char (point-max))
+            (insert "(+ \"x\" 1)")
+            (comint-send-input)
+            (search-backward "Error [TYPE MISMATCH]:")
+            (should (eq (get-text-property (point) 'face) 'error))
+            (let ((output (buffer-substring-no-properties (point) (point-max))))
+              (should (string-match-p "Hint: .*str->int" output))
+              (should-not (string-match-p "invalid-request\\|(span " output)))
+            ;; Output from a source buffer must precede this unsent input.
+            (goto-char (point-max)) (insert "pending"))
+          (with-temp-buffer
+            (gneiss-mode)
+            (use-local-map gneiss-live-mode-map)
+            (insert "(module consumer)\n(let [] (io-println \"one\") (io-eprintln \"two\") 7)")
+            (should (equal (gneiss-repl-test--press-and-echo "C-c C-e") "=> 7 : Int"))
+            (let ((binding (key-binding (kbd "C-c C-z"))))
+              (should (eq binding #'gneiss-live-switch-to-repl))
+              (call-interactively binding)))
+          (with-current-buffer "*gneiss-repl*"
+            (should (string-match-p "one\ntwo\nconsumer\\[g[0-9]+\\]> pending\\'" (buffer-string)))
+            (delete-region (process-mark process) (point-max)))
+          (with-temp-buffer
+            (gneiss-mode) (insert "(module unpublished)")
+            (gneiss-live-switch-to-repl)
+            (should (equal (gneiss-repl--session-module gneiss-repl--session) "consumer")))
+          (with-temp-buffer
+            (gneiss-mode) (insert "(module unpublished)")
+            (gneiss-live-switch-to-repl t)
+            (should (equal (gneiss-repl--session-module gneiss-repl--session) "unpublished")))
+          (with-current-buffer buffer (gneiss-live-switch-to-repl))
           ;; Inspect IDE metadata before changing source: spans must refer to
           ;; the exact UTF-8 bytes of the file that the server loaded.
           (let ((info (gneiss-repl-request-sync
@@ -684,10 +789,9 @@
     (with-current-buffer "*gneiss-server-stderr*" (should (= (buffer-size) 0)))
     (with-current-buffer buffer
       (goto-char (point-max)) (backward-char 2)
-      (let ((error (should-error (call-interactively (key-binding (kbd "C-c C-c")))
-                                 :type 'gneiss-repl-error)))
-        (should (eq (cadr error) 'unknown-module))
-        (should (string-match-p "app" (error-message-string error))))
+      (should (equal (gneiss-repl-test--press-and-echo "C-c C-c") "Error: unknown module app"))
+      (let ((err (should-error (gneiss-live-define-form) :type 'gneiss-repl-error)))
+        (should (equal (cdr err) '(unknown-module "unknown module app"))))
       (should (= (gneiss-repl--session-generation gneiss-repl--session) 1))
       (should-not (gneiss-repl--session-candidate gneiss-repl--session))
       (erase-buffer)

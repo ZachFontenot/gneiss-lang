@@ -531,6 +531,7 @@ impl LiveSession {
                 defs: vec![ast::Definition {
                     name,
                     annotation: None,
+                    decl_span: None,
                     value: expression,
                     span,
                 }],

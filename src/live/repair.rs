@@ -385,7 +385,7 @@ impl LiveSession {
                 if !self.roots.contains_key(&root) {
                     return Err(RepairError::UnknownRoot(root));
                 }
-                let file = self.active_gen.modules.len() as u32;
+                let file = candidate.sources.len() as u32;
                 let parsed = (|| {
                     let forms = lexer::read(file, &expr)?;
                     if forms.len() != 1 {

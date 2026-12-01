@@ -8,9 +8,40 @@ use crate::{
     vm::{
         bytecode::{CodeId, RevisionId},
         heap::{GcId, Object, Value},
+        pmap::PersistentMap,
     },
 };
 use std::collections::BTreeSet;
+fn char_literal(c: char) -> String {
+    match c {
+        ' ' => r"#\space".into(),
+        '\n' => r"#\newline".into(),
+        '\r' => r"#\return".into(),
+        '\t' => r"#\tab".into(),
+        c if c.is_control() || c.is_whitespace() || "()[];\"{}".contains(c) => {
+            format!(r"#\u{{{:x}}}", u32::from(c))
+        }
+        c => format!(r"#\{c}"),
+    }
+}
+
+fn map_summary<K>(
+    map: &PersistentMap<K, Value>,
+    mut entry: impl FnMut(&K, Value) -> String,
+) -> String {
+    const LIMIT: usize = 8;
+    let mut parts = Vec::with_capacity(map.len().min(LIMIT));
+    map.for_each(&mut |key, value| {
+        if parts.len() < LIMIT {
+            parts.push(entry(key, *value));
+        }
+    });
+    if map.len() > LIMIT {
+        parts.push(format!("... ({} total)", map.len()));
+    }
+    format!("{{{}}}", parts.join(", "))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InspectError {
     UnknownRoot(String),
@@ -186,7 +217,7 @@ impl LiveSession {
             Value::Int(v) => v.to_string(),
             Value::Bool(v) => v.to_string(),
             Value::Unit => "()".into(),
-            Value::Char(v) => format!("{v:?}"),
+            Value::Char(v) => char_literal(v),
             Value::Global(id) => {
                 format!("<global {}>", self.active_gen.table.names[id.0 as usize].0)
             }
@@ -196,6 +227,7 @@ impl LiveSession {
                 }
                 let result = match self.vm.heap.get(id) {
                     Object::String(s) => format!("{s:?}"),
+                    Object::Adt(ctor, fields) if fields.is_empty() => self.ctor_names(*ctor).1,
                     Object::Vector(values) | Object::Adt(_, values) => {
                         let parts: Vec<_> = values
                             .iter()
@@ -221,8 +253,12 @@ impl LiveSession {
                     Object::Prim { op, args } => {
                         format!("<partial {} ({} args)>", op.name(), args.len())
                     }
-                    Object::IntMap(_) => "<IntMap>".into(),
-                    Object::StrMap(_) => "<StrMap>".into(),
+                    Object::IntMap(map) => map_summary(map, |key, value| {
+                        format!("{key} => {}", self.summary(value, visited, depth + 1))
+                    }),
+                    Object::StrMap(map) => map_summary(map, |key, value| {
+                        format!("{key:?} => {}", self.summary(value, visited, depth + 1))
+                    }),
                 };
                 visited.remove(&id);
                 result

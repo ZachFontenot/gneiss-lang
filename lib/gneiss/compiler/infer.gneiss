@@ -86,88 +86,123 @@
     [(Pair core.PrimString core.PrimString) true]
     [_ false]))
 (define-type DescriptionWork
-  (Describe core.CoreType)
+  (Describe core.CoreType Int)
   (DescribeText String))
-(define (type-description ty)
-  (define (loop work output)
+(define (describe-pair left right types)
+  (define (var-name index)
+    (if (int< index 26)
+      (chars->str [(option.unwrap-or #\a (int->char (+ 97 index)))])
+      (str-concat "t" (int->str (- index 25)))))
+  (define (loop work names count output)
     (match work
       [list.Nil (str.builder-finish output)]
       [(list.Cons job rest)
         (match job
-          [(DescribeText text) (loop rest (str.builder-push text output))]
-          [(Describe ty)
+          [(DescribeText text)
+            (loop rest names count (str.builder-push text output))]
+          [(Describe ty precedence)
+            (define (compound priority prefix children)
+              (let [wrapped (int> precedence priority)
+                    next (if wrapped
+                           (list.Cons (DescribeText ")") rest)
+                           rest)
+                    start (if wrapped (str.builder-push "(" output) output)]
+                (loop
+                  (children next)
+                  names
+                  count
+                  (str.builder-push prefix start))))
             (match ty
               [(core.TyVar id)
-                (loop
-                  rest
-                  (str.builder-push
-                    (str.join "" ["Var(TyVarId(" (int->str id) "))"])
-                    output))]
+                (match (int-map-get id names)
+                  [(Some name)
+                    (loop rest names count (str.builder-push name output))]
+                  [None
+                    (let [name (var-name count)]
+                      (loop
+                        rest
+                        (int-map-insert id name names)
+                        (+ count 1)
+                        (str.builder-push name output)))])]
               [(core.TyPrim primitive)
                 (loop
                   rest
+                  names
+                  count
                   (str.builder-push
                     (match primitive
-                      [core.PrimInt "Prim(Int)"]
-                      [core.PrimBool "Prim(Bool)"]
-                      [core.PrimUnit "Prim(Unit)"]
-                      [core.PrimChar "Prim(Char)"]
-                      [core.PrimString "Prim(String)"])
+                      [core.PrimInt "Int"]
+                      [core.PrimBool "Bool"]
+                      [core.PrimUnit "Unit"]
+                      [core.PrimChar "Char"]
+                      [core.PrimString "String"])
                     output))]
               [(core.TyFun a b)
+                (compound
+                  0
+                  ""
+                  (fn [next]
+                    (list.Cons
+                      (Describe a 1)
+                      (list.Cons
+                        (DescribeText " -> ")
+                        (list.Cons (Describe b 0) next)))))]
+              [(core.TyAdt id args)
+                (compound
+                  (if (int= 0 (vec-len args)) 2 1)
+                  (core.core-type-decl-name (get id types))
+                  (fn [next]
+                    (vec-fold
+                      (fn [stack arg]
+                        (list.Cons
+                          (DescribeText " ")
+                          (list.Cons (Describe arg 2) stack)))
+                      next
+                      (vec.rev args))))]
+              [(core.TyVec child)
                 (loop
                   (list.Cons
-                    (Describe a)
-                    (list.Cons
-                      (DescribeText ", ")
-                      (list.Cons
-                        (Describe b)
-                        (list.Cons (DescribeText ")") rest))))
-                  (str.builder-push "Fun(" output))]
-              [(core.TyAdt id args)
-                (loop
-                  (vec.fold-indexed
-                    (fn [work index arg]
-                      (list.Cons
-                        (Describe arg)
-                        (if (int= index 0)
-                          work
-                          (list.Cons (DescribeText ", ") work))))
-                    (list.Cons (DescribeText "])") rest)
-                    (vec.rev args))
-                  (str.builder-push (str.join "" ["Adt(" id ", ["]) output))]
-              [_
-                (let [(Pair prefix child) (match ty
-                                            [(core.TyVec child)
-                                              (Pair "Vec(" child)]
-                                            [(core.TyIntMap child)
-                                              (Pair "IntMap(" child)]
-                                            [(core.TyStrMap child)
-                                              (Pair "StrMap(" child)]
-                                            [_ (panic "description collection")])]
-                  (loop
-                    (list.Cons
-                      (Describe child)
-                      (list.Cons (DescribeText ")") rest))
-                    (str.builder-push prefix output)))])])]))
-  (loop (list.Cons (Describe ty) list.Nil) str.builder-empty))
+                    (Describe child 0)
+                    (list.Cons (DescribeText "]") rest))
+                  names
+                  count
+                  (str.builder-push "[" output))]
+              [(core.TyIntMap child)
+                (compound
+                  1
+                  "IntMap "
+                  (fn [next] (list.Cons (Describe child 2) next)))]
+              [(core.TyStrMap child)
+                (compound
+                  1
+                  "StrMap "
+                  (fn [next] (list.Cons (Describe child 2) next)))])])]))
+  (loop
+    (list.Cons
+      (Describe left 0)
+      (list.Cons
+        (DescribeText " with ")
+        (list.Cons (Describe right 0) list.Nil)))
+    int-map-empty
+    0
+    str.builder-empty))
 ; Unification only resolves roots; structural children are processed once on a
 ; work stack, avoiding a deep zonk at every recursive type node.
 (define (unify left right sp state)
   (define (mismatch a b state)
-    (fail
-      sp
-      (str.join
-        ""
-        ["type mismatch: cannot unify "
-          (type-description a)
-          " with "
-          (type-description b)
-          (match (Pair a b)
-            [(Pair (core.TyVar _) _) " (rigid type variable)"]
-            [(Pair _ (core.TyVar _)) " (rigid type variable)"]
-            [_ ""])])
-      state))
+    (let [(Pair a store) (uf.apply-type (state-store state) a)
+          (Pair b _) (uf.apply-type store b)]
+      (fail
+        sp
+        (str.join
+          ""
+          ["type mismatch: cannot unify "
+            (describe-pair a b (state-types state))
+            (match (Pair a b)
+              [(Pair (core.TyVar _) _) " (rigid type variable)"]
+              [(Pair _ (core.TyVar _)) " (rigid type variable)"]
+              [_ ""])])
+        state)))
   (define (bind-variable id ty rest state)
     (let [(Pair occurs store) (uf.occurs? id ty (state-store state))
           state (state-with-store store state)]
