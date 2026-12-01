@@ -394,3 +394,26 @@ connection; `shutdown` ends the listener. `tests/stage6_server.rs` owns `L10` an
 `LN7` through real subprocesses, canonical response parsing, malformed-request
 recovery, repair, inspection, persistence and both transports. Stage 7's harness
 and the Emacs client remain outside this checkpoint.
+
+### Emacs live client checkpoint
+
+`emacs/gneiss-repl.el` consumes the existing protocol without extending the Rust
+trust boundary. One active project session owns request IDs, partial-line input,
+callbacks, module scope, generation and candidate/base-generation guards. Stdio
+sessions own their server and request shutdown; TCP disconnect only closes the
+client stream. Synchronous editor queries have a configurable bounded timeout.
+Source offsets are zero-based UTF-8 bytes in the published module; unsent buffer
+edits must be published before querying their positions.
+
+The REPL supports evaluation and comma commands; `gneiss-live-mode` adds form and
+module publication, inspection, documentation, completion, ElDoc and xref. Form
+publication includes an immediately preceding matching declaration and leading
+doc comments. Repair actions retain the original base-generation guard until an
+explicit rebase. Failed commits refresh conditions without silently committing.
+`C-c C-p` is a prefix: `C-c C-p C-p` displays repair and `C-c C-p d` stages a form.
+
+`emacs/gneiss-repl-test.el` owns native-client acceptance: canonical escaping,
+chunked framing, timeout cleanup, Unicode offsets and declaration extraction;
+real stdio live edits, metadata/IDE navigation, incompatible atomic repair,
+inspection/GC and graceful shutdown; and port-zero TCP connect/eval/disconnect.
+Existing major-mode tests remain the owner of editing syntax and indentation.

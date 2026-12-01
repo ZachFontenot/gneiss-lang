@@ -44,12 +44,9 @@
   :safe #'integerp
   :group 'gneiss)
 
-(defcustom gneiss-executable nil
-  "Command prefix used to invoke Gneiss.
-When nil, uses `gneiss' if available on `exec-path', or falls back to
-`cargo run --quiet --' when inside the Gneiss repository."
-  :type '(choice (const :tag "Auto-detect" nil)
-                 (string :tag "Executable path"))
+(defcustom gneiss-executable "gneiss"
+  "Command name or path of the Gneiss executable."
+  :type 'string
   :group 'gneiss)
 
 (defcustom gneiss-source-roots '("lib")
@@ -294,14 +291,25 @@ standard Lisp argument alignment otherwise."
         (locate-dominating-file dir "lib")
         dir)))
 
-(defun gneiss-mode--command-prefix (root)
-  "Return shell command prefix to invoke the Gneiss CLI from ROOT."
-  (cond
-   (gneiss-executable (shell-quote-argument gneiss-executable))
-   ((executable-find "gneiss") "gneiss")
-   ((file-exists-p (expand-file-name "Cargo.toml" root))
-    "cargo run --quiet --")
-   (t "gneiss")))
+(defun gneiss-mode--resolve-executable ()
+  "Return the resolved `gneiss-executable' path, or signal a `user-error'."
+  (let* ((exe (if (and (stringp gneiss-executable)
+                       (not (string-empty-p gneiss-executable)))
+                  gneiss-executable
+                "gneiss"))
+         (found (or (and (file-name-directory exe)
+                         (file-executable-p exe)
+                         exe)
+                    (executable-find exe))))
+    (unless found
+      (user-error
+       "Gneiss executable %S not found; add `gneiss' to PATH or set `gneiss-executable'"
+       exe))
+    found))
+
+(defun gneiss-mode--command-prefix (_root)
+  "Return shell command prefix to invoke the Gneiss CLI."
+  (shell-quote-argument (gneiss-mode--resolve-executable)))
 
 (defun gneiss-mode--root-args (root)
   "Build `--root <dir>' flags from `gneiss-source-roots' relative to ROOT."
@@ -380,11 +388,15 @@ standard Lisp argument alignment otherwise."
         (display-buffer out)
         (user-error "Gneiss formatter failed; see *gneiss-fmt*")))))
 
+(autoload 'gneiss-switch-to-repl "gneiss-repl" nil t)
+(autoload 'gneiss-jack-in "gneiss-repl" nil t)
+
 ;;; Keymap & major mode definition
 
 (defvar gneiss-mode-map
   (let ((map (make-sparse-keymap)))
     (define-key map (kbd "C-c C-c") #'gneiss-check-file)
+    (define-key map (kbd "C-c C-z") #'gneiss-switch-to-repl)
     (define-key map (kbd "C-c C-r") #'gneiss-run-file)
     (define-key map (kbd "C-c C-f") #'gneiss-format-buffer)
     map)
