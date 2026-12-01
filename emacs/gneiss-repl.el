@@ -432,7 +432,11 @@ With prefix argument FORCE, select the module even if it is not loaded."
   (setq-local font-lock-defaults '(gneiss-mode-font-lock-keywords))
   (setq-local comint-prompt-regexp "^[^\n]*\\[g[0-9]+\\]> ")
   (setq-local comint-input-sender #'gneiss-repl--input-sender)
-  (setq-local syntax-propertize-function gneiss-mode--syntax-propertize-function))
+  (setq-local syntax-propertize-function #'gneiss-mode--syntax-propertize-function)
+  (add-hook 'syntax-propertize-extend-region-functions
+            #'syntax-propertize-multiline nil t)
+  (add-hook 'syntax-propertize-extend-region-functions
+            #'syntax-propertize-wholelines nil t))
 
 (defun gneiss-live--byte-offset ()
   "Return the zero-based UTF-8 byte offset at point, ignoring narrowing."

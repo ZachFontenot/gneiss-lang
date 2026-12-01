@@ -191,11 +191,11 @@ One shared lexer/reader implementation serves both the Stage 2 formatter and the
   - `Int` (including underscores `1_000` and `i64::MIN` `-9223372036854775808`, rejecting leading/trailing/double underscores and out-of-range integers),
   - `Bool` (`true`, `false`),
   - `Char` (`#\a`, `#\space`, `#\newline`, `#\tab`, `#\return`, `#\\`, `#\u{HEX}`, rejecting surrogates and invalid scalars),
-  - `String` escapes (`\\`, `\"`, `\n`, `\r`, `\t`, `\0`, `\u{HEX}`),
+  - `String` escapes (`\\`, `\"`, `\n`, `\r`, `\t`, `\0`, `\u{HEX}`) and triple-quoted multiline strings `"""..."""` (closing-delimiter dedent, `\r\n` normalization, unescaped `"`/`""`, exact error spans matching `src/syntax/lexer.rs`),
   - identifiers (`UIdent`, `LIdent`, qualified `a.b.c`, and `_`, `:`, `->`), rejecting invalid qualified forms such as `a..x`.
 - **Two-layer representation:**
-  - `read-cst : Int -> String -> Result Diagnostic CstFile` preserves all `;` comments (leading, inline trailing, standalone/trailing-file comments) and blank-line separators alongside every syntax node's `Span` and decoded value.
-  - `cst->sexps : CstFile -> [Sexp]` and `read : Int -> String -> Result Diagnostic [Sexp]` project cleanly to semantic `Sexp` nodes (`SexpAtom`, `SexpLit`, `SexpList`) matching Rust's `syntax::lexer::Sexp`.
+  - `read-cst : Int -> String -> Result Diagnostic CstFile` preserves all `;` comments (leading, inline trailing, standalone/trailing-file comments), blank-line separators, and multiline string literal style (`CstMultilineString String`) alongside every syntax node's `Span` and decoded value.
+  - `cst->sexps : CstFile -> [Sexp]` and `read : Int -> String -> Result Diagnostic [Sexp]` project cleanly to semantic `Sexp` nodes (`SexpAtom`, `SexpLit`, `SexpList`) matching Rust's `syntax::lexer::Sexp` (projecting `CstMultilineString s` to `SexpLit (LitString s)`).
 - **Exact span invariant:** Every `Sexp` node and every lexer `Diagnostic` carries the exact UTF-8 byte-offset `(Span file-id start end)` matching Rust's `src/syntax/lexer.rs`.
 
 ### 5.2 Deterministic Formatter (`gneiss.fmt` & `gneiss.fmt-cli`)
@@ -215,6 +215,7 @@ One shared lexer/reader implementation serves both the Stage 2 formatter and the
     5. `if` stays flat only when its entire flat width is at most 50 columns, fits the remaining 80-column line budget, and neither branch is headed by `let`, `match`, `if`, `~>`, or `define-fn`. Otherwise branches occupy separate lines at `start + 2`.
     6. `define-type` / `define-record` break constructors/fields onto separate lines when there are more than three semantic children. Marker and single-item declarations may stay flat within 80 columns.
   - Mandatory child breaks propagate to parents inside the single-pass explicit `FlatWork` fitting loop; an `if` width continuation checks its local 50-column limit without recursively fitting its subtree. Fitting and rendering use bounded VM call frames.
+  - **Multiline strings (`CstMultilineString`):** Never fit flat (`flat` returns `None`), so enclosing forms break cleanly. Render with opening `"""\n`, each non-empty content line indented to the literal's starting column `start` (empty lines emitted without trailing spaces; `""` emits zero content lines), canonical escaping (`\\`, `\r`, `\t`, `\0`, control chars as `\u{hex}`, keeping `"`/`""` unescaped while escaping every 3rd consecutive `"` as `\"` so `"""` never appears unescaped), and closing `<start spaces>"""` leaving `column = start + 3` so closing delimiters attach as `""")` / `"""]`.
   - Non-empty files end with a single trailing `\n`.
 - **Non-negotiable formatter invariants:**
   1. **Idempotence:** `format-source 0 (format-source 0 src) == format-source 0 src`.
