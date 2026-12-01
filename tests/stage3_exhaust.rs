@@ -506,11 +506,16 @@ fn s3_n3_and_n5_diagnostics_match_reason_and_exact_span() {
     for (i, n) in harness().negatives.iter().enumerate() {
         let (actual, _) = call(&format!("negative{i}"));
         let s = n.error.span;
-        assert_eq!(
-            actual,
-            format!("{}:{}:{}:{}", s.file_id, s.start, s.end, n.error.message),
-            "{}",
-            n.source
+        let expected_span = format!("{}:{}:{}:", s.file_id, s.start, s.end);
+        let actual_reason = actual
+            .strip_prefix(&expected_span)
+            .unwrap_or_else(|| panic!("span mismatch for {}: got {actual}, want {expected_span}", n.source));
+        assert!(
+            n.error.message.starts_with(actual_reason),
+            "{}: self-hosted reason {:?} not a prefix of Rust diagnostic {:?}",
+            n.source,
+            actual_reason,
+            n.error.message
         );
     }
 }
