@@ -1,0 +1,91 @@
+(module gneiss.int-set)
+(import gneiss.int-map as map)
+(export
+  IntSet
+  empty
+  singleton
+  from-vec
+  to-vec
+  len
+  is-empty?
+  contains?
+  insert
+  remove
+  union
+  intersection
+  difference
+  is-subset?
+  fold
+  filter)
+
+; Exporting a record also exports its constructor. Keep its payload private so
+; callers can name the set type while only this module can build its contents.
+(define-type Contents (Members (IntMap Unit) Int))
+(define-record IntSet [contents : Contents])
+
+(decl empty : IntSet)
+(define empty (IntSet (Members map.empty 0)))
+
+(decl singleton : Int -> IntSet)
+(define (singleton key) (IntSet (Members (map.singleton key ()) 1)))
+
+(decl len : IntSet -> Int)
+(define-fn len
+  [((IntSet (Members _ size))) size])
+
+(decl is-empty? : IntSet -> Bool)
+(define (is-empty? set) (int= 0 (len set)))
+
+(decl contains? : Int -> IntSet -> Bool)
+(define-fn contains?
+  [(key (IntSet (Members members _))) (map.contains? key members)])
+
+(decl insert : Int -> IntSet -> IntSet)
+(define (insert key set)
+  (let [(IntSet (Members members size)) set]
+    (if (map.contains? key members)
+      set
+      (IntSet (Members (map.insert key () members) (+ size 1))))))
+
+(decl remove : Int -> IntSet -> IntSet)
+(define (remove key set)
+  (let [(IntSet (Members members size)) set]
+    (if (map.contains? key members)
+      (IntSet (Members (map.remove key members) (- size 1)))
+      set)))
+
+(decl to-vec : IntSet -> [Int])
+(define-fn to-vec
+  [((IntSet (Members members _))) (map.keys members)])
+
+(decl from-vec : [Int] -> IntSet)
+(define (from-vec keys) (vec-fold (fn [acc key] (insert key acc)) empty keys))
+
+(decl fold : (b -> Int -> b) -> b -> IntSet -> b)
+(define-fn fold
+  [(step initial (IntSet (Members members _)))
+    (map.fold (fn [acc key _] (step acc key)) initial members)])
+
+(decl filter : (Int -> Bool) -> IntSet -> IntSet)
+(define (filter pred set)
+  (fold
+    (fn [acc key]
+      (if (pred key) acc (remove key acc)))
+    set
+    set))
+
+(decl union : IntSet -> IntSet -> IntSet)
+(define (union other set) (fold (fn [acc key] (insert key acc)) set other))
+
+(decl intersection : IntSet -> IntSet -> IntSet)
+(define (intersection other set) (filter (fn [key] (contains? key other)) set))
+
+(decl difference : IntSet -> IntSet -> IntSet)
+(define (difference excluded set)
+  (fold (fn [acc key] (remove key acc)) set excluded))
+
+(decl is-subset? : IntSet -> IntSet -> Bool)
+(define (is-subset? superset candidate)
+  (and
+    (int<= (len candidate) (len superset))
+    (fold (fn [ok key] (and ok (contains? key superset))) true candidate)))

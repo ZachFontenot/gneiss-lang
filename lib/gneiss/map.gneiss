@@ -1,0 +1,282 @@
+(module gneiss.map)
+(import gneiss.ord as ord)
+(import gneiss.option as option)
+(export
+  Map
+  empty
+  singleton
+  from-entries
+  len
+  is-empty?
+  contains?
+  get
+  get-or
+  insert
+  remove
+  update
+  insert-with
+  entries
+  keys
+  values
+  min-entry
+  max-entry
+  map-values
+  filter
+  fold
+  union-with)
+
+; Each branch caches its height and cardinality. Rebuilding a search path
+; recomputes both from its children, including after a rotation.
+(define-type (Tree k v)
+  Leaf
+  (Node Int Int k v (Tree k v) (Tree k v)))
+(define-type (Map k v) (Map (k -> k -> ord.Ordering) (Tree k v)))
+
+(define-fn height
+  [(Leaf) 0]
+  [((Node h _ _ _ _ _)) h])
+(define-fn size
+  [(Leaf) 0]
+  [((Node _ n _ _ _ _)) n])
+(define (branch k v left right)
+  (let [lh (height left)
+        rh (height right)]
+    (Node
+      (+ 1 (if (int< lh rh) rh lh))
+      (+ 1 (+ (size left) (size right)))
+      k
+      v
+      left
+      right)))
+
+(define (tilt left right) (- (height left) (height right)))
+(define (rotate-left k v left right)
+  (match right
+    [(Node _ _ pivot value middle outer)
+      (branch pivot value (branch k v left middle) outer)]
+    [Leaf (panic "rotate-left requires a right child")]))
+(define (rotate-right k v left right)
+  (match left
+    [(Node _ _ pivot value outer middle)
+      (branch pivot value outer (branch k v middle right))]
+    [Leaf (panic "rotate-right requires a left child")]))
+(define (balance k v left right)
+  (let [bias (tilt left right)]
+    (if (int< 1 bias)
+      (match left
+        [(Node _ _ lk lv ll lr)
+          (rotate-right
+            k
+            v
+            (if (int< (tilt ll lr) 0)
+              (rotate-left lk lv ll lr)
+              left)
+            right)]
+        [Leaf (panic "left-heavy leaf")])
+      (if (int< bias -1)
+        (match right
+          [(Node _ _ rk rv rl rr)
+            (rotate-left
+              k
+              v
+              left
+              (if (int< 0 (tilt rl rr))
+                (rotate-right rk rv rl rr)
+                right))]
+          [Leaf (panic "right-heavy leaf")])
+        (branch k v left right)))))
+
+(decl empty : (k -> k -> ord.Ordering) -> Map k v)
+(define (empty cmp) (Map cmp Leaf))
+(decl singleton : (k -> k -> ord.Ordering) -> k -> v -> Map k v)
+(define (singleton cmp k v) (Map cmp (Node 1 1 k v Leaf Leaf)))
+(decl len : Map k v -> Int)
+(define-fn len
+  [((Map _ tree)) (size tree)])
+(decl is-empty? : Map k v -> Bool)
+(define (is-empty? m) (int= (len m) 0))
+
+(decl get : k -> Map k v -> Option v)
+(define (get key m)
+  (let [(Map cmp root) m]
+    (define (search tree)
+      (match tree
+        [Leaf None]
+        [(Node _ _ k v left right)
+          (match (cmp key k)
+            [ord.Eq (Some v)]
+            [ord.Lt (search left)]
+            [ord.Gt (search right)])]))
+    (search root)))
+(decl contains? : k -> Map k v -> Bool)
+(define (contains? key m) (option.is-some? (get key m)))
+(decl get-or : v -> k -> Map k v -> v)
+(define (get-or fallback key m) (option.unwrap-or fallback (get key m)))
+
+; Remove the successor and rebuild its search path during the same descent.
+(decl extract-min : Tree k v -> Pair (Pair k v) (Tree k v))
+(define (extract-min tree)
+  (match tree
+    [Leaf (panic "extract-min requires a nonempty tree")]
+    [(Node _ _ k v Leaf right) (Pair (Pair k v) right)]
+    [(Node _ _ k v left right)
+      (let [(Pair entry rest) (extract-min left)]
+        (Pair entry (balance k v rest right)))]))
+(define (join-children left right)
+  (match left
+    [Leaf right]
+    [_
+      (match right
+        [Leaf left]
+        [_
+          (let [(Pair (Pair k v) rest) (extract-min right)]
+            (balance k v left rest))])]))
+
+(decl update : k -> (Option v -> Option v) -> Map k v -> Map k v)
+(define (update key change m)
+  (let [(Map cmp root) m]
+    (define (edit tree)
+      (match tree
+        [Leaf
+          (match (change None)
+            [None Leaf]
+            [(Some value) (Node 1 1 key value Leaf Leaf)])]
+        [(Node h n k v left right)
+          (match (cmp key k)
+            [ord.Lt (balance k v (edit left) right)]
+            [ord.Gt (balance k v left (edit right))]
+            [ord.Eq
+              (match (change (Some v))
+                [None (join-children left right)]
+                [(Some value) (Node h n k value left right)])])]))
+    (Map cmp (edit root))))
+(decl insert : k -> v -> Map k v -> Map k v)
+(define (insert key value m) (update key (fn [_] (Some value)) m))
+(decl remove : k -> Map k v -> Map k v)
+(define (remove key m) (update key (fn [_] None) m))
+; Combine the incoming value with the existing value, in that order.
+(decl insert-with : (v -> v -> v) -> k -> v -> Map k v -> Map k v)
+(define (insert-with combine key value m)
+  (update
+    key
+    (fn [prior]
+      (Some
+        (match prior
+          [None value]
+          [(Some old) (combine value old)])))
+    m))
+(decl from-entries : (k -> k -> ord.Ordering) -> [Pair k v] -> Map k v)
+(define (from-entries cmp xs)
+  (vec-fold
+    (fn [m entry]
+      (let [(Pair k v) entry]
+        (insert k v m)))
+    (empty cmp)
+    xs))
+
+(decl min-entry : Map k v -> Option (Pair k v))
+(define (min-entry m)
+  (define (first tree)
+    (match tree
+      [Leaf None]
+      [(Node _ _ k v Leaf _) (Some (Pair k v))]
+      [(Node _ _ _ _ left _) (first left)]))
+  (let [(Map _ tree) m]
+    (first tree)))
+(decl max-entry : Map k v -> Option (Pair k v))
+(define (max-entry m)
+  (define (last tree)
+    (match tree
+      [Leaf None]
+      [(Node _ _ k v _ Leaf) (Some (Pair k v))]
+      [(Node _ _ _ _ _ right) (last right)]))
+  (let [(Map _ tree) m]
+    (last tree)))
+
+(decl fold : (b -> k -> v -> b) -> b -> Map k v -> b)
+(define (fold f initial m)
+  (define (walk acc tree)
+    (match tree
+      [Leaf acc]
+      [(Node _ _ k v left right) (walk (f (walk acc left) k v) right)]))
+  (let [(Map _ tree) m]
+    (walk initial tree)))
+
+; A binary carry links equal-sized chunks in O(1) per merge. The newest
+; chunk comes first. Each link preserves the in-order sequence of its leaves.
+(define-type (Chunk a)
+  (Item a)
+  (Fork (Chunk a) (Chunk a)))
+(define-type (Chunks a)
+  End
+  (Bucket Int (Chunk a) (Chunks a)))
+(define (carry width tree chunks)
+  (match chunks
+    [End (Bucket width tree End)]
+    [(Bucket older-width older rest)
+      (if (int= width older-width)
+        (carry (+ width width) (Fork older tree) rest)
+        (Bucket width tree chunks))]))
+
+; Pad the final partial chunk by sharing it with itself. Padding stays at
+; the end, beyond the map's cardinality, when each older chunk is prepended.
+(define (finish-chunks width tree older)
+  (match older
+    [End tree]
+    [(Bucket older-width prefix rest)
+      (if (int= width older-width)
+        (finish-chunks (+ width width) (Fork prefix tree) rest)
+        (finish-chunks (+ width width) (Fork tree tree) older))]))
+
+; Expand a complete tree breadth-first. Doubling the width at every step
+; visits fewer than 4N slots in total, including the padded final level.
+(define (flatten-level count level)
+  (let [width (vec-len level)]
+    (if (int<= count width)
+      (vec-from-fn
+        count
+        (fn [i]
+          (match (vec-get i level)
+            [(Item value) value]
+            [(Fork _ _) (panic "expected a chunk leaf")])))
+      (flatten-level
+        count
+        (vec-from-fn
+          (+ width width)
+          (fn [i]
+            (match (vec-get (/ i 2) level)
+              [(Fork left right) (if (int= (mod i 2) 0) left right)]
+              [(Item _) (panic "expected a chunk branch")])))))))
+(define (collect project m)
+  (match (fold (fn [chunks k v] (carry 1 (Item (project k v)) chunks)) End m)
+    [End []]
+    [(Bucket width tree older)
+      (flatten-level (len m) [(finish-chunks width tree older)])]))
+(decl entries : Map k v -> [Pair k v])
+(define (entries m) (collect Pair m))
+(decl keys : Map k v -> [k])
+(define (keys m) (collect (fn [k _] k) m))
+(decl values : Map k v -> [v])
+(define (values m) (collect (fn [_ v] v) m))
+
+(decl map-values : (v -> w) -> Map k v -> Map k w)
+(define (map-values f m)
+  (define (walk tree)
+    (match tree
+      [Leaf Leaf]
+      [(Node h n k v left right)
+        (let [new-left (walk left)]
+          (Node h n k (f v) new-left (walk right)))]))
+  (let [(Map cmp tree) m]
+    (Map cmp (walk tree))))
+(decl filter : (k -> v -> Bool) -> Map k v -> Map k v)
+(define (filter pred m)
+  (let [(Map cmp _) m]
+    (fold
+      (fn [acc k v]
+        (if (pred k v) (insert k v acc) acc))
+      (empty cmp)
+      m)))
+(decl union-with : (v -> v -> v) -> Map k v -> Map k v -> Map k v)
+(define (union-with combine left right)
+  (fold (fn [acc k v] (insert-with combine k v acc)) right left))

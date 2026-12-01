@@ -1,0 +1,99 @@
+(module gneiss.set)
+(import gneiss.map as map)
+(import gneiss.ord as ord)
+(import gneiss.option as option)
+(export
+  Set
+  empty
+  singleton
+  from-vec
+  to-vec
+  len
+  is-empty?
+  contains?
+  insert
+  remove
+  min
+  max
+  union
+  intersection
+  difference
+  is-subset?
+  fold
+  filter)
+
+; The public record's contents type is private.
+(define-type (Contents a) (Members (map.Map a Unit)))
+(define-record (Set a) [contents : Contents a])
+
+(define (wrap members) (Set (Members members)))
+(define-fn unwrap
+  [((Set (Members members))) members])
+
+(decl empty : (a -> a -> ord.Ordering) -> Set a)
+(define (empty cmp) (wrap (map.empty cmp)))
+
+(decl singleton : (a -> a -> ord.Ordering) -> a -> Set a)
+(define (singleton cmp key) (wrap (map.singleton cmp key ())))
+
+(decl from-vec : (a -> a -> ord.Ordering) -> [a] -> Set a)
+(define (from-vec cmp keys)
+  (wrap
+    (vec-fold
+      (fn [members key] (map.insert key () members))
+      (map.empty cmp)
+      keys)))
+
+(decl to-vec : Set a -> [a])
+(define (to-vec set) (map.keys (unwrap set)))
+
+(decl len : Set a -> Int)
+(define (len set) (map.len (unwrap set)))
+
+(decl is-empty? : Set a -> Bool)
+(define (is-empty? set) (map.is-empty? (unwrap set)))
+
+(decl contains? : a -> Set a -> Bool)
+(define (contains? key set) (map.contains? key (unwrap set)))
+
+(decl insert : a -> Set a -> Set a)
+(define (insert key set) (wrap (map.insert key () (unwrap set))))
+
+(decl remove : a -> Set a -> Set a)
+(define (remove key set) (wrap (map.remove key (unwrap set))))
+
+(define-fn entry-key
+  [((Pair key _)) key])
+
+(decl min : Set a -> Option a)
+(define (min set) (option.map entry-key (map.min-entry (unwrap set))))
+
+(decl max : Set a -> Option a)
+(define (max set) (option.map entry-key (map.max-entry (unwrap set))))
+
+(decl fold : (b -> a -> b) -> b -> Set a -> b)
+(define (fold step initial set)
+  (map.fold (fn [acc key _] (step acc key)) initial (unwrap set)))
+
+(decl filter : (a -> Bool) -> Set a -> Set a)
+(define (filter pred set)
+  (wrap (map.filter (fn [key _] (pred key)) (unwrap set))))
+
+(decl union : Set a -> Set a -> Set a)
+(define (union other set)
+  (wrap
+    (fold (fn [members key] (map.insert key () members)) (unwrap set) other)))
+
+(decl intersection : Set a -> Set a -> Set a)
+(define (intersection other set) (filter (fn [key] (contains? key other)) set))
+
+(decl difference : Set a -> Set a -> Set a)
+(define (difference excluded set)
+  (wrap
+    (fold (fn [members key] (map.remove key members)) (unwrap set) excluded)))
+
+(decl is-subset? : Set a -> Set a -> Bool)
+(define (is-subset? superset candidate)
+  (and
+    (int<= (len candidate) (len superset))
+    (fold (fn [ok key] (and ok (contains? key superset))) true candidate)))
