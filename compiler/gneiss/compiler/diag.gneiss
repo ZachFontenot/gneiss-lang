@@ -1,0 +1,255 @@
+(module gneiss.compiler.diag)
+(import gneiss.span as span)
+(import gneiss.str as str)
+(import gneiss.vec as vec)
+(export
+  SecondarySpan
+  RichDiagnostic
+  diagnostic
+  from-diagnostic
+  with-title
+  with-label
+  with-note
+  with-hint
+  render-rich-diagnostic
+  encode-diagnostic)
+
+(define-record SecondarySpan
+  [span : span.Span]
+  [label : String])
+(define-record RichDiagnostic
+  [span : span.Span]
+  [message : String]
+  [title : Option String]
+  [label : Option String]
+  [notes : [SecondarySpan]]
+  [hint : Option String])
+(define (diagnostic location message)
+  (RichDiagnostic location message None None [] None))
+(define (from-diagnostic value)
+  (diagnostic (span.diagnostic-span value) (span.diagnostic-message value)))
+(define (with-title title value)
+  (rich-diagnostic-with-title (Some title) value))
+(define (with-label label value)
+  (rich-diagnostic-with-label (Some label) value))
+(define (with-hint hint value) (rich-diagnostic-with-hint (Some hint) value))
+(define (with-note location label value)
+  (rich-diagnostic-with-notes
+    (vec.builder-finish
+      (vec.builder-push
+        (SecondarySpan location label)
+        (vec-fold
+          (fn [builder note] (vec.builder-push note builder))
+          vec.builder-empty
+          (rich-diagnostic-notes value))))
+    value))
+(define (offsets location)
+  (str.join
+    ""
+    ["file "
+      (int->str (span.span-file-id location))
+      ":"
+      (int->str (span.span-start location))
+      ".."
+      (int->str (span.span-end location))]))
+(define (or-string fallback value)
+  (match value
+    [None fallback]
+    [(Some text) text]))
+(define (max-int a b)
+  (if (int> a b) a b))
+(define (min-int a b)
+  (if (int< a b) a b))
+(define (boundary? text offset)
+  (and
+    (int>= offset 0)
+    (and
+      (int<= offset (str-byte-len text))
+      (or
+        (int= offset (str-byte-len text))
+        (let [byte (str-byte-at offset text)]
+          (or (int< byte 128) (int>= byte 192)))))))
+(define-record Excerpt
+  [location : String]
+  [snippet : String])
+; Each excerpt scans only its line. UTF-8 continuation bytes are skipped and
+; tabs are preserved in the underline, matching the Rust renderer.
+(define (excerpt files location label)
+  (match (int-map-get (span.span-file-id location) files)
+    [None None]
+    [(Some file)
+      (let [text (span.source-file-text file)
+            start (span.span-start location)
+            end (max-int start (span.span-end location))]
+        (if (and (boundary? text start) (boundary? text end))
+          (let [pos (span.offset->pos (span.source-file-lines file) start)
+                line-start (vec-get
+                             (- (span.pos-line pos) 1)
+                             (span.line-index-starts
+                               (span.source-file-lines file)))]
+            (define (line-end index)
+              (if (or
+                    (int= index (str-byte-len text))
+                    (int= (str-byte-at index text) 10))
+                index
+                (line-end (+ index 1))))
+            (define (indent index builder)
+              (if (int= index start)
+                (str.builder-finish builder)
+                (let [byte (str-byte-at index text)]
+                  (indent
+                    (+ index 1)
+                    (if (and (int>= byte 128) (int< byte 192))
+                      builder
+                      (str.builder-push (if (int= byte 9) "\t" " ") builder))))))
+            (define (width index count)
+              (if (or
+                    (int>= index end)
+                    (or
+                      (int= (str-byte-at index text) 10)
+                      (int= (str-byte-at index text) 13)))
+                (max-int 1 count)
+                (let [byte (str-byte-at index text)]
+                  (width
+                    (+ index 1)
+                    (if (and (int>= byte 128) (int< byte 192))
+                      count
+                      (+ count 1))))))
+            (let [stop (line-end line-start)
+                  stop (if (and
+                             (int> stop line-start)
+                             (int= (str-byte-at (- stop 1) text) 13))
+                         (- stop 1)
+                         stop)
+                  line (int->str (span.pos-line pos))]
+              (Some
+                (Excerpt
+                  (str.join
+                    ""
+                    [(span.source-file-path file)
+                      ":"
+                      line
+                      ":"
+                      (int->str (span.pos-col pos))])
+                  (str.join
+                    ""
+                    ["  "
+                      line
+                      " | "
+                      (str-slice-bytes line-start stop text)
+                      "\n  "
+                      (str.repeat (str-byte-len line) " ")
+                      " | "
+                      (indent line-start str.builder-empty)
+                      (str.repeat (width start 0) "^")
+                      (match label
+                        [None ""]
+                        [(Some label) (str-concat " " label)])])))))
+          None))]))
+(decl
+  render-rich-diagnostic
+  :
+  IntMap
+  span.SourceFile
+  ->
+  RichDiagnostic
+  ->
+  String)
+(define (render-rich-diagnostic files value)
+  (let [primary (excerpt
+                  files
+                  (rich-diagnostic-span value)
+                  (rich-diagnostic-label value))
+        location (match primary
+                   [None (offsets (rich-diagnostic-span value))]
+                   [(Some item) (excerpt-location item)])
+        title (or-string "ERROR" (rich-diagnostic-title value))
+        header (str.join
+                 ""
+                 ["-- "
+                   title
+                   " "
+                   (str.repeat
+                     (max-int
+                       4
+                       (- 75 (+ (str-byte-len title) (str-byte-len location))))
+                     "-")
+                   " "
+                   location])
+        initial (str.builder-push
+                  (rich-diagnostic-message value)
+                  (str.builder-push
+                    "\n\n"
+                    (str.builder-push
+                      (match primary
+                        [None ""]
+                        [(Some item) (str-concat "\n\n" (excerpt-snippet item))])
+                      (str.builder-push header str.builder-empty))))
+        notes (vec-fold
+                (fn [builder note]
+                  (let [location (secondary-span-span note)
+                        label (secondary-span-label note)]
+                    (str.builder-push
+                      (match (excerpt files location (Some label))
+                        [None
+                          (str.join "" ["\n\n" (offsets location) " — " label])]
+                        [(Some item)
+                          (str.join
+                            ""
+                            [(if (int=
+                                   (span.span-file-id location)
+                                   (span.span-file-id
+                                     (rich-diagnostic-span value)))
+                               ""
+                               (str-concat "\n\n" (excerpt-location item)))
+                              "\n\n"
+                              (excerpt-snippet item)])])
+                      builder)))
+                initial
+                (rich-diagnostic-notes value))]
+    (str.builder-finish
+      (match (rich-diagnostic-hint value)
+        [None notes]
+        [(Some hint) (str.builder-push (str-concat "\n\nHint: " hint) notes)]))))
+(define (encode-span location)
+  (str.join
+    " "
+    ["(span"
+      (int->str (span.span-file-id location))
+      (int->str (span.span-start location))
+      (str-concat (int->str (span.span-end location)) ")")]))
+(define (encode-optional name value)
+  (match value
+    [None ""]
+    [(Some text) (str.join "" [" (" name " " (str.escape-string text) ")"])]))
+(decl encode-diagnostic : RichDiagnostic -> String)
+(define (encode-diagnostic value)
+  (str.join
+    ""
+    ["(diagnostic "
+      (encode-span (rich-diagnostic-span value))
+      " (message "
+      (str.escape-string (rich-diagnostic-message value))
+      ")"
+      (encode-optional "title" (rich-diagnostic-title value))
+      (encode-optional "label" (rich-diagnostic-label value))
+      (if (int= (vec-len (rich-diagnostic-notes value)) 0)
+        ""
+        (str.join
+          ""
+          [" (notes ("
+            (str.join
+              " "
+              (vec-map
+                (fn [note]
+                  (str.join
+                    ""
+                    ["(note "
+                      (encode-span (secondary-span-span note))
+                      " (label "
+                      (str.escape-string (secondary-span-label note))
+                      "))"]))
+                (rich-diagnostic-notes value)))
+            "))"]))
+      (encode-optional "hint" (rich-diagnostic-hint value))
+      ")"]))

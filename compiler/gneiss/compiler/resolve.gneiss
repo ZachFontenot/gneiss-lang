@@ -15,10 +15,12 @@
   ResolvedModule
   ResolvedProgram
   resolve-source
+  resolve-sources
   load-with-roots
   resolve-type
   scc
   groups
+  record-prefix
   path-parent
   path-join)
 (define-type ValueRef
@@ -571,13 +573,15 @@
                 (ast.Expr
                   (ast.ExprFn [(param "$new") (param "$record")] (body setter))
                   sp)
-                sp)
+                sp
+                None)
               (vec.builder-push
                 (ast.Definition
                   (str.join "" [prefix "-" field])
                   (Some (arrow record-type field-type))
                   (ast.Expr (ast.ExprFn [(param "$record")] (body getter)) sp)
-                  sp)
+                  sp
+                  None)
                 out))))
         vec.builder-empty
         fields))))
@@ -1303,3 +1307,89 @@
               entry
               (loader-roots path (ast.module-name entry) extras)
               sources)]))]))
+
+; In-memory projects assign file IDs in path order, then visit modules in name
+; order. Explicit suspended import indices keep long dependency chains bounded.
+(define (order-source-modules modules)
+  (let [entries (str-map-entries modules)]
+    (define (visit root-index frames active done ordered)
+      (match frames
+        [list.Nil
+          (if (int= root-index (vec-len entries))
+            (Ok (vec.builder-finish ordered))
+            (let [(Pair name source-module) (vec-get root-index entries)]
+              (if (has name done)
+                (visit (+ root-index 1) list.Nil active done ordered)
+                (visit
+                  (+ root-index 1)
+                  (list.Cons (LoadFrame source-module 0) list.Nil)
+                  (str-map-insert name true active)
+                  done
+                  ordered))))]
+        [(list.Cons (LoadFrame current index) rest)
+          (let [name (ast.module-name current)
+                imports (ast.module-imports current)]
+            (if (int= index (vec-len imports))
+              (visit
+                root-index
+                rest
+                (str-map-remove name active)
+                (str-map-insert name true done)
+                (vec.builder-push current ordered))
+              (let [item (vec-get index imports)
+                    requested (ast.import-path item)
+                    resume (list.Cons (LoadFrame current (+ index 1)) rest)]
+                (match (str-map-get requested modules)
+                  [None
+                    (fail
+                      (ast.import-span item)
+                      (str-concat "module not found: " requested))]
+                  [(Some sub)
+                    (if (has requested active)
+                      (fail (ast.module-span sub) "module import cycle")
+                      (if (has requested done)
+                        (visit root-index resume active done ordered)
+                        (visit
+                          root-index
+                          (list.Cons (LoadFrame sub 0) resume)
+                          (str-map-insert requested true active)
+                          done
+                          ordered)))]))))]))
+    (visit 0 list.Nil str-map-empty str-map-empty vec.builder-empty)))
+
+(decl
+  resolve-sources
+  :
+  StrMap
+  String
+  ->
+  Pair
+  (IntMap span.SourceFile)
+  (Result span.Diagnostic ResolvedProgram))
+(define (resolve-sources input)
+  (let [entries (str-map-entries input)]
+    (define (parse-next index sources modules)
+      (if (int= index (vec-len entries))
+        (Pair
+          sources
+          (result.and-then
+            (fn [ordered] (resolve-modules ordered "" sources))
+            (order-source-modules modules)))
+        (let [(Pair path text) (vec-get index entries)
+              sources (int-map-insert
+                        index
+                        (span.source-file index path text)
+                        sources)]
+          (match (parser.parse index text)
+            [(Err diagnostic) (Pair sources (Err diagnostic))]
+            [(Ok source-module)
+              (let [name (ast.module-name source-module)]
+                (if (has name modules)
+                  (Pair
+                    sources
+                    (fail (ast.module-span source-module) "duplicate module"))
+                  (parse-next
+                    (+ index 1)
+                    sources
+                    (str-map-insert name source-module modules))))]))))
+    (parse-next 0 int-map-empty str-map-empty)))

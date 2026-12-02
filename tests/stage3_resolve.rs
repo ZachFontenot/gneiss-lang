@@ -140,7 +140,15 @@ record!(ast::Expr, "Expr", kind, span);
 record!(ast::Param, "Param", name, annotation, span);
 record!(ast::Pattern, "Pattern", kind, span);
 record!(ast::Body, "Body", defs, exprs, span);
-record!(ast::Definition, "Definition", name, annotation, value, span);
+record!(
+    ast::Definition,
+    "Definition",
+    name,
+    annotation,
+    value,
+    span,
+    decl_span
+);
 record!(ast::Clause, "Clause", pattern, body, span);
 record!(ast::FnClause, "FnClause", patterns, body, span);
 record!(
@@ -400,6 +408,9 @@ impl Harness {
     fn call(&self, name: &str, args: &[String]) -> Node {
         let mut vm = Vm::new(self.program.clone());
         vm.initialize().unwrap();
+        if name.starts_with("sources") {
+            vm.set_host_io(std::rc::Rc::new(gneiss::vm::host_io::SandboxHostIo));
+        }
         let mut result = vm.global(&DefId(format!("test.{name}"))).unwrap();
         for arg in args {
             let value = vm.string(arg);
@@ -418,6 +429,14 @@ const RESOLVER_HARNESS: &str = r#"(module test)
    [(Ok program) (Ok program)]
    [(Err diagnostic) (Err (Pair sources (Pair diagnostic (span.format-diagnostic-in sources diagnostic))))])))
 (define (source text) (report (r.resolve-source text)))
+(define (sources first second)
+ (report (r.resolve-sources
+  (str-map-insert "z.gneiss" second (str-map-insert "a.gneiss" first str-map-empty)))))
+(define (sources-error first second)
+ (match (r.resolve-sources
+  (str-map-insert "z.gneiss" second (str-map-insert "a.gneiss" first str-map-empty)))
+  [(Pair _ (Err diagnostic)) diagnostic]
+  [(Pair _ (Ok _)) (panic "expected resolution failure")]))
 (define parent r.path-parent)
 (define join r.path-join)
 (define (load path roots) (report (r.load-with-roots path [roots])))
@@ -822,6 +841,8 @@ mod library_entries {
         compiler_ast => "compiler/gneiss/compiler/ast.gneiss",
         compiler_cli => "compiler/gneiss/compiler/cli.gneiss",
         compiler_core => "compiler/gneiss/compiler/core.gneiss",
+        compiler_diag => "compiler/gneiss/compiler/diag.gneiss",
+        compiler_service => "compiler/gneiss/compiler/service.gneiss",
         compiler_exhaust => "compiler/gneiss/compiler/exhaust.gneiss",
         compiler_hash => "compiler/gneiss/compiler/hash.gneiss",
         compiler_infer => "compiler/gneiss/compiler/infer.gneiss",
@@ -932,8 +953,8 @@ fn s3_p3_deep_traversals_keep_bounded_vm_frames() {
        ty (deep-type depth (a.Type (a.TypeName "Int") c.empty-span))
        graph (vec-from-fn depth (fn [i] (if (int= i 0) [] [(- i 1)])))
        expr (deep-expr depth (a.Expr (a.ExprVar "dependency") c.empty-span))
-       defs [(a.Definition "user" None expr c.empty-span)
-             (a.Definition "dependency" None (a.Expr (a.ExprLit (c.LitInt 0)) c.empty-span) c.empty-span)]]
+       defs [(a.Definition "user" None expr c.empty-span None)
+             (a.Definition "dependency" None (a.Expr (a.ExprLit (c.LitInt 0)) c.empty-span) c.empty-span None)]]
   (match (r.resolve-type ty str-map-empty str-map-empty)
    [(Ok result) (if (int= (type-depth 0 result) depth) () (panic "deep type changed"))]
    [(Err _) (panic "deep type failed")])
@@ -1036,5 +1057,67 @@ fn builtin_type_shadowing_has_exact_name_spans_in_both_frontends() {
                 &[source],
             );
         }
+    }
+}
+
+#[test]
+fn in_memory_project_resolution_matches_seed_order_and_spans() {
+    for (first, second) in [
+        (
+            "(module client) (import dep [answer]) (define x answer)",
+            "(module dep) (decl answer : Int) (define answer 42)",
+        ),
+        (
+            "(module z) (define main true)",
+            "(module a) (define main false)",
+        ),
+    ] {
+        let sources = BTreeMap::from([
+            ("a.gneiss".to_owned(), first.to_owned()),
+            ("z.gneiss".to_owned(), second.to_owned()),
+        ]);
+        let seed = resolve::resolve_sources(&sources).unwrap();
+        assert_nodes(
+            &resolver().call("sources", &[first.into(), second.into()]),
+            &c("Ok", vec![seed.canon()]),
+            "in-memory project",
+        );
+    }
+}
+
+#[test]
+fn in_memory_project_errors_match_seed_reason_and_exact_span() {
+    for (first, second, reason) in [
+        (
+            "(module a) (import absent as x)",
+            "(module z)",
+            "module not found: absent",
+        ),
+        (
+            "(module a) (import z as z)",
+            "(module z) (import a as a)",
+            "module import cycle",
+        ),
+        ("(module a)", "(module a)", "duplicate module"),
+        (
+            "(module a)",
+            "(module z) (define value)",
+            "incomplete definition",
+        ),
+    ] {
+        let sources = BTreeMap::from([
+            ("a.gneiss".to_owned(), first.to_owned()),
+            ("z.gneiss".to_owned(), second.to_owned()),
+        ]);
+        let error = resolve::resolve_sources(&sources).unwrap_err();
+        assert!(error.message.contains(reason), "{error}");
+        assert_nodes(
+            &resolver().call("sources-error", &[first.into(), second.into()]),
+            &c(
+                "Diagnostic",
+                vec![error.span.canon(), error.message.canon()],
+            ),
+            "in-memory error",
+        );
     }
 }

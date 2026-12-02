@@ -28,9 +28,13 @@ All self-hosted compiler modules live under `compiler/gneiss/compiler/` with the
 | `gneiss.compiler.exhaust` | `compiler/gneiss/compiler/exhaust.gneiss` | Ordered pattern-matrix specialization, exhaustiveness (`N3`), reachability (`N5`), and flat Core `Case` decision trees |
 | `gneiss.compiler.uf` | `compiler/gneiss/compiler/uf.gneiss` | Purely functional Union-Find / substitution store over persistent $O(\log N)$ `IntMap` with path compression |
 | `gneiss.compiler.infer` | `compiler/gneiss/compiler/infer.gneiss` | Rank-1 HM inference, rigid scoped skolem type variables, SCC generalization, minimal `CoreDef.deps`, Core lowering |
-| `gneiss.compiler.cli` | `compiler/gneiss/compiler/cli.gneiss` | Self-hosted CLI entrypoint (`check` and `emit-core` with `--root` / `-I` and `span.format-diagnostic-in`) |
+| `gneiss.compiler.diag` | `compiler/gneiss/compiler/diag.gneiss` | Structured diagnostics, Elm-style rendering and canonical diagnostic wire encoding (Phase 2) |
+| `gneiss.compiler.service` | `compiler/gneiss/compiler/service.gneiss` | Pure project/eval/recovery service and compile-time source metadata (Phase 2) |
+| `gneiss.compiler.cli` | `compiler/gneiss/compiler/cli.gneiss` | Self-hosted CLI entrypoint (`check` and `emit-core` with `--root` / `-I` and rich diagnostic rendering) |
 
-Module dependencies must remain strictly acyclic:
+Module dependencies must remain strictly acyclic. Phase 2 adds `diag` above the
+span utilities, `service` above parser/resolver/inference/sexp, and a CLI import of
+`service` so fixed-point bootstrap includes the complete service graph:
 
 ```
 gneiss.compiler.core (imports span, vec)
@@ -107,6 +111,8 @@ All `compiler/gneiss/compiler/*.gneiss` files must also stay canonically formatt
 ### 3.1 Surface Parser (`gneiss.compiler.parser`)
 - `parse : Int -> String -> Result span.Diagnostic ast.Module`
 - `parse-forms : Int -> [reader.Sexp] -> Result span.Diagnostic ast.Module`
+- `parse-expr : Int -> String -> Result span.Diagnostic ast.Expr` (exactly one expression)
+- Definitions retain `decl-span : Option span.Span` separately from their value span.
 - Must accept the complete Stage 0 surface grammar ([core-contract.md §1.2–1.4](core-contract.md)), desugaring `(and e1 e2)`, `(or e1 e2)`, `[T]` → `Vec T`, `(define (f x y) ...)` → `Fn`, `(define-fn ...)` → `MatchFn`, `decl` matching/orphans, and rejecting every malformed form (odd `let` bindings, reserved module segments, invalid import/export items, invalid casing `N7`, missing body expressions, duplicate `decl`s, mismatched `define-fn` clause arities, duplicate pattern variables `N8`, and literal/nullary-constructor patterns in `let` `N4`) with exact offending `Span`s matching `src/syntax/parser.rs`.
 
 ### 3.2 Core S-Expr Emitter (`gneiss.compiler.sexp`)
@@ -116,6 +122,7 @@ All `compiler/gneiss/compiler/*.gneiss` files must also stay canonically formatt
 - Uses an explicit work stack + `str.StrBuilder` so formatting large Core programs (including the compiler itself) runs in bounded VM stack frames and $O(N \log N)$ time.
 
 ### 3.3 Resolver & Module Loader (`gneiss.compiler.resolve`)
+- `resolve-sources : StrMap String -> Pair (IntMap span.SourceFile) (Result span.Diagnostic ResolvedProgram)` (pure, path-sorted file IDs, all modules, empty entry)
 - `resolve-source : String -> Pair (IntMap span.SourceFile) (Result span.Diagnostic ResolvedProgram)`
 - `load-with-roots : String -> [String] -> Pair (IntMap span.SourceFile) (Result span.Diagnostic ResolvedProgram)`
   - Preserves the accumulated `IntMap span.SourceFile` even when loading, parsing, or resolution returns `Err`, so callers (`cli`) can always render multi-file diagnostics via `span.format-diagnostic-in`. `ResolvedProgram` also retains `sources : IntMap span.SourceFile` for `infer` diagnostics.
@@ -130,7 +137,8 @@ All `compiler/gneiss/compiler/*.gneiss` files must also stay canonically formatt
 - Enforces exhaustiveness (`N3`) and tracks reached row indices for clause reachability (`N5`) with exact offending `Span`s. (Pattern linearity `N8` and `let` irrefutability `N4` are enforced in `parser` and `infer`.)
 
 ### 3.5 HM Inference & Lowering (`gneiss.compiler.infer`)
-- `infer : resolve.ResolvedProgram -> Result span.Diagnostic core.CoreProgram`
+- `infer : resolve.ResolvedProgram -> Result diag.RichDiagnostic core.CoreProgram`
+- `infer-with-globals : resolve.ResolvedProgram -> StrMap core.TypeScheme -> Result diag.RichDiagnostic core.CoreProgram`; fresh variables exceed every variable in supplied schemes and nominal declarations.
 - Implements rank-1 HM inference matching `src/types/infer.rs`:
   - Sequential `let` polymorphism and shadowing (`P3`), including polymorphic irrefutable `let` destructuring (`N4` on multi-constructor ADTs) with nested `[name : Type]` annotations and independent per-projection fresh `ty_params`,
   - Mutually recursive local & top-level `define` SCCs (monomorphic inside SCC, generalized after; singleton non-`Lam` local `define` lowers to `CoreExpr::Let`, while `Lam`/multi-def local SCCs lower to `CoreExpr::LetRec`),
@@ -144,8 +152,8 @@ All `compiler/gneiss/compiler/*.gneiss` files must also stay canonically formatt
 
 ### 3.6 Self-Hosted Compiler CLI (`gneiss.compiler.cli`)
 - Invoked on the Rust seed VM via `gneiss run --root compiler --root tools --root stdlib compiler/gneiss/compiler/cli.gneiss -- <subcommand> ...` (or via `gneiss run-core stage1.core -- <subcommand> ...`):
-  - `check [--root <dir> | -I <dir>]... <file>` — resolves, infers, exits `0` on success; on error prints `span.format-diagnostic-in` to stderr and exits `1`.
-  - `emit-core [--root <dir> | -I <dir>]... <file>` — resolves, infers, writes `sexp.format-core` to stdout via `io-print`, exits `0`; on error prints `span.format-diagnostic-in` to stderr and exits `1`.
+  - `check [--root <dir> | -I <dir>]... <file>` — resolves, infers, exits `0` on success; on inference error prints `diag.render-rich-diagnostic` to stderr and exits `1`; parser/resolver errors retain `span.format-diagnostic-in`.
+  - `emit-core [--root <dir> | -I <dir>]... <file>` — resolves, infers, writes `sexp.format-core` to stdout via `io-print`, exits `0`; on inference error prints `diag.render-rich-diagnostic` to stderr and exits `1`; parser/resolver errors retain `span.format-diagnostic-in`.
 - Rejects 0-argument invocations, unknown commands, unknown flags, missing or flag-like (`-*`) path arguments for `--root`/`-I`, missing entry file, and extra trailing arguments after `<file>` cleanly on stderr with exit code `1` (matching `src/main.rs`).
 
 ---

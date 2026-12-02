@@ -1,0 +1,1149 @@
+(module gneiss.compiler.service)
+(import gneiss.compiler.ast as ast)
+(import gneiss.compiler.core as core)
+(import gneiss.compiler.diag as diag)
+(import gneiss.compiler.parser as parser)
+(import gneiss.compiler.resolve as resolve)
+(import gneiss.compiler.infer as infer)
+(import gneiss.compiler.sexp as sexp)
+(import gneiss.reader as reader)
+(import gneiss.span as span)
+(import gneiss.vec as vec)
+(import gneiss.str as str)
+(import gneiss.list as list)
+(import gneiss.result as result)
+(export
+  handle
+  compile-project
+  compile-eval
+  recover-project
+  EvalRequest
+  Recovery)
+
+(define-record EvalRequest
+  [owner : String]
+  [expr : String]
+  [file-id : Int]
+  [values : StrMap resolve.ValueRef]
+  [types : StrMap resolve.TypeEntry]
+  [type-decls : [core.CoreTypeDecl]]
+  [globals : StrMap core.TypeScheme]
+  [roots : StrMap core.TypeScheme])
+(define-record Recovery
+  [schemes : StrMap core.TypeScheme]
+  [types : StrMap core.CoreTypeDecl]
+  [failed-defs : StrMap diag.RichDiagnostic]
+  [errors : [diag.RichDiagnostic]])
+(define (group docs) (sexp.Group false docs))
+(define (strings texts) (group (vec.map sexp.string texts)))
+(define (optional text)
+  (match text
+    [None (sexp.tag "none" [])]
+    [(Some value) (sexp.tag "some" [(sexp.string value)])]))
+(define (pairs encode entries)
+  (group
+    (vec.map
+      (fn [entry]
+        (let [(Pair key value) entry]
+          (group [(sexp.string key) (encode value)])))
+      entries)))
+(define (value-doc value)
+  (match value
+    [(resolve.ValGlobal id) (sexp.tag "global" [(sexp.string id)])]
+    [(resolve.ValPrim name) (sexp.tag "prim" [(sexp.string name)])]
+    [(resolve.ValCtor (core.CtorId id tag))
+      (sexp.tag "ctor" [(sexp.string id) (sexp.number tag)])]))
+(define (type-entry-doc entry)
+  (group
+    [(sexp.string (resolve.type-entry-id entry))
+      (sexp.number (resolve.type-entry-arity entry))]))
+(define (atom node)
+  (match (reader.sexp-kind node)
+    [(reader.SexpAtom name) name]
+    [_ ""]))
+(define (parts node)
+  (match (reader.sexp-kind node)
+    [(reader.SexpList _ children) children]
+    [_ []]))
+(define (form-kind form)
+  (let [children (parts form)]
+    (if (int= (vec-len children) 0)
+      ""
+      (atom (vec-get 0 children)))))
+(define (form-name form)
+  (let [children (parts form)]
+    (if (int< (vec-len children) 2)
+      None
+      (let [name (vec-get 1 children)]
+        (match (reader.sexp-kind name)
+          [(reader.SexpAtom name) (Some name)]
+          [(reader.SexpList _ names)
+            (if (int= (vec-len names) 0)
+              None
+              (Some (atom (vec-get 0 names))))]
+          [_ None])))))
+(define (form-doc form)
+  (sexp.tag
+    "form"
+    [(sexp.string (form-kind form))
+      (optional (form-name form))
+      (sexp.source-span (reader.sexp-span form))]))
+
+; Only top-level CST trivia can contribute docs: string contents are opaque.
+; CstBlank and same-line comments break the immediately preceding comment block.
+(define (documentation cst forms)
+  (define (loop nodes index form-index comments docs)
+    (if (int= index (vec-len nodes))
+      docs
+      (let [node (vec-get index nodes)]
+        (match (reader.cst-node-kind node)
+          [(reader.CstComment text trailing)
+            (loop
+              nodes
+              (+ index 1)
+              form-index
+              (if trailing
+                list.Nil
+                (list.Cons
+                  (str.trim-start (strip-semicolons (str.trim text)))
+                  comments))
+              docs)]
+          [reader.CstBlank (loop nodes (+ index 1) form-index list.Nil docs)]
+          [(reader.CstList _ children)
+            (let [form (vec-get form-index forms)
+                  kind (form-kind form)
+                  name (form-name form)
+                  eligible (match kind
+                             ["decl" true]
+                             ["define" true]
+                             ["define-fn" true]
+                             ["define-type" true]
+                             ["define-record" true]
+                             [_ false])
+                  docs (match (Pair name comments)
+                         [(Pair (Some name) (list.Cons _ _))
+                           (if eligible
+                             (if (and
+                                   (str= kind "decl")
+                                   (match (str-map-get name docs)
+                                     [(Some _) true]
+                                     [_ false]))
+                               docs
+                               (str-map-insert
+                                 name
+                                 (str.join
+                                   "\n"
+                                   (vec.from-list (list.rev comments)))
+                                 docs))
+                             docs)]
+                         [_ docs])]
+              (loop nodes (+ index 1) (+ form-index 1) list.Nil docs))]
+          [_ (loop nodes (+ index 1) (+ form-index 1) list.Nil docs)]))))
+  (loop (reader.cst-file-nodes cst) 0 0 list.Nil str-map-empty))
+(define (strip-semicolons text)
+  (define (loop i)
+    (if (and (int< i (str-byte-len text)) (int= (str-byte-at i text) 59))
+      (loop (+ i 1))
+      i))
+  (str-slice-bytes (loop 0) (str-byte-len text) text))
+
+; Lexical lambda parameter spans exactly mirror info.rs's CST lookup.
+(define (parameter-spans forms)
+  (define (loop work out)
+    (match work
+      [list.Nil (vec.builder-finish out)]
+      [(list.Cons form rest)
+        (let [children (parts form)
+              kind (form-kind form)
+              skip (if (str= kind "fn") 0 1)
+              is-function (match kind
+                            ["fn" true]
+                            ["define" true]
+                            ["define-fn" true]
+                            [_ false])
+              out (if (and is-function (int> (vec-len children) 1))
+                    (match (reader.sexp-kind (vec-get 1 children))
+                      [(reader.SexpList _ params)
+                        (vec.builder-push
+                          (group
+                            [(sexp.source-span (reader.sexp-span form))
+                              (group
+                                (vec-from-fn
+                                  (if (int< (vec-len params) skip)
+                                    0
+                                    (- (vec-len params) skip))
+                                  (fn [i]
+                                    (sexp.source-span
+                                      (reader.sexp-span
+                                        (vec-get (+ i skip) params))))))])
+                          out)]
+                      [_ out])
+                    out)]
+          (loop
+            (vec-fold
+              (fn [stack child] (list.Cons child stack))
+              rest
+              (vec.rev children))
+            out))]))
+  (loop
+    (vec-fold (fn [stack form] (list.Cons form stack)) list.Nil (vec.rev forms))
+    vec.builder-empty))
+
+; Index first-token spans once, so constructor references never need to
+; scan source substrings or revisit nested pattern subtrees.
+(define (constructor-spans forms)
+  (define (loop work spans)
+    (match work
+      [list.Nil spans]
+      [(list.Cons form rest)
+        (let [children (parts form)
+              location (reader.sexp-span form)
+              token (if (int= (vec-len children) 0)
+                      location
+                      (reader.sexp-span (vec-get 0 children)))]
+          (loop
+            (vec-fold (fn [stack child] (list.Cons child stack)) rest children)
+            (int-map-insert (span.span-start location) token spans)))]))
+  (loop
+    (vec-fold (fn [stack form] (list.Cons form stack)) list.Nil forms)
+    int-map-empty))
+
+; Flatten source patterns once, retaining a constructor path for type projection.
+; A step is (ctor TypeId tag field-index); wildcards are retained for type-at.
+(define-type Walk
+  (Expression ast.Expr)
+  (Body ast.Body)
+  (Pattern ast.Pattern span.Span (Option Int) (list.List sexp.Doc)))
+(define (push-exprs exprs stack)
+  (vec-fold
+    (fn [stack expr] (list.Cons (Expression expr) stack))
+    stack
+    (vec.rev exprs)))
+(define (pattern-binders source-module scope tokens)
+  (define (loop work output)
+    (match work
+      [list.Nil (vec.builder-finish output)]
+      [(list.Cons job rest)
+        (match job
+          [(Body body)
+            (loop
+              (vec-fold
+                (fn [stack def]
+                  (list.Cons (Expression (ast.definition-value def)) stack))
+                (push-exprs (ast.body-exprs body) rest)
+                (vec.rev (ast.body-defs body)))
+              output)]
+          [(Pattern pattern source argument path)
+            (let [location (ast.pattern-span pattern)
+                  argument-doc (match argument
+                                 [None (sexp.tag "none" [])]
+                                 [(Some i) (sexp.tag "some" [(sexp.number i)])])]
+              (match (ast.pattern-kind pattern)
+                [(ast.PatCtor name children)
+                  (match (str-map-get
+                           name
+                           (resolve.resolved-module-values scope))
+                    [(Some (resolve.ValCtor (core.CtorId id tag)))
+                      (let [work (vec.fold-indexed
+                                   (fn [work i child]
+                                     (list.Cons
+                                       (Pattern
+                                         child
+                                         source
+                                         argument
+                                         (list.Cons
+                                           (sexp.tag
+                                             "ctor"
+                                             [(sexp.string id)
+                                               (sexp.number tag)
+                                               (sexp.number
+                                                 (- (vec-len children) (+ i 1)))])
+                                           path))
+                                       work))
+                                   rest
+                                   (vec.rev children))]
+                        (let [token (match (int-map-get
+                                             (span.span-start location)
+                                             tokens)
+                                      [(Some token) token]
+                                      [None location])]
+                          (loop
+                            work
+                            (vec.builder-push
+                              (sexp.tag
+                                "constructor"
+                                [(sexp.string name)
+                                  (sexp.source-span token)
+                                  (sexp.source-span source)
+                                  argument-doc
+                                  (group (vec.from-list (list.rev path)))
+                                  (sexp.string id)
+                                  (sexp.number tag)])
+                              output))))]
+                    [_ (loop rest output)])]
+                [(ast.PatLit _) (loop rest output)]
+                [_
+                  (let [name (match (ast.pattern-kind pattern)
+                               [(ast.PatBind name _) name]
+                               [_ "_"])]
+                    (loop
+                      rest
+                      (vec.builder-push
+                        (sexp.tag
+                          "binder"
+                          [(sexp.string name)
+                            (sexp.source-span location)
+                            (sexp.source-span source)
+                            argument-doc
+                            (group (vec.from-list (list.rev path)))])
+                        output)))]))]
+          [(Expression expr)
+            (match (ast.expr-kind expr)
+              [(ast.ExprFn _ body) (loop (list.Cons (Body body) rest) output)]
+              [(ast.ExprMatchFn clauses)
+                (loop
+                  (vec-fold
+                    (fn [work clause]
+                      (vec.fold-indexed
+                        (fn [work i pat]
+                          (list.Cons
+                            (Pattern
+                              pat
+                              (ast.expr-span expr)
+                              (Some
+                                (-
+                                  (vec-len (ast.fn-clause-patterns clause))
+                                  (+ i 1)))
+                              list.Nil)
+                            work))
+                        (list.Cons (Body (ast.fn-clause-body clause)) work)
+                        (vec.rev (ast.fn-clause-patterns clause))))
+                    rest
+                    (vec.rev clauses))
+                  output)]
+              [(ast.ExprMatch value clauses)
+                (loop
+                  (list.Cons
+                    (Expression value)
+                    (vec-fold
+                      (fn [work clause]
+                        (list.Cons
+                          (Pattern
+                            (ast.clause-pattern clause)
+                            (ast.expr-span value)
+                            None
+                            list.Nil)
+                          (list.Cons (Body (ast.clause-body clause)) work)))
+                      rest
+                      (vec.rev clauses)))
+                  output)]
+              [(ast.ExprLet bindings body)
+                (loop
+                  (vec-fold
+                    (fn [work binding]
+                      (let [(Pair pat value) binding]
+                        (list.Cons
+                          (Pattern pat (ast.expr-span value) None list.Nil)
+                          (list.Cons (Expression value) work))))
+                    (list.Cons (Body body) rest)
+                    (vec.rev bindings))
+                  output)]
+              [(ast.ExprVec exprs) (loop (push-exprs exprs rest) output)]
+              [(ast.ExprPipeline exprs) (loop (push-exprs exprs rest) output)]
+              [(ast.ExprApp a b)
+                (loop
+                  (list.Cons (Expression a) (list.Cons (Expression b) rest))
+                  output)]
+              [(ast.ExprIf a b c)
+                (loop
+                  (list.Cons
+                    (Expression a)
+                    (list.Cons (Expression b) (list.Cons (Expression c) rest)))
+                  output)]
+              [(ast.ExprAscribe expr _)
+                (loop (list.Cons (Expression expr) rest) output)]
+              [_ (loop rest output)])])]))
+  (loop
+    (vec-fold
+      (fn [work def] (list.Cons (Expression (ast.definition-value def)) work))
+      list.Nil
+      (vec.rev (ast.module-defs source-module)))
+    vec.builder-empty))
+
+(define (metadata resolved)
+  (let [scopes (vec-fold
+                 (fn [map scope]
+                   (str-map-insert
+                     (resolve.resolved-module-name scope)
+                     scope
+                     map))
+                 str-map-empty
+                 (resolve.resolved-program-modules resolved))]
+    (sexp.collect
+      (fn [entry]
+        (let [(Pair file source) entry
+              (span.SourceFile _ path text _) source]
+          (result.and-then
+            (fn [cst]
+              (let [forms (reader.cst->sexps cst)]
+                (result.map
+                  (fn [source-module]
+                    (let [name (ast.module-name source-module)
+                          scope (match (str-map-get name scopes)
+                                  [(Some scope) scope]
+                                  [_ (panic "resolved module metadata")])
+                          docs (documentation cst forms)
+                          exports (match (ast.module-exports source-module)
+                                    [(Some exports) exports]
+                                    [None
+                                      (vec.map
+                                        (fn [entry]
+                                          (let [(Pair name _) entry]
+                                            name))
+                                        (str-map-entries
+                                          (vec-fold
+                                            (fn [names ty]
+                                              (str-map-insert
+                                                (ast.type-decl-name ty)
+                                                true
+                                                names))
+                                            (vec-fold
+                                              (fn [names def]
+                                                (str-map-insert
+                                                  (ast.definition-name def)
+                                                  true
+                                                  names))
+                                              str-map-empty
+                                              (resolve.resolved-module-defs
+                                                scope))
+                                            (ast.module-types source-module))))])
+                          module-doc (sexp.tag
+                                       "module"
+                                       [(sexp.tag "name" [(sexp.string name)])
+                                         (sexp.tag "path" [(sexp.string path)])
+                                         (sexp.tag
+                                           "file-id"
+                                           [(sexp.number file)])
+                                         (sexp.tag
+                                           "values"
+                                           [(pairs
+                                              value-doc
+                                              (str-map-entries
+                                                (resolve.resolved-module-values
+                                                  scope)))])
+                                         (sexp.tag
+                                           "types"
+                                           [(pairs
+                                              type-entry-doc
+                                              (str-map-entries
+                                                (resolve.resolved-module-types
+                                                  scope)))])
+                                         (sexp.tag
+                                           "exports"
+                                           [(strings exports)])
+                                         (sexp.tag
+                                           "forms"
+                                           [(group (vec.map form-doc forms))])
+                                         (sexp.tag
+                                           "docs"
+                                           [(pairs
+                                              sexp.string
+                                              (str-map-entries docs))])])
+                          types (vec.map
+                                  (fn [ty]
+                                    (let [short (ast.type-decl-name ty)
+                                          id (match (str-map-get
+                                                      short
+                                                      (resolve.resolved-module-types
+                                                        scope))
+                                               [(Some entry)
+                                                 (resolve.type-entry-id entry)]
+                                               [_
+                                                 (panic
+                                                   "resolved type metadata")])]
+                                      (sexp.tag
+                                        "type-meta"
+                                        [(sexp.tag "id" [(sexp.string id)])
+                                          (sexp.tag
+                                            "is-record"
+                                            [(sexp.Atom
+                                               (match (ast.type-decl-record-fields
+                                                        ty)
+                                                 [None "false"]
+                                                 [_ "true"]))])
+                                          (sexp.tag
+                                            "doc"
+                                            [(optional (str-map-get short docs))])
+                                          (sexp.tag
+                                            "record-fields"
+                                            [(strings
+                                               (match (ast.type-decl-record-fields
+                                                        ty)
+                                                 [None []]
+                                                 [(Some fields) fields]))])
+                                          (sexp.tag
+                                            "module"
+                                            [(sexp.string name)])])))
+                                  (ast.module-types source-module))]
+                      (Pair
+                        module-doc
+                        (Pair
+                          types
+                          (Pair
+                            (parameter-spans forms)
+                            (pattern-binders
+                              source-module
+                              scope
+                              (constructor-spans forms)))))))
+                  (parser.parse-forms file forms))))
+            (reader.read-cst file text))))
+      (int-map-entries (resolve.resolved-program-sources resolved)))))
+
+(decl compile-project : StrMap String -> Result diag.RichDiagnostic sexp.Doc)
+(define (compile-project sources)
+  (let [(Pair _ loaded) (resolve.resolve-sources sources)]
+    (result.and-then
+      (fn [resolved]
+        (result.and-then
+          (fn [program]
+            (result.map
+              (fn [entries]
+                (let [modules (vec.map
+                                (fn [entry]
+                                  (let [(Pair scope _) entry]
+                                    scope))
+                                entries)
+                      types (vec-fold
+                              (fn [out entry]
+                                (let [(Pair _ (Pair types _)) entry]
+                                  (vec.builder-push-all types out)))
+                              vec.builder-empty
+                              entries)
+                      params (vec-fold
+                               (fn [out entry]
+                                 (let [(Pair _ (Pair _ (Pair params _))) entry]
+                                   (vec.builder-push-all params out)))
+                               vec.builder-empty
+                               entries)
+                      binders (vec-fold
+                                (fn [out entry]
+                                  (let [(Pair _ (Pair _ (Pair _ binders))) entry]
+                                    (vec.builder-push-all binders out)))
+                                vec.builder-empty
+                                entries)]
+                  (sexp.tag
+                    "ok"
+                    [(sexp.tag
+                       "entry"
+                       [(sexp.string (resolve.resolved-program-entry resolved))])
+                      (sexp.tag "core" [(sexp.Atom (sexp.format-core program))])
+                      (sexp.tag
+                        "sources"
+                        [(group
+                           (vec.map
+                             (fn [entry]
+                               (let [(Pair file (span.SourceFile _ path text _)) entry]
+                                 (group
+                                   [(sexp.number file)
+                                     (sexp.string path)
+                                     (sexp.number (str-byte-len text))])))
+                             (int-map-entries
+                               (resolve.resolved-program-sources resolved))))])
+                      (sexp.tag "modules" [(group modules)])
+                      (sexp.tag
+                        "type-metadata"
+                        [(group (vec.builder-finish types))])
+                      (sexp.tag
+                        "param-spans"
+                        [(group (vec.builder-finish params))])
+                      (sexp.tag
+                        "pattern-binders"
+                        [(group (vec.builder-finish binders))])])))
+              (result.map-err diag.from-diagnostic (metadata resolved))))
+          (infer.infer resolved)))
+      (result.map-err diag.from-diagnostic loaded))))
+
+(decl compile-eval : EvalRequest -> Result diag.RichDiagnostic core.CoreProgram)
+(define (compile-eval request)
+  (result.and-then
+    (fn [expr]
+      (let [(Pair values globals) (vec-fold
+                                    (fn [state entry]
+                                      (let [(Pair values globals) state
+                                            (Pair name scheme) entry
+                                            id (str-concat "$root." name)]
+                                        (Pair
+                                          (str-map-insert
+                                            name
+                                            (resolve.ValGlobal id)
+                                            values)
+                                          (str-map-insert id scheme globals))))
+                                    (Pair
+                                      (eval-request-values request)
+                                      (eval-request-globals request))
+                                    (str-map-entries
+                                      (eval-request-roots request)))
+            scope (resolve.ResolvedModule
+                    (eval-request-owner request)
+                    [(ast.Definition
+                       "$eval"
+                       None
+                       expr
+                       (ast.expr-span expr)
+                       None)]
+                    values
+                    (eval-request-types request))]
+        (infer.infer-with-globals
+          (resolve.ResolvedProgram
+            [scope]
+            (eval-request-type-decls request)
+            ""
+            int-map-empty)
+          globals)))
+    (result.map-err
+      diag.from-diagnostic
+      (parser.parse-expr
+        (eval-request-file-id request)
+        (eval-request-expr request)))))
+
+(define (definition-id scope def)
+  (str-concat
+    (resolve.resolved-module-name scope)
+    (str-concat "." (ast.definition-name def))))
+(define (infer-recovery resolved recovery)
+  (let [(Pair _ recovery) (vec-fold
+                            (fn [state scope]
+                              (let [(Pair globals recovery) state
+                                    defs (resolve.resolved-module-defs scope)]
+                                (match (resolve.groups defs)
+                                  [(Err error)
+                                    (Pair
+                                      globals
+                                      (recovery-with-failed-defs
+                                        (vec-fold
+                                          (fn [failed def]
+                                            (str-map-insert
+                                              (definition-id scope def)
+                                              (diag.from-diagnostic error)
+                                              failed))
+                                          (recovery-failed-defs recovery)
+                                          defs)
+                                        recovery))]
+                                  [(Ok groups)
+                                    (vec-fold
+                                      (fn [state group]
+                                        (let [(Pair globals recovery) state
+                                              selected (vec.map
+                                                         (fn [index]
+                                                           (vec-get index defs))
+                                                         group)
+                                              partial-module (resolve.ResolvedModule
+                                                               (resolve.resolved-module-name
+                                                                 scope)
+                                                               selected
+                                                               (resolve.resolved-module-values
+                                                                 scope)
+                                                               (resolve.resolved-module-types
+                                                                 scope))
+                                              partial (resolve.ResolvedProgram
+                                                        [partial-module]
+                                                        (resolve.resolved-program-types
+                                                          resolved)
+                                                        ""
+                                                        int-map-empty)]
+                                          (match (infer.infer-with-globals
+                                                   partial
+                                                   globals)
+                                            [(Err error)
+                                              (Pair
+                                                globals
+                                                (recovery-with-failed-defs
+                                                  (vec-fold
+                                                    (fn [failed def]
+                                                      (str-map-insert
+                                                        (definition-id
+                                                          scope
+                                                          def)
+                                                        error
+                                                        failed))
+                                                    (recovery-failed-defs
+                                                      recovery)
+                                                    selected)
+                                                  recovery))]
+                                            [(Ok program)
+                                              (let [globals (vec-fold
+                                                              (fn [known def]
+                                                                (str-map-insert
+                                                                  (core.core-def-id
+                                                                    def)
+                                                                  (core.core-def-scheme
+                                                                    def)
+                                                                  known))
+                                                              globals
+                                                              (core.core-program-defs
+                                                                program))
+                                                    schemes (vec-fold
+                                                              (fn [known def]
+                                                                (str-map-insert
+                                                                  (core.core-def-id
+                                                                    def)
+                                                                  (core.core-def-scheme
+                                                                    def)
+                                                                  known))
+                                                              (recovery-schemes
+                                                                recovery)
+                                                              (core.core-program-defs
+                                                                program))]
+                                                (Pair
+                                                  globals
+                                                  (recovery-with-schemes
+                                                    schemes
+                                                    recovery)))])))
+                                      state
+                                      groups)])))
+                            (Pair str-map-empty recovery)
+                            (resolve.resolved-program-modules resolved))]
+    (recovery-with-types
+      (vec-fold
+        (fn [types declaration]
+          (str-map-insert
+            (core.core-type-decl-id declaration)
+            declaration
+            types))
+        (recovery-types recovery)
+        (resolve.resolved-program-types resolved))
+      recovery)))
+(define (retain-schemes present schemes)
+  (vec-fold
+    (fn [out entry]
+      (let [(Pair id scheme) entry]
+        (match (str-map-get id present)
+          [None out]
+          [_ (str-map-insert id scheme out)])))
+    str-map-empty
+    (str-map-entries schemes)))
+(define (parsed-sources sources)
+  (vec.fold-indexed
+    (fn [out file entry]
+      (let [(Pair path text) entry]
+        (match (parser.parse file text)
+          [(Err _) out]
+          [(Ok scope)
+            (str-map-insert (ast.module-name scope) (Pair path scope) out)])))
+    str-map-empty
+    (str-map-entries sources)))
+(define (import-closure name parsed)
+  (define (loop pending seen)
+    (match pending
+      [list.Nil seen]
+      [(list.Cons name rest)
+        (match (str-map-get name seen)
+          [(Some _) (loop rest seen)]
+          [None
+            (let [seen (str-map-insert name true seen)]
+              (match (str-map-get name parsed)
+                [None (loop rest seen)]
+                [(Some (Pair _ scope))
+                  (loop
+                    (vec-fold
+                      (fn [stack dependency]
+                        (list.Cons (ast.import-path dependency) stack))
+                      rest
+                      (ast.module-imports scope))
+                    seen)]))])]))
+  (loop (list.Cons name list.Nil) str-map-empty))
+; Remove deleted definitions from modules whose edited syntax is available.
+; Unknown/malformed owners keep fallback evidence until a valid edit can decide.
+(define (subset-fallback parsed fallback)
+  (let [present (vec-fold
+                  (fn [out entry]
+                    (let [(Pair owner (Pair _ source-module)) entry
+                          qualify (fn [name]
+                                    (str-concat owner (str-concat "." name)))
+                          out (vec-fold
+                                (fn [out def]
+                                  (str-map-insert
+                                    (qualify (ast.definition-name def))
+                                    true
+                                    out))
+                                out
+                                (ast.module-defs source-module))]
+                      (vec-fold
+                        (fn [out declaration]
+                          (match (ast.type-decl-record-fields declaration)
+                            [None out]
+                            [(Some fields)
+                              (let [prefix (resolve.record-prefix
+                                             (ast.type-decl-name declaration))]
+                                (vec-fold
+                                  (fn [out field]
+                                    (str-map-insert
+                                      (qualify (str.join "" [prefix "-" field]))
+                                      true
+                                      (str-map-insert
+                                        (qualify
+                                          (str.join "" [prefix "-with-" field]))
+                                        true
+                                        out)))
+                                  out
+                                  fields))]))
+                        out
+                        (ast.module-types source-module))))
+                  str-map-empty
+                  (str-map-entries parsed))]
+    (vec-fold
+      (fn [out entry]
+        (let [(Pair id scheme) entry
+              segments (str.split-char #\. id)
+              owner (str.join
+                      "."
+                      (vec-from-fn
+                        (- (vec-len segments) 1)
+                        (fn [i] (vec-get i segments))))]
+          (if (and
+                (match (str-map-get owner parsed)
+                  [None false]
+                  [_ true])
+                (match (str-map-get id present)
+                  [None true]
+                  [_ false]))
+            out
+            (str-map-insert id scheme out))))
+      str-map-empty
+      (str-map-entries fallback))))
+(define (recover-subsets sources fallback original)
+  (let [parsed (parsed-sources sources)
+        (Pair done recovery) (vec-fold
+                               (fn [state entry]
+                                 (let [(Pair done recovery) state
+                                       (Pair name _) entry]
+                                   (match (str-map-get name done)
+                                     [(Some _) state]
+                                     [None
+                                       (let [closure (import-closure
+                                                       name
+                                                       parsed)
+                                             included (vec-fold
+                                                        (fn [paths entry]
+                                                          (let [(Pair name _) entry]
+                                                            (match (str-map-get
+                                                                     name
+                                                                     parsed)
+                                                              [None paths]
+                                                              [(Some
+                                                                 (Pair path _))
+                                                                (str-map-insert
+                                                                  path
+                                                                  true
+                                                                  paths)])))
+                                                        str-map-empty
+                                                        (str-map-entries
+                                                          closure))
+                                             subset (vec.fold-indexed
+                                                      (fn [out file entry]
+                                                        (let [(Pair path text) entry]
+                                                          (str-map-insert
+                                                            path
+                                                            (match (str-map-get
+                                                                     path
+                                                                     included)
+                                                              [(Some _) text]
+                                                              [None
+                                                                (str-concat
+                                                                  "(module repair_placeholder_"
+                                                                  (str-concat
+                                                                    (int->str
+                                                                      file)
+                                                                    ")"))])
+                                                            out)))
+                                                      str-map-empty
+                                                      (str-map-entries sources))
+                                             (Pair _ loaded) (resolve.resolve-sources
+                                                               subset)]
+                                         (match loaded
+                                           [(Err _) state]
+                                           [(Ok resolved)
+                                             (Pair
+                                               (vec-fold
+                                                 (fn [done entry]
+                                                   (let [(Pair name _) entry]
+                                                     (str-map-insert
+                                                       name
+                                                       true
+                                                       done)))
+                                                 done
+                                                 (str-map-entries closure))
+                                               (infer-recovery
+                                                 resolved
+                                                 recovery))]))])))
+                               (Pair
+                                 str-map-empty
+                                 (Recovery
+                                   (subset-fallback parsed fallback)
+                                   str-map-empty
+                                   str-map-empty
+                                   [original]))
+                               (str-map-entries parsed))
+        failed (vec-fold
+                 (fn [failed entry]
+                   (let [(Pair name (Pair _ scope)) entry]
+                     (match (str-map-get name done)
+                       [(Some _) failed]
+                       [None
+                         (vec-fold
+                           (fn [failed def]
+                             (str-map-insert
+                               (str-concat
+                                 name
+                                 (str-concat "." (ast.definition-name def)))
+                               original
+                               failed))
+                           failed
+                           (ast.module-defs scope))])))
+                 (recovery-failed-defs recovery)
+                 (str-map-entries parsed))]
+    (recovery-with-failed-defs failed recovery)))
+(decl recover-project : StrMap String -> StrMap core.TypeScheme -> Recovery)
+(define (recover-project sources fallback)
+  (let [(Pair _ loaded) (resolve.resolve-sources sources)]
+    (match loaded
+      [(Err error)
+        (recover-subsets sources fallback (diag.from-diagnostic error))]
+      [(Ok resolved)
+        (let [present (vec-fold
+                        (fn [present scope]
+                          (vec-fold
+                            (fn [present def]
+                              (str-map-insert
+                                (definition-id scope def)
+                                true
+                                present))
+                            present
+                            (resolve.resolved-module-defs scope)))
+                        str-map-empty
+                        (resolve.resolved-program-modules resolved))]
+          (infer-recovery
+            resolved
+            (Recovery
+              (retain-schemes present fallback)
+              str-map-empty
+              str-map-empty
+              [])))])))
+(define (rich-doc error) (sexp.Atom (diag.encode-diagnostic error)))
+(define (recovery-doc recovery)
+  (sexp.tag
+    "recovery"
+    [(sexp.tag
+       "schemes"
+       [(pairs sexp.SchemeDoc (str-map-entries (recovery-schemes recovery)))])
+      (sexp.tag
+        "types"
+        [(group
+           (vec.map
+             (fn [entry]
+               (let [(Pair _ declaration) entry]
+                 (sexp.DeclDoc declaration)))
+             (str-map-entries (recovery-types recovery))))])
+      (sexp.tag
+        "failed-defs"
+        [(pairs rich-doc (str-map-entries (recovery-failed-defs recovery)))])
+      (sexp.tag
+        "errors"
+        [(group (vec.map rich-doc (recovery-errors recovery)))])]))
+
+; Decode each request into typed values before dispatch. Malformed envelopes use
+; span.Diagnostic and are promoted only at the service boundary.
+(define (invalid node message)
+  (Err (span.Diagnostic (reader.sexp-span node) message)))
+(define (decode-pair decode node)
+  (result.and-then
+    (fn [children]
+      (if (int= (vec-len children) 2)
+        (result.and-then
+          (fn [name] (result.map (Pair name) (decode (vec-get 1 children))))
+          (sexp.decode-string (vec-get 0 children)))
+        (invalid node "expected name/value pair")))
+    (sexp.decode-list node)))
+(define (decode-map decode node)
+  (result.and-then
+    (fn [children]
+      (result.map
+        (fn [entries]
+          (vec-fold
+            (fn [out entry]
+              (let [(Pair key value) entry]
+                (str-map-insert key value out)))
+            str-map-empty
+            entries))
+        (sexp.collect (decode-pair decode) children)))
+    (sexp.decode-list node)))
+(define (decode-value node)
+  (result.and-then
+    (fn [children]
+      (let [n (vec-len children)
+            kind (form-kind node)]
+        (if (and (int= n 2) (or (str= kind "global") (str= kind "prim")))
+          (result.map
+            (fn [name]
+              (if (str= kind "global")
+                (resolve.ValGlobal name)
+                (resolve.ValPrim name)))
+            (sexp.decode-string (vec-get 1 children)))
+          (if (and (int= n 3) (str= kind "ctor"))
+            (result.and-then
+              (fn [id]
+                (result.map
+                  (fn [tag] (resolve.ValCtor (core.CtorId id tag)))
+                  (sexp.decode-int (vec-get 2 children))))
+              (sexp.decode-type-id (vec-get 1 children)))
+            (invalid node "invalid value reference")))))
+    (sexp.decode-list node)))
+(define (decode-type-entry node)
+  (result.and-then
+    (fn [children]
+      (if (int= (vec-len children) 2)
+        (result.and-then
+          (fn [id]
+            (result.map
+              (resolve.TypeEntry id)
+              (sexp.decode-int (vec-get 1 children))))
+          (sexp.decode-type-id (vec-get 0 children)))
+        (invalid node "invalid type scope entry")))
+    (sexp.decode-list node)))
+(define (decode-fields request)
+  (result.and-then
+    (fn [children]
+      (define (loop i fields)
+        (if (int= i (vec-len children))
+          (Ok fields)
+          (let [field (vec-get i children)
+                children (parts field)
+                name (form-kind field)]
+            (if (or (not (int= (vec-len children) 2)) (str= name ""))
+              (invalid field "expected named request field")
+              (match (str-map-get name fields)
+                [(Some _) (invalid field "duplicate request field")]
+                [None
+                  (loop
+                    (+ i 1)
+                    (str-map-insert name (vec-get 1 children) fields))])))))
+      (if (int= (vec-len children) 0)
+        (invalid request "expected service operation")
+        (loop 1 str-map-empty)))
+    (sexp.decode-list request)))
+(define (field request fields name decode)
+  (match (str-map-get name fields)
+    [None (invalid request (str-concat "missing request field: " name))]
+    [(Some node) (decode node)]))
+(define (decode-eval request fields)
+  (result.and-then
+    (fn [owner]
+      (result.and-then
+        (fn [expr]
+          (result.and-then
+            (fn [file]
+              (result.and-then
+                (fn [values]
+                  (result.and-then
+                    (fn [types]
+                      (result.and-then
+                        (fn [decls]
+                          (result.and-then
+                            (fn [globals]
+                              (result.map
+                                (EvalRequest
+                                  owner
+                                  expr
+                                  file
+                                  values
+                                  types
+                                  decls
+                                  globals)
+                                (field
+                                  request
+                                  fields
+                                  "roots"
+                                  (decode-map sexp.decode-scheme))))
+                            (field
+                              request
+                              fields
+                              "globals"
+                              (decode-map sexp.decode-scheme))))
+                        (field
+                          request
+                          fields
+                          "type-decls"
+                          (fn [node]
+                            (result.and-then
+                              (sexp.collect sexp.decode-type-decl)
+                              (sexp.decode-list node))))))
+                    (field
+                      request
+                      fields
+                      "types"
+                      (decode-map decode-type-entry))))
+                (field request fields "values" (decode-map decode-value))))
+            (field request fields "file-id" sexp.decode-int)))
+        (field request fields "expr" sexp.decode-string)))
+    (field request fields "module" sexp.decode-string)))
+(define (dispatch request)
+  (result.and-then
+    (fn [fields]
+      (match (form-kind request)
+        ["compile-project"
+          (result.and-then
+            compile-project
+            (result.map-err
+              diag.from-diagnostic
+              (field request fields "sources" (decode-map sexp.decode-string))))]
+        ["compile-eval"
+          (result.and-then
+            (fn [request]
+              (result.map
+                (fn [program]
+                  (sexp.tag
+                    "ok"
+                    [(sexp.tag "core" [(sexp.Atom (sexp.format-core program))])]))
+                (compile-eval request)))
+            (result.map-err diag.from-diagnostic (decode-eval request fields)))]
+        ["recover-project"
+          (result.and-then
+            (fn [sources]
+              (result.map
+                (fn [fallback]
+                  (recovery-doc (recover-project sources fallback)))
+                (result.map-err
+                  diag.from-diagnostic
+                  (field
+                    request
+                    fields
+                    "fallback-schemes"
+                    (decode-map sexp.decode-scheme)))))
+            (result.map-err
+              diag.from-diagnostic
+              (field request fields "sources" (decode-map sexp.decode-string))))]
+        [_
+          (Err
+            (diag.with-title
+              "INVALID REQUEST"
+              (diag.diagnostic
+                (reader.sexp-span request)
+                "unknown compiler service operation")))]))
+    (result.map-err diag.from-diagnostic (decode-fields request))))
+(decl handle : String -> String)
+(define (handle text)
+  (let [response (result.and-then
+                   (fn [forms]
+                     (if (int= (vec-len forms) 1)
+                       (dispatch (vec-get 0 forms))
+                       (Err
+                         (diag.with-title
+                           "INVALID REQUEST"
+                           (diag.diagnostic
+                             (span.Span 0 0 (str-byte-len text))
+                             "expected one compiler service request")))))
+                   (result.map-err diag.from-diagnostic (reader.read 0 text)))]
+    (sexp.format-doc
+      (match response
+        [(Ok doc) doc]
+        [(Err error) (sexp.tag "err" [(rich-doc error)])]))))

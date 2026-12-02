@@ -5,13 +5,14 @@
 (import gneiss.compiler.resolve as resolve)
 (import gneiss.compiler.exhaust as exhaust)
 (import gneiss.compiler.uf as uf)
+(import gneiss.compiler.diag as diag)
 (import gneiss.span as span)
 (import gneiss.str as str)
 (import gneiss.vec as vec)
 (import gneiss.list as list)
 (import gneiss.option as option)
 (import gneiss.result as result)
-(export infer)
+(export infer infer-with-globals)
 
 (define-type Target
   (TargetLocal Int)
@@ -20,7 +21,8 @@
   (TargetPrim String))
 (define-record Binding
   [target : Target]
-  [scheme : core.TypeScheme])
+  [scheme : core.TypeScheme]
+  [declaration : Option span.Span])
 ; Closed globals never participate in environment free-variable scans.
 (define-record Env
   [globals : StrMap Binding]
@@ -30,14 +32,183 @@
   [next-local : Int]
   [rigid : IntMap Bool]
   [types : StrMap core.CoreTypeDecl]
-  [names : StrMap resolve.TypeEntry])
+  [names : StrMap resolve.TypeEntry]
+  [annotation-names : IntMap String])
 (define (pure value state) (Ok (Pair value state)))
 (define (then action continuation state)
   (match (action state)
     [(Err error) (Err error)]
     [(Ok (Pair value next)) (continuation value next)]))
-(define (lift answer state) (result.map (fn [value] (Pair value state)) answer))
-(define (fail sp message state) (Err (span.Diagnostic sp message)))
+(define (lift answer state)
+  (match answer
+    [(Err error) (Err (classify (diag.from-diagnostic error)))]
+    [(Ok value) (pure value state)]))
+(define (classify error)
+  (let [message (diag.rich-diagnostic-message error)
+        title (if (str.starts-with? "unknown value" message)
+                "UNKNOWN VALUE"
+                (if (str.starts-with? "unknown type" message)
+                  "UNKNOWN TYPE"
+                  (if (str.starts-with? "unknown constructor" message)
+                    "UNKNOWN CONSTRUCTOR"
+                    (if (str.starts-with? "non-exhaustive" message)
+                      "NON-EXHAUSTIVE MATCH"
+                      (if (str.starts-with? "unreachable" message)
+                        "UNREACHABLE PATTERN"
+                        (if (str.starts-with? "infinite type" message)
+                          "INFINITE TYPE"
+                          (if (str.contains? "pattern" message)
+                            "INVALID PATTERN"
+                            "ANNOTATION MISMATCH")))))))]
+    (let [error (diag.with-title title error)]
+      (if (str= title "NON-EXHAUSTIVE MATCH")
+        (diag.with-hint
+          "Add a matching clause or a wildcard `_` fallback."
+          error)
+        error))))
+; Identifier edit distance visits only five diagonals (distance <= 2). The
+; strings remain intact: qualified candidates use a byte start offset.
+(define suggestion-initial [3 3 0 1 2])
+(define builtin-type-names
+  ["Bool" "Int" "String" "Char" "Unit" "IntMap" "StrMap" "Vec"])
+(define (min-int a b)
+  (if (int< a b) a b))
+(define (bounded-distance name candidate start)
+  (let [width (- (str-byte-len candidate) start)
+        height (str-byte-len name)]
+    (define (rows row previous)
+      (if (int= row height)
+        (let [distance (vec-get (- (+ width 2) height) previous)]
+          (if (int<= distance 2) (Some distance) None))
+        (let [next-row (+ row 1)]
+          (define (diagonals diagonal left useful output)
+            (if (int= diagonal 5)
+              (if useful
+                (rows next-row (vec.builder-finish output))
+                None)
+              (let [column (- (+ next-row diagonal) 2)
+                    distance (if (or (int< column 0) (int> column width))
+                               3
+                               (if (int= column 0)
+                                 next-row
+                                 (min-int
+                                   (+
+                                     (vec-get diagonal previous)
+                                     (if (int=
+                                           (str-byte-at row name)
+                                           (str-byte-at
+                                             (+ start (- column 1))
+                                             candidate))
+                                       0
+                                       1))
+                                   (min-int
+                                     (if (int< diagonal 4)
+                                       (+ 1 (vec-get (+ diagonal 1) previous))
+                                       4)
+                                     (if (int> diagonal 0) (+ 1 left) 3)))))]
+                (diagonals
+                  (+ diagonal 1)
+                  distance
+                  (or useful (int<= distance 2))
+                  (vec.builder-push distance output)))))
+          (diagonals 0 3 false vec.builder-empty))))
+    (if (or (int> (- width height) 2) (int> (- height width) 2))
+      None
+      (rows 0 suggestion-initial))))
+(define-record Suggestion
+  [distance : Int]
+  [qualified : Bool]
+  [name : String])
+(define (suggestion name candidates)
+  (define qualified? (str.contains-char? #\. name))
+  (define (short-start candidate)
+    (define (scan index start)
+      (if (int= index (str-byte-len candidate))
+        start
+        (scan
+          (+ index 1)
+          (if (int= (str-byte-at index candidate) 46)
+            (+ index 1)
+            start))))
+    (if qualified? 0 (scan 0 0)))
+  (define (better? distance qualified candidate best)
+    (or
+      (int< distance (suggestion-distance best))
+      (and
+        (int= distance (suggestion-distance best))
+        (or
+          (and (not qualified) (suggestion-qualified best))
+          (and
+            (if qualified
+              (suggestion-qualified best)
+              (not (suggestion-qualified best)))
+            (str< candidate (suggestion-name best)))))))
+  (vec-fold
+    (fn [best candidate]
+      (let [start (short-start candidate)]
+        (match (bounded-distance name candidate start)
+          [None best]
+          [(Some distance)
+            (let [qualified (int> start 0)]
+              (if (match best
+                    [None true]
+                    [(Some best) (better? distance qualified candidate best)])
+                (Some (Suggestion distance qualified candidate))
+                best))])))
+    None
+    candidates))
+(define (unknown sp title kind name candidates state)
+  (let [error (diag.with-title
+                title
+                (diag.diagnostic
+                  sp
+                  (str.join "" ["unknown " kind " `" name "`"])))]
+    (Err
+      (match (suggestion name candidates)
+        [None error]
+        [(Some best)
+          (diag.with-hint
+            (str.join "" ["Did you mean `" (suggestion-name best) "`?"])
+            error)]))))
+(define (binding-candidates constructors env)
+  (define (include? binding)
+    (or
+      (not constructors)
+      (match (binding-target binding)
+        [(TargetCtor _) true]
+        [_ false])))
+  (let [global-names (vec-fold
+                       (fn [output entry]
+                         (let [(Pair name binding) entry]
+                           (if (and
+                                 (not (has name (env-locals env)))
+                                 (include? binding))
+                             (vec.builder-push name output)
+                             output)))
+                       vec.builder-empty
+                       (str-map-entries (env-globals env)))]
+    (vec.builder-finish
+      (vec-fold
+        (fn [output entry]
+          (let [(Pair name binding) entry]
+            (if (include? binding)
+              (vec.builder-push name output)
+              output)))
+        global-names
+        (str-map-entries (env-locals env))))))
+(define (type-candidates state)
+  (vec.builder-finish
+    (vec-fold
+      (fn [output name] (vec.builder-push name output))
+      (vec-fold
+        (fn [output entry]
+          (let [(Pair name _) entry]
+            (vec.builder-push name output)))
+        vec.builder-empty
+        (str-map-entries (state-names state)))
+      builtin-type-names)))
+
+(define (fail sp message state) (Err (classify (diag.diagnostic sp message))))
 (define (get-state state) (pure state state))
 (define (put-state state _) (pure () state))
 (define (each f values state)
@@ -77,6 +248,9 @@
 (define (shallow ty state)
   (let [(Pair ty store) (uf.resolve ty (state-store state))]
     (Pair ty (state-with-store store state))))
+(define (resolve-head ty state)
+  (let [(Pair ty next) (shallow ty state)]
+    (pure ty next)))
 (define (primitive=? a b)
   (match (Pair a b)
     [(Pair core.PrimInt core.PrimInt) true]
@@ -88,14 +262,82 @@
 (define-type DescriptionWork
   (Describe core.CoreType Int)
   (DescribeText String))
+(define (short-type-name name)
+  (let [segments (str.split-char #\. name)]
+    (vec-get (- (vec-len segments) 1) segments)))
+; Collect names for just the types participating in this diagnostic.
+(define (diagnostic-type-names left right types)
+  (define (collect pending names)
+    (match pending
+      [list.Nil names]
+      [(list.Cons ty rest)
+        (match ty
+          [(core.TyAdt id args)
+            (let [name (short-type-name
+                         (core.core-type-decl-name (get id types)))
+                  previous (option.unwrap-or
+                             str-map-empty
+                             (str-map-get name names))]
+              (collect
+                (vec-fold (fn [stack ty] (list.Cons ty stack)) rest args)
+                (str-map-insert name (str-map-insert id true previous) names)))]
+          [(core.TyFun a b) (collect (list.Cons a (list.Cons b rest)) names)]
+          [(core.TyVec ty) (collect (list.Cons ty rest) names)]
+          [(core.TyIntMap ty) (collect (list.Cons ty rest) names)]
+          [(core.TyStrMap ty) (collect (list.Cons ty rest) names)]
+          [_ (collect rest names)])]))
+  (vec-fold
+    (fn [output entry]
+      (let [(Pair short ids) entry
+            qualified (int> (vec-len (str-map-entries ids)) 1)]
+        (vec-fold
+          (fn [output entry]
+            (let [(Pair id _) entry]
+              (str-map-insert
+                id
+                (if qualified
+                  (core.core-type-decl-name (get id types))
+                  short)
+                output)))
+          output
+          (str-map-entries ids))))
+    str-map-empty
+    (str-map-entries
+      (collect (list.Cons left (list.Cons right list.Nil)) str-map-empty))))
+
 (define (describe-pair left right types)
+  (describe-pair-named left right types int-map-empty))
+(define (describe-pair-named left right types annotations)
+  (define initial-names
+    (vec-fold
+      (fn [names entry]
+        (let [(Pair id _) entry]
+          (match (int-map-get id annotations)
+            [None names]
+            [(Some name) (int-map-insert id name names)])))
+      int-map-empty
+      (int-map-entries
+        (core.free-ty-vars right (core.free-ty-vars left int-map-empty)))))
+  (define reserved
+    (vec-fold
+      (fn [reserved entry]
+        (let [(Pair _ name) entry]
+          (str-map-insert name true reserved)))
+      str-map-empty
+      (int-map-entries initial-names)))
+  (define type-names (diagnostic-type-names left right types))
   (define (var-name index)
     (if (int< index 26)
       (chars->str [(option.unwrap-or #\a (int->char (+ 97 index)))])
       (str-concat "t" (int->str (- index 25)))))
+  (define (available-name count)
+    (let [name (var-name count)]
+      (if (has name reserved)
+        (available-name (+ count 1))
+        (Pair name (+ count 1)))))
   (define (loop work names count output)
     (match work
-      [list.Nil (str.builder-finish output)]
+      [list.Nil (Pair (str.builder-finish output) (Pair names count))]
       [(list.Cons job rest)
         (match job
           [(DescribeText text)
@@ -118,11 +360,11 @@
                   [(Some name)
                     (loop rest names count (str.builder-push name output))]
                   [None
-                    (let [name (var-name count)]
+                    (let [(Pair name next) (available-name count)]
                       (loop
                         rest
                         (int-map-insert id name names)
-                        (+ count 1)
+                        next
                         (str.builder-push name output)))])]
               [(core.TyPrim primitive)
                 (loop
@@ -150,7 +392,7 @@
               [(core.TyAdt id args)
                 (compound
                   (if (int= 0 (vec-len args)) 2 1)
-                  (core.core-type-decl-name (get id types))
+                  (get id type-names)
                   (fn [next]
                     (vec-fold
                       (fn [stack arg]
@@ -177,37 +419,273 @@
                   1
                   "StrMap "
                   (fn [next] (list.Cons (Describe child 2) next)))])])]))
-  (loop
-    (list.Cons
-      (Describe left 0)
-      (list.Cons
-        (DescribeText " with ")
-        (list.Cons (Describe right 0) list.Nil)))
-    int-map-empty
-    0
-    str.builder-empty))
+  (let [(Pair left (Pair names count)) (loop
+                                         (list.Cons (Describe left 0) list.Nil)
+                                         initial-names
+                                         0
+                                         str.builder-empty)
+        (Pair right _) (loop
+                         (list.Cons (Describe right 0) list.Nil)
+                         names
+                         count
+                         str.builder-empty)]
+    (Pair left right)))
 ; Unification only resolves roots; structural children are processed once on a
 ; work stack, avoiding a deep zonk at every recursive type node.
-(define (unify left right sp state)
-  (define (mismatch a b state)
+(define-type Expectation
+  General
+  (Argument (Option String) Int (Option span.Span))
+  Condition
+  (IfBranches span.Span)
+  (MatchBranch Int span.Span)
+  Pattern
+  (Declaration String span.Span)
+  (Element Int span.Span)
+  Sequence)
+(define (ordinal index)
+  (str-concat
+    (int->str index)
+    (if (and (int>= (mod index 100) 11) (int<= (mod index 100) 13))
+      "th"
+      (match (mod index 10)
+        [1 "st"]
+        [2 "nd"]
+        [3 "rd"]
+        [_ "th"]))))
+(define (mismatch-diagnostic sp expected actual context)
+  (let [label (str.join "" ["expected `" expected "`, got `" actual "`"])
+        message (match context
+                  [General
+                    (str.join
+                      ""
+                      ["type mismatch: cannot unify `"
+                        expected
+                        "` with `"
+                        actual
+                        "`"])]
+                  [(Argument name index _)
+                    (str.join
+                      ""
+                      ["The "
+                        (ordinal index)
+                        " argument to "
+                        (match name
+                          [(Some name) (str.join "" ["`" name "`"])]
+                          [None "this function"])
+                        " has the wrong type: "
+                        label])]
+                  [Condition
+                    (str.join
+                      ""
+                      ["The condition of `if` must be `Bool`, got `" actual "`"])]
+                  [(IfBranches _)
+                    (str.join
+                      ""
+                      ["The branches of `if` disagree: `then` has type `"
+                        expected
+                        "`, `else` has type `"
+                        actual
+                        "`"])]
+                  [(MatchBranch index _)
+                    (str.join
+                      ""
+                      ["Branch "
+                        (int->str index)
+                        " of `match` has type `"
+                        actual
+                        "`, expected `"
+                        expected
+                        "`"])]
+                  [Pattern
+                    (str.join
+                      ""
+                      ["Pattern has type `"
+                        actual
+                        "`, which does not match scrutinee type `"
+                        expected
+                        "`"])]
+                  [(Declaration name _)
+                    (str.join
+                      ""
+                      ["Declaration type mismatch. Definition `"
+                        name
+                        "` does not match its `decl`: declared `"
+                        expected
+                        "`, inferred `"
+                        actual
+                        "`"])]
+                  [(Element index _)
+                    (str.join
+                      ""
+                      ["Element "
+                        (int->str index)
+                        " of vector has type `"
+                        actual
+                        "`, expected `"
+                        expected
+                        "`"])]
+                  [Sequence
+                    (str.join
+                      ""
+                      ["Non-final expression in body must have type `Unit`, got `"
+                        actual
+                        "`"])])
+        error (diag.with-label
+                label
+                (diag.with-title "TYPE MISMATCH" (diag.diagnostic sp message)))]
+    (match context
+      [(Argument _ _ declaration)
+        (let [error (match declaration
+                      [None error]
+                      [(Some note)
+                        (diag.with-note
+                          note
+                          (str.join
+                            ""
+                            ["This argument expects `" expected "` here"])
+                          error)])
+              hint (match (Pair expected actual)
+                     [(Pair "String" "Int")
+                       (Some "Convert an `Int` to a `String` with `int->str`.")]
+                     [(Pair "Int" "String")
+                       (Some
+                         "Parse a `String` as an `Int` with `str->int` (returns `Option Int`).")]
+                     [(Pair "String" "Char")
+                       (Some
+                         "Convert a `Char` to a `String` with `(chars->str [c])`.")]
+                     [(Pair "Int" "Char")
+                       (Some
+                         "Convert a `Char` to its scalar value with `char->int`.")]
+                     [_ None])]
+          (match hint
+            [None error]
+            [(Some hint) (diag.with-hint hint error)]))]
+      [(IfBranches note)
+        (diag.with-note
+          note
+          (str.join "" ["The `then` branch has type `" expected "`"])
+          error)]
+      [(MatchBranch _ note)
+        (diag.with-note
+          note
+          (str.join "" ["Branch 1 has type `" expected "`"])
+          error)]
+      [(Declaration _ note)
+        (diag.with-note
+          note
+          (str.join "" ["Declared here as `" expected "`"])
+          error)]
+      [(Element _ note)
+        (diag.with-note
+          note
+          (str.join "" ["Element 1 has type `" expected "`"])
+          error)]
+      [Sequence
+        (diag.with-hint
+          "Bind its value with `let`, or remove it if unused."
+          error)]
+      [_ error])))
+; Scan each supplied type once; quantified and free variables both reserve IDs.
+(define (initial-next-ty globals types)
+  (define (max-id largest id)
+    (if (int> id largest) id largest))
+  (define (type-max ty largest)
+    (define (loop pending largest)
+      (match pending
+        [list.Nil largest]
+        [(list.Cons ty rest)
+          (match ty
+            [(core.TyVar id) (loop rest (max-id largest id))]
+            [(core.TyFun arg result)
+              (loop (list.Cons arg (list.Cons result rest)) largest)]
+            [(core.TyVec element) (loop (list.Cons element rest) largest)]
+            [(core.TyIntMap element) (loop (list.Cons element rest) largest)]
+            [(core.TyStrMap element) (loop (list.Cons element rest) largest)]
+            [(core.TyAdt _ args)
+              (loop
+                (vec-fold (fn [pending ty] (list.Cons ty pending)) rest args)
+                largest)]
+            [_ (loop rest largest)])]))
+    (loop (list.Cons ty list.Nil) largest))
+  (+
+    1
+    (vec-fold
+      (fn [largest declaration]
+        (vec-fold
+          (fn [largest constructor]
+            (vec-fold
+              (fn [largest field] (type-max field largest))
+              largest
+              (core.core-ctor-decl-fields constructor)))
+          (vec-fold max-id largest (core.core-type-decl-params declaration))
+          (core.core-type-decl-ctors declaration)))
+      (vec-fold
+        (fn [largest entry]
+          (let [(Pair _ scheme) entry]
+            (type-max
+              (core.type-scheme-body scheme)
+              (vec-fold max-id largest (core.type-scheme-vars scheme)))))
+        99
+        (str-map-entries globals))
+      types)))
+
+(define (unify left right sp) (unify-context left right sp General))
+(define (unify-context left right sp context state)
+  (define (conflict kind a b state)
     (let [(Pair a store) (uf.apply-type (state-store state) a)
-          (Pair b _) (uf.apply-type store b)]
-      (fail
-        sp
-        (str.join
-          ""
-          ["type mismatch: cannot unify "
-            (describe-pair a b (state-types state))
-            (match (Pair a b)
-              [(Pair (core.TyVar _) _) " (rigid type variable)"]
-              [(Pair _ (core.TyVar _)) " (rigid type variable)"]
-              [_ ""])])
-        state)))
+          (Pair b _) (uf.apply-type store b)
+          (Pair expected actual) (describe-pair-named
+                                   a
+                                   b
+                                   (state-types state)
+                                   (state-annotation-names state))]
+      (if (str= kind "occurs")
+        (diag.with-title
+          "INFINITE TYPE"
+          (diag.diagnostic
+            sp
+            (str.join
+              ""
+              ["infinite type (occurs check): `"
+                expected
+                "` occurs inside `"
+                actual
+                "`"])))
+        (let [error (diag.with-hint
+                      "A type variable introduced by a polymorphic decl or annotation must work for every type."
+                      (diag.with-title
+                        "TYPE MISMATCH"
+                        (diag.diagnostic
+                          sp
+                          (str.join
+                            ""
+                            ["cannot unify rigid type variable `"
+                              expected
+                              "` with `"
+                              actual
+                              "`"]))))]
+          (match context
+            [(Declaration _ note)
+              (diag.with-note note "Polymorphic type declared here" error)]
+            [_ error])))))
+  (define (mismatch a b state)
+    (match (Pair a b)
+      [(Pair (core.TyVar _) _) (Err (conflict "rigid" a b state))]
+      [(Pair _ (core.TyVar _)) (Err (conflict "rigid" b a state))]
+      [_
+        (let [(Pair a store) (uf.apply-type (state-store state) left)
+              (Pair b _) (uf.apply-type store right)
+              (Pair expected actual) (describe-pair-named
+                                       a
+                                       b
+                                       (state-types state)
+                                       (state-annotation-names state))]
+          (Err (mismatch-diagnostic sp expected actual context)))]))
   (define (bind-variable id ty rest state)
     (let [(Pair occurs store) (uf.occurs? id ty (state-store state))
           state (state-with-store store state)]
       (if occurs
-        (fail sp "infinite type (occurs check)" state)
+        (Err (conflict "occurs" (core.TyVar id) ty state))
         (loop rest (state-with-store (uf.bind id ty store) state)))))
   (define (structural a b rest state)
     (match (Pair a b)
@@ -394,7 +872,9 @@
                   (Pair ty (str-map-insert name ty scope))
                   (state-with-rigid
                     (int-map-insert id true (state-rigid state))
-                    (state-with-store store state))))
+                    (state-with-annotation-names
+                      (int-map-insert id name (state-annotation-names state))
+                      (state-with-store store state)))))
               (fail
                 sp
                 (str-concat
@@ -431,9 +911,12 @@
                 (fail sp "collection type needs one argument" state))
               (match (str-map-get name (state-names state))
                 [None
-                  (fail
+                  (unknown
                     sp
-                    (str-concat "unknown type `" (str-concat name "`"))
+                    "UNKNOWN TYPE"
+                    "type"
+                    name
+                    (type-candidates state)
                     state)]
                 [(Some entry)
                   (if (int= (vec-len args) (resolve.type-entry-arity entry))
@@ -549,12 +1032,110 @@
                       env
                       (insert
                         name
-                        (Binding (TargetLocal id) (core.scheme-mono ty))
+                        (Binding (TargetLocal id) (core.scheme-mono ty) None)
                         env))
                     (str-map-insert name true seen)
                     (vec.builder-push (Pair id ty) output)))))
             state)))))
   (loop 0 env str-map-empty vec.builder-empty))
+; Flatten a curried call once so every argument retains its source span and index.
+(define (application expression env scope)
+  (define (collect current args)
+    (match (ast.expr-kind current)
+      [(ast.ExprApp function argument)
+        (collect
+          function
+          (list.Cons (Pair argument (ast.expr-span current)) args))]
+      [_ (Pair current (vec.from-list args))]))
+  (let [(Pair head arguments) (collect expression list.Nil)
+        name (match (ast.expr-kind head)
+               [(ast.ExprVar name) (Some name)]
+               [_ None])
+        declaration (match name
+                      [None None]
+                      [(Some name)
+                        (match (lookup name env)
+                          [None None]
+                          [(Some binding) (binding-declaration binding)])])]
+    (define (loop index function function-type)
+      (if (int= index (vec-len arguments))
+        (pure (Pair function function-type))
+        (let [(Pair argument call-span) (vec-get index arguments)]
+          (then
+            (expr argument env scope)
+            (fn [answer]
+              (let [(Pair value argument-type) answer]
+                (then
+                  fresh
+                  (fn [result-type]
+                    (then
+                      (resolve-head function-type)
+                      (fn [resolved]
+                        (then
+                          (match resolved
+                            [(core.TyFun parameter result)
+                              (then
+                                (unify-context
+                                  parameter
+                                  argument-type
+                                  (ast.expr-span argument)
+                                  (Argument name (+ index 1) declaration))
+                                (fn [_] (unify result result-type call-span)))]
+                            [(core.TyVar _)
+                              (unify
+                                function-type
+                                (core.TyFun argument-type result-type)
+                                (ast.expr-span argument))]
+                            [_
+                              (fn [state]
+                                (let [(Pair ty _) (describe-pair
+                                                    resolved
+                                                    resolved
+                                                    (state-types state))
+                                      callee (match name
+                                               [None "This expression"]
+                                               [(Some name)
+                                                 (str.join "" ["`" name "`"])])]
+                                  (Err
+                                    (diag.with-title
+                                      (if (int= index 0)
+                                        "NOT A FUNCTION"
+                                        "TOO MANY ARGUMENTS")
+                                      (diag.diagnostic
+                                        (if (int= index 0)
+                                          (ast.expr-span head)
+                                          (ast.expr-span argument))
+                                        (if (int= index 0)
+                                          (str.join
+                                            ""
+                                            [callee
+                                              " has type `"
+                                              ty
+                                              "` and cannot be called."])
+                                          (str.join
+                                            ""
+                                            [callee
+                                              " accepts "
+                                              (int->str index)
+                                              (if (int= index 1)
+                                                " argument"
+                                                " arguments")
+                                              ", but was given "
+                                              (int->str (vec-len arguments))
+                                              ". Its result has type `"
+                                              ty
+                                              "`."])))))))])
+                          (fn [_]
+                            (loop
+                              (+ index 1)
+                              (core.App function value call-span)
+                              result-type)))))))))))))
+    (then
+      (expr head env scope)
+      (fn [answer]
+        (let [(Pair function ty) answer]
+          (loop 0 function ty))))))
+
 (define (expr expression env scope)
   (let [sp (ast.expr-span expression)]
     (match (ast.expr-kind expression)
@@ -563,42 +1144,41 @@
       [(ast.ExprVar name)
         (match (lookup name env)
           [(Some binding) (reference binding sp)]
-          [None (fail sp (str-concat "unknown value `" (str-concat name "`")))])]
+          [None
+            (unknown
+              sp
+              "UNKNOWN VALUE"
+              "value"
+              name
+              (binding-candidates false env))])]
       [(ast.ExprVec expressions)
         (then
           fresh
           (fn [element-type]
             (then
               (each
-                (fn [element]
-                  (then
-                    (expr element env scope)
-                    (fn [answer]
-                      (let [(Pair value ty) answer]
-                        (then
-                          (unify element-type ty (ast.expr-span element))
-                          (fn [_] (pure value)))))))
-                expressions)
+                (fn [indexed]
+                  (let [(Pair index element) indexed]
+                    (then
+                      (expr element env scope)
+                      (fn [answer]
+                        (let [(Pair value ty) answer]
+                          (then
+                            (unify-context
+                              element-type
+                              ty
+                              (ast.expr-span element)
+                              (Element
+                                (+ index 1)
+                                (ast.expr-span (vec-get 0 expressions))))
+                            (fn [_] (pure value))))))))
+                (vec.enumerate expressions))
               (fn [elements]
                 (pure
                   (Pair
                     (core.VecLit element-type elements sp)
                     (core.TyVec element-type)))))))]
-      [(ast.ExprApp func arg)
-        (then
-          (expr func env scope)
-          (fn [function]
-            (then
-              (expr arg env scope)
-              (fn [argument]
-                (then
-                  fresh
-                  (fn [ty]
-                    (let [(Pair func ft) function
-                          (Pair arg at) argument]
-                      (then
-                        (unify ft (core.TyFun at ty) sp)
-                        (fn [_] (pure (Pair (core.App func arg sp) ty)))))))))))]
+      [(ast.ExprApp _ _) (application expression env scope)]
       [(ast.ExprFn params contents)
         (then
           (parameters params env scope)
@@ -607,24 +1187,32 @@
               (then
                 (body contents env scope)
                 (fn [answer] (pure (wrap-lambdas sp params answer)))))))]
-      [(ast.ExprIf condition yes no)
+      [(ast.ExprIf condition-syntax yes-syntax no-syntax)
         (then
-          (expr condition env scope)
+          (expr condition-syntax env scope)
           (fn [condition]
             (let [(Pair condition ct) condition]
               (then
-                (unify ct (core.TyPrim core.PrimBool) sp)
+                (unify-context
+                  (core.TyPrim core.PrimBool)
+                  ct
+                  (ast.expr-span condition-syntax)
+                  Condition)
                 (fn [_]
                   (then
-                    (expr yes env scope)
+                    (expr yes-syntax env scope)
                     (fn [yes]
                       (then
-                        (expr no env scope)
+                        (expr no-syntax env scope)
                         (fn [no]
                           (let [(Pair yes at) yes
                                 (Pair no bt) no]
                             (then
-                              (unify at bt sp)
+                              (unify-context
+                                at
+                                bt
+                                (ast.expr-span no-syntax)
+                                (IfBranches (ast.expr-span yes-syntax)))
                               (fn [_]
                                 (pure (Pair (core.If condition yes no sp) at))))))))))))))]
       [(ast.ExprAscribe value annotation)
@@ -795,7 +1383,10 @@
                             (+ position 1)
                             (insert
                               (ast.definition-name definition)
-                              (Binding target (core.scheme-mono ty))
+                              (Binding
+                                target
+                                (core.scheme-mono ty)
+                                (ast.definition-decl-span definition))
                               env)
                             (vec.builder-push
                               (Checking definition target ty scoped vars)
@@ -811,7 +1402,14 @@
       (fn [answer]
         (let [(Pair value inferred) answer]
           (then
-            (unify ty inferred sp)
+            (unify-context
+              ty
+              inferred
+              sp
+              (match (ast.definition-decl-span definition)
+                [None General]
+                [(Some note)
+                  (Declaration (ast.definition-name definition) note)]))
             (fn [_]
               (then
                 (if (and entry (str= (ast.definition-name definition) "main"))
@@ -955,13 +1553,21 @@
                                     [(Some _) (finalize-items items)])
                                   (fn [items]
                                     (let [env (vec-fold
-                                                (fn [env item]
+                                                (fn [bindings item]
                                                   (insert
                                                     (item-name item)
                                                     (Binding
                                                       (item-target item)
-                                                      (item-scheme item))
-                                                    env))
+                                                      (item-scheme item)
+                                                      (binding-declaration
+                                                        (option.unwrap-or-else
+                                                          (fn [_]
+                                                            (panic
+                                                              "missing prepared binding"))
+                                                          (lookup
+                                                            (item-name item)
+                                                            env))))
+                                                    bindings))
                                                 before
                                                 items)
                                           first (vec-get 0 items)
@@ -1061,10 +1667,11 @@
                                   (vec.rev groups))
                                 ty)))))
                       (then
-                        (unify
-                          ty
+                        (unify-context
                           (core.TyPrim core.PrimUnit)
-                          (ast.expr-span expression))
+                          ty
+                          (ast.expr-span expression)
+                          Sequence)
                         (fn [_]
                           (loop
                             (+ index 1)
@@ -1086,7 +1693,7 @@
         (fn [ty field] (core.TyFun field ty))
         (core.TyAdt (core.ctor-id-ty id) (vec-map core.TyVar vars))
         (vec.rev (core.core-ctor-decl-fields ctor))))))
-(define (module-env source known types)
+(define (module-env source known types declarations)
   (Env
     (vec-fold
       (fn [bindings entry]
@@ -1098,12 +1705,15 @@
                 [(Some scheme)
                   (str-map-insert
                     name
-                    (Binding (TargetGlobal id) scheme)
+                    (Binding
+                      (TargetGlobal id)
+                      scheme
+                      (str-map-get id declarations))
                     bindings)])]
             [(resolve.ValCtor id)
               (str-map-insert
                 name
-                (Binding (TargetCtor id) (constructor-scheme types id))
+                (Binding (TargetCtor id) (constructor-scheme types id) None)
                 bindings)]
             [(resolve.ValPrim op)
               (str-map-insert
@@ -1112,7 +1722,8 @@
                   (TargetPrim op)
                   (option.unwrap-or-else
                     (fn [_] (panic "unknown primitive"))
-                    (prims.prim-signature op)))
+                    (prims.prim-signature op))
+                  None)
                 bindings)])))
       str-map-empty
       (str-map-entries (resolve.resolved-module-values source)))
@@ -1123,9 +1734,21 @@
   resolve.ResolvedProgram
   ->
   Result
-  span.Diagnostic
+  diag.RichDiagnostic
   core.CoreProgram)
-(define (infer program)
+(define (infer program) (infer-with-globals program str-map-empty))
+(decl
+  infer-with-globals
+  :
+  resolve.ResolvedProgram
+  ->
+  StrMap
+  core.TypeScheme
+  ->
+  Result
+  diag.RichDiagnostic
+  core.CoreProgram)
+(define (infer-with-globals program globals)
   (let [types (vec-fold
                 (fn [types declaration]
                   (str-map-insert
@@ -1134,7 +1757,26 @@
                     types))
                 str-map-empty
                 (resolve.resolved-program-types program))
-        modules (resolve.resolved-program-modules program)]
+        modules (resolve.resolved-program-modules program)
+        declarations (vec-fold
+                       (fn [declarations source]
+                         (vec-fold
+                           (fn [declarations definition]
+                             (match (ast.definition-decl-span definition)
+                               [None declarations]
+                               [(Some note)
+                                 (str-map-insert
+                                   (str.join
+                                     ""
+                                     [(resolve.resolved-module-name source)
+                                       "."
+                                       (ast.definition-name definition)])
+                                   note
+                                   declarations)]))
+                           declarations
+                           (resolve.resolved-module-defs source)))
+                       str-map-empty
+                       modules)]
     (define (loop index known output state)
       (if (int= index (vec-len modules))
         (Ok
@@ -1148,7 +1790,7 @@
                       state)]
           (match (definitions
                    (resolve.resolved-module-defs source)
-                   (module-env source known types)
+                   (module-env source known types declarations)
                    str-map-empty
                    (Some name)
                    (str= name (resolve.resolved-program-entry program))
@@ -1185,9 +1827,17 @@
                 (loop (+ index 1) known output state))]))))
     (loop
       0
-      str-map-empty
+      globals
       vec.builder-empty
-      (State (uf.Uf 100 int-map-empty) 0 int-map-empty types str-map-empty))))
+      (State
+        (uf.Uf
+          (initial-next-ty globals (resolve.resolved-program-types program))
+          int-map-empty)
+        0
+        int-map-empty
+        types
+        str-map-empty
+        int-map-empty))))
 ; Finalization walks each expression once, retaining only explicit quantifiers.
 (define-type FinalizeWork
   (FinalizeVisit core.CoreExpr)
@@ -1644,18 +2294,24 @@
                       (Pair
                         (insert
                           name
-                          (Binding (TargetLocal id) (core.scheme-mono ty))
+                          (Binding (TargetLocal id) (core.scheme-mono ty) None)
                           env)
                         (str-map-insert name true seen)))))))))]
       [(ast.PatLit literal)
         (if irrefutable
           (fail sp "literal pattern is refutable; use match")
           (then
-            (unify ty (core.literal-ty literal) sp)
+            (unify-context ty (core.literal-ty literal) sp Pattern)
             (fn [_] (pure (Pair (exhaust.PatLit literal) (Pair env seen))))))]
       [(ast.PatCtor name pats)
         (match (lookup name env)
-          [None (fail sp (str.join "" ["unknown constructor `" name "`"]))]
+          [None
+            (unknown
+              sp
+              "UNKNOWN CONSTRUCTOR"
+              "constructor"
+              name
+              (binding-candidates true env))]
           [(Some binding)
             (match (binding-target binding)
               [(TargetCtor id)
@@ -1687,7 +2343,7 @@
                               (if (not (int= (vec-len fields) (vec-len pats)))
                                 (fail sp "constructor pattern arity mismatch")
                                 (then
-                                  (unify ty result sp)
+                                  (unify-context ty result sp Pattern)
                                   (fn [_]
                                     (then
                                       (pattern-list
@@ -1740,7 +2396,13 @@
                       (fn [answer]
                         (let [(Pair row-body ty) answer]
                           (then
-                            (unify result ty csp)
+                            (unify-context
+                              result
+                              ty
+                              csp
+                              (MatchBranch
+                                (+ index 1)
+                                (ast.fn-clause-span (vec-get 0 clauses))))
                             (fn [_]
                               (rows
                                 (+ index 1)
@@ -1954,7 +2616,10 @@
                 (+ index 1)
                 (insert
                   name
-                  (Binding (TargetLocal id) (core.TypeScheme fresh-vars ty))
+                  (Binding
+                    (TargetLocal id)
+                    (core.TypeScheme fresh-vars ty)
+                    None)
                   env)
                 (vec.builder-push
                   (ProjectionBinding id fresh-vars ty value)
@@ -2119,7 +2784,8 @@
                                                           (TargetLocal id)
                                                           (core.TypeScheme
                                                             vars
-                                                            ty))
+                                                            ty)
+                                                          None)
                                                         env)]
                                                     [_ env])]
                                           (then
