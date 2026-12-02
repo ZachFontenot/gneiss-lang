@@ -163,6 +163,34 @@ errors to Lisp callers."
     (unless (and s (process-live-p (gneiss-repl--session-process s)))
       (user-error "No live Gneiss connection; use M-x gneiss-jack-in"))
     s))
+(defun gneiss-live-format-buffer ()
+  "Format this buffer through a live session, returning non-nil if connected.
+Never save the buffer.  Server diagnostics leave its contents untouched."
+  (let ((session (or gneiss-repl--buffer-session gneiss-repl--session)))
+    (when (and session (process-live-p (gneiss-repl--session-process session)))
+      (save-restriction
+        (widen)
+        (let* ((tick (buffer-chars-modified-tick))
+               (source (buffer-substring-no-properties (point-min) (point-max)))
+               (response
+                (condition-case err
+                    (gneiss-repl-request-sync 'format-source `((source . ,source)) session)
+                  (gneiss-repl-error
+                   (user-error "%s" (gneiss-repl--format-error err t)))))
+               (formatted (gneiss-repl--field 'source (cdr response))))
+          (unless (and (eq (car response) 'formatted) (stringp formatted))
+            (user-error "Invalid formatter response"))
+          (unless (= tick (buffer-chars-modified-tick))
+            (user-error "Buffer changed while formatting; try again"))
+          (let ((target (current-buffer)))
+            (with-temp-buffer
+              (insert formatted)
+              (let ((replacement (current-buffer)))
+                (with-current-buffer target
+                  (with-suppressed-warnings ((obsolete replace-buffer-contents))
+                    (replace-buffer-contents replacement))))))))
+      t)))
+
 (defun gneiss-repl--filter (process chunk)
   (let ((s (process-get process 'gneiss-session)) end)
     (setf (gneiss-repl--session-input s)
@@ -230,7 +258,7 @@ errors to Lisp callers."
             (signal 'gneiss-repl-error (cdr response))))
       (unless (or done (memq op '(status candidate-status type-at describe-symbol
                                         list-modules list-module list-roots inspect-root
-                                        find-references completions)))
+                                        find-references completions format-source)))
         (setf (gneiss-repl--session-needs-reconciliation s) t))
       (remhash id (gneiss-repl--session-pending s)))))
 (defun gneiss-repl--observe (s payload)

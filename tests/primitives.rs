@@ -327,3 +327,130 @@ fn native_map_lengths_preserve_snapshots() {
         assert_eq!(execute(&expression).0, 110);
     }
 }
+
+#[test]
+fn sandbox_denies_host_access_at_the_primitive_call_span() {
+    use gneiss::vm::host_io::{LiveHostIo, SandboxHostIo};
+    use std::rc::Rc;
+    for expression in [
+        r#"(io-read-file "forbidden")"#,
+        r#"(io-write-file "forbidden" "contents")"#,
+        r#"(io-is-file? "forbidden")"#,
+        "(io-read-line ())",
+    ] {
+        let source =
+            format!("(module sandbox) (define (main args) (let [ignored {expression}] 0))");
+        let core = infer::infer(&resolve::resolve_source(&source).unwrap()).unwrap();
+        let mut vm = Vm::new(compile::compile(&core).unwrap());
+        vm.set_host_io(Rc::new(SandboxHostIo));
+        let error = vm.run(&DefId("sandbox.main".into()), &[]).unwrap_err();
+        assert_eq!(
+            error.message,
+            "host I/O is disabled in sandboxed evaluation"
+        );
+        let start = source.find(expression).unwrap();
+        assert_eq!(
+            error.span,
+            gneiss::span::Span::new(0, start, start + expression.len())
+        );
+        if expression == "(io-read-line ())" {
+            vm.set_host_io(Rc::new(LiveHostIo));
+            let error = vm.run(&DefId("sandbox.main".into()), &[]).unwrap_err();
+            assert_eq!(
+                error.message,
+                "io-read-line is unavailable in non-interactive live eval"
+            );
+            assert_eq!(
+                error.span,
+                gneiss::span::Span::new(0, start, start + expression.len())
+            );
+        }
+    }
+}
+
+#[test]
+fn sandbox_and_live_capture_output_in_cloned_vms() {
+    use gneiss::vm::host_io::{HostIo, LiveHostIo, SandboxHostIo};
+    use std::rc::Rc;
+    let source = r#"(module output) (define (main args) (io-print "one") (io-println "two") (io-eprintln "three") 0)"#;
+    let core = infer::infer(&resolve::resolve_source(source).unwrap()).unwrap();
+    for host in [
+        Rc::new(SandboxHostIo) as Rc<dyn HostIo>,
+        Rc::new(LiveHostIo),
+    ] {
+        let mut vm = Vm::new(compile::compile(&core).unwrap());
+        vm.set_host_io(host);
+        let mut clone = vm.clone();
+        assert_eq!(clone.run(&DefId("output.main".into()), &[]).unwrap(), 0);
+        assert_eq!(clone.stdout, "onetwo\n");
+        assert_eq!(clone.stderr, "three\n");
+        assert!(vm.stdout.is_empty());
+        assert!(vm.stderr.is_empty());
+    }
+}
+
+#[test]
+fn finite_fuel_stops_tail_recursion_and_vm_can_run_again() {
+    let expression = "(spin n)";
+    let source = "(module budget) (define (spin n) (spin n)) (define (main args) (spin 0))";
+    let core = infer::infer(&resolve::resolve_source(source).unwrap()).unwrap();
+    let mut vm = Vm::new(compile::compile(&core).unwrap());
+    vm.fuel = Some(1000);
+    let error = vm.run(&DefId("budget.main".into()), &[]).unwrap_err();
+    assert_eq!(error.message, "execution fuel exhausted");
+    let start = source.rfind(expression).unwrap();
+    assert_eq!(
+        error.span,
+        gneiss::span::Span::new(0, start, start + expression.len())
+    );
+    assert!(vm.stack.is_empty());
+    assert!(vm.locals.is_empty());
+    vm.fuel = None;
+    let identity = vm.heap.alloc(gneiss::vm::heap::Object::Prim {
+        op: gneiss::vm::prims::PrimId::IntToStr,
+        args: vec![],
+    });
+    let value = vm.call(identity, gneiss::vm::heap::Value::Int(42)).unwrap();
+    let gneiss::vm::heap::Value::Heap(id) = value else {
+        panic!("expected String")
+    };
+    assert!(matches!(vm.heap.get(id), gneiss::vm::heap::Object::String(s) if s == "42"));
+}
+
+#[test]
+fn cancellation_token_stops_running_tail_recursion() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    let source = "(module cancel) (define (spin n) (spin n))";
+    let core = infer::infer(&resolve::resolve_source(source).unwrap()).unwrap();
+    let mut vm = Vm::new(compile::compile(&core).unwrap());
+    vm.initialize().unwrap();
+    let token = Arc::new(AtomicBool::new(false));
+    vm.cancel = Some(Arc::clone(&token));
+    vm.fuel = Some(50_000_000);
+    let worker = std::thread::spawn(move || token.store(true, Ordering::Relaxed));
+    let spin = vm.global(&DefId("cancel.spin".into())).unwrap();
+    let error = vm.call(spin, gneiss::vm::heap::Value::Int(0)).unwrap_err();
+    worker.join().unwrap();
+    assert_eq!(error.message, "execution interrupted");
+    let start = source.rfind("(spin n)").unwrap();
+    // Cancellation may arrive at either the global load or recursive call;
+    // both point precisely into the loop, never at a stale initializer span.
+    assert!(
+        [
+            gneiss::span::Span::new(0, start, start + "(spin n)".len()),
+            gneiss::span::Span::new(0, start + 1, start + 5),
+        ]
+        .contains(&error.span),
+        "{error:?}"
+    );
+    assert!(vm.stack.is_empty());
+    assert!(vm.locals.is_empty());
+    vm.install_live(
+        Default::default(),
+        std::rc::Rc::new(Default::default()),
+        Default::default(),
+    );
+}

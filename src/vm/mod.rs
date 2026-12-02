@@ -1,6 +1,7 @@
 pub mod bytecode;
 pub mod compile;
 pub mod heap;
+pub mod host_io;
 pub mod pmap;
 pub mod prims;
 mod runtime_prims;

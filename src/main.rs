@@ -1,10 +1,11 @@
 use gneiss::{
+    cache,
     core::{ir::DefId, sexp, verify},
     diag::{render_diagnostic, Diagnostic},
     live::{LiveServer, LiveSession, ManifestStore},
     project, resolve,
     types::infer,
-    vm::{compile, vm::Vm},
+    vm::{compile, host_io::StdHostIo, vm::Vm},
 };
 use std::{
     collections::BTreeMap,
@@ -12,6 +13,7 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     process::ExitCode,
+    rc::Rc,
 };
 fn execute() -> Result<i64, String> {
     let mut args = env::args().skip(1);
@@ -53,6 +55,7 @@ fn execute() -> Result<i64, String> {
                 }
             }
             "--no-stdlib" => include_stdlib = false,
+            "--no-cache" => {}
             "--" if command == "run" => {
                 program_args.extend(args);
                 break;
@@ -89,7 +92,7 @@ fn execute() -> Result<i64, String> {
         return Ok(0);
     }
     let mut vm = Vm::new(program);
-    vm.live_io = true;
+    vm.set_host_io(Rc::new(StdHostIo));
     vm.run(&DefId(format!("{}.main", resolved.entry)), &program_args)
         .map_err(|trap| render(Diagnostic::new(trap.span, trap.message).with_title("RUNTIME TRAP")))
 }
@@ -99,6 +102,7 @@ fn execute_serve(mut args: impl Iterator<Item = String>) -> Result<i64, String> 
     let mut roots = Vec::new();
     let mut sysroot_path = None;
     let mut include_stdlib = true;
+    let mut no_cache = false;
     let mut manifest = None;
     let mut entry = None;
     while let Some(arg) = args.next() {
@@ -110,6 +114,7 @@ fn execute_serve(mut args: impl Iterator<Item = String>) -> Result<i64, String> 
                 stdio = true;
             }
             "--no-stdlib" => include_stdlib = false,
+            "--no-cache" => no_cache = true,
             "--listen" | "--root" | "-I" | "--manifest" | "--sysroot" => {
                 let value = args
                     .next()
@@ -205,6 +210,8 @@ fn execute_serve(mut args: impl Iterator<Item = String>) -> Result<i64, String> 
         }
     };
     session.set_search_roots(roots);
+    session.set_sysroot(sysroot);
+    session.set_cache_disabled(no_cache);
     let mut server = match manifest {
         Some(manifest) => LiveServer::with_manifest(session, manifest),
         None => LiveServer::new(session),
@@ -222,37 +229,42 @@ fn execute_serve(mut args: impl Iterator<Item = String>) -> Result<i64, String> 
     }
     Ok(0)
 }
-fn execute_fmt(args: impl Iterator<Item = String>) -> Result<i64, String> {
-    let mut args = args.peekable();
-    let sysroot_path = if args.peek().is_some_and(|arg| arg == "--sysroot") {
-        args.next();
-        Some(PathBuf::from(
-            args.next()
-                .filter(|arg| !arg.starts_with('-'))
-                .ok_or("missing path argument for --sysroot")?,
-        ))
-    } else {
-        None
-    };
+fn execute_fmt(mut args: impl Iterator<Item = String>) -> Result<i64, String> {
+    let mut sysroot_path = None;
+    let mut no_cache = false;
+    let mut formatter_args = Vec::new();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--no-cache" => no_cache = true,
+            "--sysroot" => {
+                let path = args
+                    .next()
+                    .filter(|arg| !arg.starts_with('-'))
+                    .ok_or("missing path argument for --sysroot")?;
+                if sysroot_path.replace(PathBuf::from(path)).is_some() {
+                    return Err("duplicate --sysroot option".into());
+                }
+            }
+            _ => formatter_args.push(arg),
+        }
+    }
     let sysroot = project::discover_sysroot(sysroot_path.as_deref())?;
     let tools = sysroot
         .tools
         .ok_or("sysroot package tools is unavailable")?;
     let entry = tools.join("gneiss/fmt-cli.gneiss");
-    let mut sources = Vec::new();
-    let resolved = resolve::load_with_sources(&entry, &[tools, sysroot.stdlib], &mut sources)
-        .map_err(|error| render_diagnostic(&error, &sources))?;
-    let render = |error: Diagnostic| render_diagnostic(&error, &resolved.sources);
-    let core = infer::infer(&resolved).map_err(render)?;
-    verify::verify(&core).map_err(render)?;
+    let (core, sources) = cache::load_or_compile_seed(
+        "fmt-cli",
+        &entry,
+        &[tools, sysroot.stdlib],
+        cache::cache_dir(no_cache).as_deref(),
+    )?;
+    let render = |error: Diagnostic| render_diagnostic(&error, &sources);
     let program = compile::compile(&core).map_err(render)?;
     let mut vm = Vm::new(program);
-    vm.live_io = true;
-    vm.run(
-        &DefId("gneiss.fmt-cli.main".into()),
-        &args.collect::<Vec<_>>(),
-    )
-    .map_err(|trap| render(Diagnostic::new(trap.span, trap.message).with_title("RUNTIME TRAP")))
+    vm.set_host_io(Rc::new(StdHostIo));
+    vm.run(&DefId("gneiss.fmt-cli.main".into()), &formatter_args)
+        .map_err(|trap| render(Diagnostic::new(trap.span, trap.message).with_title("RUNTIME TRAP")))
 }
 fn execute_core(command: &str, mut args: impl Iterator<Item = String>) -> Result<i64, String> {
     let mut file = None;
@@ -304,7 +316,7 @@ fn execute_core(command: &str, mut args: impl Iterator<Item = String>) -> Result
     };
     let program = compile::compile(&core).map_err(|error| error.to_string())?;
     let mut vm = Vm::new(program);
-    vm.live_io = true;
+    vm.set_host_io(Rc::new(StdHostIo));
     vm.run(&entry, &program_args)
         .map_err(|error| error.to_string())
 }

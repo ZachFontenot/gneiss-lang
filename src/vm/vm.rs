@@ -1,6 +1,11 @@
+use super::host_io::{HostIo, LiveHostIo};
 use super::{bytecode::*, heap::*, pmap::PersistentMap, prims::PrimId};
 use crate::{core::ir::*, span::Span};
 use std::rc::Rc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 #[derive(Clone, Debug, thiserror::Error)]
 #[error("runtime trap: {message} (file {file}:{start}..{end})",file=.span.file_id,start=.span.start,end=.span.end)]
 pub struct Trap {
@@ -50,7 +55,10 @@ pub struct Vm {
     function_entries: std::collections::BTreeMap<usize, Value>,
     pub stdout: String,
     pub stderr: String,
-    pub live_io: bool,
+    pub(crate) host_io: Rc<dyn HostIo>,
+    pub fuel: Option<u64>,
+    pub cancel: Option<Arc<AtomicBool>>,
+    steps: u64,
     pub max_frames: usize,
     pub max_stack: usize,
     gc_threshold: usize,
@@ -81,12 +89,18 @@ impl Vm {
             function_entries: Default::default(),
             stdout: String::new(),
             stderr: String::new(),
-            live_io: false,
+            host_io: Rc::new(LiveHostIo),
+            fuel: None,
+            cancel: None,
+            steps: 0,
             max_frames: 0,
             max_stack: 0,
             gc_threshold: 1024,
             span: Span::default(),
         }
+    }
+    pub fn set_host_io(&mut self, host_io: Rc<dyn HostIo>) {
+        self.host_io = host_io;
     }
     /// Empty live VM; staged publication clones this state, including the heap.
     pub fn new_live(store: CodeStore, generation: Rc<GenTable>) -> Self {
@@ -218,6 +232,10 @@ impl Vm {
         Ok(())
     }
     pub fn run(&mut self, entry: &DefId, args: &[String]) -> RuntimeResult<i64> {
+        let result = self.run_inner(entry, args);
+        self.clear_after_error(result)
+    }
+    fn run_inner(&mut self, entry: &DefId, args: &[String]) -> RuntimeResult<i64> {
         self.initialize()?;
         let vals = args.iter().map(|s| self.string(s.clone())).collect();
         let arg = self.vector(vals);
@@ -322,6 +340,21 @@ impl Vm {
         // quadratic in the number of compiled chunks.
         let mut live_code: Option<(usize, Rc<Code>)> = None;
         while !self.frames.is_empty() {
+            if let Some(fuel) = &mut self.fuel {
+                if *fuel == 0 {
+                    return Err(self.trap("execution fuel exhausted"));
+                }
+                *fuel -= 1;
+            }
+            if self.steps.is_multiple_of(1024)
+                && self
+                    .cancel
+                    .as_ref()
+                    .is_some_and(|c| c.load(Ordering::Relaxed))
+            {
+                return Err(self.trap("execution interrupted"));
+            }
+            self.steps = self.steps.wrapping_add(1);
             self.max_frames = self.max_frames.max(self.frames.len());
             self.max_stack = self.max_stack.max(self.stack.len());
             if self.heap.live() > self.gc_threshold {
@@ -780,6 +813,100 @@ impl Vm {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn execution_abort_clears_all_storage_before_publication() {
+        let source = "(module control) (define (main args) (vec-fold + 0 [1 2 3]))";
+        let resolved = crate::resolve::resolve_source(source).unwrap();
+        let core = crate::types::infer::infer(&resolved).unwrap();
+        for cancelled in [false, true] {
+            for entry in ["run", "call", "eval", "initialize"] {
+                let mut vm = Vm::new(compile(&core).unwrap());
+                let id = DefId("control.main".into());
+                let code =
+                    CodeId(vm.generation.code[vm.generation.definitions[&id].0 as usize] as u32);
+                if entry == "call" {
+                    vm.initialize().unwrap();
+                    vm.steps = 0;
+                }
+                let at = Span::new(0, 7, 14);
+                vm.span = at;
+                if cancelled {
+                    vm.cancel = Some(Arc::new(AtomicBool::new(true)));
+                } else {
+                    vm.fuel = Some(0);
+                }
+                let error = match entry {
+                    "run" => vm.run(&id, &[]).map(|_| ()),
+                    "call" => vm.call(vm.global(&id).unwrap(), Value::Unit).map(|_| ()),
+                    "eval" => vm.eval_live(code).map(|_| ()),
+                    _ => vm.initialize_def(&id),
+                }
+                .unwrap_err();
+                assert_eq!(
+                    error.message,
+                    if cancelled {
+                        "execution interrupted"
+                    } else {
+                        "execution fuel exhausted"
+                    }
+                );
+                assert_eq!(error.span, at);
+                assert!(vm.frames.is_empty());
+                assert!(vm.stack.is_empty());
+                assert!(vm.locals.is_empty());
+                vm.install_live(
+                    CodeStore::default(),
+                    Rc::new(GenTable::default()),
+                    Default::default(),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn native_continuations_consume_fuel_and_check_cancellation() {
+        let mut vm = Vm::new(Program {
+            code: vec![],
+            generation: GenTable::default(),
+            initializers: vec![],
+            functions: Default::default(),
+        });
+        let at = Span::new(0, 10, 20);
+        vm.span = at;
+        // An empty native continuation still consumes a VM execution step.
+        vm.frames.push(Frame::Native(NativeFrame {
+            kind: PrimId::VecMap,
+            func: Value::Unit,
+            items: vec![],
+            index: 0,
+            acc: Value::Unit,
+            output: vec![],
+            phase: 0,
+            base: 0,
+            span: at,
+        }));
+        vm.fuel = Some(1);
+        vm.execute().unwrap();
+        assert_eq!(vm.fuel, Some(0));
+        vm.frames.push(Frame::Native(NativeFrame {
+            kind: PrimId::VecMap,
+            func: Value::Unit,
+            items: vec![],
+            index: 0,
+            acc: Value::Unit,
+            output: vec![],
+            phase: 0,
+            base: 0,
+            span: at,
+        }));
+        vm.fuel = None;
+        vm.steps = 1024;
+        vm.cancel = Some(Arc::new(AtomicBool::new(true)));
+        let error = vm.execute().unwrap_err();
+        assert_eq!(error.message, "execution interrupted");
+        assert_eq!(error.span, at);
+    }
+
     use super::*;
     use crate::vm::compile::compile;
     use crate::vm::prims::{self, PrimOp};

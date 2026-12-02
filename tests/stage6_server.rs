@@ -40,6 +40,8 @@ impl Process {
         Self(
             Command::new(env!("CARGO_BIN_EXE_gneiss"))
                 .arg("serve")
+                .env("GNEISS_NO_CACHE", "1")
+                .env_remove("GNEISS_CACHE_DIR")
                 .args(args)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -868,4 +870,60 @@ fn nonexistent_entry_is_a_startup_error() {
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(stderr.contains(entry.to_str().unwrap()), "{stderr}");
     assert!(stderr.contains("No such file"), "{stderr}");
+}
+
+#[test]
+fn p2_2_stdio_read_line_traps_without_consuming_protocol() {
+    let _timing = Timing::new("P2-2");
+    let mut process = Process::spawn(&["--stdio"]);
+    let mut wire = process.wire();
+    writeln!(
+        wire.writer,
+        "(req 1 eval (expr \"(io-read-line ())\"))\n(req 2 status)"
+    )
+    .unwrap();
+    wire.writer.flush().unwrap();
+    let response = Response::parse(wire.responses.recv_timeout(Duration::from_secs(5)).unwrap());
+    assert!(response
+        .error("runtime-trap")
+        .contains("io-read-line is unavailable in non-interactive live eval"));
+    assert_eq!(response.number("line"), 1);
+    assert_eq!(response.number("col"), 1);
+    assert_eq!(response.number("start"), 0);
+    assert_eq!(response.number("end"), "(io-read-line ())".len() as u64);
+    let status = Response::parse(wire.responses.recv_timeout(Duration::from_secs(5)).unwrap());
+    assert_eq!(number(&list(&status.tree)[1]), 2);
+    assert_eq!(status.number("roots"), 0);
+    wire.next = 3;
+    wire.ok("shutdown");
+    process.finish();
+}
+
+#[test]
+fn p2_5_live_format_source_preserves_session_after_diagnostic() {
+    let _timing = Timing::new("P2-5");
+    let mut process = Process::spawn(&["--stdio", "--no-cache"]);
+    let mut wire = process.wire();
+    let formatted = wire.ok(&format!(
+        "format-source (source {})",
+        quote("(define   x  1)")
+    ));
+    assert_eq!(string(formatted.field("source")), "(define x 1)\n");
+    let malformed = "(define x\n";
+    let response = wire.request(&format!("format-source (source {})", quote(malformed)));
+    assert!(response
+        .error("invalid-request")
+        .contains("unclosed delimiter"));
+    assert_eq!(response.number("line"), 2);
+    assert_eq!(response.number("col"), 1);
+    response.contains(&format!("(start {})", malformed.len()));
+    response.contains(&format!("(end {})", malformed.len()));
+    let again = wire.ok(&format!(
+        "format-source (source {})",
+        quote("(define   y  2)")
+    ));
+    assert_eq!(string(again.field("source")), "(define y 2)\n");
+    wire.eval("(+ 1 2)", "3");
+    wire.ok("shutdown");
+    process.finish();
 }

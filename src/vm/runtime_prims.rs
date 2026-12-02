@@ -1,4 +1,5 @@
 //! Primitive execution. Higher-order vector operations use VM continuation frames.
+use super::host_io::HostError;
 use super::{
     heap::{Object, Value},
     pmap::PersistentMap,
@@ -6,7 +7,6 @@ use super::{
     vm::{RuntimeResult, Vm},
 };
 use crate::core::ir::CtorId;
-use std::io::{self, Write};
 impl Vm {
     pub(crate) fn int_value(&self, v: &Value) -> RuntimeResult<i64> {
         if let Value::Int(n) = v {
@@ -314,69 +314,48 @@ impl Vm {
             }
             Panic => return Err(self.trap(self.string_value(&a[0])?)),
             IoReadFile => {
-                let path = self.string_value(&a[0])?;
-                let result = std::fs::read_to_string(path)
-                    .map(|s| self.string(s))
-                    .map_err(|e| e.to_string());
+                let result = self.host_io.read_file(self.str_ref(&a[0])?);
+                let result = match result {
+                    Ok(text) => Ok(self.string(text)),
+                    Err(HostError::Io(message)) => Err(message),
+                    Err(HostError::Trap(message)) => return Err(self.trap(message)),
+                };
                 self.result(result)
             }
             IoWriteFile => {
-                let path = self.string_value(&a[0])?;
-                let contents = self.string_value(&a[1])?;
-                self.result(
-                    std::fs::write(path, contents)
-                        .map(|_| V::Unit)
-                        .map_err(|e| e.to_string()),
-                )
+                let result = self
+                    .host_io
+                    .write_file(self.str_ref(&a[0])?, self.str_ref(&a[1])?);
+                let result = match result {
+                    Ok(()) => Ok(V::Unit),
+                    Err(HostError::Io(message)) => Err(message),
+                    Err(HostError::Trap(message)) => return Err(self.trap(message)),
+                };
+                self.result(result)
             }
-            IoIsFile => V::Bool(std::path::Path::new(self.str_ref(&a[0])?).is_file()),
-            IoPrint => {
-                let s = self.string_value(&a[0])?;
-                self.stdout.push_str(&s);
-                if self.live_io {
-                    let mut out = io::stdout().lock();
-                    write!(out, "{s}")
-                        .and_then(|()| out.flush())
-                        .map_err(|e| self.trap(e.to_string()))?;
+            IoIsFile => V::Bool(self.host_io.is_file(self.str_ref(&a[0])?).map_err(
+                |e| match e {
+                    HostError::Io(message) | HostError::Trap(message) => self.trap(message),
+                },
+            )?),
+            IoPrint | IoPrintln | IoEprintln => {
+                let mut text = self.string_value(&a[0])?;
+                if op != IoPrint {
+                    text.push('\n');
                 }
-                V::Unit
-            }
-            IoPrintln | IoEprintln => {
-                let s = self.string_value(&a[0])?;
-                if op == IoPrintln {
-                    self.stdout.push_str(&s);
-                    self.stdout.push('\n');
-                    if self.live_io {
-                        writeln!(io::stdout().lock(), "{s}")
-                            .map_err(|e| self.trap(e.to_string()))?;
-                    }
+                if op == IoEprintln {
+                    self.stderr.push_str(&text);
+                    self.host_io.write_stderr(&text).map_err(|e| self.trap(e))?;
                 } else {
-                    self.stderr.push_str(&s);
-                    self.stderr.push('\n');
-                    if self.live_io {
-                        writeln!(io::stderr().lock(), "{s}")
-                            .map_err(|e| self.trap(e.to_string()))?;
-                    }
+                    self.stdout.push_str(&text);
+                    self.host_io.write_stdout(&text).map_err(|e| self.trap(e))?;
                 }
                 V::Unit
             }
             IoReadLine => {
-                let mut line = String::new();
-                let n = io::stdin()
-                    .read_line(&mut line)
-                    .map_err(|e| self.trap(e.to_string()))?;
-                let v = if n == 0 {
-                    None
-                } else {
-                    if line.ends_with('\n') {
-                        line.pop();
-                        if line.ends_with('\r') {
-                            line.pop();
-                        }
-                    }
-                    Some(self.string(line))
-                };
-                self.option(v)
+                let line = self.host_io.read_line().map_err(|e| self.trap(e))?;
+                let value = line.map(|s| self.string(s));
+                self.option(value)
             }
             IntMapEmpty | StrMapEmpty | VecMap | VecFold | VecFromFn => {
                 unreachable!("primitive handled by VM dispatch")

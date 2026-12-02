@@ -63,10 +63,12 @@ all project roots. --no-stdlib suppresses automatic stdlib only, not explicit ro
 
 ## Formatter and CLI
 
-check, run, emit-core and serve accept --sysroot DIR and --no-stdlib.
-`gneiss fmt [--sysroot DIR] [FILE | --check FILE... | --write FILE...]` loads
+check, run, emit-core and serve accept --sysroot DIR, --no-stdlib and --no-cache.
+`gneiss fmt [--sysroot DIR] [--no-cache] [FILE | --check FILE... | --write FILE...]` loads
 `tools/gneiss/fmt-cli.gneiss` with tools and stdlib roots, infers and verifies Core,
-and executes its main with live I/O. Arguments and exit status follow fmt-cli:
+and executes its main with live I/O. Verified Core artifacts use the untrusted
+content cache specified in `phase2-contract.md`; cache hits skip seed inference
+but always parse and verify Core. Arguments and exit status follow fmt-cli:
 stdout by default, --write in place, --check reports noncanonical files for CI.
 Formatter lookup is independent of the project's module roots.
 
@@ -84,7 +86,9 @@ Formatter lookup is independent of the project's module roots.
 - PRJ-N4: missing path dependency reports its directory.
 - PRJ-N5: cyclic path dependencies report the canonical cycle path.
 
-Emacs discovers manifests before Cargo/lib/Git markers, runs `gneiss fmt --write`,
-and passes an explicit configured sysroot to serve. Legacy stdlib roots remain
+Emacs discovers manifests before Cargo/lib/Git markers, formats unsaved buffers
+through `format-source` when connected (preserving contents on diagnostics),
+and falls back to `gneiss fmt --write` when disconnected. It
+passes an explicit configured sysroot to serve. Legacy stdlib roots remain
 supported. C-c C-k outside the active live project offers jack-in, then loads the
 originating buffer; declining does nothing. Active live buffers load directly.

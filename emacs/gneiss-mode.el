@@ -414,23 +414,25 @@ standard Lisp argument alignment otherwise."
 
 ;;;###autoload
 (defun gneiss-format-buffer ()
-  "Format the current Gneiss buffer using `gneiss fmt --write'."
+  "Format in memory through a live session, or use `gneiss fmt --write'."
   (interactive)
-  (unless buffer-file-name
-    (user-error "Buffer is not visiting a file"))
-  (when (buffer-modified-p)
-    (save-buffer))
-  (let* ((file (expand-file-name buffer-file-name))
-         (default-directory (gneiss-mode--project-root file))
-         (args (append '("fmt") (gneiss-mode--sysroot-args)
-                       (list "--write" file)))
-         (out (get-buffer-create "*gneiss-fmt*")))
-    (with-current-buffer out (erase-buffer))
-    (if (eq 0 (apply #'call-process (gneiss-mode--resolve-executable)
-                     nil out nil args))
-        (revert-buffer t t t)
-      (display-buffer out)
-      (user-error "Gneiss formatter failed; see *gneiss-fmt*"))))
+  (unless (and (fboundp 'gneiss-live-format-buffer)
+               (gneiss-live-format-buffer))
+    (unless buffer-file-name
+      (user-error "Buffer is not visiting a file"))
+    (when (buffer-modified-p)
+      (save-buffer))
+    (let* ((file (expand-file-name buffer-file-name))
+           (default-directory (gneiss-mode--project-root file))
+           (args (append '("fmt") (gneiss-mode--sysroot-args)
+                         (list "--write" file)))
+           (out (get-buffer-create "*gneiss-fmt*")))
+      (with-current-buffer out (erase-buffer))
+      (if (eq 0 (apply #'call-process (gneiss-mode--resolve-executable)
+                       nil out nil args))
+          (revert-buffer t t t)
+        (display-buffer out)
+        (user-error "Gneiss formatter failed; see *gneiss-fmt*")))))
 
 (autoload 'gneiss-switch-to-repl "gneiss-repl" nil t)
 (autoload 'gneiss-jack-in "gneiss-repl" nil t)

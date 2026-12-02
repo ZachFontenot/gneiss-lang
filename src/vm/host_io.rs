@@ -1,0 +1,106 @@
+//! Explicit capabilities for all host-facing VM primitives.
+use std::io::{self, Write};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HostError {
+    Io(String),
+    Trap(String),
+}
+
+pub trait HostIo {
+    fn read_file(&self, path: &str) -> Result<String, HostError>;
+    fn write_file(&self, path: &str, contents: &str) -> Result<(), HostError>;
+    fn is_file(&self, path: &str) -> Result<bool, HostError>;
+    fn write_stdout(&self, text: &str) -> Result<(), String>;
+    fn write_stderr(&self, text: &str) -> Result<(), String>;
+    fn read_line(&self) -> Result<Option<String>, String>;
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StdHostIo;
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LiveHostIo;
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SandboxHostIo;
+
+impl HostIo for StdHostIo {
+    fn read_file(&self, path: &str) -> Result<String, HostError> {
+        std::fs::read_to_string(path).map_err(|e| HostError::Io(e.to_string()))
+    }
+    fn write_file(&self, path: &str, contents: &str) -> Result<(), HostError> {
+        std::fs::write(path, contents).map_err(|e| HostError::Io(e.to_string()))
+    }
+    fn is_file(&self, path: &str) -> Result<bool, HostError> {
+        Ok(std::path::Path::new(path).is_file())
+    }
+    fn write_stdout(&self, text: &str) -> Result<(), String> {
+        let mut out = io::stdout().lock();
+        out.write_all(text.as_bytes())
+            .and_then(|()| out.flush())
+            .map_err(|e| e.to_string())
+    }
+    fn write_stderr(&self, text: &str) -> Result<(), String> {
+        let mut out = io::stderr().lock();
+        out.write_all(text.as_bytes())
+            .and_then(|()| out.flush())
+            .map_err(|e| e.to_string())
+    }
+    fn read_line(&self) -> Result<Option<String>, String> {
+        let mut line = String::new();
+        if io::stdin()
+            .read_line(&mut line)
+            .map_err(|e| e.to_string())?
+            == 0
+        {
+            return Ok(None);
+        }
+        if line.ends_with('\n') {
+            line.pop();
+            if line.ends_with('\r') {
+                line.pop();
+            }
+        }
+        Ok(Some(line))
+    }
+}
+impl HostIo for LiveHostIo {
+    fn read_file(&self, path: &str) -> Result<String, HostError> {
+        StdHostIo.read_file(path)
+    }
+    fn write_file(&self, path: &str, contents: &str) -> Result<(), HostError> {
+        StdHostIo.write_file(path, contents)
+    }
+    fn is_file(&self, path: &str) -> Result<bool, HostError> {
+        StdHostIo.is_file(path)
+    }
+    fn write_stdout(&self, _: &str) -> Result<(), String> {
+        Ok(())
+    }
+    fn write_stderr(&self, _: &str) -> Result<(), String> {
+        Ok(())
+    }
+    fn read_line(&self) -> Result<Option<String>, String> {
+        Err("io-read-line is unavailable in non-interactive live eval".into())
+    }
+}
+const SANDBOX_DENIED: &str = "host I/O is disabled in sandboxed evaluation";
+impl HostIo for SandboxHostIo {
+    fn read_file(&self, _: &str) -> Result<String, HostError> {
+        Err(HostError::Trap(SANDBOX_DENIED.into()))
+    }
+    fn write_file(&self, _: &str, _: &str) -> Result<(), HostError> {
+        Err(HostError::Trap(SANDBOX_DENIED.into()))
+    }
+    fn is_file(&self, _: &str) -> Result<bool, HostError> {
+        Err(HostError::Trap(SANDBOX_DENIED.into()))
+    }
+    fn write_stdout(&self, _: &str) -> Result<(), String> {
+        Ok(())
+    }
+    fn write_stderr(&self, _: &str) -> Result<(), String> {
+        Ok(())
+    }
+    fn read_line(&self) -> Result<Option<String>, String> {
+        Err(SANDBOX_DENIED.into())
+    }
+}

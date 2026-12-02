@@ -5,7 +5,11 @@ use std::{
 };
 fn gneiss_command() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_gneiss"));
-    command.env_remove("GNEISS_HOME").env_remove("GNEISS_LIB");
+    command
+        .env("GNEISS_NO_CACHE", "1")
+        .env_remove("GNEISS_CACHE_DIR")
+        .env_remove("GNEISS_HOME")
+        .env_remove("GNEISS_LIB");
     command
 }
 struct File(std::path::PathBuf);
