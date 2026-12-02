@@ -46,3 +46,6 @@ issues/
 
 # Claude Code agent worktrees
 .claude/worktrees/
+
+# Lean 4 / Lake build artifacts
+formal/.lake/
