@@ -1,3 +1,6 @@
+#[path = "support/library.rs"]
+mod library;
+
 use gneiss::{
     core::{ir::DefId, verify},
     resolve,
@@ -58,13 +61,8 @@ fn checks(imports: &str, definitions: &str, expressions: &[&str]) {
 }
 #[test]
 fn all_stdlib_modules_pass_the_trust_boundary() {
-    let mut paths: Vec<_> = fs::read_dir(root().join("gneiss"))
-        .unwrap()
-        .map(|p| p.unwrap().path())
-        .filter(|p| p.extension().is_some_and(|e| e == "gneiss"))
-        .collect();
-    paths.sort();
-    assert!(paths.len() >= 7);
+    let paths = library::sources(&root());
+    assert!(paths.len() >= 17, "stdlib inventory unexpectedly shrank");
     for path in paths {
         let resolved = resolve::load_with_roots(&path, &[root()]).unwrap();
         let core = infer::infer(&resolved).unwrap();

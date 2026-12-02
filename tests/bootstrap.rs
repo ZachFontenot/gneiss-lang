@@ -42,6 +42,8 @@ impl Drop for Temp {
 fn cli(args: &[&OsStr], label: &str) -> Output {
     let start = Instant::now();
     let output = Command::new(env!("CARGO_BIN_EXE_gneiss"))
+        .env_remove("GNEISS_HOME")
+        .env_remove("GNEISS_LIB")
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .args(args)
         .output()

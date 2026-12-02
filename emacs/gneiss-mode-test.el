@@ -300,5 +300,15 @@
                                     "--write" buffer-file-name)))
         (should reverted)))))
 
+(ert-deftest gneiss-mode-sysroot-precedes-legacy-library ()
+  (let ((process-environment (copy-sequence process-environment))
+        (gneiss-source-roots nil) (gneiss-stdlib-dir nil) (gneiss-sysroot-dir nil))
+    (setenv "GNEISS_HOME" temporary-file-directory)
+    (setenv "GNEISS_LIB" temporary-file-directory)
+    (should-not (gneiss-mode--source-directories temporary-file-directory))
+    (setenv "GNEISS_HOME" nil)
+    (let ((gneiss-sysroot-dir temporary-file-directory))
+      (should-not (gneiss-mode--source-directories temporary-file-directory)))))
+
 (provide 'gneiss-mode-test)
 ;;; gneiss-mode-test.el ends here
