@@ -612,3 +612,59 @@ fn load_module_missing_and_cyclic_imports_keep_precise_diagnostics() {
     assert_eq!(live.active_gen.id, GenId(1));
     assert_eq!(live.active_gen.modules.len(), 1);
 }
+
+#[test]
+fn removed_globals_reuse_slots_with_cached_and_collected_revisions() {
+    for collect in [false, true] {
+        let source = "(module app) (define (f x) (+ x 1)) (define (g x) (f x))";
+        let mut live =
+            LiveSession::from_sources(BTreeMap::from([("app".into(), source.into())])).unwrap();
+        let slots = live.active_gen.table.definitions.clone();
+        let revisions = live.active_gen.revisions.clone();
+        assert_eq!(value(&mut live, "(g 2)"), Value::Int(3));
+        published(
+            live.load_project(BTreeMap::from([("app".into(), "(module app)".into())])),
+            2,
+        );
+        assert!(live.active_gen.table.definitions.is_empty());
+        if collect {
+            live.gc_revisions();
+            assert!(revisions
+                .values()
+                .all(|revision| !live.revisions.contains_key(revision)));
+        }
+        published(
+            live.load_project(BTreeMap::from([("app".into(), source.into())])),
+            3,
+        );
+        assert_eq!(live.active_gen.table.definitions, slots);
+        assert_eq!(live.active_gen.revisions, revisions);
+        assert_eq!(value(&mut live, "(g 2)"), Value::Int(3));
+    }
+}
+
+#[test]
+fn default_eval_module_is_entry_and_survives_unrelated_loads() {
+    let mut live = LiveSession::from_sources(BTreeMap::from([
+        ("dep".into(), "(module aaa) (export n) (define n 1)".into()),
+        (
+            "entry".into(),
+            "(module app) (import aaa) (define answer (+ aaa.n 41))".into(),
+        ),
+    ]))
+    .unwrap();
+    assert_eq!(
+        live.eval(None, "answer", None).unwrap().value,
+        Value::Int(42)
+    );
+    published(live.load_module(None, "(module aab) (define answer 0)"), 2);
+    assert_eq!(
+        live.eval(None, "answer", None).unwrap().value,
+        Value::Int(42)
+    );
+    live.set_entry_module("aab").unwrap();
+    assert_eq!(
+        live.eval(None, "answer", None).unwrap().value,
+        Value::Int(0)
+    );
+}

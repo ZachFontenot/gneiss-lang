@@ -97,6 +97,8 @@ pub struct LiveSession {
     transient_roots: Vec<Value>,
     pinned_generations: BTreeMap<GenId, Rc<Generation>>,
     active_snapshot: Option<SnapshotId>,
+    global_slots: BTreeMap<DefId, GlobalId>,
+    entry_module: Option<String>,
 }
 impl LiveSession {
     /// Heap roots shared by explicit and automatic collections.
@@ -132,6 +134,7 @@ impl LiveSession {
                 constants: BTreeMap::new(),
                 type_dependents: BTreeMap::new(),
                 def_dependents: BTreeMap::new(),
+                def_indices: BTreeMap::new(),
             }),
             roots: BTreeMap::new(),
             revisions: BTreeMap::new(),
@@ -147,6 +150,8 @@ impl LiveSession {
             transient_roots: Vec::new(),
             pinned_generations: BTreeMap::new(),
             active_snapshot: None,
+            global_slots: BTreeMap::new(),
+            entry_module: None,
         };
         match session.publish(sources) {
             PublishOutcome::Published { .. } => Ok(session),
@@ -162,6 +167,19 @@ impl LiveSession {
                 Err(diagnostic)
             }
         }
+    }
+    /// Select the module used by eval when no module is supplied. Initially this
+    /// is the first dependency root in deterministic resolver order; unrelated
+    /// roots are ambiguous, so callers with an explicit entry should set it.
+    pub fn set_entry_module(&mut self, module: &str) -> Result<()> {
+        if !self.active_gen.modules.contains_key(module) {
+            return Err(Diagnostic::new(
+                Span::default(),
+                format!("unknown module: {module}"),
+            ));
+        }
+        self.entry_module = Some(module.to_owned());
+        Ok(())
     }
     pub fn load_project(&mut self, sources: BTreeMap<String, String>) -> PublishOutcome {
         self.publish(sources)
@@ -317,25 +335,24 @@ impl LiveSession {
         let mut table = (*self.active_gen.table).clone();
         let current: BTreeSet<_> = core.defs.iter().map(|d| d.id.clone()).collect();
         table.definitions.retain(|id, _| current.contains(id));
+        let mut global_slots = self.global_slots.clone();
         for d in &core.defs {
-            if !table.definitions.contains_key(&d.id) {
+            let gid = *global_slots.entry(d.id.clone()).or_insert_with(|| {
                 let gid = GlobalId(table.names.len() as u32);
                 table.names.push(d.id.clone());
                 table.code.push(0);
-                table.definitions.insert(d.id.clone(), gid);
-            }
+                gid
+            });
+            table.definitions.insert(d.id.clone(), gid);
         }
         let snapshot = SnapshotId(self.next_snapshot);
         let mut revisions = self.revisions.clone();
         let mut store = self.vm.code_store.clone();
-        let docs: BTreeMap<_, _> = resolved
-            .sources
-            .iter()
-            .enumerate()
-            .map(|(index, source)| {
-                splice::docs(index as u32, &source.text).map(|docs| (index as u32, docs))
-            })
-            .collect::<Result<_>>()?;
+        let (modules, type_metadata) = module_metadata(&resolved)?;
+        let docs: BTreeMap<_, _> = modules
+            .values()
+            .map(|module| (module.file_id, &module.docs))
+            .collect();
         let mut updated_defs = Vec::new();
         let mut unchanged_defs = Vec::new();
         for d in &core.defs {
@@ -412,7 +429,6 @@ impl LiveSession {
         for d in &core.defs {
             initialize(&d.id, &defs, &mut seen, &mut vm)?;
         }
-        let (modules, type_metadata) = module_metadata(&resolved)?;
         let mut type_dependents: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
         let mut def_dependents: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
         for d in &core.defs {
@@ -441,6 +457,12 @@ impl LiveSession {
             constants: vm.constants(),
             type_dependents,
             def_dependents,
+            def_indices: core
+                .defs
+                .iter()
+                .enumerate()
+                .map(|(i, d)| (d.id.clone(), i))
+                .collect(),
         };
         self.snapshots.insert(
             snapshot,
@@ -454,6 +476,25 @@ impl LiveSession {
                     .collect(),
             },
         );
+        if self
+            .entry_module
+            .as_ref()
+            .is_none_or(|entry| !generation.modules.contains_key(entry))
+        {
+            let imported: BTreeSet<_> = generation
+                .modules
+                .values()
+                .flat_map(|module| &module.forms)
+                .filter(|form| form.kind == "import")
+                .filter_map(|form| form.name.as_deref())
+                .collect();
+            self.entry_module = resolved
+                .modules
+                .iter()
+                .find(|module| !imported.contains(module.name.as_str()))
+                .map(|module| module.name.clone());
+        }
+        self.global_slots = global_slots;
         self.next_snapshot += 1;
         self.vm = vm;
         self.active_snapshot = Some(snapshot);
@@ -484,7 +525,7 @@ impl LiveSession {
     ) -> Result<EvalOutput> {
         let module = module
             .map(str::to_owned)
-            .or_else(|| self.active_gen.modules.keys().next().cloned())
+            .or_else(|| self.entry_module.clone())
             .ok_or_else(|| Diagnostic::new(Span::default(), "eval needs a module"))?;
         let scope =
             self.active_gen.modules.get(&module).ok_or_else(|| {

@@ -95,17 +95,18 @@ impl LiveSession {
             }
         }
         for (name, root) in &self.roots {
-            for (value, path) in retaining_values(
+            let reachable = retaining_values(
                 self,
                 root.value,
                 RetainingPath(vec![PathStep::Root(name.clone())]),
-            ) {
+            );
+            for (index, value) in reachable.iter() {
                 if let Value::Heap(gc_id) = value {
                     for code_id in self.closure_codes(gc_id) {
                         if self.vm.code_store.get(code_id).meta.revision == revision {
                             reasons.push(RetentionReason::LiveClosure {
                                 root: name.clone(),
-                                path: path.clone(),
+                                path: reachable.path(index),
                                 gc_id,
                                 code_id,
                             });
@@ -120,7 +121,8 @@ impl LiveSession {
         for gen in std::iter::once(&self.active_gen).chain(self.pinned_generations.values()) {
             for (gid, value) in &gen.constants {
                 let def_id = &gen.table.names[gid.0 as usize];
-                for (value, _) in retaining_values(self, *value, RetainingPath(vec![])) {
+                let reachable = retaining_values(self, *value, RetainingPath(vec![]));
+                for (_, value) in reachable.iter() {
                     if let Value::Heap(gc_id) = value {
                         for code_id in self.closure_codes(gc_id) {
                             if self.vm.code_store.get(code_id).meta.revision == revision {

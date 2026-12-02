@@ -1012,3 +1012,29 @@ fn s3_n2_qualified_type_only_import_collision() {
         &[entry.into(), a.into(), b.into()],
     );
 }
+
+#[test]
+fn builtin_type_shadowing_has_exact_name_spans_in_both_frontends() {
+    for name in [
+        "Int", "Bool", "Unit", "Char", "String", "Vec", "IntMap", "StrMap",
+    ] {
+        for declaration in [
+            format!("(define-type {name} C)"),
+            format!("(define-record ({name} a) [value : a])"),
+        ] {
+            let source = format!("(module test) {declaration}");
+            let expected = resolve::resolve_source(&source).unwrap_err();
+            let start = source.find(name).unwrap();
+            assert_eq!(
+                expected.span,
+                gneiss::span::Span::new(0, start, start + name.len())
+            );
+            assert_error(
+                resolver().call("source", std::slice::from_ref(&source)),
+                expected,
+                &format!("cannot redefine built-in type '{name}'"),
+                &[source],
+            );
+        }
+    }
+}

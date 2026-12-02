@@ -9,6 +9,7 @@ pub struct LiveServer {
     pub session: LiveSession,
     pub manifest: Option<ManifestStore>,
     shutdown: bool,
+    pub durability_warning: Option<String>,
 }
 
 impl LiveServer {
@@ -18,6 +19,7 @@ impl LiveServer {
             session,
             manifest: None,
             shutdown: false,
+            durability_warning: None,
         }
     }
 
@@ -30,20 +32,27 @@ impl LiveServer {
 
     pub fn handle_line(&mut self, line: &str) -> (String, bool) {
         self.session.vm.live_io = false;
-        let previous = self.manifest.as_ref().map(|_| self.session.clone());
+        let previous = self
+            .manifest
+            .as_ref()
+            .filter(|_| publication_request(line))
+            .map(|_| self.session.clone());
         let (response, shutdown) = protocol::handle(&mut self.session, line);
         if let (Some(manifest), Some(previous)) = (&self.manifest, previous) {
             if previous.active_gen.id != self.session.active_gen.id {
-                if let Err(error) = manifest.save(&self.session) {
-                    self.session = previous;
-                    return (
-                        protocol::error_response_for(
-                            line,
-                            "invalid-request",
-                            &format!("manifest publication failed: {error}"),
-                        ),
-                        false,
-                    );
+                match manifest.save(&self.session) {
+                    Ok(outcome) => self.durability_warning = outcome.dir_sync_warning,
+                    Err(error) => {
+                        self.session = previous;
+                        return (
+                            protocol::error_response_for(
+                                line,
+                                "invalid-request",
+                                &format!("manifest publication failed: {error}"),
+                            ),
+                            false,
+                        );
+                    }
                 }
             }
         }
@@ -122,5 +131,106 @@ impl LiveServer {
             }
         }
         Ok(())
+    }
+}
+
+/// Only operations which can publish a generation need a persistence rollback
+/// snapshot. Invalid requests and read-only queries do not copy the heap.
+fn publication_request(line: &str) -> bool {
+    // Inspect only the three header atoms. Parsing the whole request here would
+    // bypass the protocol's nesting guard before dispatch gets to validate it.
+    fn skip_trivia(input: &str) -> &str {
+        let mut input = input;
+        loop {
+            input = input.trim_start_matches([' ', '\t', '\r', '\n']);
+            if input.starts_with(';') {
+                input = input.find('\n').map_or("", |end| &input[end + 1..]);
+            } else {
+                return input;
+            }
+        }
+    }
+    fn atom(input: &str) -> (&str, &str) {
+        let input = skip_trivia(input);
+        let end = input
+            .find([' ', '\t', '\r', '\n', '(', ')', '[', ']', ';'])
+            .unwrap_or(input.len());
+        (&input[..end], &input[end..])
+    }
+    let input = skip_trivia(line);
+    let Some(input) = input.strip_prefix('(').or_else(|| input.strip_prefix('[')) else {
+        return false;
+    };
+    let (tag, input) = atom(input);
+    if tag != "req" {
+        return false;
+    }
+    let (_, input) = atom(input);
+    let (operation, _) = atom(input);
+    matches!(
+        operation,
+        "define-form"
+            | "undefine"
+            | "load-module"
+            | "load-project"
+            | "apply-edits"
+            | "repair-retry"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::publication_request;
+
+    #[test]
+    fn publication_classification_reads_only_header_atoms() {
+        for operation in [
+            "status",
+            "describe-symbol",
+            "type-at",
+            "completions",
+            "find-references",
+            "list-modules",
+            "inspect-root",
+            "inspect-gc-id",
+            "why-live",
+            "list-candidates",
+            "candidate-status",
+            "repair-edit",
+            "repair-rebase",
+            "eval",
+            "shutdown",
+        ] {
+            assert!(
+                !publication_request(&format!("(req 1 {operation})")),
+                "{operation}"
+            );
+        }
+        // The deliberately unterminated tail must never enter the recursive reader
+        // before protocol dispatch applies its depth guard.
+        let tail = "(".repeat(100_000);
+        for operation in [
+            "define-form",
+            "undefine",
+            "load-module",
+            "load-project",
+            "apply-edits",
+            "repair-retry",
+        ] {
+            assert!(publication_request(&format!(
+                " ; leading comment\n( ; before tag\nreq ; before id\n1 ; before op\n{operation} {tail}"
+            )), "{operation}");
+        }
+        assert!(!publication_request(&format!("(req 1 status {tail}")));
+        for request in [
+            "",
+            "; no request",
+            "(",
+            "(req",
+            "(req 1)",
+            "(other 1 load-project)",
+        ] {
+            assert!(!publication_request(request), "{request:?}");
+        }
     }
 }

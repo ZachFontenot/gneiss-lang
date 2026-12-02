@@ -178,6 +178,7 @@ impl Infer {
             .filter_map(|v| self.annotation_names.get(&v).map(|n| (v, n.clone())))
             .collect();
         let mut printer = super::fmt::TypePrinter::new(&self.types, names);
+        printer.disambiguate(&[&left, &right]);
         let left = printer.format(&left);
         let right = printer.format(&right);
         match conflict {

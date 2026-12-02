@@ -609,3 +609,99 @@ fn functional_union_find_compresses_and_bounds_deep_type_frames() {
     assert_eq!(vm.call(function, Value::Unit).unwrap(), Value::Bool(true));
     assert!(vm.max_frames < 100, "{} VM frames", vm.max_frames);
 }
+
+fn normalize_record_core(mut core: CoreProgram) -> CoreProgram {
+    fn local(id: &mut LocalId, names: &mut BTreeMap<LocalId, LocalId>) {
+        let next = LocalId(names.len() as u32);
+        *id = *names.entry(*id).or_insert(next);
+    }
+    fn expr(value: &mut CoreExpr, names: &mut BTreeMap<LocalId, LocalId>) {
+        match value {
+            CoreExpr::Local { id, .. } => local(id, names),
+            CoreExpr::Lam { param, body, .. } => {
+                local(param, names);
+                expr(body, names);
+            }
+            CoreExpr::App { func, arg, .. } => {
+                expr(func, names);
+                expr(arg, names);
+            }
+            CoreExpr::Let { id, rhs, body, .. } => {
+                expr(rhs, names);
+                local(id, names);
+                expr(body, names);
+            }
+            CoreExpr::Case {
+                scrutinee,
+                arms,
+                default,
+                ..
+            } => {
+                expr(scrutinee, names);
+                for arm in arms {
+                    match arm {
+                        CoreCaseArm::Ctor { binders, body, .. } => {
+                            for (id, _) in binders {
+                                local(id, names);
+                            }
+                            expr(body, names);
+                        }
+                        CoreCaseArm::Lit { body, .. } => expr(body, names),
+                    }
+                }
+                if let Some(body) = default {
+                    expr(body, names);
+                }
+            }
+            CoreExpr::Lit { .. }
+            | CoreExpr::Global { .. }
+            | CoreExpr::Ctor { .. }
+            | CoreExpr::Prim { .. } => {}
+            other => panic!("unexpected expression in monomorphic record regression: {other:?}"),
+        }
+    }
+    for def in &mut core.defs {
+        assert!(
+            def.scheme.vars.is_empty(),
+            "record regression must remain monomorphic"
+        );
+        expr(&mut def.body, &mut BTreeMap::new());
+    }
+    core.defs.sort_by(|a, b| a.id.cmp(&b.id));
+    core.types.sort_by_key(|ty| ty.id);
+    core
+}
+
+#[test]
+fn wide_record_helpers_keep_single_cases_and_runtime_parity() {
+    let temp = Temp::new();
+    let count = 16;
+    let fields = (0..count)
+        .map(|i| format!("[f{i} : Int]"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let values = (0..count)
+        .map(|i| i.to_string())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let source = format!("(module wide) (define-record Wide {fields}) (define (main _) (+ (wide-f0 (wide-with-f0 42 (Wide {values}))) (wide-f15 (Wide {values}))))");
+    let path = temp.write("wide.gneiss", &source);
+    let (exit, text, stderr) = cli(&["emit-core".into(), path.display().to_string()]);
+    assert_eq!(exit, 0, "{stderr}");
+    let actual = sexp::parse_core(0, &text).unwrap();
+    verify::verify(&actual).unwrap();
+    assert_eq!(text.matches("(case\n").count(), 2 * count);
+    let expected = infer::infer(&resolve::load(&path).unwrap()).unwrap();
+    assert_eq!(
+        sexp::format_core(&expected).matches("(case\n").count(),
+        2 * count
+    );
+    assert_eq!(
+        normalize_record_core(actual.clone()),
+        normalize_record_core(expected.clone())
+    );
+    for program in [&expected, &actual] {
+        let mut vm = Vm::new(compile::compile(program).unwrap());
+        assert_eq!(vm.run(&DefId("wide.main".into()), &[]).unwrap(), 57);
+    }
+}

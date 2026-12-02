@@ -39,7 +39,9 @@ fn ln6_manifest_recovers_last_commit_and_discards_interrupted_write() {
         "; Unicode and escapes: λ \\\n(module app)\n(define (f x) (+ x 1))\n".into(),
     )]))
     .unwrap();
-    store.save(&session).unwrap();
+    let saved = store.save(&session).unwrap();
+    assert!(saved.committed);
+    assert_eq!(saved.dir_sync_warning, None);
     assert!(matches!(
         session.define_form("app", "(define (f x) (+ x 2))"),
         PublishOutcome::Published {
@@ -844,4 +846,49 @@ fn case_pattern_binder_type_is_distinct_from_match_result() {
         "case_pattern_binder_type_is_distinct_from_match_result: {:?}",
         started.elapsed()
     );
+}
+
+#[test]
+fn source_edits_and_docs_do_not_consume_multiline_string_content() {
+    let source = "(module app)\n(define sibling \"first\n; not-doc\")\n(define x 1)\n";
+    let mut live =
+        LiveSession::from_sources(BTreeMap::from([("app".into(), source.into())])).unwrap();
+    assert_eq!(live.describe_symbol("app", "x").unwrap().doc, None);
+    assert!(matches!(
+        live.undefine("app", "x"),
+        PublishOutcome::Published { .. }
+    ));
+    assert_eq!(
+        live.active_gen.modules["app"].source,
+        source.replace("(define x 1)", "")
+    );
+    assert_eq!(
+        live.eval(Some("app"), "(str= sibling \"first\\n; not-doc\")", None)
+            .unwrap()
+            .value,
+        Value::Bool(true)
+    );
+    assert!(matches!(
+        live.define_form("app", "; x docs\n(define x 2)"),
+        PublishOutcome::Published { .. }
+    ));
+    assert_eq!(
+        live.describe_symbol("app", "x").unwrap().doc.as_deref(),
+        Some("x docs")
+    );
+    assert_eq!(
+        live.completions("app", "x").unwrap()[0].doc.as_deref(),
+        Some("x docs")
+    );
+    assert!(matches!(
+        live.define_form("app", "; fresh docs\n(define x 3)"),
+        PublishOutcome::Published { .. }
+    ));
+    assert_eq!(
+        live.describe_symbol("app", "x").unwrap().doc.as_deref(),
+        Some("fresh docs")
+    );
+    assert!(live.active_gen.modules["app"]
+        .source
+        .contains("(define sibling \"first\n; not-doc\")"));
 }

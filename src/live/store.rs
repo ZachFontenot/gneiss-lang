@@ -46,6 +46,7 @@ pub struct LoadedModule {
     pub types: BTreeMap<String, (TypeId, usize)>,
     pub exports: Vec<String>,
     pub forms: Vec<TopLevelForm>,
+    pub docs: BTreeMap<String, String>,
 }
 /// Source-ordered index, including structural forms such as imports/exports.
 #[derive(Clone, Debug)]
@@ -69,6 +70,7 @@ pub struct Generation {
     pub types: BTreeMap<TypeId, CoreTypeDecl>,
     pub type_metadata: BTreeMap<TypeId, TypeMetadata>,
     pub revisions: BTreeMap<DefId, RevisionId>,
+    pub def_indices: BTreeMap<DefId, usize>,
     pub constants: BTreeMap<GlobalId, Value>,
     pub type_dependents: BTreeMap<TypeId, BTreeSet<DefId>>,
     pub def_dependents: BTreeMap<DefId, BTreeSet<DefId>>,
@@ -175,6 +177,7 @@ pub fn module_metadata(
                         .collect()
                 }),
                 forms,
+                docs,
             },
         );
     }
@@ -435,20 +438,13 @@ pub fn revision_ids(program: &CoreProgram) -> BTreeMap<DefId, RevisionId> {
 
 /// Extract only the contiguous comment block immediately before a form.
 pub fn leading_doc(source: &str, span: Span) -> Option<String> {
-    let prefix = source.get(..span.start as usize)?;
-    let line_start = prefix.rfind('\n').map_or(0, |i| i + 1);
-    if !prefix[line_start..].trim().is_empty() {
-        return None;
-    }
-    let mut lines = Vec::new();
-    for line in prefix[..line_start].lines().rev() {
-        let Some(comment) = line.trim_start().strip_prefix(';') else {
-            break;
-        };
-        lines.push(comment.trim_start_matches(';').trim_start().to_owned());
-    }
-    lines.reverse();
-    (!lines.is_empty()).then(|| lines.join("\n"))
+    let forms = crate::syntax::lexer::read(span.file_id, source).ok()?;
+    let previous_end = forms
+        .iter()
+        .take_while(|form| form.span.end <= span.start)
+        .last()
+        .map_or(0, |form| form.span.end as usize);
+    super::splice::leading_doc(source, previous_end, span.start as usize).map(|(_, doc)| doc)
 }
 
 pub(super) fn children(expr: &CoreExpr) -> Vec<&CoreExpr> {

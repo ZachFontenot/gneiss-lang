@@ -180,6 +180,15 @@ pub struct Candidate {
     pub root_plan: BTreeMap<String, RootPlan>,
     pub(super) edits: Vec<SourceEdit>,
 }
+impl Candidate {
+    fn finish(&mut self, status: CandidateStatus) {
+        self.status = status;
+        self.sources.clear();
+        self.edits = Vec::new();
+        self.root_plan.clear();
+        self.conditions = Vec::new();
+    }
+}
 impl LiveSession {
     pub fn candidate(&self, id: CandidateId) -> Option<&Candidate> {
         self.candidates.get(&id)
@@ -252,6 +261,12 @@ impl LiveSession {
         generation.modules = modules;
         generation.type_metadata = type_metadata;
         generation.types = core.types.iter().map(|t| (t.id, t.clone())).collect();
+        generation.def_indices = core
+            .defs
+            .iter()
+            .enumerate()
+            .map(|(index, def)| (def.id.clone(), index))
+            .collect();
         staged.active_gen = Rc::new(generation);
         staged.core = core.clone();
         staged
@@ -413,11 +428,11 @@ impl LiveSession {
             }
             Shelve { .. } | Discard { .. } => {
                 let shelved = matches!(action, Shelve { .. });
-                candidate.status = if shelved {
-                    CandidateStatus::Shelved
+                if shelved {
+                    candidate.status = CandidateStatus::Shelved;
                 } else {
-                    CandidateStatus::Discarded
-                };
+                    candidate.finish(CandidateStatus::Discarded);
+                }
                 self.candidates.insert(id, candidate);
                 return Ok(if shelved {
                     RepairOutcome::Shelved(id)
@@ -516,7 +531,7 @@ impl LiveSession {
             staged.roots.extend(replacements);
             staged.transient_roots.clear();
             staged.vm.set_live_roots(staged.retained_values());
-            candidate.status = CandidateStatus::Committed;
+            candidate.finish(CandidateStatus::Committed);
             staged.candidates.insert(id, candidate);
             *self = staged;
             let PublishOutcome::Published {

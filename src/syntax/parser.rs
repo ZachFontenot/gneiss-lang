@@ -93,7 +93,10 @@ fn head(s: &Sexp) -> Option<&str> {
 }
 pub fn parse(file: FileId, source: &str) -> Result<Module> {
     let forms = lexer::read(file, source)?;
-    parse_forms(&forms)
+    parse_forms(&forms).map_err(|mut error| {
+        error.span.file_id = file;
+        error
+    })
 }
 pub fn parse_forms(forms: &[Sexp]) -> Result<Module> {
     if forms.first().and_then(head) != Some("module") {
@@ -208,6 +211,7 @@ pub fn parse_type(xs: &[Sexp]) -> Result<Type> {
 fn type_atom(s: &Sexp) -> Result<Type> {
     let kind = match &s.kind {
         S::Atom(n) if !reserved(n) && n != "_" && n != ":" => TypeKind::Name(n.clone()),
+        S::List(_, x) if x.is_empty() => return Err(err(s, "empty type")),
         S::List(D::Paren, x) => return parse_type(x),
         S::List(D::Bracket, x) => TypeKind::App(
             Box::new(Type {
@@ -219,6 +223,12 @@ fn type_atom(s: &Sexp) -> Result<Type> {
         _ => return Err(err(s, "expected type")),
     };
     Ok(Type { kind, span: s.span })
+}
+pub(crate) fn builtin_type_name(name: &str) -> bool {
+    matches!(
+        name,
+        "Int" | "Bool" | "Unit" | "Char" | "String" | "Vec" | "IntMap" | "StrMap"
+    )
 }
 fn type_decl(s: &Sexp) -> Result<TypeDecl> {
     let x = list(s, D::Paren)?;
@@ -239,6 +249,16 @@ fn type_decl(s: &Sexp) -> Result<TypeDecl> {
     } else {
         (named(&x[1], true)?, vec![])
     };
+    if builtin_type_name(&name) {
+        let name_form = match &x[1].kind {
+            S::List(D::Paren, h) => &h[0],
+            _ => &x[1],
+        };
+        return Err(err(
+            name_form,
+            format!("cannot redefine built-in type '{name}'"),
+        ));
+    }
     if params.iter().collect::<BTreeSet<_>>().len() != params.len() {
         return Err(err(s, "duplicate type parameter"));
     }

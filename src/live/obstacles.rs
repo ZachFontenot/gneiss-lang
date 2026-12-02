@@ -54,7 +54,8 @@ pub(super) fn scan(
         }
         let root_path = RetainingPath(vec![PathStep::Root(name.clone())]);
         let mut reported_types = BTreeSet::new();
-        for (value, path) in retaining_values(session, root.value, root_path.clone()) {
+        let reachable = retaining_values(session, root.value, root_path.clone());
+        for (index, value) in reachable.iter() {
             let gc_id = match value {
                 Value::Global(gid) => {
                     let id = &session.active_gen.table.names[gid.0 as usize];
@@ -67,7 +68,7 @@ pub(super) fn scan(
                         .is_none_or(|new| !compatible_schemes(old, new))
                     {
                         conditions.push(Condition::LiveClosureObstacle {
-                            root: name.clone(), path, gc_id: None, revision: *revision,
+                            root: name.clone(), path: reachable.path(index), gc_id: None, revision: *revision,
                             def_id: Some(id.clone()), changed_target: ObstacleTarget::Def(id.clone()),
                             reason: format!("incompatible live root {name}: global {} was removed or changed type", id.0),
                         });
@@ -103,7 +104,7 @@ pub(super) fn scan(
                             };
                             conditions.push(Condition::LiveClosureObstacle {
                                 root: name.clone(),
-                                path: path.clone(),
+                                path: reachable.path(index),
                                 gc_id: Some(gc_id),
                                 revision: meta.revision,
                                 def_id: meta.def_id.clone(),
@@ -118,7 +119,7 @@ pub(super) fn scan(
                         reported_types.insert(ctor.ty);
                         conditions.push(Condition::LiveValueObstacle {
                             root: name.clone(),
-                            path: path.clone(),
+                            path: reachable.path(index),
                             gc_id: Some(gc_id),
                             old_type_id: ctor.ty,
                             type_name: type_name(ctor.ty),
@@ -161,29 +162,66 @@ pub(super) fn scan(
     conditions
 }
 
+/// Predecessors retain one shortest path per identity without copying prefixes.
+pub(super) struct RetainingValues {
+    nodes: Vec<(Value, Option<(usize, PathStep)>)>,
+    root_path: RetainingPath,
+}
+impl RetainingValues {
+    pub(super) fn iter(&self) -> impl Iterator<Item = (usize, Value)> + '_ {
+        self.nodes
+            .iter()
+            .enumerate()
+            .map(|(index, (value, _))| (index, *value))
+    }
+    pub(super) fn path(&self, mut index: usize) -> RetainingPath {
+        let mut suffix = Vec::new();
+        while let Some((parent, step)) = &self.nodes[index].1 {
+            suffix.push(step.clone());
+            index = *parent;
+        }
+        let mut path = self.root_path.clone();
+        path.0.extend(suffix.into_iter().rev());
+        path
+    }
+}
+
 /// One shortest path per reachable heap identity (or global), in stable BFS order.
 /// All consumers share this traversal, including cyclic closure handling.
 pub(super) fn retaining_values(
     session: &LiveSession,
     value: Value,
     path: RetainingPath,
-) -> Vec<(Value, RetainingPath)> {
-    let mut pending = VecDeque::from([(value, path)]);
+) -> RetainingValues {
+    let mut pending = VecDeque::from([0]);
     let mut visited = BTreeSet::new();
     let mut globals = BTreeSet::new();
-    let mut result = Vec::new();
-    while let Some((value, path)) = pending.pop_front() {
-        let object = match value {
-            Value::Heap(id) if visited.insert(id) => session.vm.heap.get_opt(id),
-            Value::Global(id) if globals.insert(id) => None,
-            Value::Heap(_) | Value::Global(_) => continue,
+    let mut result = RetainingValues {
+        nodes: vec![(value, None)],
+        root_path: path,
+    };
+    match value {
+        Value::Heap(id) => {
+            visited.insert(id);
+        }
+        Value::Global(id) => {
+            globals.insert(id);
+        }
+        _ => {}
+    }
+    while let Some(index) = pending.pop_front() {
+        let object = match result.nodes[index].0 {
+            Value::Heap(id) => session.vm.heap.get_opt(id),
             _ => None,
         };
-        result.push((value, path.clone()));
         let mut enqueue = |value, step| {
-            let mut next = path.clone();
-            next.0.push(step);
-            pending.push_back((value, next));
+            match value {
+                Value::Heap(id) if !visited.insert(id) => return,
+                Value::Global(id) if !globals.insert(id) => return,
+                _ => {}
+            }
+            pending.push_back(result.nodes.len());
+            result.nodes.push((value, Some((index, step))));
         };
         match object {
             Some(Object::Closure { code, env, .. }) => {
