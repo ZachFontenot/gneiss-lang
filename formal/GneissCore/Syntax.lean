@@ -24,7 +24,7 @@ inductive CoreType where
   | intMap (element : CoreType)
   | strMap (element : CoreType)
   | adt (id : TypeId) (args : List CoreType)
-  deriving BEq, Repr, Inhabited
+  deriving Repr, Inhabited
 
 mutual
 private def coreTypeDecEq : (a b : CoreType) → Decidable (a = b)
@@ -101,6 +101,15 @@ end
 
 instance : DecidableEq CoreType := coreTypeDecEq
 
+/-- The recursive decision procedure exposes equality laws to semantic proofs;
+    nested-inductive derived Boolean equality is opaque to the kernel. -/
+instance : BEq CoreType := ⟨fun a b => decide (a = b)⟩
+instance : ReflBEq CoreType where
+  rfl := by intro a; exact decide_eq_true rfl
+instance : LawfulBEq CoreType where
+  eq_of_beq := by intro a b h; exact of_decide_eq_true h
+
+
 structure TypeScheme where
   vars : List TyVarId
   body : CoreType
@@ -127,6 +136,9 @@ structure CtorId where
   ty : TypeId
   tag : Nat
   deriving DecidableEq, BEq, Repr, Inhabited
+
+deriving instance ReflBEq, LawfulBEq for CtorId
+deriving instance ReflBEq, LawfulBEq for Literal
 
 structure CoreCtorDecl where
   id : CtorId
