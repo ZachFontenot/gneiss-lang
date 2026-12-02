@@ -861,3 +861,26 @@ fn parser_deep_trees_and_wide_groups_use_bounded_vm_frames() {
         );
     }
 }
+
+#[test]
+fn empty_sources_and_types_preserve_file_and_enclosing_span() {
+    for (source, reason, start, end) in [
+        ("", "source must begin with (module path)", 0, 0),
+        ("(module a) (decl f : [])", "empty type", 21, 23),
+        ("(module a) (decl f : ())", "empty type", 21, 23),
+    ] {
+        let error = parser::parse(37, source).unwrap_err();
+        assert_eq!(error.message, reason);
+        assert_eq!(error.span, Span::new(37, start, end));
+        let expected = c(
+            "Err",
+            vec![c(
+                "Diagnostic",
+                vec![error.span.canon(), error.message.canon()],
+            )],
+        );
+        for forms in [false, true] {
+            assert_eq!(parser_harness().parse(source, forms), expected, "{source}");
+        }
+    }
+}

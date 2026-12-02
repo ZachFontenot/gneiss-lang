@@ -57,6 +57,10 @@ fn commit(live: &mut LiveSession, candidate: CandidateId, generation: u64) {
         live.candidate(candidate).unwrap().status,
         CandidateStatus::Committed
     );
+    let terminal = live.candidate(candidate).unwrap();
+    assert!(terminal.sources.is_empty());
+    assert!(terminal.root_plan.is_empty());
+    assert!(terminal.conditions.is_empty());
 }
 fn value(live: &mut LiveSession, expr: &str) -> Value {
     live.eval(Some("app"), expr, None).unwrap().value
@@ -419,6 +423,10 @@ fn candidate_shelve_rebase_and_discard_are_explicit_states() {
         live.candidates()[&candidate].status,
         CandidateStatus::Discarded
     );
+    let terminal = live.candidate(candidate).unwrap();
+    assert!(terminal.sources.is_empty());
+    assert!(terminal.root_plan.is_empty());
+    assert!(terminal.conditions.is_empty());
     assert_eq!(value(&mut live, "(cb 1)"), Value::Int(2));
 }
 

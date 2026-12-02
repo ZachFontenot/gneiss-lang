@@ -29,6 +29,13 @@ pub enum ManifestError {
     RestoreFailed(Diagnostic),
 }
 
+/// Successful rename commits the generation, even when syncing its directory fails.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SaveOutcome {
+    pub committed: bool,
+    pub dir_sync_warning: Option<String>,
+}
+
 #[derive(Clone, Debug)]
 pub struct ManifestStore {
     pub dir: PathBuf,
@@ -38,7 +45,15 @@ impl ManifestStore {
         Self { dir: dir.into() }
     }
 
-    pub fn save(&self, session: &LiveSession) -> Result<(), ManifestError> {
+    pub fn save(&self, session: &LiveSession) -> Result<SaveOutcome, ManifestError> {
+        self.save_with_directory_sync(session, |dir| File::open(dir)?.sync_all())
+    }
+
+    fn save_with_directory_sync(
+        &self,
+        session: &LiveSession,
+        sync_directory: impl FnOnce(&Path) -> std::io::Result<()>,
+    ) -> Result<SaveOutcome, ManifestError> {
         fs::create_dir_all(&self.dir).map_err(|error| io_error(&self.dir, error))?;
         let mut text = format!(
             "(gneiss-generation (version 1) (generation \"{}\")\n  (modules",
@@ -68,10 +83,17 @@ impl ManifestStore {
                 .map_err(|error| io_error(&temp, error))?;
             file.sync_all().map_err(|error| io_error(&temp, error))?;
             fs::rename(&temp, &path).map_err(|error| io_error(&path, error))?;
-            File::open(&self.dir)
-                .and_then(|dir| dir.sync_all())
-                .map_err(|error| io_error(&self.dir, error))?;
-            Ok(())
+            // Nothing after this point may report an uncommitted publication.
+            let dir_sync_warning = sync_directory(&self.dir).err().map(|error| {
+                format!(
+                    "manifest committed, but directory sync at {} failed: {error}",
+                    self.dir.display()
+                )
+            });
+            Ok(SaveOutcome {
+                committed: true,
+                dir_sync_warning,
+            })
         })();
         if result.is_err() {
             let _ = fs::remove_file(&temp);
@@ -234,4 +256,52 @@ fn decode(forms: &[Sexp]) -> Result<Manifest, &'static str> {
         sources,
         revisions: expected,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempDir(PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn directory_sync_failure_keeps_renamed_generation_recoverable() {
+        let dir = TempDir(std::env::temp_dir().join(format!(
+            "gneiss-manifest-commit-{}-{}",
+            std::process::id(),
+            TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        )));
+        let store = ManifestStore::new(&dir.0);
+        let mut session = LiveSession::from_sources(BTreeMap::from([(
+            "app".into(),
+            "(module app) (define (f x) (+ x 1))".into(),
+        )]))
+        .unwrap();
+        assert!(store.save(&session).unwrap().committed);
+        assert!(matches!(
+            session.define_form("app", "(define (f x) (+ x 2))"),
+            super::super::PublishOutcome::Published { .. }
+        ));
+        let outcome = store
+            .save_with_directory_sync(&session, |_| {
+                Err(std::io::Error::other("injected directory sync failure"))
+            })
+            .unwrap();
+        assert!(outcome.committed);
+        assert!(outcome
+            .dir_sync_warning
+            .unwrap()
+            .contains("injected directory sync failure"));
+        let mut restored = store.load().unwrap().unwrap();
+        assert_eq!(restored.active_gen.id, session.active_gen.id);
+        assert_eq!(
+            restored.eval(Some("app"), "(f 40)", None).unwrap().value,
+            crate::vm::heap::Value::Int(42)
+        );
+    }
 }

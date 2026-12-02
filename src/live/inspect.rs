@@ -374,13 +374,15 @@ impl LiveSession {
             .roots
             .iter()
             .filter_map(|(name, root)| {
-                retaining_values(
+                let reachable = retaining_values(
                     self,
                     root.value,
                     RetainingPath(vec![PathStep::Root(name.clone())]),
-                )
-                .into_iter()
-                .find_map(|(v, path)| (v == value).then_some(path))
+                );
+                let path = reachable
+                    .iter()
+                    .find_map(|(index, v)| (v == value).then(|| reachable.path(index)));
+                path
             })
             .collect();
         Ok(InspectedValue {

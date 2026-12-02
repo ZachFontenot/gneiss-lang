@@ -306,6 +306,12 @@ fn resolve(modules: Vec<Module>, entry: String, sources: &mut Vec<SourceFile>) -
         let mut type_names = BTreeSet::new();
         let mut ctor_names = BTreeSet::new();
         for t in &m.types {
+            if parser::builtin_type_name(&t.name) {
+                return Err(Diagnostic::new(
+                    t.span,
+                    format!("cannot redefine built-in type '{}'", t.name),
+                ));
+            }
             if !type_names.insert(t.name.clone()) || imported_types.contains(&t.name) {
                 return Err(Diagnostic::new(t.span, "duplicate type name"));
             }
@@ -744,17 +750,32 @@ fn record_defs(t: &TypeDecl, fields: &[String]) -> Vec<Definition> {
     };
     let mut defs = vec![];
     for (i, f) in fields.iter().enumerate() {
-        let pats = (0..fields.len())
-            .map(|j| bind(format!("$field{j}")))
-            .collect::<Vec<_>>();
-        let pat = Pattern {
-            kind: PatternKind::Ctor(t.name.clone(), pats),
+        let pattern = |getter: bool| Pattern {
+            kind: PatternKind::Ctor(
+                t.name.clone(),
+                (0..fields.len())
+                    .map(|j| {
+                        if (j == i) == getter {
+                            bind(format!("$field{j}"))
+                        } else {
+                            Pattern {
+                                kind: PatternKind::Wild,
+                                span: s,
+                            }
+                        }
+                    })
+                    .collect::<Vec<_>>(),
+            ),
             span: s,
         };
         let get = Expr {
-            kind: ExprKind::Let(
-                vec![(pat.clone(), var("$record".into()))],
-                body(var(format!("$field{i}"))),
+            kind: ExprKind::Match(
+                Box::new(var("$record".into())),
+                vec![Clause {
+                    pattern: pattern(true),
+                    body: body(var(format!("$field{i}"))),
+                    span: s,
+                }],
             ),
             span: s,
         };
@@ -783,7 +804,14 @@ fn record_defs(t: &TypeDecl, fields: &[String]) -> Vec<Definition> {
             }
         }
         let set = Expr {
-            kind: ExprKind::Let(vec![(pat, var("$record".into()))], body(ctor)),
+            kind: ExprKind::Match(
+                Box::new(var("$record".into())),
+                vec![Clause {
+                    pattern: pattern(false),
+                    body: body(ctor),
+                    span: s,
+                }],
+            ),
             span: s,
         };
         defs.push(Definition {

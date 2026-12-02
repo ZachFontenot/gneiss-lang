@@ -238,7 +238,7 @@ impl LiveSession {
         }
         match scope.values.get(name) {
             Some(ValueRef::Global(id)) => {
-                let d = self.core.defs.iter().find(|d| &d.id == id).unwrap();
+                let d = &self.core.defs[self.active_gen.def_indices[id]];
                 info.canonical_name = id.0.clone();
                 info.scheme = Some(d.scheme.clone());
                 info.deps = d.deps.clone();
@@ -258,9 +258,7 @@ impl LiveSession {
                     .values()
                     .find(|m| m.file_id == d.span.file_id)
                 {
-                    info.doc = super::splice::docs(m.file_id, &m.source)
-                        .ok()
-                        .and_then(|docs| docs.get(id.0.rsplit('.').next().unwrap()).cloned());
+                    info.doc = m.docs.get(id.0.rsplit('.').next().unwrap()).cloned();
                 }
             }
             Some(ValueRef::Ctor(id)) => {
@@ -690,7 +688,7 @@ impl LiveSession {
         };
         let mut found = Vec::new();
         for id in dependents.into_iter().flatten() {
-            let d = self.core.defs.iter().find(|d| &d.id == id).unwrap();
+            let d = &self.core.defs[self.active_gen.def_indices[id]];
             let mut spans = BTreeSet::new();
             self.visit_typed(&d.body, &mut BTreeMap::new(), &mut |e, _| {
                 let hit = match &target {

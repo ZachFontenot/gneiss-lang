@@ -6,7 +6,7 @@
 (import gneiss.vec as vec)
 (import gneiss.str as str)
 (import gneiss.list as list)
-(export parse parse-forms)
+(export builtin-type-name parse parse-forms)
 ; Parsing uses continuation-passing style: recursive descent and every
 ; continuation call are tail calls. Tree depth consumes heap closures, never
 ; VM call frames. Ordered collection loops preserve the seed diagnostic order.
@@ -179,10 +179,12 @@
       (if (or (reserved n) (or (str= n "_") (str= n ":")))
         (error s "expected type")
         (continuation (ast.Type (ast.TypeName n) (reader.sexp-span s))))]
-    [(reader.SexpList reader.Paren xs) (parse-type xs continuation)]
+    [(reader.SexpList reader.Paren xs)
+      (parse-type xs (reader.sexp-span s) continuation)]
     [(reader.SexpList reader.Bracket xs)
       (parse-type
         xs
+        (reader.sexp-span s)
         (fn [t]
           (continuation
             (ast.Type
@@ -191,7 +193,7 @@
                 t)
               (reader.sexp-span s)))))]
     [_ (error s "expected type")]))
-(define (parse-type-range xs start end continuation)
+(define (parse-type-range xs start end enclosing continuation)
   (define (arrow i)
     (if (int= i end)
       i
@@ -205,7 +207,7 @@
         (vec-get i xs)
         (fn [a] (apps (+ i 1) (ast.Type (ast.TypeApp t a) sp) sp continuation)))))
   (if (int= start end)
-    (Err (span.Diagnostic (span.Span 0 0 0) "empty type"))
+    (Err (span.Diagnostic enclosing "empty type"))
     (let [i (arrow start)
           sp (reader.sexp-span (vec-get start xs))]
       (if (int< i end)
@@ -215,17 +217,19 @@
             xs
             start
             i
+            enclosing
             (fn [a]
               (parse-type-range
                 xs
                 (+ i 1)
                 end
+                enclosing
                 (fn [b] (continuation (ast.Type (ast.TypeFun a b) sp)))))))
         (type-atom
           (vec-get start xs)
           (fn [a] (apps (+ start 1) a sp continuation)))))))
-(define (parse-type xs continuation)
-  (parse-type-range xs 0 (vec-len xs) continuation))
+(define (parse-type xs enclosing continuation)
+  (parse-type-range xs 0 (vec-len xs) enclosing continuation))
 (define (param s continuation)
   (if (str= "_" (atom-text s))
     (continuation (ast.Param "_" None (reader.sexp-span s)))
@@ -243,6 +247,7 @@
                 xs
                 2
                 (vec-len xs)
+                (reader.sexp-span s)
                 (fn [t]
                   (continuation (ast.Param n (Some t) (reader.sexp-span s))))))))]
       [_
@@ -442,6 +447,7 @@
                               xs
                               2
                               n
+                              (reader.sexp-span s)
                               (fn [t]
                                 (finish (ast.ExprAscribe e t) continuation)))))
                         (if (or (reserved h) (str= h ":"))
@@ -626,6 +632,7 @@
                         x
                         3
                         (vec-len x)
+                        (reader.sexp-span s)
                         (fn [t]
                           (match (str-map-get n decls)
                             [(Some _) (error s "duplicate decl")]
@@ -679,6 +686,7 @@
                       f
                       2
                       (vec-len f)
+                      (reader.sexp-span c)
                       (fn [t] (continuation (Pair name t))))))))))
         (tail 2 xs)
         (fn [fs]
@@ -728,6 +736,27 @@
         (tail 2 xs)
         (fn [cs]
           (continuation (ast.TypeDecl n ps cs None (reader.sexp-span s))))))))
+(define (builtin-type-name name)
+  (match name
+    ["Int" true]
+    ["Bool" true]
+    ["Unit" true]
+    ["Char" true]
+    ["String" true]
+    ["Vec" true]
+    ["IntMap" true]
+    ["StrMap" true]
+    [_ false]))
+(define (type-name s continuation)
+  (named
+    true
+    s
+    (fn [name]
+      (if (builtin-type-name name)
+        (error
+          s
+          (str-concat "cannot redefine built-in type '" (str-concat name "'")))
+        (continuation name)))))
 (define (type-decl s continuation)
   (items
     true
@@ -739,8 +768,7 @@
           [(reader.SexpList reader.Paren h)
             (if (int< (vec-len h) 2)
               (error (vec-get 1 xs) "parameterized type needs parameters")
-              (named
-                true
+              (type-name
                 (vec-get 0 h)
                 (fn [n]
                   (collect
@@ -748,8 +776,7 @@
                     (tail 1 h)
                     (fn [ps] (type-decl-body s xs n ps continuation))))))]
           [_
-            (named
-              true
+            (type-name
               (vec-get 1 xs)
               (fn [n] (type-decl-body s xs n [] continuation)))])))))
 (define (parse-import s continuation)
@@ -896,7 +923,7 @@
                     continuation)
                   (error s "expected top-level declaration")))))))))
   (let [sp (if (int= 0 (vec-len forms))
-             (span.Span 0 0 0)
+             (span.Span file 0 0)
              (reader.sexp-span (vec-get 0 forms)))]
     (if (or
           (int= 0 (vec-len forms))

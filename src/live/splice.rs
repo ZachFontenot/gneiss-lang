@@ -34,7 +34,12 @@ fn item(form: &Sexp) -> Option<(&str, Kind)> {
 
 /// Return an immediately preceding block of full-line semicolon comments.
 /// Blank lines and trailing comments on earlier forms break the block.
-fn leading_doc(source: &str, offset: usize) -> Option<(usize, String)> {
+pub(super) fn leading_doc(
+    source: &str,
+    previous_end: usize,
+    offset: usize,
+) -> Option<(usize, String)> {
+    let previous_form_end = previous_end;
     let prefix = &source[..offset];
     let line_start = prefix.rfind('\n').map_or(0, |i| i + 1);
     if !prefix[line_start..].trim().is_empty() {
@@ -43,9 +48,12 @@ fn leading_doc(source: &str, offset: usize) -> Option<(usize, String)> {
     let mut end = line_start;
     let mut lines = Vec::new();
     let mut start = end;
-    while end > 0 {
+    while end > previous_end {
         let previous_end = end - 1;
         let previous_start = source[..previous_end].rfind('\n').map_or(0, |i| i + 1);
+        if previous_start < previous_form_end {
+            break;
+        }
         let line = source[previous_start..previous_end].trim();
         let Some(comment) = line.strip_prefix(';') else {
             break;
@@ -67,9 +75,12 @@ fn leading_doc(source: &str, offset: usize) -> Option<(usize, String)> {
 pub fn docs(file: FileId, source: &str) -> Result<BTreeMap<String, String>> {
     let forms = lexer::read(file, source)?;
     let mut result = BTreeMap::new();
-    for form in &forms {
+    for (index, form) in forms.iter().enumerate() {
+        let previous_end = index
+            .checked_sub(1)
+            .map_or(0, |i| forms[i].span.end as usize);
         if let Some((name, kind)) = item(form) {
-            if let Some((_, doc)) = leading_doc(source, form.span.start as usize) {
+            if let Some((_, doc)) = leading_doc(source, previous_end, form.span.start as usize) {
                 if kind == Kind::Decl {
                     result.entry(name.to_owned()).or_insert(doc);
                 } else {
@@ -110,22 +121,28 @@ pub fn define_form(file: FileId, source: &str, form_source: &str) -> Result<Stri
     }
     let existing = lexer::read(file, source)?;
     let mut existing_by_name = BTreeMap::new();
-    for form in &existing {
+    for (index, form) in existing.iter().enumerate() {
+        let previous_end = index
+            .checked_sub(1)
+            .map_or(0, |i| existing[i].span.end as usize);
         if let Some(key) = item(form) {
-            existing_by_name.entry(key).or_insert(form);
+            existing_by_name.entry(key).or_insert((form, previous_end));
         }
     }
     let mut edits = Vec::new();
     let mut additions = Vec::new();
-    for (form, (name, kind)) in incoming.iter().zip(names) {
-        let doc = leading_doc(form_source, form.span.start as usize);
+    for (index, (form, (name, kind))) in incoming.iter().zip(names).enumerate() {
+        let previous_end = index
+            .checked_sub(1)
+            .map_or(0, |i| incoming[i].span.end as usize);
+        let doc = leading_doc(form_source, previous_end, form.span.start as usize);
         let start = doc
             .as_ref()
             .map_or(form.span.start as usize, |(start, _)| *start);
         let replacement = &form_source[start..form.span.end as usize];
-        if let Some(old) = existing_by_name.get(&(name, kind)) {
+        if let Some((old, previous_end)) = existing_by_name.get(&(name, kind)) {
             let old_start = if doc.is_some() {
-                leading_doc(source, old.span.start as usize)
+                leading_doc(source, *previous_end, old.span.start as usize)
                     .map_or(old.span.start as usize, |(start, _)| start)
             } else {
                 old.span.start as usize
@@ -159,9 +176,12 @@ pub fn undefine(file: FileId, source: &str, name: &str) -> Result<String> {
     let forms = lexer::read(file, source)?;
     let mut result = String::with_capacity(source.len());
     let mut cursor = 0;
-    for form in &forms {
+    for (index, form) in forms.iter().enumerate() {
+        let previous_end = index
+            .checked_sub(1)
+            .map_or(0, |i| forms[i].span.end as usize);
         if item(form).is_some_and(|(found, _)| found == name) {
-            let start = leading_doc(source, form.span.start as usize)
+            let start = leading_doc(source, previous_end, form.span.start as usize)
                 .map_or(form.span.start as usize, |(start, _)| start);
             result.push_str(&source[cursor..start]);
             cursor = form.span.end as usize;

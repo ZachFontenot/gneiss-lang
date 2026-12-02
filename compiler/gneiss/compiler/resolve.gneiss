@@ -516,16 +516,20 @@
                       (ast.type-decl-params declaration))
         field-types (ast.ctor-decl-fields
                       (vec-get 0 (ast.type-decl-ctors declaration)))
-        pattern (ast.Pattern
-                  (ast.PatCtor
-                    name
-                    (vec-from-fn
-                      (vec-len fields)
-                      (fn [j]
-                        (ast.Pattern
-                          (ast.PatBind (str-concat "$field" (int->str j)) None)
-                          sp))))
-                  sp)]
+        count (vec-len fields)]
+    (define (pattern i getter)
+      (ast.Pattern
+        (ast.PatCtor
+          name
+          (vec-from-fn
+            count
+            (fn [j]
+              (ast.Pattern
+                (if (bool= (int= i j) getter)
+                  (ast.PatBind (str-concat "$field" (int->str j)) None)
+                  ast.PatWild)
+                sp))))
+        sp))
     (define (variable name) (ast.Expr (ast.ExprVar name) sp))
     (define (body expr) (ast.Body [] [expr] sp))
     (define (param name) (ast.Param name None sp))
@@ -534,9 +538,13 @@
       (vec.fold-indexed
         (fn [out i field]
           (let [getter (ast.Expr
-                         (ast.ExprLet
-                           [(Pair pattern (variable "$record"))]
-                           (body (variable (str-concat "$field" (int->str i)))))
+                         (ast.ExprMatch
+                           (variable "$record")
+                           [(ast.Clause
+                              (pattern i true)
+                              (body
+                                (variable (str-concat "$field" (int->str i))))
+                              sp)])
                          sp)
                 ctor (vec.fold-indexed
                        (fn [expr j _]
@@ -551,9 +559,9 @@
                        (variable name)
                        fields)
                 setter (ast.Expr
-                         (ast.ExprLet
-                           [(Pair pattern (variable "$record"))]
-                           (body ctor))
+                         (ast.ExprMatch
+                           (variable "$record")
+                           [(ast.Clause (pattern i false) (body ctor) sp)])
                          sp)
                 field-type (vec-get i field-types)]
             (vec.builder-push
@@ -737,13 +745,17 @@
       (Ok ())
       (let [declaration (vec-get i declarations)
             name (ast.type-decl-name declaration)]
-        (if (or
-              (has name types)
-              (has name (import-state-imported-types imports)))
-          (fail (ast.type-decl-span declaration) "duplicate type name")
-          (match (ctors-loop (ast.type-decl-ctors declaration) 0 ctors)
-            [(Err error) (Err error)]
-            [(Ok ctors) (loop (+ i 1) (str-map-insert name true types) ctors)])))))
+        (if (parser.builtin-type-name name)
+          (fail
+            (ast.type-decl-span declaration)
+            (str-concat "cannot redefine built-in type '" (str-concat name "'")))
+          (if (or
+                (has name types)
+                (has name (import-state-imported-types imports)))
+            (fail (ast.type-decl-span declaration) "duplicate type name")
+            (match (ctors-loop (ast.type-decl-ctors declaration) 0 ctors)
+              [(Err error) (Err error)]
+              [(Ok ctors) (loop (+ i 1) (str-map-insert name true types) ctors)]))))))
   (loop 0 str-map-empty str-map-empty))
 (define (canonical-declaration module-name declaration members types out)
   (let [params (indexed (ast.type-decl-params declaration))

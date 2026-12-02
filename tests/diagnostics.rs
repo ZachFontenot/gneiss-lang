@@ -306,3 +306,27 @@ fn many_missing_constructors_are_capped() {
         "non-exhaustive patterns: missing `B`, `C`, `D`, `E`, ..."
     );
 }
+
+#[test]
+fn same_named_nominal_types_are_qualified_on_both_sides() {
+    let source = "(module z) (import a) (import b) (decl consume : a.Foo -> Int) (define (consume _) 0) (define result (consume b.B))";
+    let sources = BTreeMap::from([
+        ("a".into(), "(module a) (define-type Foo A)".into()),
+        ("b".into(), "(module b) (define-type Foo B)".into()),
+        ("z".into(), source.into()),
+    ]);
+    let program = resolve::resolve_sources(&sources).unwrap();
+    let error = infer::infer(&program).unwrap_err();
+    assert!(
+        error.message.contains("expected `a.Foo`, got `b.Foo`"),
+        "{}",
+        error.message
+    );
+    let file = program
+        .sources
+        .iter()
+        .position(|file| file.text == source)
+        .unwrap();
+    let start = source.find("b.B").unwrap();
+    assert_eq!(error.span, Span::new(file as u32, start, start + 3));
+}

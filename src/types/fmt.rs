@@ -33,6 +33,7 @@ pub(crate) struct TypePrinter<'a> {
     names: BTreeMap<TyVarId, String>,
     reserved: BTreeSet<String>,
     next: usize,
+    qualified: BTreeSet<TypeId>,
 }
 
 impl<'a> TypePrinter<'a> {
@@ -45,7 +46,34 @@ impl<'a> TypePrinter<'a> {
             reserved: names.values().cloned().collect(),
             names,
             next: 0,
+            qualified: BTreeSet::new(),
         }
+    }
+    /// Inspect all types before rendering either side, so collisions qualify both.
+    pub(crate) fn disambiguate(&mut self, types: &[&CoreType]) {
+        let mut pending = types.to_vec();
+        let mut by_name = BTreeMap::<&str, BTreeSet<TypeId>>::new();
+        while let Some(ty) = pending.pop() {
+            match ty {
+                CoreType::Adt(id, args) => {
+                    if let Some(decl) = self.types.get(id) {
+                        by_name
+                            .entry(decl.name.rsplit('.').next().unwrap_or(&decl.name))
+                            .or_default()
+                            .insert(*id);
+                    }
+                    pending.extend(args);
+                }
+                CoreType::Fun(a, b) => pending.extend([a.as_ref(), b.as_ref()]),
+                CoreType::Vec(t) | CoreType::IntMap(t) | CoreType::StrMap(t) => pending.push(t),
+                CoreType::Var(_) | CoreType::Prim(_) => {}
+            }
+        }
+        self.qualified = by_name
+            .into_values()
+            .filter(|ids| ids.len() > 1)
+            .flatten()
+            .collect();
     }
     pub(crate) fn format(&mut self, ty: &CoreType) -> String {
         let mut output = String::new();
@@ -96,7 +124,11 @@ impl<'a> TypePrinter<'a> {
             }
             CoreType::Adt(id, args) => {
                 if let Some(decl) = self.types.get(id) {
-                    output.push_str(decl.name.rsplit('.').next().unwrap_or(&decl.name));
+                    output.push_str(if self.qualified.contains(id) {
+                        &decl.name
+                    } else {
+                        decl.name.rsplit('.').next().unwrap_or(&decl.name)
+                    });
                 } else {
                     output.push_str(&format!("Type#{}", id.0));
                 }

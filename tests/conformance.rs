@@ -239,8 +239,7 @@ fn record_updaters_preserve_type_parameters() {
     let invalid = "(module record) (define-record (Box a) [value : a]) (define bad (box-with-value true (Box 1)))";
     let err = checked(invalid).expect_err("type-changing updater");
     assert!(
-        err.message
-            .contains("expected `Box Bool`, got `Box Int`"),
+        err.message.contains("expected `Box Bool`, got `Box Int`"),
         "{err}"
     );
     assert_eq!(err.span.file_id, 0);
@@ -413,4 +412,51 @@ fn multiline_strings_work_in_bindings_arguments_and_patterns() {
     let core = checked(source).unwrap();
     let encoded = gneiss::core::sexp::format_core(&core);
     assert_eq!(gneiss::core::sexp::parse_core(0, &encoded).unwrap(), core);
+}
+
+#[test]
+fn record_helpers_have_linear_case_count() {
+    for fields in [16, 24] {
+        let declarations = (0..fields)
+            .map(|i| format!("[f{i} : Int]"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let values = (0..fields)
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let source = format!("(module wide) (define-record Wide {declarations}) (define (main _) (wide-f0 (wide-with-f0 42 (Wide {values}))))");
+        let core = checked(&source).unwrap();
+        assert_eq!(
+            gneiss::core::sexp::format_core(&core)
+                .matches("(case\n")
+                .count(),
+            2 * fields
+        );
+        assert_eq!(run(&source).0, 42);
+    }
+}
+
+#[test]
+fn primitive_type_names_are_reserved_at_the_name_span() {
+    for name in [
+        "Int", "Bool", "Unit", "Char", "String", "Vec", "IntMap", "StrMap",
+    ] {
+        for declaration in [
+            format!("(define-type {name} C)"),
+            format!("(define-record ({name} a) [value : a])"),
+        ] {
+            let source = format!("(module reserved) {declaration}");
+            let diagnostic = checked(&source).unwrap_err();
+            assert_eq!(
+                diagnostic.message,
+                format!("cannot redefine built-in type '{name}'")
+            );
+            let start = source.find(name).unwrap();
+            assert_eq!(
+                diagnostic.span,
+                gneiss::span::Span::new(0, start, start + name.len())
+            );
+        }
+    }
 }
