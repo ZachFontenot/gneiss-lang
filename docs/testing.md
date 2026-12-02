@@ -21,7 +21,7 @@ Language contracts remain authoritative.
 | TypeId, module loading, exports, SCC and source-context parity | `stage3_resolve` | Keep every library entry context, including dependency reloads; expose each entry as a separately named test |
 | Pattern-matrix decisions, reachability, bounded frames | `stage3_exhaust` | Retain focused differential cases; do not repeat compiler module compile/format checks |
 | Stage 0 → 1 → 2 → 3 fixed point and S3-N6 self-hosted artifact tamper rejection | `bootstrap` (sole owner) | Share all three verified artifacts through `OnceLock`; retain real CLI checks and exact rejection spans; source formatting stays with `stage2_tools` and `stage3_parser_sexp` |
-| HM behavior, diagnostics, schemes/dependencies, emitted Core and CLI | `stage3_compiler` | Keep every Stage 2 entry, Core verification and execution comparisons; expose library entries separately |
+| HM behavior, diagnostics, schemes/dependencies, emitted Core, compiler service and CLI | `stage3_compiler` | Keep every Stage 2 entry, Core verification and execution comparisons; expose library entries separately |
 | Emacs mode, live REPL client, wire decoding, project attachment and formatting | `emacs/gneiss-mode-test.el`, `emacs/gneiss-repl-test.el` | Strict byte-compile (`byte-compile-error-on-warn t`) + batch ERT runs whenever `emacs/` or the wire protocol changes; keep scenarios focused and independently diagnosable |
 
 `parse` delegates to `reader.read` then `parse-forms`. Running that same pipeline
@@ -235,3 +235,61 @@ live formatting integration case took 0.10 s. All 32 Gneiss source files passed
 Rust code adds no unsafe code or dependencies, and test temporary resources use
 RAII cleanup. There are no new Gneiss sequence-copy loops, repeated subtree
 traversals, or hot constant allocations to audit.
+
+## Phase 2 milestone 2.2 checkpoint
+
+P2-6 lives in `stage3_compiler`: sandboxed project/eval/recovery requests,
+verified project Core, eval fragments verified after linking the supplied globals,
+exact rich diagnostic fields (24 focused cases plus nominal-name/suggestion cases),
+and differential scopes, docs, record metadata, parameter and pattern spans.
+Recovery covers independent SCC failures, import-closure subset recovery and the
+polymorphic fresh-variable collision regression. Direct eval cases independently
+reserve unused quantifiers, free scheme variables, declaration parameters and
+constructor-field variables. Invalid request schemas retain exact error offsets.
+`diagnostics` owns renderer/encoding parity, including Unicode, CRLF, tabs and
+missing/invalid locations. `stage3_parser_sexp` owns the shared Core codecs,
+invalid schema offsets, parser expression entry point, AST `decl-span` parity and
+all compiler formatting/seed checks. `stage3_resolve` adds both new module entries
+and in-memory resolver/source-ID parity under `SandboxHostIo`.
+
+The CLI imports the service so the existing sole-owner `bootstrap` fixed-point
+run compiles the complete service graph through all three generations. No
+bootstrap work is duplicated in the service tests. No cases were ignored or
+removed, and no prohibited Rust/frontend/editor or Stage 2 tool files changed.
+
+The final serial `cargo test -- --test-threads=1 --nocapture` passed **402 tests**,
+with **80.41 s** summed test-binary execution; the incremental Cargo build took
+0.02 s separately. No concurrent builds or tests ran during that measurement.
+The subsequent stronger exact eval-diagnostic assertion passed in its focused
+run. Clippy with warnings denied, `cargo build`, and all 34 Gneiss source formatter
+checks pass.
+
+| Workload | Debug/dev profile time |
+| --- | ---: |
+| Stage 0 -> stage1.core | 1.223 s |
+| Stage 1 -> stage2.core | 14.277 s |
+| Stage 2 -> stage3.core | 13.953 s |
+| Stage 2 whole-compiler self-check | 6.474 s |
+| S3-N6 checks after shared bootstrap | 1.296 s |
+| Shared compiler harness initialization | 1.017 s |
+| New service cases after initialization | 11–42 ms each |
+| Complete compiler source formatting | 1.492 s |
+| Complete compiler seed graph verification | 1.003 s |
+| Self-hosted formatter / formatter CLI differential | 2.095 / 2.153 s |
+
+The unchanged two-second threshold is exceeded by the mandatory three-generation
+bootstrap/self-check and the formatter differentials. Bootstrap now includes two
+new modules, service codecs/metadata/recovery and rich inference diagnostics; the
+two self-hosted emission stages remain similarly costly and byte-identical at the
+fixed point. The formatter differential still compiles the complete tooling graph
+and the CLI case executes it. These are retained distinct acceptance workloads,
+not relaxed timing limits. New service work is small relative to shared startup.
+
+The Core decoder's size-100/size-2000 deep/wide probes stay at **11 VM frames**
+(roughly 3/4 ms versus 60/83 ms in the earlier serial run); pattern compilation at
+depth 200 stays at **10 frames**. Source metadata uses one CST/AST traversal per
+source with explicit work stacks, indexed token spans and persistent maps.
+Recovery builds only a selected SCC's definition vector; fallbacks never enter
+its inference environment. Missing witnesses are trees built during specialization
+and rendered once. There are no new shrinking/growing sequence-copy loops,
+repeated per-node subtree passes, or hot constant lookup-table allocations.

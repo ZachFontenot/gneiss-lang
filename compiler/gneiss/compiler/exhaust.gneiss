@@ -3,6 +3,7 @@
 (import gneiss.span as span)
 (import gneiss.vec as vec)
 (import gneiss.list as list)
+(import gneiss.str as str)
 (export Pat Alias Column Row CompileOutcome compile compile-checked)
 
 (define-type Pat
@@ -37,6 +38,12 @@
 (define-type Head
   (HeadCtor core.CtorId)
   (HeadLit core.Literal))
+(define-type Witness
+  (WitnessAtom String)
+  (WitnessGroup String [Witness]))
+(define-type WitnessWork
+  (WitnessVisit Witness)
+  (WitnessItems [Witness] Int))
 (define-record Branches
   [columns : [Column]]
   [rows : [MatrixRow]]
@@ -45,7 +52,8 @@
   [complete : Bool]
   [substitutions : IntMap core.CoreType]
   [position : Int]
-  [arms : vec.VecBuilder core.CoreCaseArm])
+  [arms : vec.VecBuilder core.CoreCaseArm]
+  [missing : [[Witness]]])
 (define-type Work
   (Visit [Column] [MatrixRow])
   (Next Branches)
@@ -123,7 +131,8 @@
                 false
                 int-map-empty
                 0
-                vec.builder-empty)]
+                vec.builder-empty
+                [])]
     (match ty
       [(core.TyAdt id args)
         (let [declaration (type-decl types id)
@@ -142,7 +151,8 @@
             true
             substitutions
             0
-            vec.builder-empty))]
+            vec.builder-empty
+            []))]
       [(core.TyPrim core.PrimBool)
         (branches-with-complete true (branches-with-heads bool-heads empty))]
       [(core.TyPrim core.PrimUnit)
@@ -237,6 +247,107 @@
       default
       sp)))
 
+; Witness rows describe the current matrix columns. Each continuation undoes
+; its specialization once; only five witnesses are retained (four plus ellipsis).
+(define (head-name types head)
+  (match head
+    [(HeadCtor id)
+      (core.core-ctor-decl-name
+        (vec-get
+          (core.ctor-id-tag id)
+          (core.core-type-decl-ctors (type-decl types (core.ctor-id-ty id)))))]
+    [(HeadLit literal)
+      (match literal
+        [(core.LitBool value) (if value "true" "false")]
+        [core.LitUnit "()"]
+        [(core.LitInt value) (int->str value)]
+        [(core.LitString value) (str.escape-string value)]
+        [(core.LitChar value) (str.escape-char value)])]))
+(define (restore-witness types column head count witness)
+  (let [name (match head
+               [None "_"]
+               [(Some head) (head-name types head)])
+        pattern (if (int= count 0)
+                  (WitnessAtom name)
+                  (WitnessGroup
+                    name
+                    (vec-from-fn count (fn [index] (vec-get index witness)))))]
+    (vec-from-fn
+      (+ 1 (- (vec-len witness) count))
+      (fn [index]
+        (if (int= index column)
+          pattern
+          (vec-get (+ count (if (int< index column) index (- index 1))) witness))))))
+(define (add-missing types state head count missing)
+  (let [previous (branches-missing state)
+        available (- 5 (vec-len previous))
+        adding (if (int< available (vec-len missing))
+                 available
+                 (vec-len missing))]
+    (branches-with-missing
+      (vec-from-fn
+        (+ (vec-len previous) adding)
+        (fn [index]
+          (if (int< index (vec-len previous))
+            (vec-get index previous)
+            (restore-witness
+              types
+              (branches-column state)
+              head
+              count
+              (vec-get (- index (vec-len previous)) missing)))))
+      state)))
+(define (finish-case sp result state default)
+  (if (int= (vec-len (branches-missing state)) 0)
+    (Ok (case-expr sp result state default))
+    (Err (branches-missing state))))
+(define (format-witness witness)
+  (define (loop work output)
+    (match work
+      [list.Nil (str.builder-finish output)]
+      [(list.Cons job rest)
+        (match job
+          [(WitnessVisit (WitnessAtom text))
+            (loop rest (str.builder-push text output))]
+          [(WitnessVisit (WitnessGroup name children))
+            (loop
+              (list.Cons (WitnessItems children 0) rest)
+              (str.builder-push name (str.builder-push "(" output)))]
+          [(WitnessItems children index)
+            (if (int= index (vec-len children))
+              (loop rest (str.builder-push ")" output))
+              (loop
+                (list.Cons
+                  (WitnessVisit (vec-get index children))
+                  (list.Cons (WitnessItems children (+ index 1)) rest))
+                (str.builder-push " " output)))])]))
+  (loop (list.Cons (WitnessVisit witness) list.Nil) str.builder-empty))
+(define (missing-message witnesses)
+  (let [count (if (int> (vec-len witnesses) 4)
+                4
+                (vec-len witnesses))]
+    (str.join
+      ""
+      ["non-exhaustive patterns: missing "
+        (str.join
+          ", "
+          (vec-from-fn
+            count
+            (fn [index]
+              (let [columns (vec-get index witnesses)]
+                (str.join
+                  ""
+                  ["`"
+                    (if (int= (vec-len columns) 1)
+                      (format-witness (vec-get 0 columns))
+                      (str.join
+                        ""
+                        ["("
+                          (str.join " " (vec-map format-witness columns))
+                          ")"]))
+                    "`"])))))
+        (if (int> (vec-len witnesses) 4) ", ..." "")])))
+
 (decl
   compile
   :
@@ -261,12 +372,20 @@
   ; the oracle's depth-first numbering while all recursion is tail-position.
   (define (loop work next-local reached value)
     (match work
-      [list.Nil (Ok (CompileOutcome value next-local reached))]
+      [list.Nil
+        (match value
+          [(Ok expr) (Ok (CompileOutcome expr next-local reached))]
+          [(Err missing) (Err (span.Diagnostic sp (missing-message missing)))])]
       [(list.Cons job rest)
         (match job
           [(Visit columns rows)
             (if (int= (vec-len rows) 0)
-              (Err (span.Diagnostic sp "non-exhaustive patterns"))
+              (loop
+                rest
+                next-local
+                reached
+                (Err
+                  [(vec-from-fn (vec-len columns) (fn [_] (WitnessAtom "_")))]))
               (let [row (vec-get 0 rows)]
                 (match (first-column (matrix-row-pats row))
                   [None
@@ -274,7 +393,7 @@
                       rest
                       next-local
                       (int-map-insert (matrix-row-index row) true reached)
-                      (leaf sp columns row))]
+                      (Ok (leaf sp columns row)))]
                   [(Some column)
                     (loop
                       (list.Cons
@@ -284,9 +403,11 @@
                       reached
                       value)])))]
           [(Next state)
-            (if (int<
-                  (branches-position state)
-                  (vec-len (branches-heads state)))
+            (if (and
+                  (int< (vec-len (branches-missing state)) 5)
+                  (int<
+                    (branches-position state)
+                    (vec-len (branches-heads state))))
               (let [head (vec-get
                            (branches-position state)
                            (branches-heads state))
@@ -314,8 +435,14 @@
                   (+ next-local (vec-len field-types))
                   reached
                   value))
-              (if (branches-complete state)
-                (loop rest next-local reached (case-expr sp result state None))
+              (if (or
+                    (branches-complete state)
+                    (int= (vec-len (branches-missing state)) 5))
+                (loop
+                  rest
+                  next-local
+                  reached
+                  (finish-case sp result state None))
                 (loop
                   (list.Cons
                     (Visit
@@ -329,21 +456,41 @@
                   reached
                   value)))]
           [(ArmDone state head binders)
-            (let [arm (match head
-                        [(HeadCtor id) (core.ArmCtor id binders value)]
-                        [(HeadLit literal) (core.ArmLit literal value)])
+            (let [updated (match value
+                            [(Ok expr)
+                              (branches-with-arms
+                                (vec.builder-push
+                                  (match head
+                                    [(HeadCtor id)
+                                      (core.ArmCtor id binders expr)]
+                                    [(HeadLit literal)
+                                      (core.ArmLit literal expr)])
+                                  (branches-arms state))
+                                state)]
+                            [(Err missing)
+                              (add-missing
+                                types
+                                state
+                                (Some head)
+                                (vec-len binders)
+                                missing)])
                   updated (branches-with-position
                             (+ 1 (branches-position state))
-                            (branches-with-arms
-                              (vec.builder-push arm (branches-arms state))
-                              state))]
+                            updated)]
               (loop (list.Cons (Next updated) rest) next-local reached value))]
           [(DefaultDone state)
             (loop
               rest
               next-local
               reached
-              (case-expr sp result state (Some value)))])]))
+              (match value
+                [(Ok expr) (finish-case sp result state (Some expr))]
+                [(Err missing)
+                  (finish-case
+                    sp
+                    result
+                    (add-missing types state None 0 missing)
+                    None)]))])]))
   (loop
     (list.Cons
       (Visit
@@ -362,7 +509,7 @@
       list.Nil)
     initial-local
     int-map-empty
-    (core.Lit core.LitUnit sp)))
+    (Ok (core.Lit core.LitUnit sp))))
 (decl
   compile-checked
   :

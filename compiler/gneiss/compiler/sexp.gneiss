@@ -4,7 +4,24 @@
 (import gneiss.str as str)
 (import gneiss.vec as vec)
 (import gneiss.list as list)
-(export format-core)
+(import gneiss.reader as reader)
+(import gneiss.result as result)
+(export
+  format-core
+  Doc
+  tag
+  number
+  string
+  source-span
+  format-doc
+  decode-type
+  decode-scheme
+  decode-type-decl
+  decode-string
+  decode-type-id
+  decode-int
+  decode-list
+  collect)
 
 ; Deferred Core nodes expand only one level. Both conversion and rendering use
 ; the same explicit work stack, so neither consumes frames proportional to depth.
@@ -210,3 +227,229 @@
           "")
         list.Nil)
       str.builder-empty)))
+
+; The service shares the canonical Core document algebra and renderer.
+(define (format-doc doc)
+  (render (list.Cons (Visit doc "") list.Nil) str.builder-empty))
+(define (bad node message)
+  (Err (span.Diagnostic (reader.sexp-span node) message)))
+(define (decode-string node)
+  (match (reader.sexp-kind node)
+    [(reader.SexpLit (reader.LitString text)) (Ok text)]
+    [_ (bad node "expected string")]))
+(define (decode-int node)
+  (match (reader.sexp-kind node)
+    [(reader.SexpLit (reader.LitInt value))
+      (if (int< value 0)
+        (bad node "expected nonnegative integer")
+        (if (int<= value 4294967295)
+          (Ok value)
+          (bad node "integer exceeds u32 range")))]
+    [_ (bad node "expected integer")]))
+(define (decode-type-id node)
+  (match (decode-string node)
+    [(Err error) (Err error)]
+    [(Ok text)
+      (define (hex? index)
+        (if (int= index 16)
+          true
+          (let [byte (str-byte-at index text)]
+            (and
+              (or
+                (and (int>= byte 48) (int<= byte 57))
+                (and (int>= byte 97) (int<= byte 102)))
+              (hex? (+ index 1))))))
+      (if (and (int= (str-byte-len text) 16) (hex? 0))
+        (Ok text)
+        (bad node "TypeId must be a 16-character lowercase hex string"))]))
+(define (decode-list node)
+  (match (reader.sexp-kind node)
+    [(reader.SexpList _ children) (Ok children)]
+    [_ (bad node "expected list")]))
+(define (collect f nodes)
+  (define (loop i out)
+    (if (int= i (vec-len nodes))
+      (Ok (vec.builder-finish out))
+      (match (f (vec-get i nodes))
+        [(Err error) (Err error)]
+        [(Ok value) (loop (+ i 1) (vec.builder-push value out))])))
+  (loop 0 vec.builder-empty))
+(define (head nodes)
+  (if (int= 0 (vec-len nodes))
+    ""
+    (match (reader.sexp-kind (vec-get 0 nodes))
+      [(reader.SexpAtom name) name]
+      [_ ""])))
+(define-type DecodeWork
+  (DecodeVisit reader.Sexp)
+  (DecodeBuild String String Int))
+(define (pop-types n values out)
+  (if (int= n 0)
+    (Pair (vec.from-list out) values)
+    (match values
+      [(list.Cons value rest) (pop-types (- n 1) rest (list.Cons value out))]
+      [_ (panic "type decoder stack invariant")])))
+(define (decode-type node)
+  (define (loop work values)
+    (match work
+      [list.Nil
+        (match values
+          [(list.Cons ty _) (Ok ty)]
+          [_ (bad node "expected type")])]
+      [(list.Cons job rest)
+        (match job
+          [(DecodeBuild name id count)
+            (let [(Pair children values) (pop-types count values list.Nil)
+                  ty (match name
+                       ["vec" (core.TyVec (vec-get 0 children))]
+                       ["int-map" (core.TyIntMap (vec-get 0 children))]
+                       ["str-map" (core.TyStrMap (vec-get 0 children))]
+                       ["fun"
+                         (core.TyFun (vec-get 0 children) (vec-get 1 children))]
+                       [_ (core.TyAdt id children)])]
+              (loop rest (list.Cons ty values)))]
+          [(DecodeVisit current)
+            (result.and-then
+              (fn [parts]
+                (let [name (head parts)
+                      n (vec-len parts)]
+                  (match name
+                    ["var"
+                      (if (int= n 2)
+                        (result.and-then
+                          (fn [id]
+                            (loop rest (list.Cons (core.TyVar id) values)))
+                          (decode-int (vec-get 1 parts)))
+                        (bad current "invalid var type"))]
+                    ["prim"
+                      (if (int= n 2)
+                        (result.and-then
+                          (fn [name]
+                            (let [primitive (match name
+                                              ["Int" (Some core.PrimInt)]
+                                              ["Bool" (Some core.PrimBool)]
+                                              ["Unit" (Some core.PrimUnit)]
+                                              ["Char" (Some core.PrimChar)]
+                                              ["String" (Some core.PrimString)]
+                                              [_ None])]
+                              (match primitive
+                                [(Some p)
+                                  (loop rest (list.Cons (core.TyPrim p) values))]
+                                [None (bad current "unknown primitive type")])))
+                          (decode-string (vec-get 1 parts)))
+                        (bad current "invalid primitive type"))]
+                    ["adt"
+                      (if (int= n 3)
+                        (result.and-then
+                          (fn [id]
+                            (result.and-then
+                              (fn [args]
+                                (loop
+                                  (vec-fold
+                                    (fn [stack child]
+                                      (list.Cons (DecodeVisit child) stack))
+                                    (list.Cons
+                                      (DecodeBuild name id (vec-len args))
+                                      rest)
+                                    (vec.rev args))
+                                  values))
+                              (decode-list (vec-get 2 parts))))
+                          (decode-type-id (vec-get 1 parts)))
+                        (bad current "invalid nominal type"))]
+                    [_
+                      (let [count (match name
+                                    ["fun" 2]
+                                    ["vec" 1]
+                                    ["int-map" 1]
+                                    ["str-map" 1]
+                                    [_ -1])]
+                        (if (and (int>= count 0) (int= n (+ count 1)))
+                          (let [children (vec-from-fn
+                                           count
+                                           (fn [i] (vec-get (+ i 1) parts)))]
+                            (loop
+                              (vec-fold
+                                (fn [stack child]
+                                  (list.Cons (DecodeVisit child) stack))
+                                (list.Cons (DecodeBuild name "" count) rest)
+                                (vec.rev children))
+                              values))
+                          (bad current "invalid Core type")))])))
+              (decode-list current))])]))
+  (loop (list.Cons (DecodeVisit node) list.Nil) list.Nil))
+(define (decode-scheme node)
+  (result.and-then
+    (fn [parts]
+      (if (and (str= (head parts) "scheme") (int= (vec-len parts) 3))
+        (result.and-then
+          (fn [vars]
+            (result.and-then
+              (fn [vars]
+                (result.map
+                  (core.TypeScheme vars)
+                  (decode-type (vec-get 2 parts))))
+              (collect decode-int vars)))
+          (decode-list (vec-get 1 parts)))
+        (bad node "invalid Core scheme")))
+    (decode-list node)))
+(define (decode-span node)
+  (result.and-then
+    (fn [parts]
+      (if (int= (vec-len parts) 3)
+        (result.map
+          (fn [ns] (span.Span (vec-get 0 ns) (vec-get 1 ns) (vec-get 2 ns)))
+          (collect decode-int parts))
+        (bad node "invalid Core span")))
+    (decode-list node)))
+(define (decode-ctor id node)
+  (result.and-then
+    (fn [parts]
+      (if (and (str= (head parts) "ctor") (int= (vec-len parts) 4))
+        (result.and-then
+          (fn [tag]
+            (result.and-then
+              (fn [name]
+                (result.and-then
+                  (fn [fields]
+                    (result.map
+                      (core.CoreCtorDecl (core.CtorId id tag) name)
+                      (collect decode-type fields)))
+                  (decode-list (vec-get 3 parts))))
+              (decode-string (vec-get 2 parts))))
+          (decode-int (vec-get 1 parts)))
+        (bad node "invalid Core constructor")))
+    (decode-list node)))
+(define (decode-type-decl node)
+  (result.and-then
+    (fn [parts]
+      (if (and (str= (head parts) "type") (int>= (vec-len parts) 5))
+        (result.and-then
+          (fn [id]
+            (result.and-then
+              (fn [name]
+                (result.and-then
+                  (fn [params]
+                    (result.and-then
+                      (fn [params]
+                        (result.and-then
+                          (fn [location]
+                            (result.map
+                              (fn [ctors]
+                                (core.CoreTypeDecl
+                                  id
+                                  name
+                                  params
+                                  ctors
+                                  location))
+                              (collect
+                                (decode-ctor id)
+                                (vec-from-fn
+                                  (- (vec-len parts) 5)
+                                  (fn [i] (vec-get (+ i 5) parts))))))
+                          (decode-span (vec-get 4 parts))))
+                      (collect decode-int params)))
+                  (decode-list (vec-get 3 parts))))
+              (decode-string (vec-get 2 parts))))
+          (decode-type-id (vec-get 1 parts)))
+        (bad node "invalid Core type declaration")))
+    (decode-list node)))

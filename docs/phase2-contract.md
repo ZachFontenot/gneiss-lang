@@ -82,3 +82,55 @@ Exposes a pure canonical S-expr request/response handler callable in-memory via 
 - **P2-6 (Diagnostic & service parity):** `service.gneiss` matches `SeedFrontend` on positive projects, rich diagnostics (title, notes, witnesses, exact spans), `eval` with roots, and partial SCC recovery.
 - **P2-7 (Metadata trust boundary):** A hostile `Frontend` returning verified `CoreProgram` whose `LoadedModule` references a nonexistent `DefId` or `TypeId` is rejected cleanly by `validate_compiled_project` (never panicking in `info.rs`).
 - **P2-8 (End-to-end self-hosted CLI & live):** `gneiss check`/`run`/`emit-core`/`serve` default to `SelfHostedFrontend`, pass all live/repair/Emacs workflows, and record release-mode Rust vs. Gneiss timing measurements in `docs/testing.md`.
+
+### 2.3 Compiler service wire schema
+
+The service accepts exactly one reader S-expression and returns one S-expression.
+Maps are ordered lists of `(key value)` pairs; keys are strings. All source spans
+use byte offsets. Core types, schemes and declarations use the existing canonical
+Core schema and `sexp.gneiss` codecs. No host I/O is performed.
+
+- `(compile-project (sources (("path" "source") ...)))` resolves every module,
+  assigns file IDs in sorted path order, and uses the empty entry name (matching
+  Rust `resolve_sources`, so a live module's `main` is unrestricted).
+- Success is `(ok (entry "") (core CORE) (sources ((file path byte-length) ...))
+  (modules (...)) (type-metadata (...)) (param-spans (...)) (pattern-binders (...)))`.
+- Each module is `(module (name NAME) (path PATH) (file-id ID) (values MAP)
+  (types MAP) (exports (NAME ...)) (forms (FORM ...)) (docs MAP))`.
+  Value references are `(global ID)`, `(prim NAME)` or `(ctor TYPE-ID TAG)`;
+  type scope entries are `(TYPE-ID ARITY)`. Forms are
+  `(form KIND OPTIONAL-NAME (FILE START END))` in source order.
+- Each type metadata record is `(type-meta (id ID) (is-record BOOL)
+  (doc OPTIONAL-STRING) (record-fields (NAME ...)) (module NAME))`.
+  Optional values are `(none)` / `(some VALUE)`. Documentation uses only adjacent
+  top-level CST comments; blank lines and trailing comments end a block. A value's
+  own docs override signature docs. String contents never contribute comments.
+- Parameter entries are `((FILE START END) ((FILE START END) ...))`, keyed by
+  the entire lambda/definition form span. Pattern entries are
+  `(binder NAME SPAN SOURCE-SPAN OPTIONAL-ARGUMENT (STEP ...))` and
+  `(constructor NAME TOKEN-SPAN SOURCE-SPAN OPTIONAL-ARGUMENT (STEP ...) TYPE-ID TAG)`.
+  A step `(ctor TYPE-ID TAG FIELD-INDEX)` selects a constructor field; the path
+  starts at the scrutinee/RHS type, or the indexed argument of a match-function.
+  This retains the source evidence needed by `type-at` and nominal references.
+- `(compile-eval (module NAME) (expr TEXT) (file-id ID) (values MAP) (types MAP)
+  (type-decls (CORE-TYPE-DECL ...)) (globals SCHEME-MAP) (roots SCHEME-MAP))`
+  returns `(ok (core CORE))`. Roots shadow scope values, become `$root.NAME`
+  globals, and the generated definition is `NAME.$eval`. The returned Core is a
+  fragment; verification must link the supplied global/root definitions, just as
+  Rust's live eval does before execution. Global variables and type-declaration
+  variables reserve fresh inference IDs, including unused scheme quantifiers.
+- `(recover-project (sources MAP) (fallback-schemes SCHEME-MAP))` returns
+  `(recovery (schemes SCHEME-MAP) (types (CORE-TYPE-DECL ...))
+  (failed-defs DIAGNOSTIC-MAP) (errors (DIAGNOSTIC ...)))`. Each successful SCC
+  contributes schemes to subsequent inference; fallback schemes are retained only
+  as recovery evidence, never used to mask failures. Resolution failure triggers
+  independent import-closure recovery with file-ID-preserving placeholders.
+- Errors are `(err (diagnostic (span FILE START END) (message TEXT)
+  (title TEXT)? (label TEXT)? (notes ((note (span FILE START END) (label TEXT)) ...))?
+  (hint TEXT)?))`. The optional fields preserve the rich diagnostic model.
+
+P2-6 covers sandboxed invocation, Core verification, private scope and retained
+roots, sibling SCC recovery, exact condition/argument/decl spans and witnesses,
+and docs/record/parameter/pattern metadata parity. Stage 2 span utilities remain
+unchanged. The service is an additional compiler module; bootstrap must explicitly
+include its graph when demonstrating the three-generation fixed point.

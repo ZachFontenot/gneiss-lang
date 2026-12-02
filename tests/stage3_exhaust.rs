@@ -381,6 +381,10 @@ fn negatives() -> Vec<Negative> {
     [
         ("Option Bool", "[((Some _)) 1]"),
         ("Option Bool", "[(None) 1]"),
+        (
+            "Option (Option (Option (Option (Option Bool))))",
+            "[((Some (Some (Some (Some (Some true)))))) 1]",
+        ),
         ("Bool", "[(true) 1]"),
         ("Bool", "[(false) 1]"),
         ("Int", "[(1) 1]"),
@@ -523,13 +527,7 @@ fn s3_n3_and_n5_diagnostics_match_reason_and_exact_span() {
             "{}: expected {category:?}, got {actual_reason:?}",
             n.source
         );
-        assert!(
-            n.error.message.starts_with(actual_reason),
-            "{}: self-hosted reason {:?} not a prefix of Rust diagnostic {:?}",
-            n.source,
-            actual_reason,
-            n.error.message
-        );
+        assert_eq!(actual_reason, n.error.message, "{}", n.source);
     }
 }
 const DIRECT: &str = r#"
@@ -597,7 +595,10 @@ fn public_api_alias_order_reached_and_empty_matrices() {
             Some(Value::Int(expected))
         );
     }
-    assert_eq!(call("empty").0, "7:11:29:non-exhaustive patterns");
+    assert_eq!(
+        call("empty").0,
+        "7:11:29:non-exhaustive patterns: missing `()`"
+    );
 }
 #[test]
 fn deeply_nested_patterns_bound_vm_frames_and_execute() {

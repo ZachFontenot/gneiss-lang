@@ -6,7 +6,7 @@
 (import gneiss.vec as vec)
 (import gneiss.str as str)
 (import gneiss.list as list)
-(export builtin-type-name parse parse-forms)
+(export builtin-type-name parse parse-forms parse-expr)
 ; Parsing uses continuation-passing style: recursive descent and every
 ; continuation call are tail calls. Tree depth consumes heap closures, never
 ; VM call frames. Ordered collection loops preserve the seed diagnostic order.
@@ -534,7 +534,12 @@
             (tail 2 xs)
             (fn [cs]
               (continuation
-                (ast.Definition n None (ast.Expr (ast.ExprMatchFn cs) sp) sp))))))
+                (ast.Definition
+                  n
+                  None
+                  (ast.Expr (ast.ExprMatchFn cs) sp)
+                  sp
+                  None))))))
       (match (reader.sexp-kind (vec-get 1 xs))
         [(reader.SexpList reader.Paren h)
           (if (int< (vec-len h) 2)
@@ -556,7 +561,8 @@
                             n
                             None
                             (ast.Expr (ast.ExprFn ps b) sp)
-                            sp)))))))))]
+                            sp
+                            None)))))))))]
         [_
           (if (not (int= (vec-len xs) 3))
             (error s "value definition requires one expression")
@@ -573,14 +579,15 @@
                           (ast.param-name p)
                           (ast.param-annotation p)
                           e
-                          sp))))))))]))))
+                          sp
+                          None))))))))]))))
 (define (definitions xs continuation)
   (define (attach i ds decls out continuation)
     (if (int= i (vec-len ds))
       (let [entries (str-map-entries decls)]
         (if (int= 0 (vec-len entries))
           (continuation (vec.builder-finish out))
-          (let [(Pair n t) (vec-get 0 entries)]
+          (let [(Pair n (Pair t _)) (vec-get 0 entries)]
             (Err
               (span.Diagnostic
                 (ast.type-span t)
@@ -589,7 +596,7 @@
             n (ast.definition-name d)]
         (match (str-map-get n decls)
           [None (attach (+ i 1) ds decls (vec.builder-push d out) continuation)]
-          [(Some t)
+          [(Some (Pair t decl-span))
             (match (ast.definition-annotation d)
               [(Some _)
                 (Err
@@ -606,7 +613,8 @@
                       n
                       (Some t)
                       (ast.definition-value d)
-                      (ast.definition-span d))
+                      (ast.definition-span d)
+                      (Some decl-span))
                     out)
                   continuation)])]))))
   (define (go i decls names out continuation)
@@ -639,7 +647,10 @@
                             [None
                               (go
                                 (+ i 1)
-                                (str-map-insert n t decls)
+                                (str-map-insert
+                                  n
+                                  (Pair t (reader.sexp-span s))
+                                  decls)
                                 names
                                 out
                                 continuation)]))))))
@@ -947,3 +958,15 @@
 (decl parse-forms : Int -> [reader.Sexp] -> Result span.Diagnostic ast.Module)
 (define (parse-forms file forms)
   (parse-forms-cps file forms (fn [value] (Ok value))))
+
+(decl parse-expr : Int -> String -> Result span.Diagnostic ast.Expr)
+(define (parse-expr file source)
+  (match (reader.read file source)
+    [(Err diagnostic) (Err diagnostic)]
+    [(Ok forms)
+      (if (int= (vec-len forms) 1)
+        (expr (vec-get 0 forms) (fn [value] (Ok value)))
+        (Err
+          (span.Diagnostic
+            (span.Span file 0 (str-byte-len source))
+            "eval requires one expression")))]))

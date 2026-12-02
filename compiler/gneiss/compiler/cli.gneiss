@@ -1,6 +1,8 @@
 (module gneiss.compiler.cli)
 (import gneiss.compiler.resolve as resolve)
 (import gneiss.compiler.infer as infer)
+(import gneiss.compiler.diag as diag)
+(import gneiss.compiler.service as service)
 (import gneiss.compiler.sexp as sexp)
 (import gneiss.span as span)
 (import gneiss.str as str)
@@ -19,7 +21,7 @@
       [(Ok resolved)
         (match (infer.infer resolved)
           [(Err diagnostic)
-            (failure (span.format-diagnostic-in sources diagnostic))]
+            (failure (diag.render-rich-diagnostic sources diagnostic))]
           [(Ok core)
             (if (str= command "emit-core")
               (io-print (sexp.format-core core))

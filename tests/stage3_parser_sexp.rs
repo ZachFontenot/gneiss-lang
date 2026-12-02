@@ -149,7 +149,15 @@ record!(ast::Expr, "Expr", kind, span);
 record!(ast::Param, "Param", name, annotation, span);
 record!(ast::Pattern, "Pattern", kind, span);
 record!(ast::Body, "Body", defs, exprs, span);
-record!(ast::Definition, "Definition", name, annotation, value, span);
+record!(
+    ast::Definition,
+    "Definition",
+    name,
+    annotation,
+    value,
+    span,
+    decl_span
+);
 record!(ast::Clause, "Clause", pattern, body, span);
 record!(ast::FnClause, "FnClause", patterns, body, span);
 record!(
@@ -881,6 +889,192 @@ fn empty_sources_and_types_preserve_file_and_enclosing_span() {
         );
         for forms in [false, true] {
             assert_eq!(parser_harness().parse(source, forms), expected, "{source}");
+        }
+    }
+}
+
+#[test]
+fn expression_parser_preserves_eval_spans_and_rejects_multiple_forms() {
+    let harness = Harness::new(
+        "(module test) (import gneiss.compiler.parser as p) (define (parse source) (p.parse-expr 37 source))",
+    );
+    for source in ["(if true 1 2)", "(fn [[x : Int]] (+ x 1))", "(let [x 3] x)"] {
+        let forms = gneiss::syntax::lexer::read(37, source).unwrap();
+        let expected = parser::expr(&forms[0]).unwrap();
+        assert_eq!(
+            harness.parse(source, false),
+            c("Ok", vec![expected.canon()])
+        );
+    }
+    for source in ["", "1 2"] {
+        assert_eq!(
+            harness.parse(source, false),
+            c(
+                "Err",
+                vec![c(
+                    "Diagnostic",
+                    vec![
+                        Span::new(37, 0, source.len()).canon(),
+                        "eval requires one expression".to_owned().canon(),
+                    ]
+                )]
+            ),
+        );
+    }
+}
+
+#[test]
+fn core_service_decoders_validate_schemas_and_bound_deep_type_frames() {
+    let harness = Harness::new(
+        r#"(module test)
+(import gneiss.compiler.sexp as sexp)
+(import gneiss.compiler.core as core)
+(import gneiss.reader as reader)
+(import gneiss.list as list)
+(import gneiss.result as result)
+(define (read-one decode text)
+  (result.and-then (fn [forms] (decode (vec-get 0 forms))) (reader.read 37 text)))
+(define (parse text) (read-one sexp.decode-type text))
+(define (scheme text) (read-one sexp.decode-scheme text))
+(define (declaration text) (read-one sexp.decode-type-decl text))
+(define (count-type ty)
+  (define (loop pending count)
+    (match pending
+      [list.Nil count]
+      [(list.Cons ty rest)
+        (loop (match ty
+          [(core.TyFun a b) (list.Cons a (list.Cons b rest))]
+          [(core.TyVec a) (list.Cons a rest)]
+          [(core.TyIntMap a) (list.Cons a rest)]
+          [(core.TyStrMap a) (list.Cons a rest)]
+          [(core.TyAdt _ args) (vec-fold (fn [rest arg] (list.Cons arg rest)) rest args)]
+          [_ rest]) (+ count 1))]))
+  (loop (list.Cons ty list.Nil) 0))
+(define (count text) (result.map count-type (parse text)))
+"#,
+    );
+    for (function, source, fragment, reason) in [
+        (
+            "parse",
+            "(var 4294967296)",
+            "4294967296",
+            "integer exceeds u32 range",
+        ),
+        (
+            "parse",
+            "(adt \"ABCDEF0000000001\" [])",
+            "\"ABCDEF0000000001\"",
+            "TypeId must be a 16-character lowercase hex string",
+        ),
+        (
+            "parse",
+            "(adt \"01\" [])",
+            "\"01\"",
+            "TypeId must be a 16-character lowercase hex string",
+        ),
+        ("parse", "(vec)", "(vec)", "invalid Core type"),
+        ("parse", "(var -1)", "-1", "expected nonnegative integer"),
+        (
+            "parse",
+            "(fun (prim \"Int\") (prim \"Nope\"))",
+            "(prim \"Nope\")",
+            "unknown primitive type",
+        ),
+        ("parse", "(adt 12 [])", "12", "expected string"),
+        (
+            "parse",
+            "(adt \"0000000000000001\" false)",
+            "false",
+            "expected list",
+        ),
+        (
+            "scheme",
+            "(scheme [0] (var -2))",
+            "-2",
+            "expected nonnegative integer",
+        ),
+        (
+            "scheme",
+            "(scheme [\"a\"] (var 0))",
+            "\"a\"",
+            "expected integer",
+        ),
+        (
+            "scheme",
+            "(scheme [])",
+            "(scheme [])",
+            "invalid Core scheme",
+        ),
+        (
+            "declaration",
+            "(type \"0000000000000001\" \"Name\" [] [0 1])",
+            "[0 1]",
+            "invalid Core span",
+        ),
+        (
+            "declaration",
+            "(type \"0000000000000001\" \"Name\" [] [0 1 2] (ctor -1 \"A\" []))",
+            "-1",
+            "expected nonnegative integer",
+        ),
+        (
+            "declaration",
+            "(type \"0000000000000001\" \"Name\" [] [0 1 2] (ctor 0 \"A\"))",
+            "(ctor 0 \"A\")",
+            "invalid Core constructor",
+        ),
+    ] {
+        let mut vm = Vm::new(harness.program.clone());
+        vm.set_host_io(std::rc::Rc::new(gneiss::vm::host_io::SandboxHostIo));
+        vm.initialize().unwrap();
+        let function = vm.global(&DefId(format!("test.{function}"))).unwrap();
+        let arg = vm.string(source);
+        let actual = vm.call(function, arg).unwrap();
+        let start = source.find(fragment).unwrap();
+        assert_eq!(
+            harness.node(&vm, actual),
+            c(
+                "Err",
+                vec![c(
+                    "Diagnostic",
+                    vec![
+                        Span::new(37, start, start + fragment.len()).canon(),
+                        reason.to_string().canon()
+                    ]
+                )]
+            ),
+            "{source}"
+        );
+    }
+    for size in [100, 2000] {
+        for (source, count) in [
+            (
+                format!("{}(prim \"Int\"){}", "(vec ".repeat(size), ")".repeat(size)),
+                size + 1,
+            ),
+            (
+                format!("(adt \"0000000000000001\" [{}])", "(var 0) ".repeat(size)),
+                size + 1,
+            ),
+        ] {
+            let mut vm = Vm::new(harness.program.clone());
+            vm.set_host_io(std::rc::Rc::new(gneiss::vm::host_io::SandboxHostIo));
+            vm.initialize().unwrap();
+            let function = vm.global(&DefId("test.count".into())).unwrap();
+            let arg = vm.string(source);
+            vm.max_frames = 0;
+            let start = std::time::Instant::now();
+            let actual = vm.call(function, arg).unwrap();
+            assert_eq!(
+                harness.node(&vm, actual),
+                c("Ok", vec![Node::I(count as i64)])
+            );
+            assert!(vm.max_frames <= 32, "size {size}: {} frames", vm.max_frames);
+            eprintln!(
+                "Core type decoder size {size}: {:?}, {} frames",
+                start.elapsed(),
+                vm.max_frames
+            );
         }
     }
 }

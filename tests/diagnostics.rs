@@ -330,3 +330,110 @@ fn same_named_nominal_types_are_qualified_on_both_sides() {
     let start = source.find("b.B").unwrap();
     assert_eq!(error.span, Span::new(file as u32, start, start + 3));
 }
+
+#[test]
+fn self_hosted_rich_rendering_and_encoding_match_rust() {
+    use gneiss::{
+        core::ir::DefId,
+        vm::{
+            compile,
+            heap::{Object, Value},
+            host_io::SandboxHostIo,
+            vm::Vm,
+        },
+    };
+    let files = vec![
+        SourceFile {
+            path: "first.gneiss".into(),
+            text: "\tλ value\r\nsecond line\n".into(),
+        },
+        SourceFile {
+            path: "other.gneiss".into(),
+            text: "(decl value : Int)\n".into(),
+        },
+    ];
+    let cases = [
+        Diagnostic::new(Span::new(0, 4, 9), "A precise mismatch.")
+            .with_title("TYPE MISMATCH")
+            .with_label("expected `Int`")
+            .with_note(Span::new(0, 1, 3), "same file")
+            .with_note(Span::new(1, 0, 18), "declared here")
+            .with_note(Span::new(9, 2, 4), "unavailable source")
+            .with_hint("Try a different value."),
+        Diagnostic::new(Span::new(0, 1, 12), "multiline"),
+        Diagnostic::new(Span::new(0, 0, 0), "empty"),
+        Diagnostic::new(Span::new(0, 2, 3), "inside UTF-8 scalar"),
+        Diagnostic::new(Span::new(0, 1, 99), "out of bounds"),
+        Diagnostic::new(Span::new(8, 0, 1), "missing file"),
+    ];
+    let sp = |s: Span| format!("(s.Span {} {} {})", s.file_id, s.start, s.end);
+    let mut code = String::from(
+        "(module rich_test) (import gneiss.compiler.diag as d) (import gneiss.span as s)\n",
+    );
+    code.push_str(&format!("(define files (int-map-insert 1 (s.source-file 1 {:?} {:?}) (int-map-insert 0 (s.source-file 0 {:?} {:?}) int-map-empty)))\n", files[1].path.to_str().unwrap(), files[1].text, files[0].path.to_str().unwrap(), files[0].text));
+    for (index, diagnostic) in cases.iter().enumerate() {
+        let mut expression = format!(
+            "(d.diagnostic {} {:?})",
+            sp(diagnostic.span),
+            diagnostic.message
+        );
+        for (name, field) in [
+            ("with-title", &diagnostic.title),
+            ("with-label", &diagnostic.label),
+            ("with-hint", &diagnostic.hint),
+        ] {
+            if let Some(text) = field {
+                expression = format!("(d.{name} {text:?} {expression})");
+            }
+        }
+        for note in &diagnostic.notes {
+            expression = format!(
+                "(d.with-note {} {:?} {expression})",
+                sp(note.span),
+                note.label
+            );
+        }
+        code.push_str(&format!("(define diagnostic{index} {expression}) (define rendered{index} (d.render-rich-diagnostic files diagnostic{index})) (define encoded{index} (d.encode-diagnostic diagnostic{index}))\n"));
+    }
+    let mut sources = BTreeMap::from([("rich_test".into(), code)]);
+    for path in [
+        "compiler/gneiss/compiler/diag.gneiss",
+        "tools/gneiss/span.gneiss",
+        "stdlib/gneiss/str.gneiss",
+        "stdlib/gneiss/vec.gneiss",
+        "stdlib/gneiss/list.gneiss",
+        "stdlib/gneiss/option.gneiss",
+        "stdlib/gneiss/ord.gneiss",
+    ] {
+        sources.insert(
+            path.into(),
+            std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(path))
+                .unwrap(),
+        );
+    }
+    let program = infer::infer(&resolve::resolve_sources(&sources).unwrap()).unwrap();
+    let mut vm = Vm::new(compile::compile(&program).unwrap());
+    vm.set_host_io(std::rc::Rc::new(SandboxHostIo));
+    vm.initialize().unwrap();
+    let read = |name: &str| {
+        let Value::Heap(id) = vm.global(&DefId(format!("rich_test.{name}"))).unwrap() else {
+            panic!("expected string object");
+        };
+        let Object::String(text) = vm.heap.get(id) else {
+            panic!("expected string");
+        };
+        text.clone()
+    };
+    for (index, diagnostic) in cases.iter().enumerate() {
+        assert_eq!(
+            read(&format!("rendered{index}")),
+            render_diagnostic(diagnostic, &files),
+            "case {index}"
+        );
+    }
+    assert_eq!(read("encoded0"), "(diagnostic (span 0 4 9) (message \"A precise mismatch.\") (title \"TYPE MISMATCH\") (label \"expected `Int`\") (notes ((note (span 0 1 3) (label \"same file\")) (note (span 1 0 18) (label \"declared here\")) (note (span 9 2 4) (label \"unavailable source\")))) (hint \"Try a different value.\"))");
+    assert_eq!(
+        read("encoded5"),
+        "(diagnostic (span 8 0 1) (message \"missing file\"))"
+    );
+}

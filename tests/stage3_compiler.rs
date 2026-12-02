@@ -70,10 +70,12 @@ fn harness() -> &'static Program {
             r#"
 (module harness)
 (import gneiss.compiler.cli as cli)
+(import gneiss.compiler.service as service)
 (import gneiss.compiler.uf as uf)
 (import gneiss.compiler.core as core)
 (import gneiss.compiler.resolve as resolve)
 (import gneiss.compiler.infer as infer)
+(import gneiss.compiler.diag as diag)
 (import gneiss.span as span)
 
 (define (uf-test _)
@@ -118,7 +120,22 @@ fn harness() -> &'static Program {
   (match result
    [(Err error) (encode error)]
    [(Ok resolved) (match (infer.infer resolved)
-    [(Err error) (encode error)] [(Ok _) "unexpected success"])])))
+    [(Err error) (encode (span.Diagnostic (diag.rich-diagnostic-span error) (diag.rich-diagnostic-message error)))] [(Ok _) "unexpected success"])])))
+(define (rich-diagnostic source)
+ (let [(Pair _ result) (resolve.resolve-source source)]
+  (match result
+   [(Err error) (diag.encode-diagnostic (diag.from-diagnostic error))]
+   [(Ok resolved) (match (infer.infer resolved)
+    [(Err error) (diag.encode-diagnostic error)] [(Ok _) "unexpected success"])])))
+(define (rich-nominal source)
+ (let [(Pair _ result) (resolve.resolve-sources
+   (str-map-insert "z" source
+    (str-map-insert "a" "(module a) (define-type Foo A)"
+     (str-map-insert "b" "(module b) (define-type Foo B)" str-map-empty))))]
+  (match result
+   [(Err error) (diag.encode-diagnostic (diag.from-diagnostic error))]
+   [(Ok resolved) (match (infer.infer resolved)
+    [(Err error) (diag.encode-diagnostic error)] [(Ok _) "unexpected success"])])))
 "#,
         );
         let resolved = resolve::load_with_roots(
@@ -316,8 +333,8 @@ fn s3_p4_stdlib_inventory_has_differential_coverage() {
     // inventory explicit without duplicating the expensive fixed-point work.
     expected.extend(
         [
-            "ast", "cli", "core", "exhaust", "hash", "infer", "parser", "prims", "resolve", "sexp",
-            "uf",
+            "ast", "cli", "core", "diag", "exhaust", "hash", "infer", "parser", "prims", "resolve",
+            "service", "sexp", "uf",
         ]
         .map(|module| PathBuf::from(format!("compiler/gneiss/compiler/{module}.gneiss"))),
     );
@@ -543,14 +560,25 @@ fn cli_reports_source_diagnostics_for_resolution_and_inference() {
             assert_eq!(exit, 1);
             assert!(stdout.is_empty());
             assert!(stderr.contains(reason), "{stderr}");
-            assert!(
-                stderr.starts_with(&format!("{}:1:{}: ", path.display(), column + 1)),
-                "{stderr}"
-            );
-            assert_eq!(
-                stderr.split_once('\n').unwrap().1,
-                format!("{source}\n{}{}\n", " ".repeat(column), "^".repeat(width))
-            );
+            if name == "broken" {
+                let sources = [resolve::SourceFile {
+                    path: path.clone(),
+                    text: source.into(),
+                }];
+                assert_eq!(
+                    stderr,
+                    format!("{}\n", gneiss::diag::render_diagnostic(&expected, &sources))
+                );
+            } else {
+                assert!(
+                    stderr.starts_with(&format!("{}:1:{}: ", path.display(), column + 1)),
+                    "{stderr}"
+                );
+                assert_eq!(
+                    stderr.split_once('\n').unwrap().1,
+                    format!("{source}\n{}{}\n", " ".repeat(column), "^".repeat(width))
+                );
+            }
         }
     }
 }
@@ -703,5 +731,908 @@ fn wide_record_helpers_keep_single_cases_and_runtime_parity() {
     for program in [&expected, &actual] {
         let mut vm = Vm::new(compile::compile(program).unwrap());
         assert_eq!(vm.run(&DefId("wide.main".into()), &[]).unwrap(), 57);
+    }
+}
+
+// P2-6 compares every rich field, including all primary and secondary offsets.
+#[test]
+fn p2_diagnostic_fields_match_seed() {
+    let _timing = Timing::new("p2_diagnostic_fields_match_seed");
+    let mut vm = Vm::new(harness().clone());
+    vm.set_host_io(std::rc::Rc::new(gneiss::vm::host_io::SandboxHostIo));
+    vm.initialize().unwrap();
+    for forms in [
+        "(define bad io-prntln)",
+        "(decl bad : Opion Int) (define bad None)",
+        "(define (bad x) (match x [(Sme y) y]))",
+        "(define (bad target) targt)",
+        "(decl bad : Strng) (define bad 1)",
+        "(define bad (if 23 1 2))",
+        "(define bad (io-println 1))",
+        "(define bad (+ 2 \"x\"))",
+        "(define bad (io-println #\\a))",
+        "(define bad (+ #\\a 0))",
+        "(define bad (23 0))",
+        "(define bad (+ 1 2 33))",
+        "(define bad (fn [x] 42 x))",
+        "(define bad (if true 123 false))",
+        "(define bad [23 true])",
+        "(define bad (match true [true 123] [false \"no\"]))",
+        "(define bad (match 42 [true 0]))",
+        "(decl bad : Bool) (define bad 42)",
+        "(decl f : String -> Unit) (define (f x) ()) (define bad (f 23))",
+        "(decl f : a -> a) (define (f x) 1)",
+        "(define (f x) (x x))",
+        "(define-fn incomplete [((Some x)) x])",
+        "(define-fn incomplete [(None) 0] [((Some (Some x))) x])",
+        "(define-fn incomplete [(true true) 0])",
+    ] {
+        let source = format!("(module app) {forms}");
+        let expected = resolve::resolve_source(&source)
+            .and_then(|program| infer::infer(&program))
+            .unwrap_err();
+        let span = |s: gneiss::span::Span| format!("(span {} {} {})", s.file_id, s.start, s.end);
+        let optional = |key: &str, value: &Option<String>| {
+            value
+                .as_ref()
+                .map_or_else(String::new, |v| format!(" ({key} {v:?})"))
+        };
+        let notes = if expected.notes.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " (notes ({}))",
+                expected
+                    .notes
+                    .iter()
+                    .map(|n| { format!("(note {} (label {:?}))", span(n.span), n.label) })
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            )
+        };
+        let encoded = format!(
+            "(diagnostic {} (message {:?}){}{}{}{})",
+            span(expected.span),
+            expected.message,
+            optional("title", &expected.title),
+            optional("label", &expected.label),
+            notes,
+            optional("hint", &expected.hint)
+        );
+        let function = vm.global(&DefId("harness.rich-diagnostic".into())).unwrap();
+        let input = vm.string(&source);
+        let Value::Heap(id) = vm.call(function, input).unwrap() else {
+            panic!("expected string")
+        };
+        let Object::String(actual) = vm.heap.get(id) else {
+            panic!("expected string")
+        };
+        assert_eq!(actual, &encoded, "{source}");
+    }
+}
+
+fn service(request: &str) -> String {
+    let mut vm = Vm::new(harness().clone());
+    vm.set_host_io(std::rc::Rc::new(gneiss::vm::host_io::SandboxHostIo));
+    vm.initialize().unwrap();
+    let function = vm
+        .global(&DefId("gneiss.compiler.service.handle".into()))
+        .unwrap();
+    let argument = vm.string(request);
+    let Value::Heap(id) = vm.call(function, argument).unwrap() else {
+        panic!("service returned non-string")
+    };
+    let Object::String(output) = vm.heap.get(id) else {
+        panic!("service returned non-string")
+    };
+    assert!(vm.stdout.is_empty());
+    assert!(vm.stderr.is_empty());
+    output.clone()
+}
+
+#[test]
+fn p2_diagnostic_disambiguates_nominal_types() {
+    let source = "(module z) (import a) (import b) (decl consume : a.Foo -> Int) (define (consume _) 0) (define result (consume b.B))";
+    let sources = BTreeMap::from([
+        ("a".into(), "(module a) (define-type Foo A)".into()),
+        ("b".into(), "(module b) (define-type Foo B)".into()),
+        ("z".into(), source.into()),
+    ]);
+    let expected = resolve::resolve_sources(&sources)
+        .and_then(|p| infer::infer(&p))
+        .unwrap_err();
+    let mut vm = Vm::new(harness().clone());
+    vm.set_host_io(std::rc::Rc::new(gneiss::vm::host_io::SandboxHostIo));
+    vm.initialize().unwrap();
+    let function = vm.global(&DefId("harness.rich-nominal".into())).unwrap();
+    let input = vm.string(source);
+    let Value::Heap(id) = vm.call(function, input).unwrap() else {
+        panic!("expected string")
+    };
+    let Object::String(actual) = vm.heap.get(id) else {
+        panic!("expected string")
+    };
+    assert!(expected.message.contains("expected `a.Foo`, got `b.Foo`"));
+    assert!(
+        actual.contains(&format!("(message {:?})", expected.message)),
+        "{actual}"
+    );
+    assert!(
+        actual.contains(&format!(
+            "(span {} {} {})",
+            expected.span.file_id, expected.span.start, expected.span.end
+        )),
+        "{actual}"
+    );
+    assert!(actual.contains("(title \"TYPE MISMATCH\")"), "{actual}");
+    let note = &expected.notes[0];
+    assert!(
+        actual.contains(&format!(
+            "(note (span {} {} {}) (label {:?}))",
+            note.span.file_id, note.span.start, note.span.end, note.label
+        )),
+        "{actual}"
+    );
+}
+
+fn metadata_parts(node: &gneiss::syntax::lexer::Sexp) -> &[gneiss::syntax::lexer::Sexp] {
+    let gneiss::syntax::lexer::SexpKind::List(_, children) = &node.kind else {
+        panic!("expected list: {node:?}")
+    };
+    children
+}
+fn metadata_field<'a>(
+    node: &'a gneiss::syntax::lexer::Sexp,
+    name: &str,
+) -> &'a gneiss::syntax::lexer::Sexp {
+    metadata_parts(node)
+        .iter()
+        .skip(1)
+        .find_map(|field| {
+            let children = metadata_parts(field);
+            (children[0].atom() == Some(name)).then(|| &children[1])
+        })
+        .unwrap_or_else(|| panic!("missing {name}: {node:?}"))
+}
+fn metadata_normalize(node: &gneiss::syntax::lexer::Sexp) -> String {
+    use gneiss::syntax::lexer::SexpKind;
+    match &node.kind {
+        SexpKind::Atom(value) => value.clone(),
+        SexpKind::Lit(value) => format!("{value:?}"),
+        SexpKind::List(_, children) => format!(
+            "({})",
+            children
+                .iter()
+                .map(metadata_normalize)
+                .collect::<Vec<_>>()
+                .join(" ")
+        ),
+    }
+}
+fn metadata_expect(node: &gneiss::syntax::lexer::Sexp, expected: &str) {
+    let parsed = gneiss::syntax::lexer::read(0, expected).unwrap();
+    assert_eq!(
+        metadata_normalize(node),
+        metadata_normalize(&parsed[0]),
+        "{expected}"
+    );
+}
+fn metadata_span(span: gneiss::span::Span) -> String {
+    format!("({} {} {})", span.file_id, span.start, span.end)
+}
+fn metadata_strings(values: impl IntoIterator<Item = String>) -> String {
+    format!(
+        "({})",
+        values
+            .into_iter()
+            .map(|s| format!("{s:?}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    )
+}
+fn metadata_optional(value: Option<&str>) -> String {
+    value.map_or_else(|| "(none)".into(), |s| format!("(some {s:?})"))
+}
+
+#[test]
+fn p2_service_metadata_matches_seed_and_source_spans() {
+    use gneiss::syntax::lexer::{self, Sexp, SexpKind};
+    let _timing = Timing::new("p2_service_metadata_matches_seed_and_source_spans");
+    let sources = BTreeMap::from([
+        ("a.gneiss".to_owned(), r#"(module app)
+(import model as m)
+(export public f)
+; declaration docs
+(decl public : Int)
+; definition wins
+(define public 7)
+; private docs
+(define private 9)
+(define literal """
+; fake documentation inside a multiline string
+""")
+(define undocumented 0) ; trailing comment must not attach
+(define trailing 1)
+; separated docs
+
+(define separated 2)
+(define (f [value : m.Box])
+  (let [(m.Box x) value]
+    (match value [(m.Box _) ((fn [y] (+ x y)) 1)])))
+(define-fn choose [((Some (Pair a b)) _) a] [(None z) z])
+"#.replace("; definition wins\n", "; definition wins   \n")),
+        ("z.gneiss".to_owned(), "(module model)\n(export Box)\n;; Box documentation\n(define-record Box [value : Int])\n".to_owned()),
+    ]);
+    let request = format!(
+        "(compile-project (sources ({})))",
+        sources
+            .iter()
+            .map(|(p, s)| format!("({p:?} {s:?})"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    let output = service(&request);
+    let response = lexer::read(0, &output).unwrap();
+    let response = &response[0];
+    assert_eq!(metadata_parts(response)[0].atom(), Some("ok"), "{output}");
+    let core_node = metadata_field(response, "core");
+    let core = sexp::parse_core(
+        0,
+        &output[core_node.span.start as usize..core_node.span.end as usize],
+    )
+    .unwrap();
+    verify::verify(&core).unwrap();
+    let resolved = resolve::resolve_sources(&sources).unwrap();
+    let (modules, types) = gneiss::live::store::module_metadata(&resolved).unwrap();
+    metadata_expect(metadata_field(response, "entry"), "\"\"");
+    let source_items = resolved
+        .sources
+        .iter()
+        .enumerate()
+        .map(|(i, s)| format!("({i} {:?} {})", s.path.to_str().unwrap(), s.text.len()))
+        .collect::<Vec<_>>()
+        .join(" ");
+    metadata_expect(
+        metadata_field(response, "sources"),
+        &format!("({source_items})"),
+    );
+    let actual_modules = metadata_parts(metadata_field(response, "modules"));
+    assert_eq!(actual_modules.len(), modules.len());
+    for actual in actual_modules {
+        let SexpKind::Lit(Literal::String(name)) = &metadata_field(actual, "name").kind else {
+            panic!("name")
+        };
+        let expected = &modules[name];
+        metadata_expect(
+            metadata_field(actual, "path"),
+            &format!("{:?}", expected.path.as_ref().unwrap()),
+        );
+        metadata_expect(
+            metadata_field(actual, "file-id"),
+            &expected.file_id.to_string(),
+        );
+        metadata_expect(
+            metadata_field(actual, "exports"),
+            &metadata_strings(expected.exports.clone()),
+        );
+        let values = expected
+            .values
+            .iter()
+            .map(|(name, value)| {
+                let value = match value {
+                    resolve::ValueRef::Global(id) => format!("(global {:?})", id.0),
+                    resolve::ValueRef::Prim(op) => format!("(prim {:?})", op.0),
+                    resolve::ValueRef::Ctor(id) => {
+                        format!("(ctor \"{:016x}\" {})", id.ty.0, id.tag)
+                    }
+                };
+                format!("({name:?} {value})")
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        metadata_expect(metadata_field(actual, "values"), &format!("({values})"));
+        let type_entries = expected
+            .types
+            .iter()
+            .map(|(n, (id, arity))| format!("({n:?} (\"{:016x}\" {arity}))", id.0))
+            .collect::<Vec<_>>()
+            .join(" ");
+        metadata_expect(
+            metadata_field(actual, "types"),
+            &format!("({type_entries})"),
+        );
+        let docs = expected
+            .docs
+            .iter()
+            .map(|(name, doc)| format!("({name:?} {doc:?})"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        metadata_expect(metadata_field(actual, "docs"), &format!("({docs})"));
+        let forms = expected
+            .forms
+            .iter()
+            .map(|f| {
+                format!(
+                    "(form {:?} {} {})",
+                    f.kind,
+                    metadata_optional(f.name.as_deref()),
+                    metadata_span(f.span)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        metadata_expect(metadata_field(actual, "forms"), &format!("({forms})"));
+    }
+    let actual_types = metadata_parts(metadata_field(response, "type-metadata"));
+    assert_eq!(actual_types.len(), types.len());
+    for actual in actual_types {
+        let SexpKind::Lit(Literal::String(id)) = &metadata_field(actual, "id").kind else {
+            panic!("id")
+        };
+        let expected = &types[&TypeId(u64::from_str_radix(id, 16).unwrap())];
+        metadata_expect(
+            metadata_field(actual, "is-record"),
+            if expected.is_record { "true" } else { "false" },
+        );
+        metadata_expect(
+            metadata_field(actual, "doc"),
+            &metadata_optional(expected.doc.as_deref()),
+        );
+        metadata_expect(
+            metadata_field(actual, "record-fields"),
+            &metadata_strings(expected.record_fields.clone()),
+        );
+        metadata_expect(
+            metadata_field(actual, "module"),
+            &format!("{:?}", expected.module),
+        );
+    }
+    fn parameters(form: &Sexp, output: &mut Vec<String>) {
+        if let SexpKind::List(_, children) = &form.kind {
+            if let Some(head) = children.first().and_then(Sexp::atom) {
+                if matches!(head, "fn" | "define" | "define-fn") {
+                    if let Some(Sexp {
+                        kind: SexpKind::List(_, params),
+                        ..
+                    }) = children.get(1)
+                    {
+                        let spans = params
+                            .iter()
+                            .skip(usize::from(head != "fn"))
+                            .map(|p| metadata_span(p.span))
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        output.push(format!("({} ({spans}))", metadata_span(form.span)));
+                    }
+                }
+            }
+            for child in children {
+                parameters(child, output);
+            }
+        }
+    }
+    let mut params = vec![];
+    for (id, source) in resolved.sources.iter().enumerate() {
+        for form in lexer::read(id as u32, &source.text).unwrap() {
+            parameters(&form, &mut params);
+        }
+    }
+    metadata_expect(
+        metadata_field(response, "param-spans"),
+        &format!("({})", params.join(" ")),
+    );
+    metadata_check_patterns(response, &resolved);
+}
+
+fn metadata_check_patterns(response: &gneiss::syntax::lexer::Sexp, resolved: &resolve::Program) {
+    use gneiss::syntax::ast::*;
+    struct Oracle<'a> {
+        scope: &'a resolve::ResolvedModule,
+        text: &'a str,
+        output: Vec<String>,
+    }
+    impl Oracle<'_> {
+        fn pattern(
+            &mut self,
+            pattern: &Pattern,
+            source: gneiss::span::Span,
+            argument: Option<usize>,
+            path: &[String],
+        ) {
+            let argument_text = argument.map_or_else(|| "(none)".into(), |i| format!("(some {i})"));
+            match &pattern.kind {
+                PatternKind::Ctor(name, children) => {
+                    let resolve::ValueRef::Ctor(id) = self.scope.values[name] else {
+                        panic!("constructor")
+                    };
+                    let start = pattern.span.start as usize;
+                    let token_start = start
+                        + self.text[start..pattern.span.end as usize]
+                            .find(name)
+                            .unwrap();
+                    let token = gneiss::span::Span::new(
+                        pattern.span.file_id,
+                        token_start,
+                        token_start + name.len(),
+                    );
+                    self.output.push(format!(
+                        "(constructor {name:?} {} {} {argument_text} ({}) \"{:016x}\" {})",
+                        metadata_span(token),
+                        metadata_span(source),
+                        path.join(" "),
+                        id.ty.0,
+                        id.tag
+                    ));
+                    for (index, child) in children.iter().enumerate() {
+                        let mut path = path.to_vec();
+                        path.push(format!("(ctor \"{:016x}\" {} {index})", id.ty.0, id.tag));
+                        self.pattern(child, source, argument, &path);
+                    }
+                }
+                PatternKind::Bind(name, _) => self.output.push(format!(
+                    "(binder {name:?} {} {} {argument_text} ({}))",
+                    metadata_span(pattern.span),
+                    metadata_span(source),
+                    path.join(" ")
+                )),
+                PatternKind::Wild => self.output.push(format!(
+                    "(binder \"_\" {} {} {argument_text} ({}))",
+                    metadata_span(pattern.span),
+                    metadata_span(source),
+                    path.join(" ")
+                )),
+                PatternKind::Lit(_) => {}
+            }
+        }
+        fn body(&mut self, body: &Body) {
+            for def in &body.defs {
+                self.expr(&def.value);
+            }
+            for expr in &body.exprs {
+                self.expr(expr);
+            }
+        }
+        fn expr(&mut self, expr: &Expr) {
+            match &expr.kind {
+                ExprKind::Fn(_, body) => self.body(body),
+                ExprKind::MatchFn(clauses) => {
+                    for clause in clauses {
+                        for (i, pattern) in clause.patterns.iter().enumerate() {
+                            self.pattern(pattern, expr.span, Some(i), &[]);
+                        }
+                        self.body(&clause.body);
+                    }
+                }
+                ExprKind::Match(value, clauses) => {
+                    self.expr(value);
+                    for clause in clauses {
+                        self.pattern(&clause.pattern, value.span, None, &[]);
+                        self.body(&clause.body);
+                    }
+                }
+                ExprKind::Let(bindings, body) => {
+                    for (pattern, value) in bindings {
+                        self.pattern(pattern, value.span, None, &[]);
+                        self.expr(value);
+                    }
+                    self.body(body);
+                }
+                ExprKind::Vec(items) | ExprKind::Pipeline(items) => {
+                    for item in items {
+                        self.expr(item);
+                    }
+                }
+                ExprKind::App(a, b) => {
+                    self.expr(a);
+                    self.expr(b);
+                }
+                ExprKind::If(a, b, c) => {
+                    self.expr(a);
+                    self.expr(b);
+                    self.expr(c);
+                }
+                ExprKind::Ascribe(value, _) => self.expr(value),
+                ExprKind::Lit(_) | ExprKind::Var(_) => {}
+            }
+        }
+    }
+    let mut expected = vec![];
+    for (id, source) in resolved.sources.iter().enumerate() {
+        let ast = gneiss::syntax::parser::parse(id as u32, &source.text).unwrap();
+        let scope = resolved
+            .modules
+            .iter()
+            .find(|scope| scope.name == ast.name)
+            .unwrap();
+        let mut oracle = Oracle {
+            scope,
+            text: &source.text,
+            output: vec![],
+        };
+        for def in &ast.defs {
+            oracle.expr(&def.value);
+        }
+        expected.extend(oracle.output);
+    }
+    assert!(!expected.is_empty());
+    metadata_expect(
+        metadata_field(response, "pattern-binders"),
+        &format!("({})", expected.join(" ")),
+    );
+}
+
+fn service_list(node: &gneiss::syntax::lexer::Sexp) -> &[gneiss::syntax::lexer::Sexp] {
+    match &node.kind {
+        gneiss::syntax::lexer::SexpKind::List(_, children) => children,
+        _ => panic!("expected list: {node:?}"),
+    }
+}
+fn service_field<'a>(
+    node: &'a gneiss::syntax::lexer::Sexp,
+    name: &str,
+) -> &'a gneiss::syntax::lexer::Sexp {
+    service_list(node)
+        .iter()
+        .skip(1)
+        .find_map(|field| {
+            let children = service_list(field);
+            (children[0].atom() == Some(name)).then(|| &children[1])
+        })
+        .unwrap_or_else(|| panic!("missing {name}: {node:?}"))
+}
+fn service_core(output: &str) -> CoreProgram {
+    let forms = gneiss::syntax::lexer::read(0, output).unwrap();
+    assert_eq!(service_list(&forms[0])[0].atom(), Some("ok"), "{output}");
+    let span = service_field(&forms[0], "core").span;
+    sexp::parse_core(0, &output[span.start as usize..span.end as usize]).unwrap()
+}
+fn core_parts(program: &CoreProgram) -> (String, BTreeMap<String, String>) {
+    let text = sexp::format_core(program);
+    let parsed = gneiss::syntax::lexer::read(0, &text).unwrap();
+    let types = service_list(&parsed[0])
+        .iter()
+        .skip(1)
+        .find(|p| service_list(p).first().and_then(|p| p.atom()) == Some("types"))
+        .unwrap();
+    let declarations = service_list(types)
+        .iter()
+        .skip(1)
+        .map(|s| &text[s.span.start as usize..s.span.end as usize])
+        .collect::<Vec<_>>()
+        .join(" ");
+    let defs = service_list(&parsed[0])
+        .iter()
+        .skip(1)
+        .find(|p| service_list(p).first().and_then(|p| p.atom()) == Some("defs"))
+        .unwrap();
+    let schemes = program
+        .defs
+        .iter()
+        .zip(service_list(defs).iter().skip(1))
+        .map(|(def, node)| {
+            let scheme = &service_list(node)[2];
+            (
+                def.id.0.clone(),
+                text[scheme.span.start as usize..scheme.span.end as usize].to_owned(),
+            )
+        })
+        .collect();
+    (declarations, schemes)
+}
+#[test]
+fn p2_service_eval_private_globals_roots_and_precise_failure() {
+    let _timing = Timing::new("p2_service_eval_private_globals_roots_and_precise_failure");
+    let project = BTreeMap::from([(
+        "app.gneiss".into(),
+        "(module app) (export public) (define hidden 40) (define public 0)".into(),
+    )]);
+    let seed = infer::infer(&resolve::resolve_sources(&project).unwrap()).unwrap();
+    let (types, schemes) = core_parts(&seed);
+    let globals = schemes
+        .iter()
+        .map(|(id, scheme)| format!("({id:?} {scheme})"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let request = |expression: &str| {
+        format!("(compile-eval (module \"app\") (expr {expression:?}) (file-id 7) (values ((\"hidden\" (global \"app.hidden\")) (\"+\" (prim \"+\")))) (types ()) (type-decls ({types})) (globals ({globals})) (roots ((\"retained\" (scheme [9001] (prim \"Int\"))))))")
+    };
+    let emitted = service(&request("(+ hidden retained)"));
+    let fragment = service_core(&emitted);
+    assert_eq!(fragment.defs.len(), 1);
+    assert_eq!(fragment.defs[0].span.file_id, 7);
+    let mut linked = seed.clone();
+    linked.defs.push(CoreDef {
+        id: DefId("$root.retained".into()),
+        scheme: TypeScheme {
+            vars: vec![TyVarId(9001)],
+            body: CoreType::Prim(PrimType::Int),
+        },
+        body: CoreExpr::Lit {
+            val: Literal::Int(2),
+            span: Default::default(),
+        },
+        deps: vec![],
+        span: Default::default(),
+    });
+    linked.defs.extend(fragment.defs);
+    verify::verify(&linked).unwrap();
+    let mut vm = Vm::new(compile::compile(&linked).unwrap());
+    vm.initialize().unwrap();
+    assert_eq!(vm.global(&DefId("app.$eval".into())), Some(Value::Int(42)));
+
+    let bad = service(&request("(+ hidden true)"));
+    let forms = gneiss::syntax::lexer::read(0, &bad).unwrap();
+    assert_eq!(service_list(&forms[0])[0].atom(), Some("err"));
+    let diagnostic = &service_list(&forms[0])[1];
+    assert!(bad.contains("TYPE MISMATCH"), "{bad}");
+    assert!(bad.contains("2nd argument"), "{bad}");
+    metadata_expect(
+        diagnostic,
+        r#"(diagnostic (span 7 10 14) (message "The 2nd argument to `+` has the wrong type: expected `Int`, got `Bool`") (title "TYPE MISMATCH") (label "expected `Int`, got `Bool`"))"#,
+    );
+    // Diagnostic span is a flat field (span file start end).
+    let span_field = service_list(diagnostic)
+        .iter()
+        .skip(1)
+        .find(|n| service_list(n)[0].atom() == Some("span"))
+        .unwrap();
+    let actual = service_list(span_field)
+        .iter()
+        .skip(1)
+        .map(|n| &bad[n.span.start as usize..n.span.end as usize])
+        .collect::<Vec<_>>();
+    assert_eq!(actual, ["7", "10", "14"]);
+}
+
+#[test]
+fn p2_service_recovery_retains_siblings_and_resolution_subsets() {
+    let _timing = Timing::new("p2_service_recovery_retains_siblings_and_resolution_subsets");
+    let broken = "(module broken) (define good 42) (define bad (if 1 2 3)) (define dependent bad)";
+    let sibling = "(module sibling) (define (id x) x)";
+    let request = format!("(recover-project (sources ((\"a.gneiss\" {broken:?}) (\"z.gneiss\" {sibling:?}))) (fallback-schemes ((\"broken.bad\" (scheme [] (prim \"Int\"))) (\"broken.removed\" (scheme [] (prim \"Int\"))))))");
+    let output = service(&request);
+    let nodes = gneiss::syntax::lexer::read(0, &output).unwrap();
+    assert_eq!(service_list(&nodes[0])[0].atom(), Some("recovery"));
+    let schemes = service_field(&nodes[0], "schemes");
+    let names = service_list(schemes)
+        .iter()
+        .map(|pair| {
+            &output
+                [service_list(pair)[0].span.start as usize..service_list(pair)[0].span.end as usize]
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        names,
+        ["\"broken.bad\"", "\"broken.good\"", "\"sibling.id\""]
+    );
+    let failed = service_list(service_field(&nodes[0], "failed-defs"));
+    assert_eq!(failed.len(), 2, "{output}");
+    let error = &service_list(&failed[0])[1];
+    let position = broken.find("(if 1").unwrap() + 4;
+    let span_field = service_list(error)
+        .iter()
+        .skip(1)
+        .find(|n| service_list(n)[0].atom() == Some("span"))
+        .unwrap();
+    let actual = service_list(span_field)
+        .iter()
+        .skip(1)
+        .map(|n| &output[n.span.start as usize..n.span.end as usize])
+        .collect::<Vec<_>>();
+    assert_eq!(
+        actual,
+        [
+            "0".to_owned(),
+            position.to_string(),
+            (position + 1).to_string()
+        ]
+    );
+    assert!(
+        output.contains("The condition of `if` must be `Bool`, got `Int`"),
+        "{output}"
+    );
+
+    let missing = "(module broken) (import absent) (define lost 1)";
+    let subset = service(&format!("(recover-project (sources ((\"a.gneiss\" {missing:?}) (\"z.gneiss\" {sibling:?}))) (fallback-schemes ()))"));
+    let nodes = gneiss::syntax::lexer::read(0, &subset).unwrap();
+    let schemes = service_list(service_field(&nodes[0], "schemes"));
+    assert_eq!(schemes.len(), 1, "{subset}");
+    let id = &service_list(&schemes[0])[0];
+    assert_eq!(
+        &subset[id.span.start as usize..id.span.end as usize],
+        "\"sibling.id\""
+    );
+    assert_eq!(
+        service_list(service_field(&nodes[0], "failed-defs")).len(),
+        1
+    );
+    assert_eq!(service_list(service_field(&nodes[0], "errors")).len(), 1);
+    assert!(subset.contains("module not found: absent"), "{subset}");
+}
+
+#[test]
+fn p2_service_recovery_preserves_polymorphic_scc_schemes() {
+    let _timing = Timing::new("p2_service_recovery_preserves_polymorphic_scc_schemes");
+    // Each SCC starts a new infer-with-globals call. Reusing its predecessors'
+    // quantified IDs would spuriously specialize these independently polymorphic functions.
+    let poly = r#"(module poly)
+(export Box wrap unwrap carry fold-two use-fold)
+(define-type (Box a) (Box a))
+(define-type (Chain a) Empty (Link a (Chain a)))
+(define (wrap x) (Box x))
+(define (unwrap b) (match b [(Box x) x]))
+(define (carry n chunk items)
+  (match items
+    [Empty (Link (Pair n chunk) Empty)]
+    [(Link (Pair old-n old) rest)
+      (if (int= n old-n)
+        (carry (+ n n) (vec-concat old chunk) rest)
+        (Link (Pair n chunk) items))]))
+(define (fold-two f g init x) (g x (f x init)))
+(define (use-fold x)
+  (let [built (carry 1 [x] Empty)]
+    (fold-two (fn [_ b] b) (fn [a _] (Box a)) built x)))"#;
+    let app = "(module app) (import poly as p) (define (ok x) (p.unwrap (p.use-fold x))) (decl bad : [p.Box Int] -> Int) (define (bad xs) (p.unwrap xs))";
+    let good_app = "(module app) (import poly as p) (define (ok x) (p.unwrap (p.use-fold x)))";
+    let good_sources = BTreeMap::from([
+        ("app".into(), good_app.into()),
+        ("poly".into(), poly.into()),
+    ]);
+    let expected = infer::infer(&resolve::resolve_sources(&good_sources).unwrap()).unwrap();
+    let bad_sources = BTreeMap::from([("app".into(), app.into()), ("poly".into(), poly.into())]);
+    let error = infer::infer(&resolve::resolve_sources(&bad_sources).unwrap()).unwrap_err();
+    let output = service(&format!(
+        "(recover-project (sources ((\"app\" {app:?}) (\"poly\" {poly:?}))) (fallback-schemes ()))"
+    ));
+    let nodes = gneiss::syntax::lexer::read(0, &output).unwrap();
+    let response = &nodes[0];
+    assert_eq!(service_list(response)[0].atom(), Some("recovery"));
+    assert!(
+        service_list(service_field(response, "errors")).is_empty(),
+        "{output}"
+    );
+    let failed = service_list(service_field(response, "failed-defs"));
+    assert_eq!(failed.len(), 1, "{output}");
+    metadata_expect(&service_list(&failed[0])[0], "\"app.bad\"");
+    let diagnostic = &service_list(&failed[0])[1];
+    metadata_expect(
+        service_field(diagnostic, "message"),
+        &format!("{:?}", error.message),
+    );
+    metadata_expect(service_field(diagnostic, "title"), "\"TYPE MISMATCH\"");
+    let span = service_list(diagnostic)
+        .iter()
+        .skip(1)
+        .find(|field| service_list(field)[0].atom() == Some("span"))
+        .unwrap();
+    metadata_expect(
+        span,
+        &format!(
+            "(span {} {} {})",
+            error.span.file_id, error.span.start, error.span.end
+        ),
+    );
+    let schemes = service_list(service_field(response, "schemes"));
+    assert_eq!(schemes.len(), expected.defs.len(), "{output}");
+    for pair in schemes {
+        let pair = service_list(pair);
+        let gneiss::syntax::lexer::SexpKind::Lit(Literal::String(name)) = &pair[0].kind else {
+            panic!("definition id")
+        };
+        let expected = expected.defs.iter().find(|def| def.id.0 == *name).unwrap();
+        let scheme = &output[pair[1].span.start as usize..pair[1].span.end as usize];
+        // Reuse the canonical Core reader solely as a TypeScheme decoder. This
+        // dummy definition is never verified, compiled, or executed.
+        let decoded = sexp::parse_core(0, &format!(
+            "(core-program (version 1) (types) (defs (def {name:?} {scheme} (deps) [0 0 0] (lit [0 0 0] ()))))"
+        )).unwrap();
+        let actual = decoded.defs.iter().find(|def| def.id.0 == *name).unwrap();
+        assert_eq!(
+            canonical(&actual.scheme),
+            canonical(&expected.scheme),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn p2_service_fresh_variables_reserve_all_supplied_ids() {
+    let _timing = Timing::new("p2_service_fresh_variables_reserve_all_supplied_ids");
+    // Each source of reservations is tested independently, including an unused
+    // quantifier and a free variable absent from the value scope.
+    for (globals, declarations, maximum) in [
+        ("((\"unused\" (scheme [9001] (prim \"Int\"))))", "", 9001),
+        ("((\"unused\" (scheme [] (var 12001))))", "", 12001),
+        ("()", "(type \"8000000000000000\" \"app.Box\" [15001] [0 0 0] (ctor 0 \"Box\" [(var 15001)]))", 15001),
+        // Field variables are scanned as well as parameters. An unbound field
+        // is malformed external Core, but inference must still reserve its ID;
+        // the permanent verifier remains responsible for rejecting the layout.
+        ("()", "(type \"8000000000000000\" \"app.Bad\" [] [0 0 0] (ctor 0 \"Bad\" [(var 18001)]))", 18001),
+    ] {
+        let output = service(&format!("(compile-eval (module \"app\") (expr \"(fn [x] x)\") (file-id 4) (values ()) (types ()) (type-decls ({declarations})) (globals {globals}) (roots ()))"));
+        let program = service_core(&output);
+        let definition = program.defs.iter().find(|d| d.id.0 == "app.$eval").unwrap();
+        assert_eq!(definition.scheme.vars.len(), 1);
+        assert!(definition.scheme.vars[0].0 > maximum, "{output}");
+        if maximum != 18001 { verify::verify(&program).unwrap(); }
+    }
+}
+
+#[test]
+fn p2_service_malformed_requests_return_precise_diagnostics() {
+    let _timing = Timing::new("p2_service_malformed_requests_return_precise_diagnostics");
+    for (request, reason, start, end) in [
+        ("()", "expected service operation", 0, 2),
+        ("(compile-project)", "missing request field: sources", 0, 17),
+        ("(compile-project (sources 1))", "expected list", 26, 27),
+        (
+            "(compile-project (sources ()) (sources ()))",
+            "duplicate request field",
+            30,
+            42,
+        ),
+    ] {
+        let output = service(request);
+        let parsed = gneiss::syntax::lexer::read(0, &output).unwrap();
+        assert_eq!(service_list(&parsed[0])[0].atom(), Some("err"), "{output}");
+        assert!(output.contains(reason), "{output}");
+        let diagnostic = &service_list(&parsed[0])[1];
+        let span = service_list(diagnostic)
+            .iter()
+            .skip(1)
+            .find(|n| service_list(n)[0].atom() == Some("span"))
+            .unwrap();
+        let encoded = service_list(span)
+            .iter()
+            .skip(1)
+            .map(|n| &output[n.span.start as usize..n.span.end as usize])
+            .collect::<Vec<_>>();
+        assert_eq!(
+            encoded,
+            ["0".to_owned(), start.to_string(), end.to_string()],
+            "{request}"
+        );
+    }
+}
+
+#[test]
+fn p2_diagnostic_suggestions_use_qualified_suffix_and_lexical_order() {
+    let mut vm = Vm::new(harness().clone());
+    vm.set_host_io(std::rc::Rc::new(gneiss::vm::host_io::SandboxHostIo));
+    vm.initialize().unwrap();
+    for expression in ["A", "(fn [x] (match x [C 0]))"] {
+        let source = format!("(module z) (import a) (import b) (define bad {expression})");
+        let sources = BTreeMap::from([
+            ("a".into(), "(module a) (define-type Foo A)".into()),
+            ("b".into(), "(module b) (define-type Foo B)".into()),
+            ("z".into(), source.clone()),
+        ]);
+        let expected = resolve::resolve_sources(&sources)
+            .and_then(|p| infer::infer(&p))
+            .unwrap_err();
+        assert_eq!(expected.hint.as_deref(), Some("Did you mean `a.A`?"));
+        let function = vm.global(&DefId("harness.rich-nominal".into())).unwrap();
+        let input = vm.string(&source);
+        let Value::Heap(id) = vm.call(function, input).unwrap() else {
+            panic!("expected string")
+        };
+        let Object::String(actual) = vm.heap.get(id) else {
+            panic!("expected string")
+        };
+        assert!(
+            actual.contains(&format!("(hint {:?})", expected.hint.as_ref().unwrap())),
+            "{actual}"
+        );
+        assert!(
+            actual.contains(&format!("(message {:?})", expected.message)),
+            "{actual}"
+        );
+        assert!(
+            actual.contains(&format!(
+                "(span {} {} {})",
+                expected.span.file_id, expected.span.start, expected.span.end
+            )),
+            "{actual}"
+        );
     }
 }

@@ -60,7 +60,8 @@
   [name : String]
   [annotation : Option Type]
   [value : Expr]
-  [span : span.Span])
+  [span : span.Span]
+  [decl-span : Option span.Span])
 (define-record Clause
   [pattern : Pattern]
   [body : Body]
