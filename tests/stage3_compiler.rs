@@ -333,11 +333,14 @@ fn s3_p4_stdlib_inventory_has_differential_coverage() {
     // inventory explicit without duplicating the expensive fixed-point work.
     expected.extend(
         [
-            "ast", "cli", "core", "diag", "exhaust", "hash", "infer", "parser", "prims", "resolve",
-            "service", "sexp", "uf",
+            "ast", "cli", "core", "diag", "exhaust", "expand", "hash", "infer", "parser", "prims",
+            "resolve", "service", "sexp", "syntax", "uf",
         ]
         .map(|module| PathBuf::from(format!("compiler/gneiss/compiler/{module}.gneiss"))),
     );
+    // Post-Stage-0 macro definitions cannot be compiled by the frozen Stage 0
+    // seed; they are covered by `tests/box1_macros_unit.rs` (and Wave 1B tests).
+    expected.insert(PathBuf::from("stdlib/gneiss/macros.gneiss"));
     assert_eq!(
         actual, expected,
         "each library module needs differential coverage"

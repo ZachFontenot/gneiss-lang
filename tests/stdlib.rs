@@ -61,7 +61,7 @@ fn checks(imports: &str, definitions: &str, expressions: &[&str]) {
 }
 #[test]
 fn all_stdlib_modules_pass_the_trust_boundary() {
-    let paths = library::sources(&root());
+    let paths = library::stage0_sources(&root());
     assert!(paths.len() >= 17, "stdlib inventory unexpectedly shrank");
     for path in paths {
         let resolved = resolve::load_with_roots(&path, &[root()]).unwrap();

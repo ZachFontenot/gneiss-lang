@@ -847,9 +847,11 @@ mod library_entries {
         compiler_hash => "compiler/gneiss/compiler/hash.gneiss",
         compiler_infer => "compiler/gneiss/compiler/infer.gneiss",
         compiler_parser => "compiler/gneiss/compiler/parser.gneiss",
+        compiler_expand => "compiler/gneiss/compiler/expand.gneiss",
         compiler_prims => "compiler/gneiss/compiler/prims.gneiss",
         compiler_resolve => "compiler/gneiss/compiler/resolve.gneiss",
         compiler_sexp => "compiler/gneiss/compiler/sexp.gneiss",
+        compiler_syntax => "compiler/gneiss/compiler/syntax.gneiss",
         compiler_uf => "compiler/gneiss/compiler/uf.gneiss",
     }
 
@@ -857,7 +859,7 @@ mod library_entries {
     fn every_library_entry_has_a_case() {
         let mut actual = ["stdlib", "tools", "compiler"]
             .into_iter()
-            .flat_map(|tier| library::sources(&root().join(tier).join("gneiss")))
+            .flat_map(|tier| library::stage0_sources(&root().join(tier).join("gneiss")))
             .collect::<Vec<_>>();
         actual.sort();
         let mut expected: Vec<_> = PATHS.iter().map(|path| root().join(path)).collect();

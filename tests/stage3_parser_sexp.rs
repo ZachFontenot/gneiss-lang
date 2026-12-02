@@ -54,7 +54,7 @@ fn root() -> PathBuf {
 fn modules() -> Vec<PathBuf> {
     ["stdlib", "tools", "compiler"]
         .into_iter()
-        .flat_map(|tier| library::sources(&root().join(tier).join("gneiss")))
+        .flat_map(|tier| library::stage0_sources(&root().join(tier).join("gneiss")))
         .collect()
 }
 fn checked(path: &Path) -> CoreProgram {

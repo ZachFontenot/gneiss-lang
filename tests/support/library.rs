@@ -25,3 +25,15 @@ pub fn sources(directory: &Path) -> Vec<PathBuf> {
     paths.sort();
     paths
 }
+
+/// Library sources restricted to the Stage 0 syntax subset that the frozen Rust
+/// seed front end can parse and compile directly. Post-Stage-0 modules (such as
+/// `stdlib/gneiss/macros.gneiss`) are excluded explicitly and tested by the
+/// self-hosted Box 1 suites instead.
+#[allow(dead_code)]
+pub fn stage0_sources(directory: &Path) -> Vec<PathBuf> {
+    sources(directory)
+        .into_iter()
+        .filter(|path| !path.ends_with(Path::new("stdlib/gneiss/macros.gneiss")))
+        .collect()
+}
