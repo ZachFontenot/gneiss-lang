@@ -1,5 +1,6 @@
 import GneissCore.Semantics
 import GneissCore.Transport
+import GneissCore.SemanticTyping
 
 namespace GneissCore
 
@@ -8,7 +9,9 @@ def groupLocals (bindings : List CoreRecBinding) (outer : Locals) : Locals :=
   bindings.foldl (fun locals binding => (binding.id, .mono binding.ty) :: locals) outer
 
 /-- Erased values retain their code and captures, but no type arguments. Typing
-    supplies a source-code witness for each closure. Recursive groups are finite:
+    supplies a scoped source-code witness for each closure. Generic capture typing
+    remains valid under future type instantiation and nominal-table extensions.
+    Recursive groups are finite:
     their typing premises mention the group's source, not recursive value trees. -/
 inductive HasTypeVal (T : TypeEnv) (G : GlobalEnv) :
     List Nat → RuntimeValue → CoreType → Prop where
@@ -16,15 +19,14 @@ inductive HasTypeVal (T : TypeEnv) (G : GlobalEnv) :
   | globalVal {id : DefId} : lookup id G = some scheme →
       semInstantiate T vs scheme args = .ok (.fun a b) →
       HasTypeVal T G vs (.globalVal id) (.fun a b)
-  | closure {id : LocalId} : HasType T G locals vs (.lam id a body) (.fun a b) →
+  | closure {id : LocalId} : LocalsClosed vs locals → HasType T G locals vs (.lam id a body) (.fun a b) →
       (∀ localId scheme, lookup localId locals = some scheme →
         ∃ value, lookup localId captures = some value) →
       (∀ localId scheme value, lookup localId locals = some scheme →
         lookup localId captures = some value →
-          ∀ args ty, semInstantiate T vs scheme args = .ok ty →
-            HasTypeVal T G vs value ty) →
+          HasTypeVal T G (scheme.vars ++ vs) value scheme.body) →
       HasTypeVal T G vs (.closure id (erase body) captures) (.fun a b)
-  | recClosure {id : LocalId} :
+  | recClosure {id : LocalId} : LocalsClosed vs locals →
       (∀ binding ∈ bindings,
         HasType T G (groupLocals bindings locals) vs binding.rhs binding.ty) →
       (∀ binding ∈ bindings, ∃ param a body, binding.rhs = .lam param a body) →
@@ -34,8 +36,7 @@ inductive HasTypeVal (T : TypeEnv) (G : GlobalEnv) :
         ∃ value, lookup localId captures = some value) →
       (∀ localId scheme value, lookup localId locals = some scheme →
         lookup localId captures = some value →
-          ∀ args ty, semInstantiate T vs scheme args = .ok ty →
-            HasTypeVal T G vs value ty) →
+          HasTypeVal T G (scheme.vars ++ vs) value scheme.body) →
       binding ∈ bindings → binding.id = id → binding.ty = .fun a b →
       HasTypeVal T G vs (.recClosure id (bindings.map eraseBinding) captures) (.fun a b)
   | ctor {id : CtorId} : semCtorScheme T id = .ok scheme →
@@ -64,13 +65,14 @@ inductive HasTypeVal (T : TypeEnv) (G : GlobalEnv) :
       (∀ entry ∈ entries, HasTypeVal T G vs entry.2 a) →
       HasTypeVal T G vs (.strMap entries) (.strMap a)
 
-/-- Every local lookup has a retained value supporting each valid instance of
-    its scheme. Extra captures are permitted and do not affect local lookup. -/
+/-- Every local lookup has a retained value typed at its generic scheme body.
+    Instantiation follows from erased-value substitution. Extra captures are
+    permitted and do not affect local lookup. -/
 def HasTypeEnv (T : TypeEnv) (G : GlobalEnv) (vs : List Nat)
     (environment : RuntimeEnv) (locals : Locals) : Prop :=
   ∀ id scheme, lookup id locals = some scheme →
     ∃ value, lookup id environment = some value ∧
-      ∀ args ty, semInstantiate T vs scheme args = .ok ty → HasTypeVal T G vs value ty
+      HasTypeVal T G (scheme.vars ++ vs) value scheme.body
 
 theorem HasTypeEnv_empty : HasTypeEnv T G vs [] [] := by
   intro id scheme found
@@ -105,10 +107,10 @@ theorem HasTypeVal_global_transport {T : TypeEnv} {G₁ G₂ : GlobalEnv}
   induction typed with
   | lit => exact .lit
   | globalVal found inst => exact .globalVal ((compatible _).symm.trans found) inst
-  | closure code total captures ih =>
-    exact .closure (HasType_global_transport compatible code) total ih
-  | recClosure code lambdas unique fresh total captures member ident ty ih =>
-    exact .recClosure (fun binding hb => HasType_global_transport compatible (code binding hb))
+  | closure localsClosed code total captures ih =>
+    exact .closure localsClosed (HasType_global_transport compatible code) total ih
+  | recClosure localsClosed code lambdas unique fresh total captures member ident ty ih =>
+    exact .recClosure localsClosed (fun binding hb => HasType_global_transport compatible (code binding hb))
       lambdas unique fresh total ih member ident ty
   | ctor scheme inst count fields ih => exact .ctor scheme inst count ih
   | prim scheme inst count unsaturated fields ih => exact .prim scheme inst count unsaturated ih
