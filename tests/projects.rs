@@ -12,7 +12,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
         mpsc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 struct TempDir(PathBuf);
 impl TempDir {
@@ -226,7 +226,19 @@ fn prj_p6_server_loads_project_and_stdlib() {
         assert!(response.starts_with(&format!("(res {} (ok ", index + 1)), "{response}");
         gneiss::syntax::lexer::read(0, &response).unwrap();
     }
-    assert!(server.0.wait().unwrap().success());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(status) = server.0.try_wait().unwrap() {
+            assert!(status.success(), "server exited with {status}");
+            break;
+        }
+        // On timeout, Server's Drop guard kills and reaps the child.
+        assert!(
+            Instant::now() < deadline,
+            "server failed to exit after shutdown"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 #[test]
 fn prj_n1_n2_n3_schema_errors_have_exact_spans() {

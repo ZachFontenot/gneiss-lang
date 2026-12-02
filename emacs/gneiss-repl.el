@@ -19,12 +19,16 @@
 (cl-defstruct (gneiss-repl--session (:constructor gneiss-repl--make-session))
   process root (module "user") (generation 0) candidate base-gen shelved-candidates conditions repair-index
   module-list module-list-generation repair-sources repair-sources-candidate
-  owned (next-id 0) (pending (make-hash-table :test #'eql)) (input ""))
+  needs-reconciliation owned (next-id 0) (pending (make-hash-table :test #'eql)) (input ""))
 (defvar gneiss-repl--session nil)
 (defvar gneiss-repl--sending-input nil)
 (defvar-local gneiss-repl--buffer-session nil)
 (defvar-local gneiss-repl--last-synced-tick nil
-  "Character modification tick when this buffer last sent source.")
+  "Character modification tick of the last published full-module snapshot.")
+(defvar-local gneiss-repl--staged-sync nil
+  "Candidate ID (or published) and tick of a complete repair snapshot.")
+(defvar-local gneiss-repl--staged-session nil
+  "Session owning the complete repair snapshot.")
 (define-error 'gneiss-repl-error "Gneiss server error")
 
 (defun gneiss-repl--field (key fields)
@@ -73,6 +77,87 @@ errors to Lisp callers."
   (cond ((stringp value) (gneiss-repl--quote-string value))
         ((consp value) (concat "(" (mapconcat #'gneiss-repl--encode value " ") ")"))
         (t (format "%s" value))))
+(defun gneiss-repl--decode (wire)
+  "Decode one canonical Gneiss WIRE form without Elisp reader semantics."
+  (with-temp-buffer
+    (insert wire)
+    (goto-char (point-min))
+    (cl-labels
+        ((space () (skip-chars-forward " \t\r\n"))
+         (fail () (error "Invalid Gneiss wire form at %d" (1- (point))))
+         (string-value ()
+           (forward-char)
+           (let (chars closed)
+             (while (and (not closed) (not (eobp)))
+               (let ((c (char-after)))
+                 (forward-char)
+                 (cond
+                  ((eq c ?\") (setq closed t))
+                  ((eq c ?\\)
+                   (when (eobp) (fail))
+                   (setq c (char-after))
+                   (forward-char)
+                   (push
+                    (pcase c
+                      (?\\ ?\\) (?\" ?\") (?n ?\n) (?r ?\r) (?t ?\t) (?0 0)
+                      (?u
+                       (unless (looking-at "{\\([0-9a-fA-F]+\\)}") (fail))
+                       (let ((code (string-to-number (match-string 1) 16)))
+                         (goto-char (match-end 0))
+                         (when (or (> code #x10ffff) (<= #xd800 code #xdfff)) (fail))
+                         code))
+                      (_ (fail))) chars))
+                  (t (push c chars)))))
+             (unless closed (fail))
+             (apply #'string (nreverse chars))))
+         (value ()
+           (space)
+           (pcase (char-after)
+             ('nil (fail))
+             (?\" (string-value))
+             (?\(
+              (forward-char)
+              (space)
+              (let (items)
+                (while (not (eq (char-after) ?\)))
+                  (push (value) items)
+                  (space))
+                (forward-char)
+                (nreverse items)))
+             (?\) (fail))
+             (_
+              (let ((start (point)))
+                (skip-chars-forward "^()\" \t\r\n")
+                (when (= start (point)) (fail))
+                (let ((token (buffer-substring-no-properties start (point))))
+                  (if (string-match-p "\\`-?[0-9]+\\'" token)
+                      (string-to-number token)
+                    (intern token))))))))
+      (let ((result (value)))
+        (space)
+        (unless (eobp) (fail))
+        result))))
+
+(defun gneiss-repl--reconcile (s)
+  "Refresh authoritative state after an interrupted mutation in S."
+  (let* ((status (gneiss-repl-request-sync 'status nil s))
+         (open (gneiss-repl--field 'open-candidates status)))
+    (setf (gneiss-repl--session-generation s) (gneiss-repl--field 'gen status)
+          (gneiss-repl--session-candidate s) (car open)
+          (gneiss-repl--session-shelved-candidates s) (cdr open)
+          (gneiss-repl--session-conditions s) nil
+          (gneiss-repl--session-base-gen s) nil
+          (gneiss-repl--session-module-list-generation s) nil
+          (gneiss-repl--session-needs-reconciliation s) nil)
+    (when open
+      (condition-case err
+          (let ((fields (gneiss-repl-request-sync
+                         'candidate-status `((candidate . ,(car open))) s)))
+            (gneiss-repl--observe s (cons 'updated fields)))
+        (error
+         (setf (gneiss-repl--session-needs-reconciliation s) t)
+         (signal (car err) (cdr err)))))))
+
 (defun gneiss-repl--current ()
   (let ((s (or gneiss-repl--buffer-session gneiss-repl--session)))
     (unless (and s (process-live-p (gneiss-repl--session-process s)))
@@ -88,7 +173,7 @@ errors to Lisp callers."
         (setf (gneiss-repl--session-input s)
               (substring (gneiss-repl--session-input s) (1+ end)))
         (condition-case err
-            (let* ((response (read line)) (id (nth 1 response))
+            (let* ((response (gneiss-repl--decode line)) (id (nth 1 response))
                    (callback (gethash id (gneiss-repl--session-pending s))))
               (when callback
                 (remhash id (gneiss-repl--session-pending s))
@@ -115,6 +200,8 @@ errors to Lisp callers."
   "Send OP with alist FIELDS; invoke CALLBACK with (ok PAYLOAD) or (err ...)."
   (let* ((s (or session (gneiss-repl--current)))
          (id (cl-incf (gneiss-repl--session-next-id s))))
+    (when (and (gneiss-repl--session-needs-reconciliation s) (not (eq op 'status)))
+      (gneiss-repl--reconcile s))
     (puthash id (lambda (response)
                   (when (eq (car response) 'ok)
                     (gneiss-repl--observe s (cadr response)))
@@ -141,6 +228,10 @@ errors to Lisp callers."
           (if (eq (car response) 'ok)
               (cadr response)
             (signal 'gneiss-repl-error (cdr response))))
+      (unless (or done (memq op '(status candidate-status type-at describe-symbol
+                                        list-modules list-module list-roots inspect-root
+                                        find-references completions)))
+        (setf (gneiss-repl--session-needs-reconciliation s) t))
       (remhash id (gneiss-repl--session-pending s)))))
 (defun gneiss-repl--observe (s payload)
   (let* ((tag (car-safe payload))
@@ -162,6 +253,12 @@ errors to Lisp callers."
     (when (memq tag '(committed discarded shelved))
       (let ((id (or (gneiss-repl--field 'candidate fields)
                     (gneiss-repl--session-candidate s))))
+        (when (eq tag 'committed)
+          (dolist (buffer (buffer-list))
+            (with-current-buffer buffer
+              (when (and (eq gneiss-repl--staged-session s)
+                         (equal (car gneiss-repl--staged-sync) id))
+                (setcar gneiss-repl--staged-sync 'published)))))
         (setf (gneiss-repl--session-shelved-candidates s)
               (delete id (gneiss-repl--session-shelved-candidates s)))
         (when (eq tag 'shelved)
@@ -468,10 +565,19 @@ With prefix argument FORCE, select the module even if it is not loaded."
     (let ((origin (point)) start end name)
       (goto-char (point-min))
       (condition-case nil
-          (while (<= (point) origin)
-            (forward-comment (point-max))
-            (setq start (point)) (forward-sexp) (setq end (point))
-            (when (>= end origin) (goto-char (1+ origin))))
+          (catch 'found
+            (while (not (eobp))
+              (forward-comment (point-max))
+              (when (or (eobp) (> (point) origin))
+                (user-error "No complete top-level form at point"))
+              (setq start (point))
+              (forward-sexp)
+              (setq end (point))
+              (when (<= end start)
+                (user-error "No complete top-level form at point"))
+              (when (and (<= start origin) (<= origin end))
+                (throw 'found t)))
+            (user-error "No complete top-level form at point"))
         (scan-error (user-error "No complete top-level form at point")))
       (goto-char start)
       (cond
@@ -514,12 +620,10 @@ With prefix argument FORCE, select the module even if it is not loaded."
 
 (defun gneiss-live--send-definition (source repair)
   (let* ((s (gneiss-repl--current))
-         (tick (buffer-chars-modified-tick))
          (fields `((module . ,(gneiss-live--module)) (source . ,source)))
          (result (if (or repair (gneiss-repl--session-candidate s))
                      (gneiss-repair--request 'repair-define-form fields)
                    (gneiss-repl--publish s 'define-form fields))))
-    (setq gneiss-repl--last-synced-tick tick)
     (message "%s" (gneiss-repl--publish-text result))
     result))
 (gneiss-repl--defcommand gneiss-live-eval-region (start end)
@@ -543,8 +647,12 @@ With prefix argument FORCE, select the module even if it is not loaded."
                    (gneiss-repl--publish s 'load-module
                     (append (and buffer-file-name `((path . ,buffer-file-name)))
                             `((source . ,source)))))))
-    (setq gneiss-repl--last-synced-tick tick)
+    (when (eq (car result) 'updated)
+      (setq gneiss-repl--staged-session s
+            gneiss-repl--staged-sync (cons (gneiss-repl--session-candidate s) tick)))
     (when (eq (car result) 'published)
+      (setq gneiss-repl--last-synced-tick tick
+            gneiss-repl--staged-sync nil)
       (setf (gneiss-repl--session-module s) (gneiss-live--module))
       (gneiss-repl--refresh-prompt s))
     (message "%s" (gneiss-repl--publish-text result))
@@ -624,22 +732,37 @@ Top-level definitions route to `define-form' (or the active repair candidate)."
     (message "Gneiss GC: %S" report) report))
 
 (defun gneiss-live-eldoc-function (callback &rest _ignored)
-  "Asynchronously call CALLBACK with symbol documentation or its exact type."
+  "Asynchronously call CALLBACK with lexical type or global documentation."
   (let* ((s (gneiss-repl--current)) (module (gneiss-live--module))
-         (name (thing-at-point 'symbol t)) (offset (gneiss-live--byte-offset))
-         (fallback (lambda ()
-                     (gneiss-repl-request 'type-at `((module . ,module) (offset . ,offset))
-                                          (lambda (r) (funcall callback (and (eq (car r) 'ok) (gneiss-repl--field 'ty (cadr r))))) s))))
-    (if name
-        (gneiss-repl-request 'describe-symbol `((module . ,module) (name . ,name))
-                             (lambda (r)
-                               (if (eq (car r) 'ok)
-                                   (let* ((info (cadr r)) (doc (gneiss-repl--field 'doc info)))
-                                     (funcall callback (concat (gneiss-repl--field 'canonical-name info) " : "
-                                                               (or (gneiss-repl--field 'ty info) "type")
-                                                               (and doc (concat " — " (car (split-string doc "\n")))))))
-                                 (funcall fallback))) s)
-      (funcall fallback)) t))
+         (name (thing-at-point 'symbol t))
+         (describe
+          (lambda (&optional lexical-type)
+            (if (not name)
+                (funcall callback lexical-type)
+              (gneiss-repl-request
+               'describe-symbol `((module . ,module) (name . ,name))
+               (lambda (r)
+                 (if (eq (car r) 'ok)
+                     (let* ((info (cadr r)) (doc (gneiss-repl--field 'doc info)))
+                       (funcall callback
+                                (concat (gneiss-repl--field 'canonical-name info) " : "
+                                        (or lexical-type (gneiss-repl--field 'ty info) "type")
+                                        (and doc (concat " — " (car (split-string doc "\n")))))))
+                   (funcall callback lexical-type))) s)))))
+    (if (and gneiss-repl--last-synced-tick
+             (= gneiss-repl--last-synced-tick (buffer-chars-modified-tick)))
+        (gneiss-repl-request
+         'type-at `((module . ,module) (offset . ,(gneiss-live--byte-offset)))
+         (lambda (r)
+           (let* ((info (and (eq (car r) 'ok) (cadr r)))
+                  (ty (gneiss-repl--field 'ty info))
+                  (symbol (gneiss-repl--field 'symbol info)))
+             (cond ((and ty (stringp symbol)) (funcall describe ty))
+                   (ty (funcall callback ty))
+                   (t (funcall describe))))) s)
+      ;; Without a current snapshot even a global lookup could mask a local.
+      (funcall callback nil))
+    t))
 (defun gneiss-live-completion-at-point ()
   "Return typed completions for the possibly qualified prefix at point."
   (let* ((end (point)) (start (save-excursion (skip-syntax-backward "w_") (point)))
@@ -910,15 +1033,16 @@ A broken startup module may lose its last condition before it is published."
 
 (defun gneiss-repair--buffer-key (root sources)
   "Return this project buffer's wire source key in ROOT, using SOURCES."
-  (when (and (derived-mode-p 'gneiss-mode)
-             (file-in-directory-p (or buffer-file-name default-directory) root))
+  (when (derived-mode-p 'gneiss-mode)
     (save-restriction
       (widen)
       (or (and buffer-file-name
                (cl-loop for (_ . path) in sources
-                        when (and path (equal (expand-file-name path root) buffer-file-name))
+                        when (and path (equal (file-truename (expand-file-name path root))
+                                              (file-truename buffer-file-name)))
                         return path))
-          (when-let* ((module (gneiss-live--module t)))
+          (when-let* (((file-in-directory-p (or buffer-file-name default-directory) root))
+                      (module (gneiss-live--module t)))
             (car (assoc module sources)))))))
 
 (defun gneiss-repair--open-sources (s force)
@@ -929,9 +1053,15 @@ A broken startup module may lose its last condition before it is published."
     (cl-loop for buffer in (buffer-list)
              for key = (with-current-buffer buffer
                          (when (or force
-                                   (if gneiss-repl--last-synced-tick
-                                       (/= gneiss-repl--last-synced-tick (buffer-chars-modified-tick))
-                                     (buffer-modified-p)))
+                                   (let ((tick (if (and (eq gneiss-repl--staged-session s)
+							(or (eq (car gneiss-repl--staged-sync) 'published)
+							    (and (gneiss-repl--session-candidate s)
+								 (equal (car gneiss-repl--staged-sync)
+									(gneiss-repl--session-candidate s)))))
+                                                   (cdr gneiss-repl--staged-sync)
+                                                 gneiss-repl--last-synced-tick)))
+                                     (if tick (/= tick (buffer-chars-modified-tick))
+                                       (buffer-modified-p))))
                            (gneiss-repair--buffer-key root sources)))
              when key collect (cons buffer key))))
 
@@ -959,7 +1089,8 @@ Return non-nil when the server supplied an updated checklist."
         (dolist (entry ticks)
           (when (buffer-live-p (car entry))
             (with-current-buffer (car entry)
-              (setq gneiss-repl--last-synced-tick (cdr entry)))))
+              (setq gneiss-repl--staged-session s
+                    gneiss-repl--staged-sync (cons id (cdr entry))))))
         t))))
 
 (gneiss-repl--defcommand gneiss-repair-recheck (&optional force)
@@ -1127,6 +1258,10 @@ Return non-nil when the server supplied an updated checklist."
     (if id (format " Gneiss-Live[Repair #%s: %s]" id
                    (if (= count 0) "READY" (format "%s left" count)))
       " Gneiss-Live")))
+(defun gneiss-live--source-changed (&rest _ignored)
+  "Remember edits even when subsequently saved before the first full sync."
+  (unless gneiss-repl--last-synced-tick
+    (setq gneiss-repl--last-synced-tick 0)))
 ;;;###autoload
 (define-minor-mode gneiss-live-mode
   "Use the live server for editing, documentation and navigation."
@@ -1135,22 +1270,25 @@ Return non-nil when the server supplied an updated checklist."
       (progn
         (let ((s (gneiss-repl--current)))
           (unless (eq gneiss-repl--buffer-session s)
-            ;; A clean file starts at its on-disk snapshot.  Pre-existing
-            ;; unsaved edits are pending even if saved before the first recheck.
-            (setq gneiss-repl--last-synced-tick
-                  (if (buffer-modified-p) 0 (buffer-chars-modified-tick))))
+            ;; Attachment alone does not prove that the server has this source.
+            (setq gneiss-repl--last-synced-tick (and (buffer-modified-p) 0)
+                  gneiss-repl--staged-sync nil))
           (setq gneiss-repl--buffer-session s))
+        (add-hook 'after-change-functions #'gneiss-live--source-changed nil t)
         (add-hook 'eldoc-documentation-functions #'gneiss-live-eldoc-function nil t)
         (add-hook 'completion-at-point-functions #'gneiss-live-completion-at-point nil t)
         (add-hook 'xref-backend-functions #'gneiss-live--xref-backend nil t))
+    (remove-hook 'after-change-functions #'gneiss-live--source-changed t)
     (remove-hook 'eldoc-documentation-functions #'gneiss-live-eldoc-function t)
     (remove-hook 'completion-at-point-functions #'gneiss-live-completion-at-point t)
     (remove-hook 'xref-backend-functions #'gneiss-live--xref-backend t)))
 (defun gneiss-repl--maybe-enable ()
   (when (and (derived-mode-p 'gneiss-mode) gneiss-repl--session
              (process-live-p (gneiss-repl--session-process gneiss-repl--session))
-             (file-in-directory-p (or buffer-file-name default-directory)
-                                  (gneiss-repl--session-root gneiss-repl--session)))
+             (equal (file-name-as-directory
+                     (file-truename (gneiss-mode--project-root buffer-file-name)))
+                    (file-name-as-directory
+                     (file-truename (gneiss-repl--session-root gneiss-repl--session)))))
     (gneiss-live-mode 1)))
 (add-hook 'gneiss-mode-hook #'gneiss-repl--maybe-enable)
 (provide 'gneiss-repl)

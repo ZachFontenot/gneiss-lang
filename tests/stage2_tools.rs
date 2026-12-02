@@ -1,3 +1,6 @@
+#[path = "support/library.rs"]
+mod library;
+
 use gneiss::{
     core::{
         ir::{DefId, Literal},
@@ -48,13 +51,12 @@ fn root() -> PathBuf {
 fn modules() -> Vec<PathBuf> {
     let mut paths: Vec<_> = ["stdlib", "tools"]
         .into_iter()
-        .flat_map(|tier| fs::read_dir(root().join(tier).join("gneiss")).unwrap())
-        .map(|p| p.unwrap().path())
-        .filter(|p| p.extension().is_some_and(|x| x == "gneiss"))
+        .flat_map(|tier| library::sources(&root().join(tier)))
         .collect();
     paths.sort();
     paths
 }
+
 fn checked(path: &Path) -> gneiss::core::ir::CoreProgram {
     let resolved = resolve::load_with_roots(
         path,
@@ -166,8 +168,9 @@ fn canonical(nodes: &[Sexp]) -> String {
     out
 }
 #[test]
-fn all_library_modules_cross_the_trust_boundary() {
-    for path in modules() {
+fn all_tools_modules_cross_the_trust_boundary() {
+    // tests/stdlib.rs owns the full stdlib trust-boundary inventory.
+    for path in library::sources(&root().join("tools")) {
         compile::compile(&checked(&path)).unwrap();
     }
 }
@@ -777,7 +780,18 @@ fn formatter_cli_stdout_check_and_write() {
     ] {
         let output = cli(&args);
         assert_eq!(output.status.code(), Some(1), "{args:?}");
-        assert!(!output.stderr.is_empty(), "{args:?}");
+        let expected = match args.as_slice() {
+            [] | ["--check"] | ["--write"] => {
+                "usage: fmt-cli <file> | --check <file>... | --write <file>...\n"
+            }
+            ["-x"] => "unknown flag: -x\n",
+            _ => "unknown flag: --unknown\n",
+        };
+        assert_eq!(
+            String::from_utf8(output.stderr).unwrap(),
+            expected,
+            "{args:?}"
+        );
     }
 }
 #[test]
@@ -830,7 +844,14 @@ fn formatter_cli_processes_all_files_and_renders_read_errors() {
     let output = cli(&["--check", bad.to_str().unwrap(), good.to_str().unwrap()]);
     assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(stderr.contains("mismatched closing delimiter"), "{stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "{}:1:2: mismatched closing delimiter",
+            bad.display()
+        )),
+        "{stderr}"
+    );
+    assert!(stderr.contains("\n[)\n ^"), "{stderr}");
     assert!(
         stderr.contains(&format!("unformatted: {}", good.display())),
         "{stderr}"

@@ -514,6 +514,15 @@ fn s3_n3_and_n5_diagnostics_match_reason_and_exact_span() {
                 n.source
             )
         });
+        let category = ["non-exhaustive patterns", "unreachable pattern clause"]
+            .into_iter()
+            .find(|category| n.error.message.contains(category))
+            .expect("negative fixture must have a known diagnostic category");
+        assert!(
+            actual_reason.contains(category),
+            "{}: expected {category:?}, got {actual_reason:?}",
+            n.source
+        );
         assert!(
             n.error.message.starts_with(actual_reason),
             "{}: self-hosted reason {:?} not a prefix of Rust diagnostic {:?}",

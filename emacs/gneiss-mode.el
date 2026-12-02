@@ -355,7 +355,9 @@ standard Lisp argument alignment otherwise."
 
 (defun gneiss-mode--source-directories (root)
   "Return existing source directories for ROOT in lookup order."
-  (let ((stdlib (or gneiss-stdlib-dir (getenv "GNEISS_LIB"))))
+  (let ((stdlib (or gneiss-stdlib-dir
+                    (and (not gneiss-sysroot-dir) (not (getenv "GNEISS_HOME"))
+                         (getenv "GNEISS_LIB")))))
     (delete-dups
      (cl-loop for entry in (append gneiss-source-roots (and stdlib (list stdlib)))
               for path = (directory-file-name (expand-file-name entry root))

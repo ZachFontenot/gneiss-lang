@@ -155,12 +155,14 @@
 
 (ert-deftest gneiss-live-other-project-load-prompts ()
   (let* ((root (make-temp-file "gneiss-active-project-" t))
-         (other (make-temp-file "gneiss-other-project-" t))
+         (other (make-temp-file (expand-file-name "nested-" root) t))
          (process (make-pipe-process :name "gneiss-project-test" :noquery t))
          (gneiss-repl--session (gneiss-repl--make-session :root root :process process))
          prompted)
     (unwind-protect
         (progn
+          (write-region "(project (name \"active\"))" nil
+                        (expand-file-name "gneiss-project.sexp" root) nil 'silent)
           (write-region "(project (name \"other\"))" nil
                         (expand-file-name "gneiss-project.sexp" other) nil 'silent)
           (with-temp-buffer
@@ -176,8 +178,8 @@
             (should gneiss-live-mode)
             (should (eq (key-binding (kbd "C-c C-k")) #'gneiss-live-load-module))))
       (delete-process process)
-      (delete-directory root t)
-      (delete-directory other t))))
+      (delete-directory other t)
+      (delete-directory root t))))
 
 (ert-deftest gneiss-jack-in-sysroot-and-legacy-arguments ()
   (dolist (config '(automatic environment custom legacy))
@@ -280,6 +282,8 @@
          buffer consumer-buffer process)
     (unwind-protect
         (progn
+          (with-temp-file (expand-file-name "gneiss-project.sexp" directory)
+            (insert "(project (name \"ert\"))"))
           (with-temp-file file (insert source))
           (with-temp-file consumer
             (insert "(module consumer)\n(import app)\n(define (call x) (app.bump x))\n"))
@@ -383,6 +387,9 @@
                               (mapcar (lambda (item)
                                         (xref-file-location-file (xref-item-location item)))
                                       references))))
+            (gneiss-live-load-module)
+            (goto-char (point-max))
+            (search-backward "bump")
             (let (documentation)
               (gneiss-live-eldoc-function
                (lambda (text &rest _) (setq documentation text)))
@@ -488,10 +495,12 @@
             (should (string-match-p "READY TO COMMIT" (buffer-string))))
           (with-current-buffer buffer
             (should (string-match-p "READY" (gneiss-live--lighter))))
-          ;; A separate publication makes the candidate stale; rebase is an
+          ;; Establish a complete staged snapshot before another client edits it.
+          (with-current-buffer buffer (gneiss-live-load-module))
+          ;; A publication in another module makes the candidate stale; rebase is an
           ;; explicit action and must preserve the staged repaired caller.
           (gneiss-repl-request-sync 'define-form
-                                   '((module . "app") (source . "(define sibling 99)")))
+                                   '((module . "consumer") (source . "(define sibling 99)")))
           (let ((error (should-error (gneiss-repair-retry) :type 'gneiss-repl-error)))
             (should (eq (cadr error) 'stale-generation))
             (should (< (gneiss-repl-test--field 'expected-gen (nthcdr 3 error))
@@ -502,7 +511,7 @@
           (should-not (get-buffer-window "*gneiss-repair*" t))
           (should-not (gneiss-repl--session-candidate gneiss-repl--session))
           (with-current-buffer buffer (should (equal (gneiss-live--lighter) " Gneiss-Live")))
-          (should (equal (gneiss-repl-test--eval "sibling") "99"))
+          (should (equal (gneiss-repl-test--eval "sibling" "consumer") "99"))
           (should (equal (gneiss-repl-test--eval "(use 123)") "3"))
           (should (equal (gneiss-repl-test--eval "(call 123)" "consumer") "\"123\""))
           ;; Reverse the type change, and repair the caller entirely via g.
@@ -678,6 +687,8 @@
          buffer)
     (unwind-protect
         (save-window-excursion
+          (with-temp-file (expand-file-name "gneiss-project.sexp" directory)
+            (insert "(project (name \"ert\"))"))
           (with-temp-file file (insert source))
           (setq buffer (find-file-noselect file))
           (with-current-buffer buffer (gneiss-mode) (gneiss-jack-in directory file))
@@ -943,6 +954,116 @@
       (with-current-buffer "*gneiss-server-stderr*"
         (should (string-match-p "nonexistent.gneiss" (buffer-string)))
         (should-not (string-match-p "stale stderr" (buffer-string)))))))
+
+(ert-deftest gneiss-live-form-eof-boundaries ()
+  (dolist (source '("" "   " "; comment" "(define a 1)\n  " "(define a 1)\n; comment"))
+    (with-temp-buffer
+      (gneiss-mode) (insert source)
+      (should (equal (cadr (should-error (gneiss-live--form-source) :type 'user-error))
+                     "No complete top-level form at point"))))
+  (with-temp-buffer
+    (gneiss-mode) (insert "(define a 1)") (backward-char)
+    (should (equal (gneiss-live--form-source) "(define a 1)"))))
+
+(ert-deftest gneiss-repl-wire-lossless-roundtrip ()
+  (dolist (value (list (concat (string 0) "123") (string 0) "\n\r\t\"\\" "λ😀"))
+    (should (equal (gneiss-repl--decode (gneiss-repl--encode value)) value)))
+  (should (equal (gneiss-repl--decode "\"\\0123\"") (concat (string 0) "123")))
+  (should (equal (gneiss-repl--decode "\"\\u{3bb}\\u{1f600}\"") "λ😀"))
+  (let ((wire '(res 3 (ok ((value "\000123") (number -42))))))
+    (should (equal (gneiss-repl--decode (gneiss-repl--encode wire)) wire)))
+  (dolist (wire '("\"\\7\"" "\"\\u{d800}\"" "(res" "() trailing"))
+    (should (string-match-p "Invalid Gneiss wire form"
+                            (error-message-string (should-error (gneiss-repl--decode wire)))))))
+
+(ert-deftest gneiss-live-partial-and-failed-publication-stay-unsynced ()
+  (let ((s (gneiss-repl--make-session :root temporary-file-directory
+                                       :module-list '(("app" . nil)))))
+    (with-temp-buffer
+      (gneiss-mode) (setq default-directory temporary-file-directory)
+      (insert "(module app)\n(define a 1)\n(define b 2)")
+      (setq gneiss-repl--last-synced-tick (buffer-chars-modified-tick))
+      (goto-char (point-min)) (search-forward "a 1") (replace-match "a 3")
+      (search-forward "b 2") (replace-match "b 4")
+      (cl-letf (((symbol-function 'gneiss-repl--current) (lambda () s))
+                ((symbol-function 'gneiss-repl--publish) (lambda (&rest _) '(published (gen 2))))
+                ((symbol-function 'gneiss-repl--refresh-prompt) #'ignore))
+        (gneiss-live--send-definition "(define a 3)" nil)
+        (should (assq (current-buffer) (gneiss-repair--open-sources s nil)))
+        (cl-letf (((symbol-function 'gneiss-repl--publish) (lambda (&rest _) '(compile-errors (conditions ((compile-error (message "Expected Int"))))))))
+          (gneiss-live-load-module)
+          (should (assq (current-buffer) (gneiss-repair--open-sources s nil))))
+        (gneiss-live-load-module)
+        (should-not (assq (current-buffer) (gneiss-repair--open-sources s nil)))
+        (insert "\n")
+        (should (assq (current-buffer) (gneiss-repair--open-sources s nil)))))))
+
+(ert-deftest gneiss-live-eldoc-local-priority-and-stale-offset ()
+  (with-temp-buffer
+    (gneiss-mode) (insert "(module app)\n(define x 1)\n(decl f : Bool -> Bool)\n(define (f x) x)")
+    (backward-char 2)
+    (setq gneiss-repl--last-synced-tick (buffer-chars-modified-tick))
+    (let ((s (gneiss-repl--make-session)) calls result)
+      (cl-letf (((symbol-function 'gneiss-repl--current) (lambda () s))
+                ((symbol-function 'gneiss-repl-request)
+                 (lambda (op _fields cb &optional _s)
+                   (push op calls)
+                   (funcall cb (if (eq op 'type-at) '(ok ((ty "Bool") (symbol nil)))
+                                 '(ok ((ty "Int") (canonical-name "app.x"))))))))
+        (gneiss-live-eldoc-function (lambda (text) (setq result text)))
+        (should (equal result "Bool"))
+        (should (equal calls '(type-at)))
+        (insert " ") (setq calls nil result nil)
+        (gneiss-live-eldoc-function (lambda (text) (setq result text)))
+        (should-not calls) (should-not result)))))
+
+(ert-deftest gneiss-repair-sibling-source-membership ()
+  (with-temp-buffer
+    (gneiss-mode) (insert "(module dep)")
+    (setq buffer-file-name "/tmp/sibling/dep.gneiss")
+    (should (equal (gneiss-repair--buffer-key "/tmp/project/"
+                      '(("dep" . "/tmp/sibling/dep.gneiss"))) "/tmp/sibling/dep.gneiss"))
+    (should-not (gneiss-repair--buffer-key "/tmp/project/" '(("dep" . nil))))
+    (let ((s (gneiss-repl--make-session :root "/tmp/project/" :candidate 3
+                                       :module-list '(("dep" . "/tmp/sibling/dep.gneiss")))))
+      (should (assq (current-buffer) (gneiss-repair--open-sources s nil)))
+      (setq gneiss-repl--staged-session s
+            gneiss-repl--staged-sync (cons 3 (buffer-chars-modified-tick)))
+      ;; Sibling files need not attach to the ancestor's live minor mode.
+      (should-not gneiss-repl--buffer-session)
+      (gneiss-repl--observe s '(committed (candidate 3)))
+      (should-not (assq (current-buffer) (gneiss-repair--open-sources s nil)))
+      (insert "\n")
+      (should (assq (current-buffer) (gneiss-repair--open-sources s nil))))))
+
+(ert-deftest gneiss-repl-mutation-timeout-reconciles ()
+  (let* ((process (make-pipe-process :name "gneiss-timeout-test" :noquery t))
+         (s (gneiss-repl--make-session :process process))
+         (gneiss-repl-request-timeout 0) requests)
+    (unwind-protect
+        (cl-letf (((symbol-function 'process-send-string)
+                   (lambda (_process text)
+                     (let* ((request (gneiss-repl--decode text)) (id (nth 1 request))
+                            (op (nth 2 request)))
+                       (push op requests)
+                       (unless (eq op 'define-form)
+                         (funcall (gethash id (gneiss-repl--session-pending s))
+                                  (pcase op
+                                    ('status '(ok ((gen 7) (open-candidates (9)))))
+                                    ('candidate-status '(ok ((candidate 9) (base-gen 7) (conditions ()))))
+                                    (_ '(ok ()))))))))
+                  ((symbol-function 'gneiss-repl--refresh-prompt) #'ignore)
+                  ((symbol-function 'gneiss-repl--repair-buffer) #'ignore))
+          (should (eq (cadr (should-error (gneiss-repl-request-sync 'define-form nil s)
+                                         :type 'gneiss-repl-error)) 'timeout))
+          (should (gneiss-repl--session-needs-reconciliation s))
+          (gneiss-repl-request-sync 'list-roots nil s)
+          (should (equal (reverse requests) '(define-form status candidate-status list-roots)))
+          (should (= (gneiss-repl--session-generation s) 7))
+          (should (= (gneiss-repl--session-candidate s) 9))
+          (should (= (gneiss-repl--session-base-gen s) 7))
+          (should-not (gneiss-repl--session-needs-reconciliation s)))
+      (delete-process process))))
 
 (provide 'gneiss-repl-test)
 ;;; gneiss-repl-test.el ends here
