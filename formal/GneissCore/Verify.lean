@@ -67,19 +67,23 @@ def ctorScheme (types : TypeEnv) (id : CtorId) : Except String TypeScheme := do
   require (typeDepth body ≤ 1024) "Core nesting depth limit exceeded"
   pure ⟨decl.params, body⟩
 
+/-- One ordered recursive-binding check, shared by execution and semantic proofs. -/
+def recLocalStep (types : TypeEnv) (vars params : List Nat)
+    (envs : Locals × Locals) : CoreRecBinding → Except String (Locals × Locals)
+  | .mk id ty rhs => do
+    match ty, rhs with
+    | .fun _ _, .lam _ _ _ => pure ()
+    | _, _ => throw "Core LetRec requires a function type and syntactic Lam RHS"
+    checkTy types vars ty
+    let mono ← bindLocal envs.1 id ⟨[], ty⟩
+    let poly ← bindLocal envs.2 id ⟨params, ty⟩
+    pure (mono, poly)
+
 def recLocals (types : TypeEnv) (vars : List Nat) (locals : Locals)
     (params : List Nat) (bindings : List CoreRecBinding) : Except String (List Nat × Locals × Locals) := do
   require (!bindings.isEmpty) "empty Core recursive group"
   let innerVars ← extendVars vars params
-  let mut mono := locals
-  let mut poly := locals
-  for .mk id ty rhs in bindings do
-    match ty, rhs with
-    | .fun _ _, .lam _ _ _ => pure ()
-    | _, _ => throw "Core LetRec requires a function type and syntactic Lam RHS"
-    checkTy types innerVars ty
-    mono ← bindLocal mono id ⟨[], ty⟩
-    poly ← bindLocal poly id ⟨params, ty⟩
+  let (mono, poly) ← bindings.foldlM (recLocalStep types innerVars params) (locals, locals)
   pure (innerVars, mono, poly)
 
 def armLocals (types : TypeEnv) (vars : List Nat) (locals : Locals)
@@ -97,6 +101,38 @@ def armLocals (types : TypeEnv) (vars : List Nat) (locals : Locals)
       checkTy types vars ty
       let expected := substTy (substOfList (decl.params.zip args)) field
       require (typeDepth expected ≤ 1024) "Core nesting depth limit exceeded"
+      require (ty == expected) "Core type mismatch"
+      bindLocal inner localId ⟨[], ty⟩) locals
+
+/-- Semantic type application has no executable stack-depth restriction. -/
+def semInstantiate (types : TypeEnv) (vars : List Nat) (scheme : TypeScheme)
+    (args : List CoreType) : Except String CoreType := do
+  require (scheme.vars.length == args.length) "Core type application arity mismatch"
+  args.forM (checkTy types vars)
+  let result := substTy (substOfList (scheme.vars.zip args)) scheme.body
+  checkTy types vars result
+  pure result
+
+/-- Constructor typing is independent of the host's recursion limit. -/
+def semCtorScheme (types : TypeEnv) (id : CtorId) : Except String TypeScheme := do
+  let decl ← (typeDecl types id.ty).toExcept "unknown constructor type"
+  let ctor ← (decl.ctors.find? (fun c => c.id == id)).toExcept "unknown constructor tag"
+  pure ⟨decl.params, ctor.fields.foldr CoreType.fun (.adt id.ty (decl.params.map CoreType.var))⟩
+
+def semArmLocals (types : TypeEnv) (vars : List Nat) (locals : Locals)
+    (scrutineeTy : CoreType) : CoreCaseArm → Except String Locals
+  | .lit lit _ => do
+    require (lit.ty == scrutineeTy) "Core type mismatch"
+    pure locals
+  | .ctor ctor binders _ => do
+    let .adt id args := scrutineeTy | throw "constructor arm over non-ADT"
+    require (id == ctor.ty) "wrong Core constructor arm"
+    let decl ← (typeDecl types id).toExcept "unknown Core TypeId"
+    let c ← (decl.ctors.find? (fun c => c.id == ctor)).toExcept "unknown Core case constructor"
+    require (binders.length == c.fields.length) "Core case field count mismatch"
+    (binders.zip c.fields).foldlM (fun inner ((localId, ty), field) => do
+      checkTy types vars ty
+      let expected := substTy (substOfList (decl.params.zip args)) field
       require (ty == expected) "Core type mismatch"
       bindLocal inner localId ⟨[], ty⟩) locals
 
@@ -128,16 +164,66 @@ def exhaustive (types : TypeEnv) (ty : CoreType) (arms : List CoreCaseArm)
 def armEnv (T : TypeEnv) (vs : List Nat) (L : Locals) (a : CoreType) (arm : CoreCaseArm) : Locals :=
   match armLocals T vs L a arm with | .ok inner => inner | .error _ => []
 
+def semArmEnv (T : TypeEnv) (vs : List Nat) (L : Locals) (a : CoreType) (arm : CoreCaseArm) : Locals :=
+  match semArmLocals T vs L a arm with | .ok inner => inner | .error _ => []
+
+/-- Erasing a successful executable depth check preserves the semantic result. -/
+theorem instantiate_sem (h : instantiate T vs scheme args = .ok ty) :
+    semInstantiate T vs scheme args = .ok ty := by
+  simp only [instantiate, semInstantiate, bind, Except.bind] at *
+  split at h <;> try simp_all
+  split at h <;> try simp_all
+  all_goals try { split at h <;> try simp_all }
+
+theorem ctorScheme_sem {id : CtorId} (h : ctorScheme T id = .ok scheme) :
+    semCtorScheme T id = .ok scheme := by
+  simp only [ctorScheme, semCtorScheme, bind, Except.bind] at *
+  split at h <;> try simp_all
+  split at h <;> try simp_all
+  all_goals try { split at h <;> try simp_all }
+
+private theorem foldlM_refines {f g : α → β → Except String α}
+    (step : ∀ a x b, f a x = .ok b → g a x = .ok b)
+    (xs : List β) (a b : α) (h : xs.foldlM f a = .ok b) :
+    xs.foldlM g a = .ok b := by
+  induction xs generalizing a with
+  | nil => exact h
+  | cons x xs ih =>
+    simp only [List.foldlM_cons, bind, Except.bind] at h ⊢
+    cases hf : f a x with
+    | error e => simp [hf] at h
+    | ok c =>
+      rw [step a x c hf]
+      exact ih c (by simpa [hf] using h)
+
+theorem armLocals_sem (h : armLocals T vs L a arm = .ok inner) :
+    semArmLocals T vs L a arm = .ok inner := by
+  cases arm with
+  | lit l body => exact h
+  | ctor ctor binders body =>
+    cases a <;> simp only [armLocals, semArmLocals] at h ⊢
+    all_goals try { contradiction }
+    simp only [bind, Except.bind] at h ⊢
+    split at h <;> try simp_all
+    split at h <;> try simp_all
+    split at h <;> try simp_all
+    split at h <;> try simp_all
+    apply foldlM_refines (h := h)
+    intro acc item result hstep
+    rcases item with ⟨⟨localId, ty⟩, field⟩
+    split at hstep <;> try simp_all
+    split at hstep <;> try simp_all
+
 /-- Relational rules for explicitly typed Core. Administrative checks do not invoke inference. -/
 inductive HasType (T : TypeEnv) (G : GlobalEnv) : Locals → List Nat → CoreExpr → CoreType → Prop where
   | lit : HasType T G L vs (.lit l) l.ty
-  | localVar {id : Nat} : lookup id L = some s → instantiate T vs s args = .ok ty →
+  | localVar {id : Nat} : lookup id L = some s → semInstantiate T vs s args = .ok ty →
       HasType T G L vs (.localVar id args) ty
-  | globalVar {id : String} : lookup id G = some s → instantiate T vs s args = .ok ty →
+  | globalVar {id : String} : lookup id G = some s → semInstantiate T vs s args = .ok ty →
       HasType T G L vs (.globalVar id args) ty
-  | ctor {id : CtorId} : ctorScheme T id = .ok s → instantiate T vs s args = .ok ty →
+  | ctor {id : CtorId} : semCtorScheme T id = .ok s → semInstantiate T vs s args = .ok ty →
       HasType T G L vs (.ctor id args) ty
-  | prim : primSignature op = some s → instantiate T vs s args = .ok ty →
+  | prim : primSignature op = some s → semInstantiate T vs s args = .ok ty →
       HasType T G L vs (.prim op args) ty
   | lam {id : Nat} : checkTy T vs a = .ok () → bindLocal L id ⟨[], a⟩ = .ok inner →
       HasType T G inner vs body b → HasType T G L vs (.lam id a body) (.fun a b)
@@ -155,8 +241,8 @@ inductive HasType (T : TypeEnv) (G : GlobalEnv) : Locals → List Nat → CoreEx
       HasType T G L vs (.ifExpr c t e) a
   | caseExpr {default : Option CoreExpr} : checkTy T vs a = .ok () → checkTy T vs b = .ok () →
       HasType T G L vs scrutinee a → exhaustive T a arms default = .ok () →
-      (∀ arm ∈ arms, armLocals T vs L a arm = .ok (armEnv T vs L a arm)) →
-      (∀ arm ∈ arms, HasType T G (armEnv T vs L a arm) vs (armBody arm) b) →
+      (∀ arm ∈ arms, semArmLocals T vs L a arm = .ok (semArmEnv T vs L a arm)) →
+      (∀ arm ∈ arms, HasType T G (semArmEnv T vs L a arm) vs (armBody arm) b) →
       (∀ body, default = some body → HasType T G L vs body b) →
       HasType T G L vs (.caseExpr scrutinee a b arms default) b
   | vecLit : checkTy T vs a = .ok () → (∀ e ∈ elems, HasType T G L vs e a) →
@@ -192,19 +278,19 @@ def inferCertified (fuel : Nat) (T : TypeEnv) (G : GlobalEnv) (L : Locals) (vs :
     | .localVar id args =>
       let s ← witnessed ((lookup id L).toExcept "unbound Core local")
       let ty ← witnessed (instantiate T vs s.val args)
-      pure ⟨ty.val, .localVar (by exact optionExcept_ok s.property) ty.property⟩
+      pure ⟨ty.val, .localVar (by exact optionExcept_ok s.property) (instantiate_sem ty.property)⟩
     | .globalVar id args =>
       let s ← witnessed ((lookup id G).toExcept "unknown Core global")
       let ty ← witnessed (instantiate T vs s.val args)
-      pure ⟨ty.val, .globalVar (by exact optionExcept_ok s.property) ty.property⟩
+      pure ⟨ty.val, .globalVar (by exact optionExcept_ok s.property) (instantiate_sem ty.property)⟩
     | .ctor id args =>
       let s ← witnessed (ctorScheme T id)
       let ty ← witnessed (instantiate T vs s.val args)
-      pure ⟨ty.val, .ctor s.property ty.property⟩
+      pure ⟨ty.val, .ctor (ctorScheme_sem s.property) (instantiate_sem ty.property)⟩
     | .prim op args =>
       let s ← witnessed ((primSignature op).toExcept "unknown Core primitive")
       let ty ← witnessed (instantiate T vs s.val args)
-      pure ⟨ty.val, .prim (by exact optionExcept_ok s.property) ty.property⟩
+      pure ⟨ty.val, .prim (by exact optionExcept_ok s.property) (instantiate_sem ty.property)⟩
     | .lam id a body =>
       let ha ← witnessed (checkTy T vs a)
       let inner ← witnessed (bindLocal L id ⟨[], a⟩)
@@ -251,13 +337,13 @@ def inferCertified (fuel : Nat) (T : TypeEnv) (G : GlobalEnv) (L : Locals) (vs :
       let hb ← witnessed (checkTy T vs b)
       let st ← inferCertified fuel T G L vs scrutinee
       let eq ← check (st.val = a) "Core type mismatch"
-      let hs ← allCertified arms (fun arm => armLocals T vs L a arm = .ok (armEnv T vs L a arm) ∧
-        HasType T G (armEnv T vs L a arm) vs (armBody arm) b) (fun arm => do
+      let hs ← allCertified arms (fun arm => semArmLocals T vs L a arm = .ok (semArmEnv T vs L a arm) ∧
+        HasType T G (semArmEnv T vs L a arm) vs (armBody arm) b) (fun arm => do
           let inner ← witnessed (armLocals T vs L a arm)
           let bt ← inferCertified fuel T G inner.val vs (armBody arm)
           let eq ← check (bt.val = b) "Core type mismatch"
-          have hi : armEnv T vs L a arm = inner.val := by simp [armEnv, inner.property]
-          pure ⟨⟨by simpa [hi] using inner.property, by rw [hi]; exact eq.down ▸ bt.property⟩⟩)
+          have hi : semArmEnv T vs L a arm = inner.val := by simp [semArmEnv, armLocals_sem inner.property]
+          pure ⟨⟨by simpa [hi] using armLocals_sem inner.property, by rw [hi]; exact eq.down ▸ bt.property⟩⟩)
       let hd : PLift (∀ body, default = some body → HasType T G L vs body b) ←
         (match default with
         | none => pure ⟨by simp⟩
