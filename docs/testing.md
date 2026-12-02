@@ -293,3 +293,125 @@ Recovery builds only a selected SCC's definition vector; fallbacks never enter
 its inference environment. Missing witnesses are trees built during specialization
 and rendered once. There are no new shrinking/growing sequence-copy loops,
 repeated per-node subtree passes, or hot constant lookup-table allocations.
+
+## Phase 2 milestone 2.3 checkpoint
+
+The language-neutral boundary is covered by `stage6_analysis` P2-7: verified
+Core with hostile global/type/constructor references, sparse constructor tags,
+module/form/parameter/pattern file IDs, and type metadata must fail before
+publication with the exact diagnostic span. `stage6_server` P2-8 runs one
+project/edit/query/root-eval/partial-recovery/repair workflow through an in-process
+self-hosted session, default stdio, and explicit seed stdio. Existing transport
+and Emacs workflows now exercise the self-hosted default. Frontend unit tests
+check shared VM ownership, stable post-request live heap size, and every rich
+diagnostic field. CLI/project cases own frontend flags, environment precedence,
+entry signatures, minimal sysroot fallback, and explicit unavailable errors.
+
+Ordinary CLI/project tests use per-test-thread temporary caches with PID/counter
+names and RAII cleanup. The first serial cutover run spent 53.30 s in the CLI
+suite because its helper disabled caching for every subprocess (including seven
+exit-code cases); that repeated compiler bootstrap did not protect seven distinct
+cache behaviors. P2-4 retains explicit hit/corruption/disable control. Stage 2/3
+tooling subprocess tests explicitly select seed, preserving their original role
+of executing a Gneiss tool on the seed; compiler differential tests and the sole
+three-generation `bootstrap` owner retain self-hosting coverage. The first
+bootstrap emission explicitly selects seed so Stage 0 remains Stage 0 after the
+CLI default changes. No corpus inputs or behavioral assertions were removed.
+
+### Release timing comparison
+
+Measured sequentially on macOS arm64 with rustc 1.91.0-nightly
+(`07d246fc6`, 2025-08-31), after `cargo build --release` (13.70 s build time,
+excluded below). No builds or tests ran concurrently. Each workload used a fresh
+`TemporaryDirectory` cache, with `GNEISS_FRONTEND`, `GNEISS_HOME`, `GNEISS_LIB`,
+and `GNEISS_NO_CACHE` cleared and `GNEISS_CACHE_DIR` pointing inside that directory.
+Cold means an empty artifact cache, not a flushed operating-system file cache.
+Warm CLI values are the median of three subsequent fresh processes; all times
+are wall-clock seconds measured with Python `time.perf_counter()`.
+
+| `target/release/gneiss` workload | Seed | Self-hosted cold cache | Self-hosted warm cache |
+| --- | ---: | ---: | ---: |
+| `check --root tools tools/gneiss/fmt-cli.gneiss` | 0.221464 | 3.327346 | 2.522380 |
+| `check` stdlib-importing script below | 0.032629 | 1.843001 | 1.043049 |
+
+The script imports `gneiss.str` and compiles its dependency closure:
+
+```scheme
+(module app)
+(import gneiss.str as str)
+(define (main args)
+  (if (int= (str-byte-len (str.join "," args)) 0) 0 0))
+```
+
+`serve --stdio --frontend seed|self-hosted` timings use synchronous request/response
+round trips. After a `status` handshake and an initial definition, five successive
+edits change the integer literal in `(define (f x) (+ x N))` in module `user`.
+The table reports medians, excluding startup. `load-module` replaces the complete
+same one-definition module. This measures warm compiler reuse, not incremental
+inference: each edit still compiles the supplied project.
+
+| Warm `serve` request | Seed | Self-hosted |
+| --- | ---: | ---: |
+| `define-form` | 0.000165 | 0.006782 |
+| `load-module` | 0.000185 | 0.006754 |
+
+Startup through the first status response was 0.003299 s (seed) and 0.973370 s
+(self-hosted, cold compiler-service cache). For
+`fmt --check tools/gneiss/fmt-cli.gneiss`, cold cache took **0.103825 s** and the
+median of three warm-cache runs took **0.039816 s**. Formatter and compiler
+artifacts use separate namespaces. Warm artifact caches skip seed inference,
+but still read sources, parse/verify Core, compile bytecode, and initialize the VM;
+self-hosted checks then compile the user's project. These measurements show a
+substantial remaining CLI cost despite fast reuse within a live session.
+
+### Verification and timing audit
+
+The serial `cargo test -- --test-threads=1 --nocapture` run passed **408 tests**,
+with **143.49 s** summed test-binary execution and **3.39 s** incremental build
+reported separately. Clippy passed with warnings denied. Its single suggested
+metadata-iterator improvement (`next_back` instead of `last`) was followed by all
+12 inspection tests and the direct/stdio P2-8 workflow passing again. Debug and
+release builds and Rust formatting checks passed.
+
+The unchanged two-second debug review threshold still flags these distinct
+workloads (wall times rounded):
+
+- Bootstrap: the two self-hosted whole-compiler emissions took 13.464 / 13.435 s;
+  Stage 2 self-check took 6.364 s. Fixed-point and hostile-artifact checks remain
+  shared, with no duplicate bootstrap added.
+- CLI: repeated root options 3.11 s, seven exit-code boundary cases 2.73 s, and
+  the complete positive Stage 0 corpus through Core CLI 4.39 s. They retain real
+  processes and distinct input/argument/exit behavior; cached service startup
+  and verification remain per process. The complete CLI suite fell from 53.30 s
+  to 25.43 s after removing redundant cold-cache setup.
+- Projects: stdlib/root flags 2.23 s, default entry from multiple working
+  directories 2.50 s, transitive dependency/sysroot package cases 7.94 s, and
+  stdio project/stdlib loading 2.44 s. These cover separate root contexts;
+  package opt-in cases compile larger tooling graphs. The external stdlib CLI
+  execution case took 2.13 s, including actual self-hosted compilation.
+- Existing formatter and formatter-CLI differentials took 2.022 / 2.099 s,
+  retaining complete graph compilation and actual-entry execution.
+- Server: three broken-entry startup/repair cases took 3.364 s, manifest restart
+  2.239 s, and P2-8 direct/default-stdio/seed-stdio 2.462 s. Their multiple cold
+  compiler initializations demonstrate startup fallback, restored frontend
+  selection, and direct/transport parity. The warmed requests themselves are
+  small, as the release measurements above show.
+
+These are explicit retained costs, not increased performance budgets. The source
+change in Gneiss adds only the optional entry field and passes it to inference;
+no shrinking sequence loops, repeated subtree passes, constant lookup allocations,
+or duplicated large branches were introduced. Info queries consume stored
+parameter/pattern metadata, and candidate responses reuse recovered type maps.
+Ordered maps preserve determinism; metadata is checked before publication. The
+frozen seed has no semantic edits (only Rust module-order formatting), and
+`examples/basic.gneiss` is unchanged.
+
+All 34 Gneiss files passed `fmt --check`. Strict Emacs byte-compilation and all
+18 mode / 29 REPL ERT tests passed. The mode inventory count was updated from 32
+to 34 to include the prior milestone's diagnostic and service modules; every
+file still undergoes font-lock and parenthesis checks. REPL ERT ran against the
+default self-hosted server with an isolated temporary cache (7.045 s total;
+slowest individual case 1.544 s), without changing timeouts. Generated `.elc`
+files were removed. The six specified live modules contain none of `parser::`,
+`infer::`, `resolve_sources`, or `resolve::groups`; `info.rs` also contains no
+reader/parser calls.

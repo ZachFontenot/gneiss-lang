@@ -501,66 +501,90 @@
 
 (decl compile-project : StrMap String -> Result diag.RichDiagnostic sexp.Doc)
 (define (compile-project sources)
+  (compile-project-entry "" sources))
+
+(decl
+  compile-project-entry
+  :
+  String
+  ->
+  StrMap
+  String
+  ->
+  Result
+  diag.RichDiagnostic
+  sexp.Doc)
+(define (compile-project-entry entry sources)
   (let [(Pair _ loaded) (resolve.resolve-sources sources)]
     (result.and-then
-      (fn [resolved]
-        (result.and-then
-          (fn [program]
-            (result.map
-              (fn [entries]
-                (let [modules (vec.map
-                                (fn [entry]
-                                  (let [(Pair scope _) entry]
-                                    scope))
-                                entries)
-                      types (vec-fold
-                              (fn [out entry]
-                                (let [(Pair _ (Pair types _)) entry]
-                                  (vec.builder-push-all types out)))
-                              vec.builder-empty
-                              entries)
-                      params (vec-fold
-                               (fn [out entry]
-                                 (let [(Pair _ (Pair _ (Pair params _))) entry]
-                                   (vec.builder-push-all params out)))
-                               vec.builder-empty
-                               entries)
-                      binders (vec-fold
+      (fn [loaded-program]
+        (let [resolved (resolve.ResolvedProgram
+                         (resolve.resolved-program-modules loaded-program)
+                         (resolve.resolved-program-types loaded-program)
+                         entry
+                         (resolve.resolved-program-sources loaded-program))]
+          (result.and-then
+            (fn [program]
+              (result.map
+                (fn [entries]
+                  (let [modules (vec.map
+                                  (fn [entry]
+                                    (let [(Pair scope _) entry]
+                                      scope))
+                                  entries)
+                        types (vec-fold
                                 (fn [out entry]
-                                  (let [(Pair _ (Pair _ (Pair _ binders))) entry]
-                                    (vec.builder-push-all binders out)))
+                                  (let [(Pair _ (Pair types _)) entry]
+                                    (vec.builder-push-all types out)))
                                 vec.builder-empty
-                                entries)]
-                  (sexp.tag
-                    "ok"
-                    [(sexp.tag
-                       "entry"
-                       [(sexp.string (resolve.resolved-program-entry resolved))])
-                      (sexp.tag "core" [(sexp.Atom (sexp.format-core program))])
-                      (sexp.tag
-                        "sources"
-                        [(group
-                           (vec.map
-                             (fn [entry]
-                               (let [(Pair file (span.SourceFile _ path text _)) entry]
-                                 (group
-                                   [(sexp.number file)
-                                     (sexp.string path)
-                                     (sexp.number (str-byte-len text))])))
-                             (int-map-entries
-                               (resolve.resolved-program-sources resolved))))])
-                      (sexp.tag "modules" [(group modules)])
-                      (sexp.tag
-                        "type-metadata"
-                        [(group (vec.builder-finish types))])
-                      (sexp.tag
-                        "param-spans"
-                        [(group (vec.builder-finish params))])
-                      (sexp.tag
-                        "pattern-binders"
-                        [(group (vec.builder-finish binders))])])))
-              (result.map-err diag.from-diagnostic (metadata resolved))))
-          (infer.infer resolved)))
+                                entries)
+                        params (vec-fold
+                                 (fn [out entry]
+                                   (let [(Pair _ (Pair _ (Pair params _))) entry]
+                                     (vec.builder-push-all params out)))
+                                 vec.builder-empty
+                                 entries)
+                        binders (vec-fold
+                                  (fn [out entry]
+                                    (let [(Pair _ (Pair _ (Pair _ binders))) entry]
+                                      (vec.builder-push-all binders out)))
+                                  vec.builder-empty
+                                  entries)]
+                    (sexp.tag
+                      "ok"
+                      [(sexp.tag
+                         "entry"
+                         [(sexp.string
+                            (resolve.resolved-program-entry resolved))])
+                        (sexp.tag
+                          "core"
+                          [(sexp.Atom (sexp.format-core program))])
+                        (sexp.tag
+                          "sources"
+                          [(group
+                             (vec.map
+                               (fn [entry]
+                                 (let [(Pair
+                                         file
+                                         (span.SourceFile _ path text _)) entry]
+                                   (group
+                                     [(sexp.number file)
+                                       (sexp.string path)
+                                       (sexp.number (str-byte-len text))])))
+                               (int-map-entries
+                                 (resolve.resolved-program-sources resolved))))])
+                        (sexp.tag "modules" [(group modules)])
+                        (sexp.tag
+                          "type-metadata"
+                          [(group (vec.builder-finish types))])
+                        (sexp.tag
+                          "param-spans"
+                          [(group (vec.builder-finish params))])
+                        (sexp.tag
+                          "pattern-binders"
+                          [(group (vec.builder-finish binders))])])))
+                (result.map-err diag.from-diagnostic (metadata resolved))))
+            (infer.infer resolved))))
       (result.map-err diag.from-diagnostic loaded))))
 
 (decl compile-eval : EvalRequest -> Result diag.RichDiagnostic core.CoreProgram)
@@ -1092,10 +1116,21 @@
       (match (form-kind request)
         ["compile-project"
           (result.and-then
-            compile-project
+            (fn [entry]
+              (result.and-then
+                (compile-project-entry entry)
+                (result.map-err
+                  diag.from-diagnostic
+                  (field
+                    request
+                    fields
+                    "sources"
+                    (decode-map sexp.decode-string)))))
             (result.map-err
               diag.from-diagnostic
-              (field request fields "sources" (decode-map sexp.decode-string))))]
+              (match (str-map-get "entry" fields)
+                [None (Ok "")]
+                [(Some node) (sexp.decode-string node)])))]
         ["compile-eval"
           (result.and-then
             (fn [request]

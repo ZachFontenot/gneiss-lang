@@ -562,35 +562,7 @@ impl LiveSession {
                 len: m.source.len(),
             });
         }
-        // Core lambda spans identify their surface forms; parameter tokens are
-        // recovered lexically, without parsing or inferring a new program.
-        fn parameters(forms: &[crate::syntax::lexer::Sexp], out: &mut BTreeMap<Span, Vec<Span>>) {
-            use crate::syntax::lexer::SexpKind;
-            for form in forms {
-                if let SexpKind::List(_, parts) = &form.kind {
-                    if let Some(head) = parts.first().and_then(|p| p.atom()) {
-                        if matches!(head, "fn" | "define" | "define-fn") {
-                            if let Some(crate::syntax::lexer::Sexp {
-                                kind: SexpKind::List(_, params),
-                                ..
-                            }) = parts.get(1)
-                            {
-                                let skip = usize::from(head != "fn");
-                                out.insert(
-                                    form.span,
-                                    params.iter().skip(skip).map(|p| p.span).collect(),
-                                );
-                            }
-                        }
-                    }
-                    parameters(parts, out);
-                }
-            }
-        }
-        let mut binder_spans = BTreeMap::new();
-        if let Ok(forms) = crate::syntax::lexer::read(m.file_id, &m.source) {
-            parameters(&forms, &mut binder_spans);
-        }
+        let binder_spans = &m.param_spans;
         let mut best: Option<TypeAtInfo> = None;
         let mut expression_types = BTreeMap::new();
         for d in &self.core.defs {
@@ -750,89 +722,18 @@ impl LiveSession {
     }
 }
 
-/// Source patterns retain binder and constructor token spans which Core's flat
-/// decision trees intentionally omit. Their types come only from verified Core.
-fn visit_source_patterns(
-    module: &super::LoadedModule,
-    visit: &mut impl FnMut(&crate::syntax::ast::Pattern, Span, Option<usize>),
-) {
-    use crate::syntax::{ast::*, parser};
-    fn body(b: &Body, visit: &mut impl FnMut(&Pattern, Span, Option<usize>)) {
-        for d in &b.defs {
-            expr(&d.value, visit);
-        }
-        for e in &b.exprs {
-            expr(e, visit);
-        }
-    }
-    fn expr(e: &Expr, visit: &mut impl FnMut(&Pattern, Span, Option<usize>)) {
-        match &e.kind {
-            ExprKind::Fn(_, b) => body(b, visit),
-            ExprKind::MatchFn(clauses) => {
-                for c in clauses {
-                    for (index, p) in c.patterns.iter().enumerate() {
-                        visit(p, e.span, Some(index));
-                    }
-                    body(&c.body, visit);
-                }
-            }
-            ExprKind::Match(e, clauses) => {
-                expr(e, visit);
-                for c in clauses {
-                    visit(&c.pattern, e.span, None);
-                    body(&c.body, visit);
-                }
-            }
-            ExprKind::Let(bindings, b) => {
-                for (p, e) in bindings {
-                    visit(p, e.span, None);
-                    expr(e, visit);
-                }
-                body(b, visit);
-            }
-            ExprKind::Vec(es) | ExprKind::Pipeline(es) => {
-                for e in es {
-                    expr(e, visit);
-                }
-            }
-            ExprKind::App(a, b) => {
-                expr(a, visit);
-                expr(b, visit);
-            }
-            ExprKind::If(a, b, c) => {
-                expr(a, visit);
-                expr(b, visit);
-                expr(c, visit);
-            }
-            ExprKind::Ascribe(e, _) => expr(e, visit),
-            ExprKind::Lit(_) | ExprKind::Var(_) => {}
-        }
-    }
-    if let Ok(ast) = parser::parse(module.file_id, &module.source) {
-        for d in &ast.defs {
-            expr(&d.value, visit);
-        }
-    }
-}
+/// Pattern metadata retains tokens omitted by Core's flat decision trees.
 fn pattern_references(module: &super::LoadedModule, target: TypeId) -> Vec<Span> {
-    use crate::syntax::ast::{Pattern, PatternKind};
-    fn pattern(p: &Pattern, scope: &super::LoadedModule, target: TypeId, out: &mut Vec<Span>) {
-        if let PatternKind::Ctor(name, children) = &p.kind {
-            if matches!(scope.values.get(name),Some(ValueRef::Ctor(id)) if id.ty==target) {
-                let source = &scope.source[p.span.start as usize..p.span.end as usize];
-                let start = p.span.start as usize + source.find(name).unwrap_or(0);
-                out.push(Span::new(p.span.file_id, start, start + name.len()));
-            }
-            for p in children {
-                pattern(p, scope, target, out);
-            }
-        }
-    }
-    let mut spans = Vec::new();
-    visit_source_patterns(module, &mut |p, _, _| {
-        pattern(p, module, target, &mut spans)
-    });
-    spans
+    module
+        .pattern_binders
+        .iter()
+        .filter_map(|entry| match entry {
+            super::PatternEntry::Constructor {
+                ctor, token_span, ..
+            } if ctor.ty == target => Some(*token_span),
+            _ => None,
+        })
+        .collect()
 }
 fn pattern_type_at(
     module: &super::LoadedModule,
@@ -840,70 +741,49 @@ fn pattern_type_at(
     expression_types: &BTreeMap<Span, CoreType>,
     types: &BTreeMap<TypeId, CoreTypeDecl>,
 ) -> Option<(Span, CoreType)> {
-    use crate::syntax::ast::{Pattern, PatternKind};
-    fn find(
-        p: &Pattern,
-        ty: &CoreType,
-        offset: usize,
-        module: &super::LoadedModule,
-        types: &BTreeMap<TypeId, CoreTypeDecl>,
-    ) -> Option<(Span, CoreType)> {
-        if !contains(p.span, offset) {
-            return None;
-        }
-        match &p.kind {
-            PatternKind::Bind(_, _) | PatternKind::Wild => Some((p.span, ty.clone())),
-            PatternKind::Ctor(name, children) => {
-                let ValueRef::Ctor(id) = module.values.get(name)? else {
+    module
+        .pattern_binders
+        .iter()
+        .filter_map(|entry| {
+            let super::PatternEntry::Binder {
+                span,
+                source_span,
+                arg_index,
+                steps,
+                ..
+            } = entry
+            else {
+                return None;
+            };
+            if !contains(*span, offset) {
+                return None;
+            }
+            let mut ty = expression_types.get(source_span)?.clone();
+            if let Some(index) = arg_index {
+                for _ in 0..*index {
+                    let CoreType::Fun(_, result) = ty else {
+                        return None;
+                    };
+                    ty = *result;
+                }
+                let CoreType::Fun(argument, _) = ty else {
                     return None;
                 };
+                ty = *argument;
+            }
+            for step in steps {
                 let CoreType::Adt(_, args) = ty else {
                     return None;
                 };
-                let decl = types.get(&id.ty)?;
-                let ctor = decl.ctors.iter().find(|c| c.id == *id)?;
-                let substitutions = decl
-                    .params
-                    .iter()
-                    .copied()
-                    .zip(args.iter().cloned())
-                    .collect();
-                children.iter().zip(&ctor.fields).find_map(|(p, field)| {
-                    find(
-                        p,
-                        &crate::types::lower::substitute(field, &substitutions),
-                        offset,
-                        module,
-                        types,
-                    )
-                })
+                let decl = types.get(&step.ctor.ty)?;
+                let ctor = decl.ctors.iter().find(|ctor| ctor.id == step.ctor)?;
+                let substitutions = decl.params.iter().copied().zip(args).collect();
+                ty = crate::types::lower::substitute(
+                    ctor.fields.get(step.field_index)?,
+                    &substitutions,
+                );
             }
-            PatternKind::Lit(_) => None,
-        }
-    }
-    let mut found = None;
-    visit_source_patterns(module, &mut |p, span, argument| {
-        if !contains(p.span, offset) {
-            return;
-        }
-        let Some(mut ty) = expression_types.get(&span) else {
-            return;
-        };
-        if let Some(index) = argument {
-            for _ in 0..index {
-                let CoreType::Fun(_, b) = ty else {
-                    return;
-                };
-                ty = b;
-            }
-            let CoreType::Fun(a, _) = ty else {
-                return;
-            };
-            ty = a;
-        }
-        if let Some(result) = find(p, ty, offset, module, types) {
-            found = Some(result);
-        }
-    });
-    found
+            Some((*span, ty))
+        })
+        .next_back()
 }

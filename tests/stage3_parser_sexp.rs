@@ -339,7 +339,12 @@ fn all_compiler_modules_are_self_formatted() {
     let start = std::time::Instant::now();
     let paths = compiler_modules();
     let output = Command::new(env!("CARGO_BIN_EXE_gneiss"))
-        .args(["run", "--root"])
+        .env_remove("GNEISS_FRONTEND")
+        .env_remove("GNEISS_HOME")
+        .env_remove("GNEISS_LIB")
+        .env_remove("GNEISS_CACHE_DIR")
+        .env("GNEISS_NO_CACHE", "1")
+        .args(["run", "--frontend", "seed", "--root"])
         .arg(root().join("compiler"))
         .arg("--root")
         .arg(root().join("tools"))

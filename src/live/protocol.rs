@@ -297,7 +297,7 @@ fn repair_error(
             field("candidate", number(candidate.0)),
             field(
                 "conditions",
-                conditions(session, &session.candidates[candidate].sources, c)
+                conditions(session, &session.candidates[candidate], c)
             )
         ),
         RepairError::InvalidReplacement { diagnostic, root } => {
@@ -579,7 +579,7 @@ fn dispatch(s: &mut LiveSession, r: &Request) -> WireResult<String> {
                 field("candidate", number(id.0)),
                 field("base-gen", number(c.base_gen.0)),
                 field("status", status(c.status)),
-                field("conditions", conditions(s, &c.sources, &c.conditions))
+                field("conditions", conditions(s, c, &c.conditions))
             )
         }
         "describe-symbol" => symbol(

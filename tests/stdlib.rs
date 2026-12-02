@@ -332,6 +332,11 @@ fn s2_p3_external_cli_imports_stdlib() {
       (define (main args) (io-println (s.join "," (v.map int->str (v.range 1 4)))) 0)"##,
     );
     let output = Command::new(env!("CARGO_BIN_EXE_gneiss"))
+        .env_remove("GNEISS_FRONTEND")
+        .env_remove("GNEISS_HOME")
+        .env_remove("GNEISS_LIB")
+        .env_remove("GNEISS_CACHE_DIR")
+        .env("GNEISS_NO_CACHE", "1")
         .args(["run", "--root"])
         .arg(root())
         .arg(file.path())

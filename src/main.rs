@@ -2,13 +2,19 @@ use gneiss::{
     cache,
     core::{ir::DefId, sexp, verify},
     diag::{render_diagnostic, Diagnostic},
-    live::{LiveServer, LiveSession, ManifestStore},
+    live::{
+        frontend::{validate_compiled_project, Frontend, SeedFrontend, SelfHostedFrontend},
+        LiveServer, LiveSession, ManifestStore,
+    },
     project, resolve,
+    resolve::SourceFile,
+    span::Span,
+    syntax::lexer::{self, Delimiter, SexpKind},
     types::infer,
     vm::{compile, host_io::StdHostIo, vm::Vm},
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     env, fs,
     io::{self, Write},
     path::{Path, PathBuf},
@@ -37,6 +43,8 @@ fn execute() -> Result<i64, String> {
     let mut roots = Vec::new();
     let mut sysroot_path = None;
     let mut include_stdlib = true;
+    let mut frontend_choice = None;
+    let mut no_cache = false;
     let mut file = None;
     let mut program_args = Vec::new();
     while let Some(arg) = args.next() {
@@ -54,8 +62,9 @@ fn execute() -> Result<i64, String> {
                     roots.push(PathBuf::from(value));
                 }
             }
+            "--frontend" => parse_frontend_option(&mut args, &mut frontend_choice)?,
             "--no-stdlib" => include_stdlib = false,
-            "--no-cache" => {}
+            "--no-cache" => no_cache = true,
             "--" if command == "run" => {
                 program_args.extend(args);
                 break;
@@ -66,6 +75,7 @@ fn execute() -> Result<i64, String> {
         }
     }
     let sysroot = project::discover_sysroot(sysroot_path.as_deref())?;
+    let frontend = select_frontend(frontend_choice, &sysroot, include_stdlib)?;
     let cwd = env::current_dir().map_err(|error| error.to_string())?;
     let project = project::resolve_roots(
         file.as_deref(),
@@ -76,11 +86,26 @@ fn execute() -> Result<i64, String> {
     )?;
     let file = file.or(project.entry).ok_or("missing entry file")?;
     let roots = project.roots;
-    let mut sources = Vec::new();
-    let resolved = resolve::load_with_sources(Path::new(&file), &roots, &mut sources)
-        .map_err(|e| render_diagnostic(&e, &sources))?;
-    let render = |e: Diagnostic| render_diagnostic(&e, &resolved.sources);
-    let core = infer::infer(&resolved).map_err(render)?;
+    let (core, entry, sources) = if frontend {
+        let (sources, entry) = collect_sources(&file, &roots)?;
+        let source_files = source_files(&sources);
+        let frontend =
+            SelfHostedFrontend::new(&sysroot, no_cache).map_err(|error| error.to_string())?;
+        let compiled = frontend
+            .compile_entry(&sources, &entry)
+            .map_err(|error| render_diagnostic(&error, &source_files))?;
+        validate_compiled_project(&compiled)
+            .map_err(|error| render_diagnostic(&error, &compiled.sources))?;
+        (compiled.core, compiled.entry, compiled.sources)
+    } else {
+        let mut sources = Vec::new();
+        let resolved = resolve::load_with_sources(&file, &roots, &mut sources)
+            .map_err(|error| render_diagnostic(&error, &sources))?;
+        let core = infer::infer(&resolved)
+            .map_err(|error| render_diagnostic(&error, &resolved.sources))?;
+        (core, resolved.entry, resolved.sources)
+    };
+    let render = |error: Diagnostic| render_diagnostic(&error, &sources);
     verify::verify(&core).map_err(render)?;
     if command == "emit-core" {
         print!("{}", sexp::format_core(&core));
@@ -93,7 +118,7 @@ fn execute() -> Result<i64, String> {
     }
     let mut vm = Vm::new(program);
     vm.set_host_io(Rc::new(StdHostIo));
-    vm.run(&DefId(format!("{}.main", resolved.entry)), &program_args)
+    vm.run(&DefId(format!("{entry}.main")), &program_args)
         .map_err(|trap| render(Diagnostic::new(trap.span, trap.message).with_title("RUNTIME TRAP")))
 }
 fn execute_serve(mut args: impl Iterator<Item = String>) -> Result<i64, String> {
@@ -102,6 +127,7 @@ fn execute_serve(mut args: impl Iterator<Item = String>) -> Result<i64, String> 
     let mut roots = Vec::new();
     let mut sysroot_path = None;
     let mut include_stdlib = true;
+    let mut frontend_choice = None;
     let mut no_cache = false;
     let mut manifest = None;
     let mut entry = None;
@@ -113,6 +139,7 @@ fn execute_serve(mut args: impl Iterator<Item = String>) -> Result<i64, String> 
                 }
                 stdio = true;
             }
+            "--frontend" => parse_frontend_option(&mut args, &mut frontend_choice)?,
             "--no-stdlib" => include_stdlib = false,
             "--no-cache" => no_cache = true,
             "--listen" | "--root" | "-I" | "--manifest" | "--sysroot" => {
@@ -151,6 +178,7 @@ fn execute_serve(mut args: impl Iterator<Item = String>) -> Result<i64, String> 
         return Err("serve requires exactly one of --stdio or --listen <addr>".into());
     }
     let sysroot = project::discover_sysroot(sysroot_path.as_deref())?;
+    let frontend = select_frontend(frontend_choice, &sysroot, include_stdlib)?;
     let cwd = env::current_dir().map_err(|error| error.to_string())?;
     let project = project::resolve_roots(
         entry.as_deref().map(Path::new),
@@ -165,9 +193,14 @@ fn execute_serve(mut args: impl Iterator<Item = String>) -> Result<i64, String> 
             .entry
             .map(|path| path.to_string_lossy().into_owned())
     });
+    let frontend: Rc<dyn Frontend> = if frontend {
+        Rc::new(SelfHostedFrontend::new(&sysroot, no_cache).map_err(|error| error.to_string())?)
+    } else {
+        Rc::new(SeedFrontend)
+    };
     let restored = manifest
         .as_ref()
-        .map(ManifestStore::load)
+        .map(|store| store.load(frontend.clone()))
         .transpose()
         .map_err(|error| error.to_string())?
         .flatten();
@@ -181,27 +214,29 @@ fn execute_serve(mut args: impl Iterator<Item = String>) -> Result<i64, String> 
                     // programs belong in the live repair workflow.
                     let entry_text =
                         fs::read_to_string(&entry).map_err(|error| format!("{entry}: {error}"))?;
-                    let sources = match resolve::load_with_roots(Path::new(&entry), &roots) {
-                        Ok(program) => program
-                            .sources
-                            .into_iter()
-                            .map(|source| (source.path.to_string_lossy().into_owned(), source.text))
-                            .collect(),
+                    let sources = match collect_sources(Path::new(&entry), &roots) {
+                        Ok((sources, _)) => sources,
                         Err(_) => BTreeMap::from([(entry, entry_text)]),
                     };
-                    match LiveSession::from_sources(sources.clone()) {
+                    match LiveSession::from_sources_with_frontend(sources.clone(), frontend.clone())
+                    {
                         Ok(session) => session,
                         Err(_) => {
-                            let mut session = LiveSession::from_sources(default_sources())
-                                .map_err(|error| error.to_string())?;
+                            let mut session = LiveSession::from_sources_with_frontend(
+                                default_sources(),
+                                frontend.clone(),
+                            )
+                            .map_err(|error| error.to_string())?;
                             session.set_search_roots(roots.clone());
                             session.load_project(sources);
                             session
                         }
                     }
                 }
-                None => LiveSession::from_sources(default_sources())
-                    .map_err(|error| error.to_string())?,
+                None => {
+                    LiveSession::from_sources_with_frontend(default_sources(), frontend.clone())
+                        .map_err(|error| error.to_string())?
+                }
             };
             if let Some(manifest) = &manifest {
                 manifest.save(&session).map_err(|error| error.to_string())?;
@@ -229,6 +264,145 @@ fn execute_serve(mut args: impl Iterator<Item = String>) -> Result<i64, String> 
     }
     Ok(0)
 }
+fn parse_frontend_option(
+    args: &mut impl Iterator<Item = String>,
+    choice: &mut Option<String>,
+) -> Result<(), String> {
+    let value = args
+        .next()
+        .filter(|value| !value.starts_with('-'))
+        .ok_or("missing value for --frontend (expected self-hosted or seed)")?;
+    if choice.replace(value).is_some() {
+        return Err("duplicate --frontend option".into());
+    }
+    Ok(())
+}
+
+// False retains the explicit Stage 0 file-loader path for bootstrap artifacts.
+fn select_frontend(
+    choice: Option<String>,
+    sysroot: &project::Sysroot,
+    include_stdlib: bool,
+) -> Result<bool, String> {
+    let choice = choice.or_else(|| env::var("GNEISS_FRONTEND").ok());
+    let use_self_hosted = match choice.as_deref() {
+        Some("seed") => false,
+        Some("self-hosted") => true,
+        Some(value) => {
+            return Err(format!(
+                "invalid frontend {value:?}; expected self-hosted or seed"
+            ))
+        }
+        None => include_stdlib && sysroot.compiler.is_some() && sysroot.tools.is_some(),
+    };
+    if use_self_hosted {
+        if sysroot.compiler.is_none() || sysroot.tools.is_none() {
+            return Err("self-hosted frontend requires sysroot packages compiler and tools".into());
+        }
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+fn source_files(sources: &BTreeMap<String, String>) -> Vec<SourceFile> {
+    sources
+        .iter()
+        .map(|(path, text)| SourceFile {
+            path: path.into(),
+            text: text.clone(),
+        })
+        .collect()
+}
+
+// File discovery reads headers only. All language semantics belong to Frontend.
+fn source_headers(text: &str) -> Result<(String, Vec<(String, Span)>), Diagnostic> {
+    let forms = lexer::read(0, text)?;
+    let mut module = String::new();
+    let mut imports = Vec::new();
+    for form in forms {
+        if let SexpKind::List(Delimiter::Paren, fields) = &form.kind {
+            match fields.first().and_then(|field| field.atom()) {
+                Some("module") => {
+                    if let Some(name) = fields.get(1).and_then(|field| field.atom()) {
+                        module = name.into();
+                    }
+                }
+                Some("import") => {
+                    if let Some(name) = fields.get(1).and_then(|field| field.atom()) {
+                        imports.push((name.into(), form.span));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok((module, imports))
+}
+
+fn collect_sources(
+    entry: &Path,
+    extra_roots: &[PathBuf],
+) -> Result<(BTreeMap<String, String>, String), String> {
+    let text =
+        fs::read_to_string(entry).map_err(|error| format!("{}: {error}", entry.display()))?;
+    let render = |error: Diagnostic, path: &Path, text: &str| {
+        render_diagnostic(
+            &error,
+            &[SourceFile {
+                path: path.into(),
+                text: text.into(),
+            }],
+        )
+    };
+    let (entry_name, _) = source_headers(&text).map_err(|error| render(error, entry, &text))?;
+    let parent = entry.parent().unwrap_or(Path::new("."));
+    let mut roots = vec![parent.to_path_buf()];
+    let mut root = parent.to_path_buf();
+    for _ in 1..entry_name.split('.').count() {
+        if let Some(parent) = root.parent() {
+            root = parent.to_path_buf();
+        }
+    }
+    if !roots.contains(&root) {
+        roots.push(root);
+    }
+    for root in extra_roots {
+        if !roots.contains(root) {
+            roots.push(root.clone());
+        }
+    }
+    let mut sources = BTreeMap::new();
+    let mut seen = BTreeSet::from([entry_name.clone()]);
+    let mut pending = vec![(entry.to_path_buf(), text)];
+    while let Some((path, text)) = pending.pop() {
+        let (_, imports) = source_headers(&text).map_err(|error| render(error, &path, &text))?;
+        for (name, span) in imports {
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            let relative = format!("{}.gneiss", name.replace('.', "/"));
+            let imported = roots
+                .iter()
+                .map(|root| root.join(&relative))
+                .find(|path| path.is_file())
+                .ok_or_else(|| {
+                    render(
+                        Diagnostic::new(span, format!("module file not found: {relative}"))
+                            .with_title("UNKNOWN MODULE"),
+                        &path,
+                        &text,
+                    )
+                })?;
+            let imported_text = fs::read_to_string(&imported)
+                .map_err(|error| render(Diagnostic::new(span, error.to_string()), &path, &text))?;
+            pending.push((imported, imported_text));
+        }
+        sources.insert(path.to_string_lossy().into_owned(), text);
+    }
+    Ok((sources, entry_name))
+}
+
 fn execute_fmt(mut args: impl Iterator<Item = String>) -> Result<i64, String> {
     let mut sysroot_path = None;
     let mut no_cache = false;

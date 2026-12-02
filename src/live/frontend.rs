@@ -1,0 +1,1342 @@
+//! Language-neutral compiler service and independently checked metadata.
+use super::store::{LoadedModule, TopLevelForm, TypeMetadata};
+use crate::{
+    cache,
+    core::{ir::*, sexp, verify},
+    diag::{Diagnostic, Result},
+    project::Sysroot,
+    resolve::{self, SourceFile, ValueRef},
+    span::{FileId, Span},
+    syntax::{
+        ast,
+        lexer::{self, Sexp, SexpKind},
+        parser,
+    },
+    types::infer,
+    vm::{
+        compile,
+        heap::{Object, Value},
+        host_io::SandboxHostIo,
+        vm::Vm,
+    },
+};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+    rc::Rc,
+};
+#[derive(Clone, Debug)]
+pub struct PatternStep {
+    pub ctor: CtorId,
+    pub field_index: usize,
+}
+#[derive(Clone, Debug)]
+pub enum PatternEntry {
+    Binder {
+        name: String,
+        span: Span,
+        source_span: Span,
+        arg_index: Option<usize>,
+        steps: Vec<PatternStep>,
+    },
+    Constructor {
+        name: String,
+        token_span: Span,
+        source_span: Span,
+        arg_index: Option<usize>,
+        steps: Vec<PatternStep>,
+        ctor: CtorId,
+    },
+}
+#[derive(Clone, Debug)]
+pub struct CompiledProject {
+    pub core: CoreProgram,
+    pub entry: String,
+    pub sources: Vec<SourceFile>,
+    pub modules: BTreeMap<String, LoadedModule>,
+    pub type_metadata: BTreeMap<TypeId, TypeMetadata>,
+}
+pub struct EvalRequest<'a> {
+    pub module: &'a str,
+    pub expr_source: &'a str,
+    pub file_id: FileId,
+    pub module_scope: &'a LoadedModule,
+    pub type_decls: &'a [CoreTypeDecl],
+    pub globals: &'a BTreeMap<DefId, TypeScheme>,
+    pub roots: &'a BTreeMap<DefId, TypeScheme>,
+}
+#[derive(Default)]
+pub struct PartialAnalysis {
+    pub schemes: BTreeMap<DefId, TypeScheme>,
+    pub types: BTreeMap<TypeId, CoreTypeDecl>,
+    pub failed_defs: BTreeMap<DefId, Diagnostic>,
+    pub errors: Vec<Diagnostic>,
+}
+pub trait Frontend {
+    fn compile_project(&self, sources: &BTreeMap<String, String>) -> Result<CompiledProject>;
+    fn compile_entry(
+        &self,
+        sources: &BTreeMap<String, String>,
+        entry_module: &str,
+    ) -> Result<CompiledProject> {
+        let mut result = self.compile_project(sources)?;
+        result.entry = entry_module.into();
+        Ok(result)
+    }
+    fn compile_eval(&self, req: &EvalRequest<'_>) -> Result<CoreProgram>;
+    fn recover_project(
+        &self,
+        sources: &BTreeMap<String, String>,
+        fallback_schemes: &BTreeMap<DefId, TypeScheme>,
+    ) -> PartialAnalysis;
+}
+pub fn validate_compiled_project(project: &CompiledProject) -> Result<()> {
+    verify::verify(&project.core)?;
+    let defs: BTreeSet<_> = project.core.defs.iter().map(|d| &d.id).collect();
+    let types: BTreeMap<_, _> = project
+        .core
+        .types
+        .iter()
+        .map(|t| (t.id, t.ctors.len()))
+        .collect();
+    let constructors: BTreeMap<_, _> = project
+        .core
+        .types
+        .iter()
+        .flat_map(|t| t.ctors.iter().map(|c| (c.id, c)))
+        .collect();
+    let check_span = |span: Span| {
+        if span.file_id as usize >= project.sources.len() {
+            Err(Diagnostic::new(
+                span,
+                "frontend metadata references an out-of-bounds FileId",
+            ))
+        } else {
+            Ok(())
+        }
+    };
+    let check_type = |id: &TypeId| {
+        if types.contains_key(id) {
+            Ok(())
+        } else {
+            Err(Diagnostic::new(
+                Span::default(),
+                "frontend metadata references a nonexistent TypeId",
+            ))
+        }
+    };
+    let check_ctor = |id: &CtorId| {
+        if types
+            .get(&id.ty)
+            .is_some_and(|count| (id.tag as usize) < *count)
+            && constructors.contains_key(id)
+        {
+            Ok(())
+        } else {
+            Err(Diagnostic::new(
+                Span::default(),
+                "frontend metadata references a nonexistent CtorId",
+            ))
+        }
+    };
+    for module in project.modules.values() {
+        check_span(Span::new(module.file_id, 0, 0))?;
+        for value in module.values.values() {
+            match value {
+                ValueRef::Global(id) if !defs.contains(id) => {
+                    return Err(Diagnostic::new(
+                        Span::default(),
+                        "frontend metadata references a nonexistent DefId",
+                    ))
+                }
+                ValueRef::Ctor(id) => check_ctor(id)?,
+                _ => {}
+            }
+        }
+        for (id, _) in module.types.values() {
+            check_type(id)?;
+        }
+        for form in &module.forms {
+            check_span(form.span)?;
+        }
+        for (span, params) in &module.param_spans {
+            check_span(*span)?;
+            for span in params {
+                check_span(*span)?;
+            }
+        }
+        for entry in &module.pattern_binders {
+            let (span, source_span, steps) = match entry {
+                PatternEntry::Binder {
+                    span,
+                    source_span,
+                    steps,
+                    ..
+                } => (*span, *source_span, steps),
+                PatternEntry::Constructor {
+                    token_span,
+                    source_span,
+                    steps,
+                    ctor,
+                    ..
+                } => {
+                    check_ctor(ctor)?;
+                    (*token_span, *source_span, steps)
+                }
+            };
+            check_span(span)?;
+            check_span(source_span)?;
+            for step in steps {
+                check_ctor(&step.ctor)?;
+                let ctor = constructors[&step.ctor];
+                if step.field_index >= ctor.fields.len() {
+                    return Err(Diagnostic::new(
+                        span,
+                        "frontend metadata references an invalid constructor field",
+                    ));
+                }
+            }
+        }
+    }
+    for id in project.type_metadata.keys() {
+        check_type(id)?;
+    }
+    Ok(())
+}
+#[derive(Default)]
+pub struct SeedFrontend;
+impl SeedFrontend {
+    fn project(&self, sources: &BTreeMap<String, String>, entry: &str) -> Result<CompiledProject> {
+        let mut resolved = resolve::resolve_sources(sources)?;
+        resolved.entry = entry.into();
+        let core = infer::infer(&resolved)?;
+        let (modules, type_metadata) = module_metadata(&resolved)?;
+        Ok(CompiledProject {
+            core,
+            entry: entry.into(),
+            sources: resolved.sources,
+            modules,
+            type_metadata,
+        })
+    }
+}
+impl Frontend for SeedFrontend {
+    fn compile_project(&self, sources: &BTreeMap<String, String>) -> Result<CompiledProject> {
+        self.project(sources, "")
+    }
+    fn compile_entry(
+        &self,
+        sources: &BTreeMap<String, String>,
+        entry: &str,
+    ) -> Result<CompiledProject> {
+        self.project(sources, entry)
+    }
+    fn compile_eval(&self, req: &EvalRequest<'_>) -> Result<CoreProgram> {
+        let forms = lexer::read(req.file_id, req.expr_source)?;
+        if forms.len() != 1 {
+            return Err(Diagnostic::new(
+                Span::new(req.file_id, 0, req.expr_source.len()),
+                "eval requires one expression",
+            ));
+        }
+        let expression = parser::expr(&forms[0])?;
+        let span = expression.span;
+        let mut values = req.module_scope.values.clone();
+        let mut globals = req.globals.clone();
+        for (name, scheme) in req.roots {
+            let id = DefId(format!("$root.{}", name.0));
+            values.insert(name.0.clone(), ValueRef::Global(id.clone()));
+            globals.insert(id, scheme.clone());
+        }
+        let program = resolve::Program {
+            modules: vec![resolve::ResolvedModule {
+                name: req.module.into(),
+                defs: vec![ast::Definition {
+                    name: "$eval".into(),
+                    annotation: None,
+                    decl_span: None,
+                    value: expression,
+                    span,
+                }],
+                values,
+                types: req.module_scope.types.clone(),
+            }],
+            types: req.type_decls.to_vec(),
+            entry: String::new(),
+            sources: vec![],
+        };
+        infer::infer_with_globals(&program, &globals)
+    }
+    fn recover_project(
+        &self,
+        sources: &BTreeMap<String, String>,
+        fallback: &BTreeMap<DefId, TypeScheme>,
+    ) -> PartialAnalysis {
+        recover_seed(sources, fallback)
+    }
+}
+pub fn module_metadata(
+    resolved: &resolve::Program,
+) -> Result<(
+    BTreeMap<String, LoadedModule>,
+    BTreeMap<TypeId, TypeMetadata>,
+)> {
+    use crate::syntax::{
+        lexer::{self, SexpKind},
+        parser,
+    };
+    let scopes: BTreeMap<_, _> = resolved
+        .modules
+        .iter()
+        .map(|m| (m.name.as_str(), m))
+        .collect();
+    let type_ids: BTreeMap<_, _> = resolved
+        .types
+        .iter()
+        .map(|t| (t.name.as_str(), t.id))
+        .collect();
+    let mut modules = BTreeMap::new();
+    let mut metadata = BTreeMap::new();
+    for (index, source) in resolved.sources.iter().enumerate() {
+        let file_id = index as FileId;
+        let ast = parser::parse(file_id, &source.text)?;
+        let scope = scopes.get(ast.name.as_str()).ok_or_else(|| {
+            Diagnostic::new(ast.span, format!("missing resolved module {}", ast.name))
+        })?;
+        let docs = super::splice::docs(file_id, &source.text)?;
+        for ty in &ast.types {
+            let canonical = format!("{}.{}", ast.name, ty.name);
+            let id = type_ids.get(canonical.as_str()).ok_or_else(|| {
+                Diagnostic::new(ty.span, format!("missing resolved type {canonical}"))
+            })?;
+            metadata.insert(
+                *id,
+                TypeMetadata {
+                    is_record: ty.record_fields.is_some(),
+                    doc: docs.get(&ty.name).cloned(),
+                    record_fields: ty.record_fields.clone().unwrap_or_default(),
+                    module: ast.name.clone(),
+                },
+            );
+        }
+        let forms = lexer::read(file_id, &source.text)?
+            .into_iter()
+            .map(|form| {
+                let (kind, name) = match &form.kind {
+                    SexpKind::List(_, parts) => {
+                        let kind = parts
+                            .first()
+                            .and_then(|p| p.atom())
+                            .unwrap_or("")
+                            .to_owned();
+                        let name = match parts.get(1).map(|p| &p.kind) {
+                            Some(SexpKind::Atom(name)) => Some(name.clone()),
+                            Some(SexpKind::List(_, names)) => {
+                                names.first().and_then(|p| p.atom()).map(str::to_owned)
+                            }
+                            _ => None,
+                        };
+                        (kind, name)
+                    }
+                    _ => (String::new(), None),
+                };
+                TopLevelForm {
+                    kind,
+                    name,
+                    span: form.span,
+                }
+            })
+            .collect();
+        modules.insert(
+            ast.name.clone(),
+            LoadedModule {
+                source: source.text.clone(),
+                path: Some(source.path.to_string_lossy().into_owned()),
+                file_id,
+                values: scope.values.clone(),
+                types: scope.types.clone(),
+                exports: ast.exports.clone().unwrap_or_else(|| {
+                    scope
+                        .defs
+                        .iter()
+                        .map(|def| def.name.clone())
+                        .chain(ast.types.iter().map(|ty| ty.name.clone()))
+                        .collect::<BTreeSet<_>>()
+                        .into_iter()
+                        .collect()
+                }),
+                forms,
+                docs,
+                param_spans: collect_parameters(file_id, &source.text)?,
+                pattern_binders: collect_patterns(&ast, &scope.values, &source.text),
+            },
+        );
+    }
+    Ok((modules, metadata))
+}
+
+fn collect_parameters(file: FileId, source: &str) -> Result<BTreeMap<Span, Vec<Span>>> {
+    fn parameters(forms: &[crate::syntax::lexer::Sexp], out: &mut BTreeMap<Span, Vec<Span>>) {
+        use crate::syntax::lexer::SexpKind;
+        for form in forms {
+            if let SexpKind::List(_, parts) = &form.kind {
+                if let Some(head) = parts.first().and_then(|p| p.atom()) {
+                    if matches!(head, "fn" | "define" | "define-fn") {
+                        if let Some(crate::syntax::lexer::Sexp {
+                            kind: SexpKind::List(_, params),
+                            ..
+                        }) = parts.get(1)
+                        {
+                            let skip = usize::from(head != "fn");
+                            out.insert(
+                                form.span,
+                                params.iter().skip(skip).map(|p| p.span).collect(),
+                            );
+                        }
+                    }
+                }
+                parameters(parts, out);
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    parameters(&lexer::read(file, source)?, &mut out);
+    Ok(out)
+}
+fn collect_patterns(
+    module: &ast::Module,
+    values: &BTreeMap<String, ValueRef>,
+    source: &str,
+) -> Vec<PatternEntry> {
+    use crate::syntax::ast::*;
+    fn body(b: &Body, visit: &mut impl FnMut(&Pattern, Span, Option<usize>)) {
+        for d in &b.defs {
+            expr(&d.value, visit);
+        }
+        for e in &b.exprs {
+            expr(e, visit);
+        }
+    }
+    fn expr(e: &Expr, visit: &mut impl FnMut(&Pattern, Span, Option<usize>)) {
+        match &e.kind {
+            ExprKind::Fn(_, b) => body(b, visit),
+            ExprKind::MatchFn(clauses) => {
+                for c in clauses {
+                    for (index, p) in c.patterns.iter().enumerate() {
+                        visit(p, e.span, Some(index));
+                    }
+                    body(&c.body, visit);
+                }
+            }
+            ExprKind::Match(e, clauses) => {
+                expr(e, visit);
+                for c in clauses {
+                    visit(&c.pattern, e.span, None);
+                    body(&c.body, visit);
+                }
+            }
+            ExprKind::Let(bindings, b) => {
+                for (p, e) in bindings {
+                    visit(p, e.span, None);
+                    expr(e, visit);
+                }
+                body(b, visit);
+            }
+            ExprKind::Vec(es) | ExprKind::Pipeline(es) => {
+                for e in es {
+                    expr(e, visit);
+                }
+            }
+            ExprKind::App(a, b) => {
+                expr(a, visit);
+                expr(b, visit);
+            }
+            ExprKind::If(a, b, c) => {
+                expr(a, visit);
+                expr(b, visit);
+                expr(c, visit);
+            }
+            ExprKind::Ascribe(e, _) => expr(e, visit),
+            ExprKind::Lit(_) | ExprKind::Var(_) => {}
+        }
+    }
+
+    fn pattern(
+        p: &Pattern,
+        source_span: Span,
+        arg_index: Option<usize>,
+        steps: &mut Vec<PatternStep>,
+        values: &BTreeMap<String, ValueRef>,
+        source: &str,
+        out: &mut Vec<PatternEntry>,
+    ) {
+        match &p.kind {
+            PatternKind::Bind(name, _) => out.push(PatternEntry::Binder {
+                name: name.clone(),
+                span: p.span,
+                source_span,
+                arg_index,
+                steps: steps.clone(),
+            }),
+            PatternKind::Wild => out.push(PatternEntry::Binder {
+                name: "_".into(),
+                span: p.span,
+                source_span,
+                arg_index,
+                steps: steps.clone(),
+            }),
+            PatternKind::Ctor(name, children) => {
+                if let Some(ValueRef::Ctor(ctor)) = values.get(name) {
+                    let start = p.span.start as usize
+                        + source[p.span.start as usize..p.span.end as usize]
+                            .find(name)
+                            .unwrap_or(0);
+                    out.push(PatternEntry::Constructor {
+                        name: name.clone(),
+                        token_span: Span::new(p.span.file_id, start, start + name.len()),
+                        source_span,
+                        arg_index,
+                        steps: steps.clone(),
+                        ctor: *ctor,
+                    });
+                    for (field_index, child) in children.iter().enumerate() {
+                        steps.push(PatternStep {
+                            ctor: *ctor,
+                            field_index,
+                        });
+                        pattern(child, source_span, arg_index, steps, values, source, out);
+                        steps.pop();
+                    }
+                }
+            }
+            PatternKind::Lit(_) => {}
+        }
+    }
+    let mut out = Vec::new();
+    for def in &module.defs {
+        expr(&def.value, &mut |p, span, arg| {
+            pattern(p, span, arg, &mut Vec::new(), values, source, &mut out)
+        });
+    }
+    out
+}
+fn recover_seed(
+    sources: &BTreeMap<String, String>,
+    fallback: &BTreeMap<DefId, TypeScheme>,
+) -> PartialAnalysis {
+    fn infer_partial(program: &resolve::Program, out: &mut PartialAnalysis) {
+        let mut globals = BTreeMap::new();
+        let mut recovered = CoreProgram {
+            types: program.types.clone(),
+            defs: vec![],
+        };
+        out.types
+            .extend(program.types.iter().map(|t| (t.id, t.clone())));
+        for module in &program.modules {
+            let groups = match resolve::groups(&module.defs) {
+                Ok(groups) => groups,
+                Err(error) => {
+                    for def in &module.defs {
+                        out.failed_defs.insert(
+                            DefId(format!("{}.{}", module.name, def.name)),
+                            error.clone(),
+                        );
+                    }
+                    continue;
+                }
+            };
+            for group in groups {
+                let mut isolated = module.clone();
+                isolated.defs = group.iter().map(|i| module.defs[*i].clone()).collect();
+                let partial = resolve::Program {
+                    modules: vec![isolated],
+                    types: program.types.clone(),
+                    entry: program.entry.clone(),
+                    sources: vec![],
+                };
+                match infer::infer_with_globals(&partial, &globals) {
+                    Ok(core) => {
+                        for def in core.defs {
+                            globals.insert(def.id.clone(), def.scheme.clone());
+                            out.schemes.insert(def.id.clone(), def.scheme.clone());
+                            recovered.defs.push(def);
+                        }
+                    }
+                    Err(error) => {
+                        for i in group {
+                            out.failed_defs.insert(
+                                DefId(format!("{}.{}", module.name, module.defs[i].name)),
+                                error.clone(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if let Err(error) =
+            verify::verify(&recovered).and_then(|()| super::check_purity(&recovered))
+        {
+            out.errors.push(error);
+        }
+    }
+    let mut out = PartialAnalysis {
+        schemes: fallback.clone(),
+        ..PartialAnalysis::default()
+    };
+    match resolve::resolve_sources(sources) {
+        Ok(program) => {
+            let present: BTreeSet<_> = program
+                .modules
+                .iter()
+                .flat_map(|m| {
+                    m.defs
+                        .iter()
+                        .map(|d| DefId(format!("{}.{}", m.name, d.name)))
+                })
+                .collect();
+            out.schemes.retain(|id, _| present.contains(id));
+            infer_partial(&program, &mut out);
+        }
+        Err(error) => {
+            let parsed: BTreeMap<_, _> = sources
+                .iter()
+                .enumerate()
+                .filter_map(|(file, (path, text))| {
+                    parser::parse(file as u32, text)
+                        .ok()
+                        .map(|module| (module.name.clone(), (path, module)))
+                })
+                .collect();
+            let mut present = BTreeSet::new();
+            for (_, module) in parsed.values() {
+                present.extend(
+                    module
+                        .defs
+                        .iter()
+                        .map(|def| DefId(format!("{}.{}", module.name, def.name))),
+                );
+                for ty in &module.types {
+                    if let Some(fields) = &ty.record_fields {
+                        let mut prefix = String::new();
+                        for (index, ch) in ty.name.chars().enumerate() {
+                            if index > 0 && ch.is_ascii_uppercase() {
+                                prefix.push('-');
+                            }
+                            prefix.push(ch.to_ascii_lowercase());
+                        }
+                        for field in fields {
+                            present.insert(DefId(format!("{}.{prefix}-{field}", module.name)));
+                            present.insert(DefId(format!("{}.{prefix}-with-{field}", module.name)));
+                        }
+                    }
+                }
+            }
+            out.schemes.retain(|id, _| present.contains(id));
+            let mut done = BTreeSet::new();
+            for name in parsed.keys() {
+                if done.contains(name) {
+                    continue;
+                }
+                let mut pending = vec![name.clone()];
+                let mut closure = BTreeSet::new();
+                while let Some(name) = pending.pop() {
+                    if closure.insert(name.clone()) {
+                        if let Some((_, m)) = parsed.get(&name) {
+                            pending.extend(m.imports.iter().map(|i| i.module.clone()));
+                        }
+                    }
+                }
+                let included: BTreeSet<_> = closure
+                    .iter()
+                    .filter_map(|name| parsed.get(name).map(|(path, _)| *path))
+                    .collect();
+                let subset = sources
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (path, text))| {
+                        (
+                            path.clone(),
+                            if included.contains(path) {
+                                text.clone()
+                            } else {
+                                format!("(module repair_placeholder_{i})")
+                            },
+                        )
+                    })
+                    .collect();
+                if let Ok(program) = resolve::resolve_sources(&subset) {
+                    infer_partial(&program, &mut out);
+                    done.extend(closure);
+                }
+            }
+            for (name, (_, module)) in &parsed {
+                if !done.contains(name) {
+                    for def in &module.defs {
+                        out.failed_defs
+                            .insert(DefId(format!("{name}.{}", def.name)), error.clone());
+                    }
+                }
+            }
+            out.errors.push(error);
+        }
+    }
+    out
+}
+
+#[derive(Clone)]
+pub struct SelfHostedFrontend {
+    service: Rc<RefCell<WarmService>>,
+}
+struct WarmService {
+    vm: Vm,
+}
+impl SelfHostedFrontend {
+    pub fn new(sysroot: &Sysroot, no_cache: bool) -> Result<Self> {
+        let compiler = sysroot.compiler.as_ref().ok_or_else(|| {
+            Diagnostic::new(Span::default(), "sysroot package compiler is unavailable")
+        })?;
+        let tools = sysroot.tools.as_ref().ok_or_else(|| {
+            Diagnostic::new(Span::default(), "sysroot package tools is unavailable")
+        })?;
+        let directory = cache::cache_dir(no_cache);
+        let (core, _) = cache::load_or_compile_seed(
+            "compiler-service",
+            &compiler.join("gneiss/compiler/service.gneiss"),
+            &[compiler.clone(), tools.clone(), sysroot.stdlib.clone()],
+            directory.as_deref(),
+        )
+        .map_err(|m| Diagnostic::new(Span::default(), m))?;
+        verify::verify(&core)?;
+        let mut vm = Vm::new(compile::compile(&core)?);
+        vm.set_host_io(Rc::new(SandboxHostIo));
+        vm.fuel = Some(2_000_000_000);
+        vm.initialize()
+            .map_err(|t| Diagnostic::new(t.span, t.message))?;
+        Ok(Self {
+            service: Rc::new(RefCell::new(WarmService { vm })),
+        })
+    }
+    fn request(&self, text: &str) -> Result<String> {
+        let mut service = self.service.borrow_mut();
+        let vm = &mut service.vm;
+        vm.fuel = Some(2_000_000_000);
+        let result = (|| {
+            let function = vm
+                .global(&DefId("gneiss.compiler.service.handle".into()))
+                .ok_or_else(invalid)?;
+            let input = vm.string(text);
+            let value = vm
+                .call(function, input)
+                .map_err(|t| Diagnostic::new(t.span, t.message))?;
+            match value {
+                Value::Heap(id) => match vm.heap.get_opt(id) {
+                    Some(Object::String(text)) => Ok(text.clone()),
+                    _ => Err(invalid()),
+                },
+                _ => Err(invalid()),
+            }
+        })();
+        vm.collect(&[]);
+        result
+    }
+}
+fn invalid() -> Diagnostic {
+    Diagnostic::new(
+        Span::default(),
+        "compiler service returned an invalid response",
+    )
+}
+fn quote(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\0' => out.push_str("\\0"),
+            c if c.is_control() => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+fn list(node: &Sexp) -> Result<&[Sexp]> {
+    if let SexpKind::List(_, parts) = &node.kind {
+        Ok(parts)
+    } else {
+        Err(invalid())
+    }
+}
+fn field<'a>(node: &'a Sexp, name: &str) -> Result<&'a Sexp> {
+    list(node)?
+        .iter()
+        .skip(1)
+        .find_map(|n| {
+            let p = list(n).ok()?;
+            (p.first()?.atom() == Some(name))
+                .then(|| p.get(1))
+                .flatten()
+        })
+        .ok_or_else(invalid)
+}
+fn string(node: &Sexp) -> Result<String> {
+    if let SexpKind::Lit(Literal::String(s)) = &node.kind {
+        Ok(s.clone())
+    } else {
+        Err(invalid())
+    }
+}
+fn number(node: &Sexp) -> Result<u32> {
+    if let SexpKind::Lit(Literal::Int(n)) = node.kind {
+        u32::try_from(n).map_err(|_| invalid())
+    } else {
+        Err(invalid())
+    }
+}
+fn tid(node: &Sexp) -> Result<TypeId> {
+    u64::from_str_radix(&string(node)?, 16)
+        .map(TypeId)
+        .map_err(|_| invalid())
+}
+fn span(node: &Sexp) -> Result<Span> {
+    let p = list(node)?;
+    if p.len() != 3 {
+        return Err(invalid());
+    }
+    Ok(Span {
+        file_id: number(&p[0])?,
+        start: number(&p[1])?,
+        end: number(&p[2])?,
+    })
+}
+fn raw<'a>(node: &Sexp, text: &'a str) -> Result<&'a str> {
+    text.get(node.span.start as usize..node.span.end as usize)
+        .ok_or_else(invalid)
+}
+fn optional<T>(node: &Sexp, decode: impl FnOnce(&Sexp) -> Result<T>) -> Result<Option<T>> {
+    let p = list(node)?;
+    match p.first().and_then(Sexp::atom) {
+        Some("none") if p.len() == 1 => Ok(None),
+        Some("some") if p.len() == 2 => decode(&p[1]).map(Some),
+        _ => Err(invalid()),
+    }
+}
+fn diagnostic(node: &Sexp) -> Result<Diagnostic> {
+    let p = tagged(node, "span")?;
+    if p.len() != 3 {
+        return Err(invalid());
+    }
+    let location = Span {
+        file_id: number(&p[0])?,
+        start: number(&p[1])?,
+        end: number(&p[2])?,
+    };
+    let mut error = Diagnostic::new(location, string(field(node, "message")?)?);
+    if let Ok(n) = field(node, "title") {
+        error = error.with_title(string(n)?);
+    }
+    if let Ok(n) = field(node, "label") {
+        error = error.with_label(string(n)?);
+    }
+    if let Ok(n) = field(node, "hint") {
+        error = error.with_hint(string(n)?);
+    }
+    if let Ok(n) = field(node, "notes") {
+        for note in list(n)? {
+            let parts = list(note)?;
+            let location = parts
+                .iter()
+                .find(|n| list(n).ok().and_then(|p| p.first()).and_then(Sexp::atom) == Some("span"))
+                .ok_or_else(invalid)?;
+            let loc = list(location)?;
+            if loc.len() != 4 {
+                return Err(invalid());
+            }
+            error = error.with_note(
+                Span {
+                    file_id: number(&loc[1])?,
+                    start: number(&loc[2])?,
+                    end: number(&loc[3])?,
+                },
+                string(field(note, "label")?)?,
+            );
+        }
+    }
+    Ok(error)
+}
+fn response(text: &str) -> Result<Sexp> {
+    let mut forms = lexer::read(0, text)?;
+    if forms.len() != 1 {
+        return Err(invalid());
+    }
+    let node = forms.remove(0);
+    let p = list(&node)?;
+    if p.first().and_then(Sexp::atom) == Some("err") {
+        return Err(diagnostic(p.get(1).ok_or_else(invalid)?)?);
+    }
+    Ok(node)
+}
+fn sources_doc(sources: &BTreeMap<String, String>) -> String {
+    format!(
+        "({})",
+        sources
+            .iter()
+            .map(|(p, s)| format!("({} {})", quote(p), quote(s)))
+            .collect::<Vec<_>>()
+            .join(" ")
+    )
+}
+fn scheme_doc(scheme: &TypeScheme) -> String {
+    let core = CoreProgram {
+        types: vec![],
+        defs: vec![CoreDef {
+            id: DefId("codec".into()),
+            scheme: scheme.clone(),
+            body: CoreExpr::Lit {
+                val: Literal::Unit,
+                span: Span::default(),
+            },
+            deps: vec![],
+            span: Span::default(),
+        }],
+    };
+    let text = sexp::format_core(&core);
+    let nodes = lexer::read(0, &text).expect("canonical Core");
+    let def = &tagged(&nodes[0], "defs").unwrap()[0];
+    raw(&list(def).unwrap()[2], &text).unwrap().into()
+}
+fn schemes_doc(map: &BTreeMap<DefId, TypeScheme>) -> String {
+    format!(
+        "({})",
+        map.iter()
+            .map(|(id, s)| format!("({} {})", quote(&id.0), scheme_doc(s)))
+            .collect::<Vec<_>>()
+            .join(" ")
+    )
+}
+fn decode_scheme(node: &Sexp, text: &str) -> Result<TypeScheme> {
+    let core=format!("(core-program (version 1) (types) (defs (def \"codec\" {} (deps) [0 0 0] (lit [0 0 0] ()))))",raw(node,text)?);
+    Ok(sexp::parse_core(0, &core)?.defs.remove(0).scheme)
+}
+fn tagged<'a>(node: &'a Sexp, name: &str) -> Result<&'a [Sexp]> {
+    list(node)?
+        .iter()
+        .skip(1)
+        .find_map(|n| {
+            let p = list(n).ok()?;
+            (p.first()?.atom() == Some(name)).then_some(&p[1..])
+        })
+        .ok_or_else(invalid)
+}
+fn decode_values(node: &Sexp) -> Result<BTreeMap<String, ValueRef>> {
+    list(node)?
+        .iter()
+        .map(|entry| {
+            let p = list(entry)?;
+            if p.len() != 2 {
+                return Err(invalid());
+            }
+            let v = list(&p[1])?;
+            let value = match v.first().and_then(Sexp::atom) {
+                Some("global") if v.len() == 2 => ValueRef::Global(DefId(string(&v[1])?)),
+                Some("prim") if v.len() == 2 => {
+                    ValueRef::Prim(crate::vm::prims::PrimOp(string(&v[1])?))
+                }
+                Some("ctor") if v.len() == 3 => ValueRef::Ctor(CtorId {
+                    ty: tid(&v[1])?,
+                    tag: u16::try_from(number(&v[2])?).map_err(|_| invalid())?,
+                }),
+                _ => return Err(invalid()),
+            };
+            Ok((string(&p[0])?, value))
+        })
+        .collect()
+}
+fn decode_types(node: &Sexp) -> Result<BTreeMap<String, (TypeId, usize)>> {
+    list(node)?
+        .iter()
+        .map(|entry| {
+            let p = list(entry)?;
+            if p.len() != 2 {
+                return Err(invalid());
+            }
+            let v = list(&p[1])?;
+            if v.len() != 2 {
+                return Err(invalid());
+            }
+            Ok((string(&p[0])?, (tid(&v[0])?, number(&v[1])? as usize)))
+        })
+        .collect()
+}
+fn decode_schemes(node: &Sexp, text: &str) -> Result<BTreeMap<DefId, TypeScheme>> {
+    list(node)?
+        .iter()
+        .map(|entry| {
+            let p = list(entry)?;
+            if p.len() != 2 {
+                return Err(invalid());
+            }
+            Ok((DefId(string(&p[0])?), decode_scheme(&p[1], text)?))
+        })
+        .collect()
+}
+impl Frontend for SelfHostedFrontend {
+    fn compile_project(&self, sources: &BTreeMap<String, String>) -> Result<CompiledProject> {
+        self.compile_entry(sources, "")
+    }
+    fn compile_entry(
+        &self,
+        sources: &BTreeMap<String, String>,
+        entry: &str,
+    ) -> Result<CompiledProject> {
+        let text = self.request(&format!(
+            "(compile-project (sources {}) (entry {}))",
+            sources_doc(sources),
+            quote(entry)
+        ))?;
+        let node = response(&text)?;
+        let core = sexp::parse_core(0, raw(field(&node, "core")?, &text)?)?;
+        let mut files = Vec::new();
+        for item in list(field(&node, "sources")?)? {
+            let p = list(item)?;
+            if p.len() != 3 || number(&p[0])? as usize != files.len() {
+                return Err(invalid());
+            }
+            let path = string(&p[1])?;
+            let source = sources.get(&path).ok_or_else(invalid)?;
+            if number(&p[2])? as usize != source.len() {
+                return Err(invalid());
+            }
+            files.push(SourceFile {
+                path: path.into(),
+                text: source.clone(),
+            });
+        }
+        let mut modules = BTreeMap::new();
+        for item in list(field(&node, "modules")?)? {
+            let name = string(field(item, "name")?)?;
+            let file_id = number(field(item, "file-id")?)?;
+            let source = files
+                .get(file_id as usize)
+                .ok_or_else(invalid)?
+                .text
+                .clone();
+            let docs = list(field(item, "docs")?)?
+                .iter()
+                .map(|entry| {
+                    let p = list(entry)?;
+                    if p.len() != 2 {
+                        return Err(invalid());
+                    }
+                    Ok((string(&p[0])?, string(&p[1])?))
+                })
+                .collect::<Result<_>>()?;
+            let forms = list(field(item, "forms")?)?
+                .iter()
+                .map(|entry| {
+                    let p = list(entry)?;
+                    if p.len() != 4 {
+                        return Err(invalid());
+                    }
+                    Ok(TopLevelForm {
+                        kind: string(&p[1])?,
+                        name: optional(&p[2], string)?,
+                        span: span(&p[3])?,
+                    })
+                })
+                .collect::<Result<_>>()?;
+            modules.insert(
+                name,
+                LoadedModule {
+                    source,
+                    path: Some(string(field(item, "path")?)?),
+                    file_id,
+                    values: decode_values(field(item, "values")?)?,
+                    types: decode_types(field(item, "types")?)?,
+                    exports: list(field(item, "exports")?)?
+                        .iter()
+                        .map(string)
+                        .collect::<Result<_>>()?,
+                    forms,
+                    docs,
+                    param_spans: BTreeMap::new(),
+                    pattern_binders: vec![],
+                },
+            );
+        }
+        let mut type_metadata = BTreeMap::new();
+        for item in list(field(&node, "type-metadata")?)? {
+            let is_record = match &field(item, "is-record")?.kind {
+                SexpKind::Lit(Literal::Bool(b)) => *b,
+                _ => return Err(invalid()),
+            };
+            type_metadata.insert(
+                tid(field(item, "id")?)?,
+                TypeMetadata {
+                    is_record,
+                    doc: optional(field(item, "doc")?, string)?,
+                    record_fields: list(field(item, "record-fields")?)?
+                        .iter()
+                        .map(string)
+                        .collect::<Result<_>>()?,
+                    module: string(field(item, "module")?)?,
+                },
+            );
+        }
+        let owners: BTreeMap<_, _> = modules
+            .iter()
+            .map(|(name, m)| (m.file_id, name.clone()))
+            .collect();
+        for item in list(field(&node, "param-spans")?)? {
+            let p = list(item)?;
+            if p.len() != 2 {
+                return Err(invalid());
+            }
+            let key = span(&p[0])?;
+            let owner = owners.get(&key.file_id).ok_or_else(invalid)?;
+            modules
+                .get_mut(owner)
+                .ok_or_else(invalid)?
+                .param_spans
+                .insert(key, list(&p[1])?.iter().map(span).collect::<Result<_>>()?);
+        }
+        for item in list(field(&node, "pattern-binders")?)? {
+            let p = list(item)?;
+            let tag = p.first().and_then(Sexp::atom).ok_or_else(invalid)?;
+            if (tag == "binder" && p.len() != 6)
+                || (tag == "constructor" && p.len() != 8)
+                || !matches!(tag, "binder" | "constructor")
+            {
+                return Err(invalid());
+            }
+            let name = string(&p[1])?;
+            let token = span(&p[2])?;
+            let source_span = span(&p[3])?;
+            let arg_index = optional(&p[4], |n| number(n).map(|n| n as usize))?;
+            let steps = list(&p[5])?
+                .iter()
+                .map(|s| {
+                    let p = list(s)?;
+                    if p.len() != 4 {
+                        return Err(invalid());
+                    }
+                    Ok(PatternStep {
+                        ctor: CtorId {
+                            ty: tid(&p[1])?,
+                            tag: u16::try_from(number(&p[2])?).map_err(|_| invalid())?,
+                        },
+                        field_index: number(&p[3])? as usize,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let entry = if tag == "binder" {
+                PatternEntry::Binder {
+                    name,
+                    span: token,
+                    source_span,
+                    arg_index,
+                    steps,
+                }
+            } else {
+                PatternEntry::Constructor {
+                    name,
+                    token_span: token,
+                    source_span,
+                    arg_index,
+                    steps,
+                    ctor: CtorId {
+                        ty: tid(&p[6])?,
+                        tag: u16::try_from(number(&p[7])?).map_err(|_| invalid())?,
+                    },
+                }
+            };
+            let owner = owners.get(&token.file_id).ok_or_else(invalid)?;
+            modules
+                .get_mut(owner)
+                .ok_or_else(invalid)?
+                .pattern_binders
+                .push(entry);
+        }
+        let project = CompiledProject {
+            core,
+            entry: string(field(&node, "entry")?)?,
+            sources: files,
+            modules,
+            type_metadata,
+        };
+        validate_compiled_project(&project)?;
+        Ok(project)
+    }
+    fn compile_eval(&self, req: &EvalRequest<'_>) -> Result<CoreProgram> {
+        let values = req
+            .module_scope
+            .values
+            .iter()
+            .map(|(name, value)| {
+                let value = match value {
+                    ValueRef::Global(id) => format!("(global {})", quote(&id.0)),
+                    ValueRef::Prim(op) => format!("(prim {})", quote(&op.0)),
+                    ValueRef::Ctor(id) => {
+                        format!("(ctor {} {})", quote(&format!("{:016x}", id.ty.0)), id.tag)
+                    }
+                };
+                format!("({} {value})", quote(name))
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        let types = req
+            .module_scope
+            .types
+            .iter()
+            .map(|(name, (id, arity))| {
+                format!(
+                    "({} ({} {arity}))",
+                    quote(name),
+                    quote(&format!("{:016x}", id.0))
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        let declarations = sexp::format_core(&CoreProgram {
+            types: req.type_decls.to_vec(),
+            defs: vec![],
+        });
+        let forms = lexer::read(0, &declarations)?;
+        let decls = tagged(&forms[0], "types")?
+            .iter()
+            .map(|n| raw(n, &declarations))
+            .collect::<Result<Vec<_>>>()?
+            .join(" ");
+        let text=self.request(&format!("(compile-eval (module {}) (expr {}) (file-id {}) (values ({values})) (types ({types})) (type-decls ({decls})) (globals {}) (roots {}))",quote(req.module),quote(req.expr_source),req.file_id,schemes_doc(req.globals),schemes_doc(req.roots)))?;
+        let node = response(&text)?;
+        sexp::parse_core(0, raw(field(&node, "core")?, &text)?)
+    }
+    fn recover_project(
+        &self,
+        sources: &BTreeMap<String, String>,
+        fallback: &BTreeMap<DefId, TypeScheme>,
+    ) -> PartialAnalysis {
+        let result = (|| {
+            let text = self.request(&format!(
+                "(recover-project (sources {}) (fallback-schemes {}))",
+                sources_doc(sources),
+                schemes_doc(fallback)
+            ))?;
+            let node = response(&text)?;
+            let types = list(field(&node, "types")?)?
+                .iter()
+                .map(|node| raw(node, &text))
+                .collect::<Result<Vec<_>>>()?
+                .join(" ");
+            let core = sexp::parse_core(
+                0,
+                &format!("(core-program (version 1) (types {types}) (defs))"),
+            )?;
+            let failed_defs = list(field(&node, "failed-defs")?)?
+                .iter()
+                .map(|entry| {
+                    let p = list(entry)?;
+                    if p.len() != 2 {
+                        return Err(invalid());
+                    }
+                    Ok((DefId(string(&p[0])?), diagnostic(&p[1])?))
+                })
+                .collect::<Result<_>>()?;
+            Ok(PartialAnalysis {
+                schemes: decode_schemes(field(&node, "schemes")?, &text)?,
+                types: core.types.into_iter().map(|t| (t.id, t)).collect(),
+                failed_defs,
+                errors: list(field(&node, "errors")?)?
+                    .iter()
+                    .map(diagnostic)
+                    .collect::<Result<_>>()?,
+            })
+        })();
+        result.unwrap_or_else(|error| PartialAnalysis {
+            errors: vec![error],
+            ..PartialAnalysis::default()
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rich_response_preserves_all_diagnostic_fields() {
+        let error = response(r#"(err (diagnostic (span 2 10 14) (message "wrong type") (title "TYPE MISMATCH") (label "expected Bool") (notes ((note (span 1 3 8) (label "declared here")))) (hint "use a Bool")))"#).unwrap_err();
+        assert_eq!(error.span, Span::new(2, 10, 14));
+        assert_eq!(error.message, "wrong type");
+        assert_eq!(error.title.as_deref(), Some("TYPE MISMATCH"));
+        assert_eq!(error.label.as_deref(), Some("expected Bool"));
+        assert_eq!(
+            error.notes,
+            vec![crate::diag::SecondarySpan {
+                span: Span::new(1, 3, 8),
+                label: "declared here".into()
+            }]
+        );
+        assert_eq!(error.hint.as_deref(), Some("use a Bool"));
+    }
+
+    #[test]
+    fn warm_service_shares_vm_collects_requests_and_preserves_diagnostics() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let frontend = SelfHostedFrontend::new(
+            &Sysroot {
+                stdlib: root.join("stdlib"),
+                tools: Some(root.join("tools")),
+                compiler: Some(root.join("compiler")),
+            },
+            true,
+        )
+        .unwrap();
+        let clone = frontend.clone();
+        assert!(Rc::ptr_eq(&frontend.service, &clone.service));
+        let sources = BTreeMap::from([("m.gneiss".into(), "(module m) (define (id x) x)".into())]);
+        let compiled = frontend.compile_project(&sources).unwrap();
+        validate_compiled_project(&compiled).unwrap();
+        let initial = frontend.service.borrow().vm.heap.live();
+        for _ in 0..2 {
+            clone.compile_project(&sources).unwrap();
+        }
+        assert_eq!(frontend.service.borrow().vm.heap.live(), initial);
+        let error = frontend
+            .compile_eval(&EvalRequest {
+                module: "m",
+                expr_source: "(if 1 2 3)",
+                file_id: 1,
+                module_scope: &compiled.modules["m"],
+                type_decls: &compiled.core.types,
+                globals: &BTreeMap::new(),
+                roots: &BTreeMap::new(),
+            })
+            .unwrap_err();
+        assert_eq!(error.span, Span::new(1, 4, 5));
+        assert_eq!(
+            error.message,
+            "The condition of `if` must be `Bool`, got `Int`"
+        );
+        assert_eq!(error.title.as_deref(), Some("TYPE MISMATCH"));
+        assert_eq!(error.label.as_deref(), Some("expected `Bool`, got `Int`"));
+        let seed_error = SeedFrontend
+            .compile_eval(&EvalRequest {
+                module: "m",
+                expr_source: "(if 1 2 3)",
+                file_id: 1,
+                module_scope: &compiled.modules["m"],
+                type_decls: &compiled.core.types,
+                globals: &BTreeMap::new(),
+                roots: &BTreeMap::new(),
+            })
+            .unwrap_err();
+        assert_eq!(error.span, seed_error.span);
+        assert_eq!(error.message, seed_error.message);
+        assert_eq!(error.title, seed_error.title);
+        assert_eq!(error.label, seed_error.label);
+        assert_eq!(frontend.service.borrow().vm.heap.live(), initial);
+    }
+}

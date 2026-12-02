@@ -116,11 +116,9 @@ fn partial_recovery_does_not_collide_tyvar_ids_across_polymorphic_sccs() {
 (decl bad : [p.Box Int] -> Int)
 (define (bad xs) (p.unwrap xs))
 ";
-    let mut live = LiveSession::from_sources(BTreeMap::from([(
-        "user".into(),
-        "(module user)\n".into(),
-    )]))
-    .unwrap();
+    let mut live =
+        LiveSession::from_sources(BTreeMap::from([("user".into(), "(module user)\n".into())]))
+            .unwrap();
     let found = conditions(live.load_project(BTreeMap::from([
         ("poly".into(), poly_lib.into()),
         ("app".into(), app.into()),
@@ -148,4 +146,155 @@ fn partial_recovery_does_not_collide_tyvar_ids_across_polymorphic_sccs() {
             .value,
         Value::Int(42)
     );
+}
+
+#[test]
+fn p2_7_hostile_frontend_metadata_is_rejected_before_publication() {
+    use gneiss::{
+        core::ir::{CoreProgram, CtorId, TypeId},
+        diag::Result,
+        live::{
+            validate_compiled_project, CompiledProject, EvalRequest, Frontend, PartialAnalysis,
+            PatternEntry, SeedFrontend, TypeMetadata,
+        },
+        resolve::ValueRef,
+    };
+    #[derive(Clone, Copy)]
+    enum Corruption {
+        Global,
+        Type,
+        Constructor,
+        SparseConstructor,
+        ModuleFile,
+        FormFile,
+        ParameterFile,
+        PatternFile,
+        TypeMetadata,
+    }
+    struct Hostile(Corruption);
+    impl Frontend for Hostile {
+        fn compile_project(&self, sources: &BTreeMap<String, String>) -> Result<CompiledProject> {
+            let mut project = SeedFrontend.compile_project(sources)?;
+            let module = project.modules.get_mut("app").unwrap();
+            match self.0 {
+                Corruption::Global => {
+                    module
+                        .values
+                        .insert("ghost".into(), ValueRef::Global(DefId("app.ghost".into())));
+                }
+                Corruption::Type => {
+                    module.types.insert("Ghost".into(), (TypeId(u64::MAX), 0));
+                }
+                Corruption::Constructor => {
+                    module.values.insert(
+                        "Ghost".into(),
+                        ValueRef::Ctor(CtorId {
+                            ty: module.types["Option"].0,
+                            tag: u16::MAX,
+                        }),
+                    );
+                }
+                Corruption::SparseConstructor => {
+                    let id = module.types["Choice"].0;
+                    let decl = project
+                        .core
+                        .types
+                        .iter_mut()
+                        .find(|decl| decl.id == id)
+                        .unwrap();
+                    let ctor = decl.ctors.iter_mut().find(|ctor| ctor.id.tag == 0).unwrap();
+                    ctor.id.tag = 7;
+                }
+                Corruption::ModuleFile => module.file_id = 1,
+                Corruption::FormFile => module.forms[0].span = Span::new(1, 0, 0),
+                Corruption::ParameterFile => {
+                    module
+                        .param_spans
+                        .insert(Span::new(0, 0, 0), vec![Span::new(1, 0, 0)]);
+                }
+                Corruption::PatternFile => module.pattern_binders.push(PatternEntry::Binder {
+                    name: "ghost".into(),
+                    span: Span::new(1, 0, 0),
+                    source_span: Span::new(0, 0, 0),
+                    arg_index: None,
+                    steps: vec![],
+                }),
+                Corruption::TypeMetadata => {
+                    project
+                        .type_metadata
+                        .insert(TypeId(u64::MAX), TypeMetadata::default());
+                }
+            }
+            Ok(project)
+        }
+        fn compile_eval(&self, request: &EvalRequest<'_>) -> Result<CoreProgram> {
+            SeedFrontend.compile_eval(request)
+        }
+        fn recover_project(
+            &self,
+            sources: &BTreeMap<String, String>,
+            fallback: &BTreeMap<DefId, TypeScheme>,
+        ) -> PartialAnalysis {
+            SeedFrontend.recover_project(sources, fallback)
+        }
+    }
+    let sources = BTreeMap::from([(
+        "app".into(),
+        "(module app) (define-type Choice Yes No) (define answer 42)".into(),
+    )]);
+    for (corruption, reason, span) in [
+        (
+            Corruption::SparseConstructor,
+            "nonexistent CtorId",
+            Span::default(),
+        ),
+        (Corruption::Global, "nonexistent DefId", Span::default()),
+        (Corruption::Type, "nonexistent TypeId", Span::default()),
+        (
+            Corruption::Constructor,
+            "nonexistent CtorId",
+            Span::default(),
+        ),
+        (
+            Corruption::ModuleFile,
+            "out-of-bounds FileId",
+            Span::new(1, 0, 0),
+        ),
+        (
+            Corruption::FormFile,
+            "out-of-bounds FileId",
+            Span::new(1, 0, 0),
+        ),
+        (
+            Corruption::ParameterFile,
+            "out-of-bounds FileId",
+            Span::new(1, 0, 0),
+        ),
+        (
+            Corruption::PatternFile,
+            "out-of-bounds FileId",
+            Span::new(1, 0, 0),
+        ),
+        (
+            Corruption::TypeMetadata,
+            "nonexistent TypeId",
+            Span::default(),
+        ),
+    ] {
+        let frontend = Hostile(corruption);
+        let project = frontend.compile_project(&sources).unwrap();
+        gneiss::core::verify::verify(&project.core).unwrap();
+        let error = validate_compiled_project(&project).unwrap_err();
+        assert!(error.message.contains(reason), "{error:?}");
+        assert_eq!(error.span, span);
+        let error = match LiveSession::from_sources_with_frontend(
+            sources.clone(),
+            std::rc::Rc::new(frontend),
+        ) {
+            Ok(_) => panic!("hostile metadata was published"),
+            Err(error) => error,
+        };
+        assert!(error.message.contains(reason), "{error:?}");
+        assert_eq!(error.span, span);
+    }
 }
