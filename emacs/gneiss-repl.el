@@ -19,6 +19,7 @@
 (cl-defstruct (gneiss-repl--session (:constructor gneiss-repl--make-session))
   process root (module "user") (generation 0) candidate base-gen shelved-candidates conditions repair-index
   module-list module-list-generation repair-sources repair-sources-candidate
+  (completion-cache (make-hash-table :test #'equal))
   needs-reconciliation owned (next-id 0) (pending (make-hash-table :test #'eql)) (input ""))
 (defvar gneiss-repl--session nil)
 (defvar gneiss-repl--sending-input nil)
@@ -309,12 +310,16 @@ Never save the buffer.  Server diagnostics leave its contents untouched."
   (list (gneiss-mode--resolve-executable)))
 (defun gneiss-live--module (&optional explicit-only)
   "Return the current module, falling back to REPL scope unless EXPLICIT-ONLY."
-  (save-excursion
-    (goto-char (point-min))
-    (if (re-search-forward "^[ \t]*(module[ \t\n]+\\([^ \t\n()]+\\)" nil t)
-        (match-string-no-properties 1)
+  (if (derived-mode-p 'gneiss-repl-mode)
       (unless explicit-only
-        (if gneiss-repl--session (gneiss-repl--session-module gneiss-repl--session) "user")))))
+        (let ((s (or gneiss-repl--buffer-session gneiss-repl--session)))
+          (if s (gneiss-repl--session-module s) "user")))
+    (save-excursion
+      (goto-char (point-min))
+      (if (re-search-forward "^[ \t]*(module[ \t\n]+\\([^ \t\n()]+\\)" nil t)
+          (match-string-no-properties 1)
+        (unless explicit-only
+          (if gneiss-repl--session (gneiss-repl--session-module gneiss-repl--session) "user"))))))
 (defun gneiss-repl--attach (s process)
   (setf (gneiss-repl--session-process s) process)
   (setq gneiss-repl--session s)
@@ -574,7 +579,10 @@ With prefix argument FORCE, select the module even if it is not loaded."
   (add-hook 'syntax-propertize-extend-region-functions
             #'syntax-propertize-multiline nil t)
   (add-hook 'syntax-propertize-extend-region-functions
-            #'syntax-propertize-wholelines nil t))
+            #'syntax-propertize-wholelines nil t)
+  (add-hook 'completion-at-point-functions #'gneiss-live-completion-at-point nil t)
+  (add-hook 'eldoc-documentation-functions #'gneiss-live-eldoc-function nil t)
+  (add-hook 'xref-backend-functions #'gneiss-live--xref-backend nil t))
 
 (defun gneiss-live--byte-offset ()
   "Return the zero-based UTF-8 byte offset at point, ignoring narrowing."
@@ -761,23 +769,31 @@ Top-level definitions route to `define-form' (or the active repair candidate)."
 
 (defun gneiss-live-eldoc-function (callback &rest _ignored)
   "Asynchronously call CALLBACK with lexical type or global documentation."
-  (let* ((s (gneiss-repl--current)) (module (gneiss-live--module))
-         (name (thing-at-point 'symbol t))
-         (describe
-          (lambda (&optional lexical-type)
-            (if (not name)
-                (funcall callback lexical-type)
-              (gneiss-repl-request
-               'describe-symbol `((module . ,module) (name . ,name))
-               (lambda (r)
-                 (if (eq (car r) 'ok)
-                     (let* ((info (cadr r)) (doc (gneiss-repl--field 'doc info)))
-                       (funcall callback
-                                (concat (gneiss-repl--field 'canonical-name info) " : "
-                                        (or lexical-type (gneiss-repl--field 'ty info) "type")
-                                        (and doc (concat " — " (car (split-string doc "\n")))))))
-                   (funcall callback lexical-type))) s)))))
-    (if (and gneiss-repl--last-synced-tick
+  (when-let* ((s (ignore-errors (gneiss-repl--current))))
+    (let* ((module (gneiss-live--module))
+           (name (thing-at-point 'symbol t))
+           (describe
+            (lambda (&optional lexical-type)
+              (if (not name)
+                  (funcall callback lexical-type)
+                (gneiss-repl-request
+                 'describe-symbol `((module . ,module) (name . ,name))
+                 (lambda (r)
+                   (if (eq (car r) 'ok)
+                       (let* ((info (cadr r)) (doc (gneiss-repl--field 'doc info)))
+                         (funcall callback
+                                  (concat (gneiss-repl--field 'canonical-name info) " : "
+                                          (or lexical-type (gneiss-repl--field 'ty info) "type")
+                                          (and doc (concat " — " (car (split-string doc "\n")))))))
+                     (funcall callback lexical-type))) s)))))
+      (cond
+       ((derived-mode-p 'gneiss-repl-mode)
+        (let* ((proc (gneiss-repl--session-process s))
+               (limit (if proc (marker-position (process-mark proc)) (point-min))))
+          (if (and (>= (point) limit) name)
+              (funcall describe)
+            (funcall callback nil))))
+       ((and gneiss-repl--last-synced-tick
              (= gneiss-repl--last-synced-tick (buffer-chars-modified-tick)))
         (gneiss-repl-request
          'type-at `((module . ,module) (offset . ,(gneiss-live--byte-offset)))
@@ -787,19 +803,118 @@ Top-level definitions route to `define-form' (or the active repair candidate)."
                   (symbol (gneiss-repl--field 'symbol info)))
              (cond ((and ty (stringp symbol)) (funcall describe ty))
                    (ty (funcall callback ty))
-                   (t (funcall describe))))) s)
-      ;; Without a current snapshot even a global lookup could mask a local.
-      (funcall callback nil))
-    t))
+                   (t (funcall describe))))) s))
+       (t
+        ;; Without a current snapshot even a global lookup could mask a local.
+        (funcall callback nil)))
+      t)))
+(defconst gneiss-repl--meta-commands
+  '(",status" ",module" ",roots" ",modules" ",inspect" ",doc" ",gc")
+  "REPL comma meta-commands offered for completion.")
+(defun gneiss-live--completion-table (s module include-roots)
+  "Return cached `(LABEL . FIELDS)' completion alist for MODULE in session S."
+  (let* ((gen (gneiss-repl--session-generation s))
+         (cache (gneiss-repl--session-completion-cache s))
+         (key (cons module gen))
+         (cached (gethash key cache)))
+    (unless cached
+      (when (> (hash-table-count cache) 32) (clrhash cache))
+      (when-let* ((items (condition-case nil
+                             (gneiss-repl-request-sync
+                              'completions `((module . ,module) (prefix . "")) s)
+                           (error nil))))
+        (setq cached (mapcar (lambda (i) (cons (gneiss-repl--field 'label (cdr i)) (cdr i))) items))
+        (puthash key cached cache)))
+    (when cached
+      (let ((seen (make-hash-table :test #'equal))
+            (result (copy-sequence cached)))
+        (dolist (entry result) (puthash (car entry) t seen))
+        (when include-roots
+          (dolist (root (condition-case nil
+                            (gneiss-repl-request-sync 'list-roots nil s)
+                          (error nil)))
+            (let ((name (gneiss-repl--field 'name (cdr root))))
+              (when (and name (not (gethash name seen)))
+                (puthash name t seen)
+                (push (cons name `((label ,name) (kind root)
+                                   (detail ,(gneiss-repl--field 'ty (cdr root)))))
+                      result)))))
+        (dolist (kw gneiss-mode--keywords)
+          (unless (gethash kw seen)
+            (puthash kw t seen)
+            (push (cons kw `((label ,kw) (kind keyword))) result)))
+        result))))
+(defun gneiss-live--completion-kind (kind)
+  (pcase kind
+    ((or 'function 'prim) 'function)
+    ((or 'value 'root) 'variable)
+    ('ctor 'constructor)
+    ((or 'type 'record) 'struct)
+    ('keyword 'keyword)
+    (_ 'text)))
+(defun gneiss-live--repl-meta-capf (s limit)
+  "Complete REPL `,command' forms after LIMIT when applicable."
+  (let ((input (buffer-substring-no-properties limit (point))))
+    (when (string-prefix-p "," input)
+      (cond
+       ((not (string-match-p "[ \t]" input))
+        (list limit (point) gneiss-repl--meta-commands :exclusive 'no
+              :annotation-function (lambda (_) " [repl]")
+              :company-kind (lambda (_) 'keyword)))
+       ((string-match "\\`,module[ \t]+\\([^ \t]*\\)\\'" input)
+        (let ((start (+ limit (match-beginning 1)))
+              (modules (progn
+                         (ignore-errors (gneiss-repair--refresh-modules s))
+                         (mapcar #'car (gneiss-repl--session-module-list s)))))
+          (list start (point) modules :exclusive 'no
+                :annotation-function (lambda (_) " [module]")
+                :company-kind (lambda (_) 'module))))
+       ((string-match "\\`,inspect[ \t]+\\([^ \t]*\\)\\'" input)
+        (let* ((start (+ limit (match-beginning 1)))
+               (roots (condition-case nil
+                          (mapcar (lambda (r) (gneiss-repl--field 'name (cdr r)))
+                                  (gneiss-repl-request-sync 'list-roots nil s))
+                        (error nil))))
+          (list start (point) roots :exclusive 'no
+                :annotation-function (lambda (_) " [root]")
+                :company-kind (lambda (_) 'variable))))))))
 (defun gneiss-live-completion-at-point ()
   "Return typed completions for the possibly qualified prefix at point."
-  (let* ((end (point)) (start (save-excursion (skip-syntax-backward "w_") (point)))
-         (items (gneiss-repl-request-sync 'completions
-                                          `((module . ,(gneiss-live--module)) (prefix . ,(buffer-substring-no-properties start end)))))
-         (table (mapcar (lambda (i) (cons (gneiss-repl--field 'label (cdr i)) (cdr i))) items)))
-    (list start end (mapcar #'car table) :annotation-function
-          (lambda (name) (let ((i (cdr (assoc name table))))
-                           (format " : %s [%s]" (or (gneiss-repl--field 'detail i) "") (gneiss-repl--field 'kind i)))))))
+  (let ((s (or gneiss-repl--buffer-session gneiss-repl--session)))
+    (when (and s (process-live-p (gneiss-repl--session-process s)))
+      (let* ((in-repl (derived-mode-p 'gneiss-repl-mode))
+             (limit (if in-repl
+                        (marker-position (process-mark (gneiss-repl--session-process s)))
+                      (point-min)))
+             (ppss (syntax-ppss)))
+        (when (and (>= (point) limit) (not (nth 3 ppss)) (not (nth 4 ppss)))
+          (or (and in-repl (gneiss-live--repl-meta-capf s limit))
+              (let* ((start (max limit (save-excursion (skip-syntax-backward "w_") (point))))
+                     (end (save-excursion (skip-syntax-forward "w_") (point)))
+                     (module (gneiss-live--module))
+                     (table (and module (gneiss-live--completion-table s module in-repl))))
+                (when table
+                  (list start end (mapcar #'car table)
+                        :exclusive 'no
+                        :annotation-function
+                        (lambda (name)
+                          (let* ((i (cdr (assoc name table)))
+                                 (detail (gneiss-repl--field 'detail i))
+                                 (kind (gneiss-repl--field 'kind i)))
+                            (if (and detail (not (string-empty-p detail)))
+                                (format " : %s [%s]" detail kind)
+                              (format " [%s]" kind))))
+                        :company-docsig
+                        (lambda (name)
+                          (let* ((i (cdr (assoc name table)))
+                                 (detail (gneiss-repl--field 'detail i))
+                                 (doc (gneiss-repl--field 'doc i)))
+                            (concat (or detail "")
+                                    (and doc (concat " — " (car (split-string doc "\n")))))))
+                        :company-kind
+                        (lambda (name)
+                          (gneiss-live--completion-kind
+                           (gneiss-repl--field 'kind (cdr (assoc name table))))))))))))))
 (defun gneiss-live--xref-backend () 'gneiss-live)
 (cl-defmethod xref-backend-identifier-at-point ((_backend (eql gneiss-live)))
   (thing-at-point 'symbol t))

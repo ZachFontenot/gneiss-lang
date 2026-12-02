@@ -1098,5 +1098,82 @@
             (should (eq modified (buffer-modified-p)))))
         (should (gneiss-repl-request-sync 'status))))))
 
+(ert-deftest gneiss-repl-completion-and-eldoc ()
+  (let* ((process (make-pipe-process :name "gneiss-repl-capf-test" :noquery t))
+         (s (gneiss-repl--make-session :process process :module "app" :generation 3
+                                       :module-list '(("app" . nil) ("helper" . nil))
+                                       :module-list-generation 3))
+         (completion-calls 0))
+    (unwind-protect
+        (with-temp-buffer
+          (gneiss-repl-mode)
+          (setq gneiss-repl--buffer-session s)
+          (set-process-buffer process (current-buffer))
+          (should (memq #'gneiss-live-completion-at-point completion-at-point-functions))
+          (should (memq #'gneiss-live-eldoc-function eldoc-documentation-functions))
+          (should (memq #'gneiss-live--xref-backend xref-backend-functions))
+          ;; Earlier scrollback containing (module wrong) must not override REPL module.
+          (insert "(module wrong)\napp[g3]> ")
+          (set-marker (process-mark process) (point))
+          (should (equal (gneiss-live--module) "app"))
+          (cl-letf (((symbol-function 'gneiss-repl-request-sync)
+                     (lambda (op fields &optional _session)
+                       (pcase op
+                         ('completions
+                          (cl-incf completion-calls)
+                          (should (equal (alist-get 'module fields) "app"))
+                          (should (equal (alist-get 'prefix fields) ""))
+                          '((completion (kind function) (label "vec-map") (detail "(a -> b) -> [a] -> [b]") (doc "Map over vector."))
+                            (completion (kind value) (label "app-val") (detail "Int") (doc nil))))
+                         ('list-roots
+                          '((root (name "my-root") (ty "String"))))
+                         (_ (ert-fail (format "Unexpected sync op %S" op))))))
+                    ((symbol-function 'gneiss-repl-request)
+                     (lambda (op fields cb &optional _session)
+                       (should (eq op 'describe-symbol))
+                       (should (equal (alist-get 'module fields) "app"))
+                       (funcall cb '(ok ((canonical-name "app.app-val") (ty "Int") (doc "Doc line")))))))
+            ;; Symbol + root + keyword completion clamped to process-mark.
+            (insert "(vec")
+            (let* ((capf (gneiss-live-completion-at-point))
+                   (start (nth 0 capf))
+                   (end (nth 1 capf))
+                   (table (nth 2 capf)))
+              (should capf)
+              (should (= start (1+ (marker-position (process-mark process)))))
+              (should (= end (point)))
+              (should (member "vec-map" table))
+              (should (member "my-root" table))
+              (should (member "define" table))
+              (should (eq (plist-get (nthcdr 3 capf) :exclusive) 'no))
+              ;; Second call in the same generation hits cache without another RPC.
+              (should (gneiss-live-completion-at-point))
+              (should (= completion-calls 1)))
+            ;; Inside a string or comment returns nil cleanly.
+            (delete-region (process-mark process) (point-max))
+            (insert "\"vec")
+            (should-not (gneiss-live-completion-at-point))
+            ;; Comma meta-command, module, and root completion.
+            (delete-region (process-mark process) (point-max))
+            (insert ",st")
+            (let ((capf (gneiss-live-completion-at-point)))
+              (should (member ",status" (nth 2 capf)))
+              (should (= (nth 0 capf) (marker-position (process-mark process)))))
+            (delete-region (process-mark process) (point-max))
+            (insert ",module he")
+            (let ((capf (gneiss-live-completion-at-point)))
+              (should (member "helper" (nth 2 capf))))
+            (delete-region (process-mark process) (point-max))
+            (insert ",inspect my")
+            (let ((capf (gneiss-live-completion-at-point)))
+              (should (member "my-root" (nth 2 capf))))
+            ;; REPL Eldoc resolves symbol at prompt.
+            (delete-region (process-mark process) (point-max))
+            (insert "app-val")
+            (let (shown)
+              (gneiss-live-eldoc-function (lambda (doc &rest _) (setq shown doc)))
+              (should (equal shown "app.app-val : Int — Doc line")))))
+      (delete-process process))))
+
 (provide 'gneiss-repl-test)
 ;;; gneiss-repl-test.el ends here
