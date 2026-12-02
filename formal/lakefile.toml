@@ -1,0 +1,10 @@
+name = "gneiss_core"
+version = "0.1.0"
+defaultTargets = ["GneissCore", "gneiss-verify"]
+
+[[lean_lib]]
+name = "GneissCore"
+
+[[lean_exe]]
+name = "gneiss-verify"
+root = "Main"
