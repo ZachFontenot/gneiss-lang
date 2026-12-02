@@ -103,6 +103,12 @@ fn map_and_set_contract(module: &str, factories: &str) {
 (check "subset" (s.is-subset? both small))
 (check "not subset" (not (s.is-subset? small both)))
 (check "empty subset" (s.is-subset? small empty-set))
+(check "both empty subsets" (s.is-subset? empty-set empty-set))
+(check "equal subsets" (s.is-subset? small (from-vec [a c])))
+(check "nonempty against empty" (not (s.is-subset? empty-set small)))
+(check "disjoint subsets" (not (s.is-subset? (from-vec [b d]) small)))
+(check "first member missing" (not (s.is-subset? (from-vec [b c]) small)))
+(check "last member missing" (not (s.is-subset? (from-vec [a b]) small)))
 (check "set filter" (members [a c] (s.filter (fn [k] (not (equal k b))) both)))
 (check "set fold order" (same-vec? equal [a b c]
     (vec.builder-finish (s.fold (fn [acc k] (vec.builder-push k acc)) vec.builder-empty both))))
@@ -441,4 +447,19 @@ fn collection_wrappers_reject_forged_payloads() {
             "{module}: {diagnostic}"
         );
     }
+}
+
+#[test]
+fn generic_subset_stops_before_later_comparisons() {
+    run(
+        "subset short circuit",
+        "(import gneiss.set as s) (import gneiss.ord as ord)",
+        r#"
+(define (compare a b)
+  (if (int= a 9) (panic "comparison after missing member") (ord.compare-int a b)))
+(define superset (s.from-vec compare [2 3]))
+(define candidate (s.from-vec ord.compare-int [1 9]))
+"#,
+        r#"(check "stop at missing first key" (not (s.is-subset? superset candidate)))"#,
+    );
 }

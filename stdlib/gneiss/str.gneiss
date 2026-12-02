@@ -19,6 +19,7 @@
   is-empty?
   byte-len
   byte-at
+  fold-bytes-until
   slice-bytes
   starts-with?
   ends-with?
@@ -473,3 +474,22 @@
                   [(Some value) (vec.builder-push value acc)])))
             (loop (+ i 1) acc)))))
     (loop 0 vec.builder-empty)))
+
+(decl
+  fold-bytes-until
+  :
+  (b -> Int -> Int -> vec.FoldStep b)
+  ->
+  b
+  ->
+  String
+  ->
+  b)
+(define (fold-bytes-until f initial text)
+  (define (loop i acc)
+    (if (int= i (str-byte-len text))
+      acc
+      (match (f acc i (str-byte-at i text))
+        [(vec.Continue next) (loop (+ i 1) next)]
+        [(vec.Done result) result])))
+  (loop 0 initial))

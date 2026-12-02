@@ -14,6 +14,13 @@
   map-indexed
   fold
   fold-indexed
+  FoldStep
+  fold-until
+  fold-result
+  traverse-result
+  traverse-option
+  fold-windows
+  fold-rev-indexed
   filter
   filter-map
   flat-map
@@ -366,3 +373,66 @@
         (if (int= i index) replacement (vec-get i xs))))))
 (decl set : Int -> a -> [a] -> [a])
 (define (set index value xs) (update index (fn [_] value) xs))
+
+(define-type (FoldStep a)
+  (Continue a)
+  (Done a))
+
+(decl fold-until : (b -> a -> FoldStep b) -> b -> [a] -> b)
+(define (fold-until f initial xs)
+  (define (loop i acc)
+    (if (int= i (vec-len xs))
+      acc
+      (match (f acc (vec-get i xs))
+        [(Continue next) (loop (+ i 1) next)]
+        [(Done result) result])))
+  (loop 0 initial))
+
+(decl fold-result : (b -> a -> Result e b) -> b -> [a] -> Result e b)
+(define (fold-result f initial xs)
+  (define (loop i acc)
+    (if (int= i (vec-len xs))
+      (Ok acc)
+      (match (f acc (vec-get i xs))
+        [(Ok next) (loop (+ i 1) next)]
+        [(Err error) (Err error)])))
+  (loop 0 initial))
+
+(decl traverse-result : (a -> Result e b) -> [a] -> Result e [b])
+(define (traverse-result f xs)
+  (define (loop i output)
+    (if (int= i (vec-len xs))
+      (Ok (builder-finish output))
+      (match (f (vec-get i xs))
+        [(Ok value) (loop (+ i 1) (builder-push value output))]
+        [(Err error) (Err error)])))
+  (loop 0 builder-empty))
+
+(decl traverse-option : (a -> Option b) -> [a] -> Option [b])
+(define (traverse-option f xs)
+  (define (loop i output)
+    (if (int= i (vec-len xs))
+      (Some (builder-finish output))
+      (match (f (vec-get i xs))
+        [(Some value) (loop (+ i 1) (builder-push value output))]
+        [None None])))
+  (loop 0 builder-empty))
+
+(decl fold-windows : Int -> (b -> [a] -> Int -> Int -> b) -> b -> [a] -> b)
+(define (fold-windows size f initial xs)
+  (if (or (int<= size 0) (int> size (vec-len xs)))
+    initial
+    (let [last-start (- (vec-len xs) size)]
+      (define (loop start acc)
+        (if (int> start last-start)
+          acc
+          (loop (+ start 1) (f acc xs start (+ start size)))))
+      (loop 0 initial))))
+
+(decl fold-rev-indexed : (b -> Int -> a -> b) -> b -> [a] -> b)
+(define (fold-rev-indexed f initial xs)
+  (define (loop i acc)
+    (if (int< i 0)
+      acc
+      (loop (- i 1) (f acc i (vec-get i xs)))))
+  (loop (- (vec-len xs) 1) initial))

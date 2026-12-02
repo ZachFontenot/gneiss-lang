@@ -1,5 +1,6 @@
 (module gneiss.int-set)
 (import gneiss.int-map as map)
+(import gneiss.vec as vec)
 (export
   IntSet
   empty
@@ -88,4 +89,10 @@
 (define (is-subset? superset candidate)
   (and
     (int<= (len candidate) (len superset))
-    (fold (fn [ok key] (and ok (contains? key superset))) true candidate)))
+    (vec.fold-until
+      (fn [_ key]
+        (if (contains? key superset)
+          (vec.Continue true)
+          (vec.Done false)))
+      true
+      (to-vec candidate))))
