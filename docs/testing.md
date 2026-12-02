@@ -16,6 +16,8 @@ Language contracts remain authoritative.
 | Information queries, retained provenance, revision GC and manifest recovery (`L7`, `L9`, `LN6`) | `stage6_inspect_gc` | In-process metadata assertions and RAII manifest directories |
 | Canonical wire framing, dispatch, stdio/TCP lifecycle and CLI startup (`L10`, `LN7`) | `stage6_server` | Real subprocess pipes and localhost sockets; parse every response; retain sessions across invalid requests and reconnects |
 | Hostile Core rejection | `core_verify` | Direct malformed IR; independent of either front end |
+| Rust/Lean Core acceptance parity | `formal_parity` | Canonical interchange for P1–P6, four representative stdlib entries, every primitive signature, and focused hostile typing/dependency/layout/depth cases; no VM execution or bootstrap duplication |
+| Formal Core syntax, expression-verifier soundness and restricted generation transport | `formal/` | Dependency-free Lean 4 build and theorem dependency audit; differential tests supplement rather than establish the proofs |
 | Reader/CST and formatter behavior, Stage 2 module formatting | `stage2_tools` | Keep formatting behavior separate from compiler correctness |
 | Full AST/span parser parity and compiler module compile/format checks | `stage3_parser_sexp` | Parse every library file once; exercise `parse-forms` separately on focused cases; own compiler module formatting checks |
 | TypeId, module loading, exports, SCC and source-context parity | `stage3_resolve` | Keep every library entry context, including dependency reloads; expose each entry as a separately named test |
@@ -53,6 +55,40 @@ and re-verifies the untouched Stage 2 bytes. Stage 3 corpus checks remain
 separate evidence. Source formatting checks are not repeated in `bootstrap`.
 
 ## Measurement and acceptance
+
+Build the formal verifier with `cd formal && lake build`, then run
+`GNEISS_REQUIRE_FORMAL=1 cargo test --test formal_parity -- --nocapture` and
+`GNEISS_REQUIRE_FORMAL=1 cargo test`. Without a built verifier, parity tests skip
+only when `GNEISS_REQUIRE_FORMAL` is not `1`; a present but broken executable
+always fails. Each subprocess reports elapsed time, and corpus cases also report
+compilation/round-trip time. Temporary Core files use PID/counter names and RAII
+cleanup. The excessive-depth case checks Rust's direct verifier and parser
+rejections before comparing Lean, since the canonical parser rejects that input
+before a decoded program can reach the verifier.
+
+The current formal checkpoint proves `verifyExpr_sound` and supporting transport
+lemmas. It does **not** complete `docs/formal-contract.md`: the runtime machine
+covers only literal/local/function/application/conditional transitions. Full
+`preservation`, `progress`, and footprint-sensitive `live_update_preservation`
+are not declared or claimed. Remaining obligations include type substitution,
+polymorphic and recursive closure environments (including cyclic retained heaps),
+all primitive transitions and result typing, the remaining expression forms,
+and compatibility restricted to retained references. The proved
+`retainedValue_transport` instead requires an unchanged type environment and
+preservation of every global scheme, for finite retained value trees.
+`GneissCore/Audit.lean` prints dependencies of the completed theorems during build;
+only Lean's standard logical foundations appear. A passing build or parity suite
+must not be reported as completion of the runtime soundness contract.
+
+The checkpoint verification passed `lake build`, all 16 required parity tests,
+and the complete 424-test Rust suite (144.62 seconds summed suite execution,
+serial). Corpus cases took 5–38 ms including Rust compilation and interchange;
+Lean subprocesses took 4–26 ms in the full-suite run. No new case crossed the
+two-second review threshold. Existing bootstrap emissions (14.006 / 14.001 s)
+and the whole-compiler self-check (6.531 s) retain their distinct workloads and
+previously documented cost justification. No Rust implementation or Gneiss source
+changed, and the formal dependency scan threads its accumulator without
+re-inferring subtrees. Generated Lake artifacts remain ignored.
 
 Run `cargo test` and `cargo clippy --all-targets -- -D warnings` after changes.
 Use `cargo test --release -- --nocapture` for optimized timing and
