@@ -42,6 +42,8 @@ fn command(cwd: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_gneiss"));
     command
         .current_dir(cwd)
+        .env("GNEISS_NO_CACHE", "1")
+        .env_remove("GNEISS_CACHE_DIR")
         .env_remove("GNEISS_HOME")
         .env_remove("GNEISS_LIB");
     command
@@ -493,6 +495,8 @@ fn installed_sysroot_precedes_development_fallback() {
     );
     let output = Command::new(executable)
         .current_dir(&dir.0)
+        .env("GNEISS_NO_CACHE", "1")
+        .env_remove("GNEISS_CACHE_DIR")
         .env_remove("GNEISS_HOME")
         .env_remove("GNEISS_LIB")
         .args(["run", "main.gneiss"])
@@ -518,4 +522,53 @@ fn relative_manifest_discovery_walks_above_the_start() {
         project::find_manifest(Path::new("src/main.rs")),
         project::find_manifest(&cwd.join("src/main.rs"))
     );
+}
+
+#[test]
+fn p2_4_formatter_cache_hit_corruption_and_disable() {
+    let dir = TempDir::new();
+    dir.write("input.gneiss", "(module sample)\n(define  answer   42)\n");
+    let cache = dir.0.join("cache");
+    let fmt = |extra: &[&str]| {
+        command(&dir.0)
+            .env("GNEISS_NO_CACHE", "0")
+            .env("GNEISS_CACHE_DIR", &cache)
+            .arg("fmt")
+            .args(extra)
+            .arg("input.gneiss")
+            .output()
+            .unwrap()
+    };
+    let expected = success(fmt(&[]));
+    assert_eq!(expected, "(module sample)\n(define answer 42)\n");
+    let artifact = fs::read_dir(&cache)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let bytes = fs::read(&artifact).unwrap();
+    let modified = fs::metadata(&artifact).unwrap().modified().unwrap();
+    assert_eq!(success(fmt(&[])), expected);
+    assert_eq!(
+        fs::metadata(&artifact).unwrap().modified().unwrap(),
+        modified
+    );
+    fs::write(&artifact, "corrupt Core").unwrap();
+    assert_eq!(success(fmt(&[])), expected);
+    assert_eq!(fs::read(&artifact).unwrap(), bytes);
+    fs::remove_dir_all(&cache).unwrap();
+    assert_eq!(success(fmt(&["--no-cache"])), expected);
+    assert!(!cache.exists());
+    assert_eq!(
+        success(
+            command(&dir.0)
+                .env("GNEISS_CACHE_DIR", &cache)
+                .args(["fmt", "input.gneiss"])
+                .output()
+                .unwrap()
+        ),
+        expected
+    );
+    assert!(!cache.exists());
 }

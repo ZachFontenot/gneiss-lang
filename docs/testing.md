@@ -206,3 +206,32 @@ repeated subtree passes, hot constant allocations, or duplicated Gneiss branches
 Manifest traversal uses canonical directory identities and visits each completed
 dependency once; ordered sets preserve deterministic root precedence. Rust and
 Gneiss language resolver implementations remain unchanged.
+
+## Phase 2 milestone 2.1 checkpoint
+
+P2-1 and P2-3 are covered by real-source primitive tests plus VM unit tests for
+private frame cleanup and native continuation budgets. P2-2 and the wire half of
+P2-5 live in `stage6_server`; Emacs ERT owns unsaved-buffer replacement, diagnostic
+preservation, and disconnected CLI fallback. The formatter unit test checks shared
+VM ownership, request garbage collection, and missing tools. Cache unit tests prove
+hits bypass inference and that parseable hostile Core is rejected by verification;
+`projects` owns P2-4 CLI hit, corruption recovery, and cache disabling.
+
+A serial `cargo test -- --test-threads=1 --nocapture` passed 386 tests, with 64.49
+seconds summed test-binary execution (2.31 seconds incremental build separately).
+Observed per-case times above two seconds were the shared bootstrap/tampering test
+(22.53 s), fixed-point self-check (4.89 s), self-hosted formatter CLI compilation and
+execution (2.11 s), and self-hosted formatter compilation (2.09 s). These retain the
+whole-compiler fixed-point and S3-P4 actual-entry workloads described above. The
+formatter compilation crosses the review threshold slightly; it compiles the full
+formatter dependency graph through the self-hosted compiler, which is unchanged
+and outside this milestone. No duplicate workload or new slow acceptance test was
+introduced. New focused VM, cache, formatter and server cases remain below 2 s;
+the CLI cache recovery case measured 0.56 s in its focused run.
+
+Strict Emacs byte-compilation and all 18 mode / 29 REPL ERT tests passed; the new
+live formatting integration case took 0.10 s. All 32 Gneiss source files passed
+`fmt --check` and remain unchanged. The seed front end remains unchanged. The new
+Rust code adds no unsafe code or dependencies, and test temporary resources use
+RAII cleanup. There are no new Gneiss sequence-copy loops, repeated subtree
+traversals, or hot constant allocations to audit.

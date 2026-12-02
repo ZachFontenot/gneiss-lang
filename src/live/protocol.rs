@@ -232,7 +232,9 @@ pub fn handle(session: &mut LiveSession, line: &str) -> (String, bool) {
         Ok(r) => r,
         Err(e) => return (response(recover_id(&forms), Err(e)), false),
     };
-    session.vm.live_io = false;
+    session
+        .vm
+        .set_host_io(std::rc::Rc::new(crate::vm::host_io::LiveHostIo));
     let result = dispatch(session, &request).map(|payload| {
         if matches!(
             request.op,
@@ -467,6 +469,15 @@ fn dispatch(s: &mut LiveSession, r: &Request) -> WireResult<String> {
                 field("candidates", open_candidates.len()),
                 field("open-candidates", list(open_candidates))
             )
+        }
+        "format-source" => {
+            let source = r.text("source")?;
+            let formatted = s.format_source(source).map_err(|diagnostic| {
+                WireError::diagnostic("invalid-request", diagnostic, |at| {
+                    text_location(None, source, at)
+                })
+            })?;
+            format!("(formatted {})", field("source", quote(&formatted)))
         }
         "shutdown" => "(shutdown true)".into(),
         "eval" => return evaluate(s, r, r.text("expr")?),

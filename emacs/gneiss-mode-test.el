@@ -294,7 +294,8 @@
                 ((symbol-function 'call-process)
                  (lambda (program _in _out _display &rest args)
                    (setq called (cons program args)) 0))
-                ((symbol-function 'revert-buffer) (lambda (&rest _) (setq reverted t))))
+                ((symbol-function 'revert-buffer) (lambda (&rest _) (setq reverted t)))
+                ((symbol-function 'gneiss-live-format-buffer) (lambda () nil)))
         (gneiss-format-buffer)
         (should (equal called (list "/bin/gneiss" "fmt" "--sysroot" "/a sysroot"
                                     "--write" buffer-file-name)))
@@ -309,6 +310,20 @@
     (setenv "GNEISS_HOME" nil)
     (let ((gneiss-sysroot-dir temporary-file-directory))
       (should-not (gneiss-mode--source-directories temporary-file-directory)))))
+
+(ert-deftest gneiss-mode-format-prefers-live-hook ()
+  (with-temp-buffer
+    (gneiss-mode)
+    (insert "(define   x 1)")
+    (let (called)
+      (cl-letf (((symbol-function 'gneiss-live-format-buffer)
+                 (lambda () (setq called (buffer-string)) t))
+                ((symbol-function 'save-buffer)
+                 (lambda (&rest _) (ert-fail "Unexpected save")))
+                ((symbol-function 'call-process)
+                 (lambda (&rest _) (ert-fail "Unexpected CLI"))))
+        (gneiss-format-buffer)
+        (should (equal called "(define   x 1)"))))))
 
 (provide 'gneiss-mode-test)
 ;;; gneiss-mode-test.el ends here

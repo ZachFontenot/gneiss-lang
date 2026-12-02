@@ -1,5 +1,6 @@
 //! Verified, transactional live evaluation and compatible publication.
 mod analysis;
+mod formatter;
 pub mod protocol;
 mod protocol_encode;
 pub mod server;
@@ -99,6 +100,9 @@ pub struct LiveSession {
     active_snapshot: Option<SnapshotId>,
     global_slots: BTreeMap<DefId, GlobalId>,
     entry_module: Option<String>,
+    sysroot: Option<crate::project::Sysroot>,
+    cache_disabled: bool,
+    formatter: Rc<std::cell::RefCell<Option<formatter::WarmFormatter>>>,
 }
 impl LiveSession {
     /// Heap roots shared by explicit and automatic collections.
@@ -152,6 +156,9 @@ impl LiveSession {
             active_snapshot: None,
             global_slots: BTreeMap::new(),
             entry_module: None,
+            sysroot: None,
+            cache_disabled: false,
+            formatter: Rc::new(std::cell::RefCell::new(None)),
         };
         match session.publish(sources) {
             PublishOutcome::Published { .. } => Ok(session),

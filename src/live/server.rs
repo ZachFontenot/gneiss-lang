@@ -14,7 +14,9 @@ pub struct LiveServer {
 
 impl LiveServer {
     pub fn new(mut session: LiveSession) -> Self {
-        session.vm.live_io = false;
+        session
+            .vm
+            .set_host_io(std::rc::Rc::new(crate::vm::host_io::LiveHostIo));
         Self {
             session,
             manifest: None,
@@ -31,7 +33,9 @@ impl LiveServer {
     }
 
     pub fn handle_line(&mut self, line: &str) -> (String, bool) {
-        self.session.vm.live_io = false;
+        self.session
+            .vm
+            .set_host_io(std::rc::Rc::new(crate::vm::host_io::LiveHostIo));
         let previous = self
             .manifest
             .as_ref()
@@ -96,7 +100,9 @@ impl LiveServer {
     }
 
     pub fn serve_stdio(&mut self) -> io::Result<()> {
-        self.session.vm.live_io = false;
+        self.session
+            .vm
+            .set_host_io(std::rc::Rc::new(crate::vm::host_io::LiveHostIo));
         self.serve_stream(io::stdin().lock(), io::stdout().lock())
     }
 
@@ -186,6 +192,7 @@ mod tests {
     fn publication_classification_reads_only_header_atoms() {
         for operation in [
             "status",
+            "format-source",
             "describe-symbol",
             "type-at",
             "completions",
