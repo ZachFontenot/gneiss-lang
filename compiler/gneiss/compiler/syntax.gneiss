@@ -1,0 +1,175 @@
+(module gneiss.compiler.syntax)
+(import gneiss.reader as reader)
+(import gneiss.span as span)
+(import gneiss.vec as vec)
+(import gneiss.list as list)
+(export
+  ScopeSet
+  Origin
+  SyntaxKind
+  Syntax
+  empty-scopes
+  scopes-add
+  scopes-flip
+  scopes-subset?
+  scopes-eq?
+  from-sexp
+  to-sexp
+  add-scope
+  flip-scope
+  stamp-origin
+  resolve-binding)
+
+(define-record ScopeSet [members : IntMap Bool])
+(define-record Origin
+  [call-span : span.Span]
+  [macro-name : String]
+  [template-span : span.Span])
+(define-type SyntaxKind
+  (SynAtom String ScopeSet)
+  (SynKeyword String)
+  (SynLit reader.Literal)
+  (SynList reader.Delimiter [Syntax]))
+(define-record Syntax
+  [kind : SyntaxKind]
+  [span : span.Span]
+  [origin : [Origin]])
+
+(decl empty-scopes : ScopeSet)
+(define empty-scopes (ScopeSet int-map-empty))
+(decl scopes-add : Int -> ScopeSet -> ScopeSet)
+(define (scopes-add scope scopes)
+  (ScopeSet (int-map-insert scope true (scope-set-members scopes))))
+(decl scopes-flip : Int -> ScopeSet -> ScopeSet)
+(define (scopes-flip scope scopes)
+  (let [members (scope-set-members scopes)]
+    (ScopeSet
+      (match (int-map-get scope members)
+        [None (int-map-insert scope true members)]
+        [(Some _) (int-map-remove scope members)]))))
+(decl scopes-subset? : ScopeSet -> ScopeSet -> Bool)
+(define (scopes-subset? candidate superset)
+  (let [small (scope-set-members candidate)
+        large (scope-set-members superset)]
+    (if (int> (int-map-len small) (int-map-len large))
+      false
+      (let [entries (int-map-entries small)]
+        (define (loop index)
+          (if (int= index (vec-len entries))
+            true
+            (let [(Pair scope _) (vec-get index entries)]
+              (match (int-map-get scope large)
+                [None false]
+                [(Some _) (loop (+ index 1))]))))
+        (loop 0)))))
+(decl scopes-eq? : ScopeSet -> ScopeSet -> Bool)
+(define (scopes-eq? left right)
+  (and
+    (int=
+      (int-map-len (scope-set-members left))
+      (int-map-len (scope-set-members right)))
+    (scopes-subset? left right)))
+
+; Shared postorder traversal. The pending siblings and partially built output
+; live in explicit heap frames; even very deep trees use constant VM frames.
+(define-record (TreeFrame a b)
+  [node : a]
+  [children : [a]]
+  [next : Int]
+  [output : vec.VecBuilder b])
+(define (fold-tree children finish root)
+  (define (visit node frames)
+    (let [items (children node)]
+      (if (int= (vec-len items) 0)
+        (resume (finish node []) frames)
+        (visit
+          (vec-get 0 items)
+          (list.Cons (TreeFrame node items 1 vec.builder-empty) frames)))))
+  (define (resume value frames)
+    (match frames
+      [list.Nil value]
+      [(list.Cons (TreeFrame node items next output) rest)
+        (let [output (vec.builder-push value output)]
+          (if (int= next (vec-len items))
+            (resume (finish node (vec.builder-finish output)) rest)
+            (visit
+              (vec-get next items)
+              (list.Cons (TreeFrame node items (+ next 1) output) rest))))]))
+  (visit root list.Nil))
+(define (sexp-children node)
+  (match (reader.sexp-kind node)
+    [(reader.SexpList _ items) items]
+    [_ []]))
+(define (syntax-children node)
+  (match (syntax-kind node)
+    [(SynList _ items) items]
+    [_ []]))
+(decl from-sexp : reader.Sexp -> Syntax)
+(define (from-sexp node)
+  (fold-tree
+    sexp-children
+    (fn [source children]
+      (Syntax
+        (match (reader.sexp-kind source)
+          [(reader.SexpAtom name) (SynAtom name empty-scopes)]
+          [(reader.SexpKeyword name) (SynKeyword name)]
+          [(reader.SexpLit value) (SynLit value)]
+          [(reader.SexpList delimiter _) (SynList delimiter children)])
+        (reader.sexp-span source)
+        []))
+    node))
+(decl to-sexp : Syntax -> reader.Sexp)
+(define (to-sexp node)
+  (fold-tree
+    syntax-children
+    (fn [source children]
+      (reader.Sexp
+        (match (syntax-kind source)
+          [(SynAtom name _) (reader.SexpAtom name)]
+          [(SynKeyword name) (reader.SexpKeyword name)]
+          [(SynLit value) (reader.SexpLit value)]
+          [(SynList delimiter _) (reader.SexpList delimiter children)])
+        (syntax-span source)))
+    node))
+(define (map-syntax change-scopes change-origin node)
+  (fold-tree
+    syntax-children
+    (fn [source children]
+      (Syntax
+        (match (syntax-kind source)
+          [(SynAtom name scopes) (SynAtom name (change-scopes scopes))]
+          [(SynList delimiter _) (SynList delimiter children)]
+          [other other])
+        (syntax-span source)
+        (change-origin (syntax-origin source))))
+    node))
+(decl add-scope : Int -> Syntax -> Syntax)
+(define (add-scope scope node)
+  (map-syntax (scopes-add scope) (fn [origins] origins) node))
+(decl flip-scope : Int -> Syntax -> Syntax)
+(define (flip-scope scope node)
+  (map-syntax (scopes-flip scope) (fn [origins] origins) node))
+(decl stamp-origin : Origin -> Syntax -> Syntax)
+(define (stamp-origin origin node)
+  (map-syntax
+    (fn [scopes] scopes)
+    (fn [origins]
+      (vec.builder-finish
+        (vec.builder-push-all
+          origins
+          (vec.builder-push origin vec.builder-empty))))
+    node))
+
+(decl resolve-binding : ScopeSet -> [Pair ScopeSet a] -> Option a)
+(define (resolve-binding use-scopes candidates)
+  (define (loop index size best tied)
+    (if (int= index (vec-len candidates))
+      (if tied None best)
+      (let [(Pair scopes value) (vec-get index candidates)
+            count (int-map-len (scope-set-members scopes))]
+        (if (and (int>= count size) (scopes-subset? scopes use-scopes))
+          (if (int> count size)
+            (loop (+ index 1) count (Some value) false)
+            (loop (+ index 1) size best true))
+          (loop (+ index 1) size best tied)))))
+  (loop 0 -1 None false))

@@ -27,6 +27,7 @@
   (LitString String))
 (define-type SexpKind
   (SexpAtom String)
+  (SexpKeyword String)
   (SexpLit Literal)
   (SexpList Delimiter [Sexp]))
 (define-record Sexp
@@ -36,6 +37,7 @@
 ; Comment text includes its semicolon; the Bool records same-line attachment.
 (define-type CstKind
   (CstAtom String)
+  (CstKeyword String)
   (CstLit Literal)
   (CstMultilineString String)
   (CstList Delimiter [CstNode])
@@ -342,7 +344,11 @@
                 (char.is-ident-cont-upper? c)
                 (char.is-ident-cont-lower? c))
               (segment (advance s i) false upper)))))))
-  (or (str= s "_") (or (str= s ":") (or (str= s "->") (segment 0 true false)))))
+  (or
+    (str= s "...")
+    (or
+      (str= s "_")
+      (or (str= s ":") (or (str= s "->") (segment 0 true false))))))
 (define (digit? b) (and (int>= b 48) (int<= b 57)))
 (define (integer file s start end)
   (define (scan i previous-underscore out)
@@ -370,6 +376,27 @@
   (if (int= (byte s start) 45)
     (scan (+ start 1) true (str.builder-push "-" str.builder-empty))
     (scan start true str.builder-empty)))
+(define (keyword-cont? b)
+  (or
+    (and (int>= b 97) (int<= b 122))
+    (or
+      (and (int>= b 65) (int<= b 90))
+      (or
+        (digit? b)
+        (match b
+          [45 true]
+          [95 true]
+          [63 true]
+          [33 true]
+          [_ false])))))
+(define (valid-keyword? s start end)
+  (define (scan i)
+    (if (int= i end)
+      true
+      (and (keyword-cont? (byte s i)) (scan (+ i 1)))))
+  (and
+    (and (int>= (byte s start) 97) (int<= (byte s start) 122))
+    (scan (+ start 1))))
 (define (atom file s start)
   (let [end (token-end s (advance s start) true)
         name (str-slice-bytes start end s)]
@@ -383,9 +410,13 @@
                 (digit? (byte s start))
                 (and (int= (byte s start) 45) (digit? (byte s (+ start 1)))))
             (result.map CstLit (integer file s start end))
-            (if (valid-ident? name)
-              (Ok (CstAtom name))
-              (error file start end "invalid identifier"))))))))
+            (if (and (int= (byte s start) 58) (int> end (+ start 1)))
+              (if (valid-keyword? s (+ start 1) end)
+                (Ok (CstKeyword (str-slice-bytes (+ start 1) end s)))
+                (error file start end "invalid keyword"))
+              (if (valid-ident? name)
+                (Ok (CstAtom name))
+                (error file start end "invalid identifier")))))))))
 
 (decl read-cst : Int -> String -> Result span.Diagnostic CstFile)
 (define (read-cst file s)
@@ -510,6 +541,12 @@
               nodes
               (+ i 1)
               (vec.builder-push (Sexp (SexpAtom name) location) out)
+              stack)]
+          [(CstKeyword name)
+            (walk
+              nodes
+              (+ i 1)
+              (vec.builder-push (Sexp (SexpKeyword name) location) out)
               stack)]
           [(CstLit lit)
             (walk
