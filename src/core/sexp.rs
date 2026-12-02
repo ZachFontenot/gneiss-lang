@@ -7,6 +7,10 @@ use crate::{
     vm::prims::PrimOp,
 };
 
+/// Syntax includes arm/vector wrappers and annotations beneath expression nodes.
+/// Keep this distinct from the semantic type/expression limit enforced below.
+pub const MAX_CORE_SYNTAX_DEPTH: usize = 4 * MAX_CORE_DEPTH + 8;
+
 // A small output tree keeps escaping and layout independent of the Core schema.
 enum Doc {
     Atom(String),
@@ -414,6 +418,12 @@ fn parse_literal(s: &Sexp) -> Result<Literal> {
     }
 }
 fn parse_ty(s: &Sexp) -> Result<CoreType> {
+    parse_ty_at(s, 1)
+}
+fn parse_ty_at(s: &Sexp, depth: usize) -> Result<CoreType> {
+    if depth > MAX_CORE_DEPTH {
+        return Err(err(s, "Core nesting depth limit exceeded"));
+    }
     let mut f = Form::new(s)?;
     let t = match f.name {
         "var" => CoreType::Var(TyVarId(uint(f.next()?, "TyVarId (u32)")?)),
@@ -428,11 +438,17 @@ fn parse_ty(s: &Sexp) -> Result<CoreType> {
                 _ => return Err(err(s, "unknown primitive type")),
             })
         }
-        "vec" => CoreType::Vec(Box::new(parse_ty(f.next()?)?)),
-        "int-map" => CoreType::IntMap(Box::new(parse_ty(f.next()?)?)),
-        "str-map" => CoreType::StrMap(Box::new(parse_ty(f.next()?)?)),
-        "adt" => CoreType::Adt(type_id(f.next()?)?, parse_vec(f.next()?, parse_ty)?),
-        "fun" => CoreType::fun(parse_ty(f.next()?)?, parse_ty(f.next()?)?),
+        "vec" => CoreType::Vec(Box::new(parse_ty_at(f.next()?, depth + 1)?)),
+        "int-map" => CoreType::IntMap(Box::new(parse_ty_at(f.next()?, depth + 1)?)),
+        "str-map" => CoreType::StrMap(Box::new(parse_ty_at(f.next()?, depth + 1)?)),
+        "adt" => CoreType::Adt(
+            type_id(f.next()?)?,
+            parse_vec(f.next()?, |s| parse_ty_at(s, depth + 1))?,
+        ),
+        "fun" => CoreType::fun(
+            parse_ty_at(f.next()?, depth + 1)?,
+            parse_ty_at(f.next()?, depth + 1)?,
+        ),
         _ => return Err(f.unknown("type")),
     };
     f.end()?;
@@ -468,7 +484,7 @@ fn parse_ctor_id(f: &mut Form<'_>) -> Result<CtorId> {
         tag: uint(f.next()?, "constructor tag (u16)")?,
     })
 }
-fn parse_arm(s: &Sexp) -> Result<CoreCaseArm> {
+fn parse_arm(s: &Sexp, depth: usize) -> Result<CoreCaseArm> {
     let mut f = Form::new(s)?;
     let out = match f.name {
         "ctor-arm" => CoreCaseArm::Ctor {
@@ -480,41 +496,47 @@ fn parse_arm(s: &Sexp) -> Result<CoreCaseArm> {
                 }
                 Ok((local(&xs[0])?, parse_ty(&xs[1])?))
             })?,
-            body: parse_expr(f.next()?)?,
+            body: parse_expr_at(f.next()?, depth)?,
         },
         "lit-arm" => CoreCaseArm::Lit {
             lit: parse_literal(f.next()?)?,
-            body: parse_expr(f.next()?)?,
+            body: parse_expr_at(f.next()?, depth)?,
         },
         _ => return Err(f.unknown("case arm")),
     };
     f.end()?;
     Ok(out)
 }
-fn parse_rec(s: &Sexp) -> Result<CoreRecBinding> {
+fn parse_rec(s: &Sexp, depth: usize) -> Result<CoreRecBinding> {
     let mut f = Form::named(s, "rec")?;
     let out = CoreRecBinding {
         id: local(f.next()?)?,
         ty: parse_ty(f.next()?)?,
-        rhs: parse_expr(f.next()?)?,
+        rhs: parse_expr_at(f.next()?, depth)?,
     };
     f.end()?;
     Ok(out)
 }
-fn boxed(s: &Sexp) -> Result<Box<CoreExpr>> {
-    Ok(Box::new(parse_expr(s)?))
+fn boxed(s: &Sexp, depth: usize) -> Result<Box<CoreExpr>> {
+    Ok(Box::new(parse_expr_at(s, depth)?))
 }
-fn parse_default(s: &Sexp) -> Result<Option<Box<CoreExpr>>> {
+fn parse_default(s: &Sexp, depth: usize) -> Result<Option<Box<CoreExpr>>> {
     let mut f = Form::new(s)?;
     let out = match f.name {
         "none" => None,
-        "some" => Some(boxed(f.next()?)?),
+        "some" => Some(boxed(f.next()?, depth)?),
         _ => return Err(f.unknown("default")),
     };
     f.end()?;
     Ok(out)
 }
 fn parse_expr(s: &Sexp) -> Result<CoreExpr> {
+    parse_expr_at(s, 1)
+}
+fn parse_expr_at(s: &Sexp, depth: usize) -> Result<CoreExpr> {
+    if depth > MAX_CORE_DEPTH {
+        return Err(err(s, "Core nesting depth limit exceeded"));
+    }
     let mut f = Form::new(s)?;
     if ![
         "lit", "local", "global", "ctor", "prim", "lam", "app", "let", "let-rec", "if", "case",
@@ -554,45 +576,45 @@ fn parse_expr(s: &Sexp) -> Result<CoreExpr> {
             span,
             param: local(f.next()?)?,
             param_ty: parse_ty(f.next()?)?,
-            body: boxed(f.next()?)?,
+            body: boxed(f.next()?, depth + 1)?,
         },
         "app" => CoreExpr::App {
             span,
-            func: boxed(f.next()?)?,
-            arg: boxed(f.next()?)?,
+            func: boxed(f.next()?, depth + 1)?,
+            arg: boxed(f.next()?, depth + 1)?,
         },
         "let" => CoreExpr::Let {
             span,
             id: local(f.next()?)?,
             ty_params: parse_vars(f.next()?)?,
             val_ty: parse_ty(f.next()?)?,
-            rhs: boxed(f.next()?)?,
-            body: boxed(f.next()?)?,
+            rhs: boxed(f.next()?, depth + 1)?,
+            body: boxed(f.next()?, depth + 1)?,
         },
         "let-rec" => CoreExpr::LetRec {
             span,
             ty_params: parse_vars(f.next()?)?,
-            bindings: parse_vec(f.next()?, parse_rec)?,
-            body: boxed(f.next()?)?,
+            bindings: parse_vec(f.next()?, |s| parse_rec(s, depth + 1))?,
+            body: boxed(f.next()?, depth + 1)?,
         },
         "if" => CoreExpr::If {
             span,
-            cond: boxed(f.next()?)?,
-            then_br: boxed(f.next()?)?,
-            else_br: boxed(f.next()?)?,
+            cond: boxed(f.next()?, depth + 1)?,
+            then_br: boxed(f.next()?, depth + 1)?,
+            else_br: boxed(f.next()?, depth + 1)?,
         },
         "case" => CoreExpr::Case {
             span,
-            scrutinee: boxed(f.next()?)?,
+            scrutinee: boxed(f.next()?, depth + 1)?,
             scrutinee_ty: parse_ty(f.next()?)?,
             result_ty: parse_ty(f.next()?)?,
-            arms: parse_vec(f.next()?, parse_arm)?,
-            default: parse_default(f.next()?)?,
+            arms: parse_vec(f.next()?, |s| parse_arm(s, depth + 1))?,
+            default: parse_default(f.next()?, depth + 1)?,
         },
         "vec-lit" => CoreExpr::VecLit {
             span,
             elem_ty: parse_ty(f.next()?)?,
-            elems: parse_vec(f.next()?, parse_expr)?,
+            elems: parse_vec(f.next()?, |s| parse_expr_at(s, depth + 1))?,
         },
         _ => unreachable!(),
     };
@@ -653,8 +675,72 @@ fn parse_def(s: &Sexp) -> Result<CoreDef> {
         body,
     })
 }
+// Bound the native reader before it builds its recursive S-expression tree.
+// Strings, character tokens and comments are opaque to delimiter counting; the
+// native lexer remains responsible for their actual lexical validation.
+fn check_source_depth(file: FileId, source: &str) -> Result<()> {
+    let bytes = source.as_bytes();
+    let mut cursor = 0;
+    let mut depth = 0usize;
+    while cursor < bytes.len() {
+        match bytes[cursor] {
+            b';' => {
+                while cursor < bytes.len() && bytes[cursor] != b'\n' {
+                    cursor += 1;
+                }
+            }
+            b'"' => {
+                let width = if source[cursor..].starts_with("\"\"\"") {
+                    3
+                } else {
+                    1
+                };
+                cursor += width;
+                while cursor < bytes.len() {
+                    if bytes[cursor] == b'\\' {
+                        cursor = (cursor + 2).min(bytes.len());
+                    } else if bytes[cursor..].starts_with(&[b'"'; 3][..width]) {
+                        cursor += width;
+                        break;
+                    } else {
+                        cursor += 1;
+                    }
+                }
+            }
+            b'#' if bytes.get(cursor + 1) == Some(&b'\\') => {
+                cursor += 2;
+                if cursor < bytes.len() {
+                    cursor += source[cursor..].chars().next().unwrap().len_utf8();
+                }
+                while cursor < bytes.len()
+                    && !bytes[cursor].is_ascii_whitespace()
+                    && !b"()[];".contains(&bytes[cursor])
+                {
+                    cursor += 1;
+                }
+            }
+            b'(' | b'[' => {
+                depth += 1;
+                if depth > MAX_CORE_SYNTAX_DEPTH {
+                    return Err(Diagnostic::new(
+                        Span::new(file, cursor, cursor + 1),
+                        "Core nesting depth limit exceeded",
+                    ));
+                }
+                cursor += 1;
+            }
+            b')' | b']' => {
+                depth = depth.saturating_sub(1);
+                cursor += 1;
+            }
+            _ => cursor += 1,
+        }
+    }
+    Ok(())
+}
 /// Parse structure only. This does not establish Core's typing or safety invariants.
 pub fn parse_core(file_id: FileId, source: &str) -> Result<CoreProgram> {
+    check_source_depth(file_id, source)?;
     let forms = lexer::read(file_id, source)?;
     let first = forms.first().ok_or_else(|| {
         Diagnostic::new(Span::new(file_id, 0, source.len()), "expected core-program")

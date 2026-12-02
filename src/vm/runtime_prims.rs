@@ -113,6 +113,25 @@ impl Vm {
                     })
                 })?)
             }
+            BitAnd => V::Int(self.int_value(&a[0])? & self.int_value(&a[1])?),
+            BitOr => V::Int(self.int_value(&a[0])? | self.int_value(&a[1])?),
+            BitXor => V::Int(self.int_value(&a[0])? ^ self.int_value(&a[1])?),
+            BitNot => V::Int(!self.int_value(&a[0])?),
+            BitShl | BitShr | BitUshr => {
+                let count = self.int_value(&a[0])?;
+                let value = self.int_value(&a[1])?;
+                if !(0..64).contains(&count) {
+                    return Err(self.trap("shift count out of range"));
+                }
+                V::Int(match op {
+                    BitShl => value << count,
+                    BitShr => value >> count,
+                    BitUshr => ((value as u64) >> count) as i64,
+                    _ => unreachable!(),
+                })
+            }
+            IntMapLen => V::Int(self.int_map_ref(&a[0])?.len() as i64),
+            StrMapLen => V::Int(self.str_map_ref(&a[0])?.len() as i64),
             Neg => V::Int(
                 self.int_value(&a[0])?
                     .checked_neg()
@@ -359,7 +378,9 @@ impl Vm {
                 };
                 self.option(v)
             }
-            _ => return Err(self.trap(format!("unimplemented primitive {}", op.name()))),
+            IntMapEmpty | StrMapEmpty | VecMap | VecFold | VecFromFn => {
+                unreachable!("primitive handled by VM dispatch")
+            }
         })
     }
 }

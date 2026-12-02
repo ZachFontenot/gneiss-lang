@@ -1,7 +1,7 @@
 use gneiss::{
     core::{
         ir::*,
-        sexp::{format_core, parse_core},
+        sexp::{format_core, parse_core, MAX_CORE_SYNTAX_DEPTH},
         verify::verify,
     },
     resolve,
@@ -459,4 +459,92 @@ fn malformed_delimiters_and_field_counts_have_exact_spans() {
         "unexpected field in core-program",
         "extra",
     );
+}
+
+#[test]
+fn rejects_hostile_core_nesting_before_native_reader_recursion() {
+    for prefix in ["(vec ", "(app [0 0 0] "] {
+        let source = format!(
+            "{}(prim \"Int\"){}",
+            prefix.repeat(32_000),
+            ")".repeat(32_000)
+        );
+        let err = parse_core(42, &source).unwrap_err();
+        assert!(err.message.contains("nesting depth limit exceeded"));
+        let offset = if prefix.starts_with("(app") {
+            prefix.len() * (MAX_CORE_SYNTAX_DEPTH - 1) + 5
+        } else {
+            prefix.len() * MAX_CORE_SYNTAX_DEPTH
+        };
+        assert_eq!(err.span, Span::new(42, offset, offset + 1));
+    }
+}
+
+#[test]
+fn depth_scan_ignores_literals_and_comments() {
+    let contents = "(".repeat(MAX_CORE_DEPTH * 2);
+    let source = with_body(&format!("(lit [0 0 0] \"{contents}\")"));
+    parse_core(42, &source).unwrap();
+    let source = with_body(&format!("; {contents}\n(lit [0 0 0] #\\()"));
+    parse_core(42, &source).unwrap();
+}
+
+#[test]
+fn accepts_deep_core_types_and_expressions_below_ingestion_limit() {
+    let depth = MAX_CORE_DEPTH - 16;
+    let ty = format!(
+        "{}(prim \"Int\"){}",
+        "(vec ".repeat(depth),
+        ")".repeat(depth)
+    );
+    let source = format!("(core-program (version 1) (types (type \"0000000000000009\" \"Deep\" [] [0 0 0] (ctor 0 \"Deep\" [{ty}]))) (defs))");
+    parse_core(0, &source).unwrap();
+    let body = format!(
+        "{}(lit [0 0 0] 0){}",
+        "(if [0 0 0] (lit [0 0 0] true) ".repeat(depth),
+        " (lit [0 0 0] 1))".repeat(depth)
+    );
+    parse_core(0, &with_body(&body)).unwrap();
+}
+
+#[test]
+fn semantic_parser_depth_is_bounded_within_lexical_budget() {
+    let nested_ty = format!(
+        "{}(prim \"Int\"){}",
+        "(vec ".repeat(MAX_CORE_DEPTH),
+        ")".repeat(MAX_CORE_DEPTH)
+    );
+    let source = with_body("(lit [0 0 0] 0)").replacen("(prim \"Int\")", &nested_ty, 1);
+    let err = parse_core(42, &source).unwrap_err();
+    assert!(err.message.contains("nesting depth limit exceeded"));
+    let offset = source.find("(prim \"Int\")").unwrap();
+    assert_eq!(
+        err.span,
+        Span::new(42, offset, offset + "(prim \"Int\")".len())
+    );
+
+    let body = format!(
+        "{}(lit [0 0 0] 0){}",
+        "(if [0 0 0] (lit [0 0 0] true) ".repeat(MAX_CORE_DEPTH),
+        " (lit [0 0 0] 1))".repeat(MAX_CORE_DEPTH)
+    );
+    let source = with_body(&body);
+    let err = parse_core(42, &source).unwrap_err();
+    assert!(err.message.contains("nesting depth limit exceeded"));
+    // The final condition is the first child just beyond the expression limit.
+    let offending = "(lit [0 0 0] true)";
+    let offset = source.rfind(offending).unwrap();
+    assert_eq!(err.span, Span::new(42, offset, offset + offending.len()));
+}
+
+#[test]
+fn native_reader_is_safe_at_lexical_depth_boundary() {
+    let source = format!(
+        "{}x{}",
+        "(".repeat(MAX_CORE_SYNTAX_DEPTH),
+        ")".repeat(MAX_CORE_SYNTAX_DEPTH)
+    );
+    let err = parse_core(42, &source).unwrap_err();
+    assert!(err.message.contains("expected form tag"));
+    assert_eq!(err.span, Span::new(42, 1, source.len() - 1));
 }

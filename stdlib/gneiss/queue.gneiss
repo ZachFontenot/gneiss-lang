@@ -14,14 +14,19 @@
   to-vec)
 
 ; A nonempty queue always has a front element. The rear is newest first.
-(define-record (Queue a)
+(define-record (Contents a)
   [front : list.List a]
   [rear : list.List a]
   [size : Int])
+
+(define-record (Queue a) [contents : Contents a])
+(define (queue-front value) (contents-front (queue-contents value)))
+(define (queue-rear value) (contents-rear (queue-contents value)))
+(define (queue-size value) (contents-size (queue-contents value)))
 (decl empty : Queue a)
-(define empty (Queue list.Nil list.Nil 0))
+(define empty (Queue (Contents list.Nil list.Nil 0)))
 (decl singleton : a -> Queue a)
-(define (singleton x) (Queue (list.Cons x list.Nil) list.Nil 1))
+(define (singleton x) (Queue (Contents (list.Cons x list.Nil) list.Nil 1)))
 (decl len : Queue a -> Int)
 (define len queue-size)
 (decl is-empty? : Queue a -> Bool)
@@ -30,7 +35,8 @@
 (define (push x q)
   (if (is-empty? q)
     (singleton x)
-    (Queue (queue-front q) (list.Cons x (queue-rear q)) (+ (len q) 1))))
+    (Queue
+      (Contents (queue-front q) (list.Cons x (queue-rear q)) (+ (len q) 1)))))
 (decl push-all : [a] -> Queue a -> Queue a)
 (define (push-all xs q) (vec-fold (fn [acc x] (push x acc)) q xs))
 (decl from-vec : [a] -> Queue a)
@@ -47,8 +53,8 @@
     [(list.Cons x rest)
       (let [size (- (len q) 1)
             next (if (list.is-empty? rest)
-                   (Queue (list.rev (queue-rear q)) list.Nil size)
-                   (Queue rest (queue-rear q) size))]
+                   (Queue (Contents (list.rev (queue-rear q)) list.Nil size))
+                   (Queue (Contents rest (queue-rear q) size)))]
         (Some (Pair x next)))]))
 
 ; Consume exactly n cells. Joining equal-sized halves bounds vector copies

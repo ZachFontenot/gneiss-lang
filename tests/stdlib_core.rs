@@ -116,9 +116,12 @@ fn signed_integer_arithmetic_and_conversion() {
             "(same bool= [false true false] (vec.map int.odd? [-4 -3 0]))",
             "(same int= [-3 -2 0 2] (vec.map (int.div-euclid 3) [-7 -6 0 7]))",
             "(same int= [2 0 0 1] (vec.map (int.mod-euclid 3) [-7 -6 0 7]))",
-            "(same int= [2 -3] (vec.map (int.div-euclid -3) [-7 7]))",
+            "(same int= [3 -2] (vec.map (int.div-euclid -3) [-7 7]))",
             "(same int= [2 1] (vec.map (int.mod-euclid -3) [-7 7]))",
             "(int= 6 (int.gcd -54 24))",
+            "(vec.all? (fn [d] (vec.all? (fn [x] (let [q (int.div-euclid d x) r (int.mod-euclid d x)] (and (int= x (+ (* d q) r)) (and (int>= r 0) (int< r (int.abs d)))))) [-7 -6 -1 0 1 6 7])) [-3 -1 1 3])",
+            "(int= 1 (int.div-euclid -9223372036854775808 -1))",
+            "(int= 0 (int.div-euclid -9223372036854775808 1))",
             "(int= 9 (int.gcd 0 -9))",
             "(int= 0 (int.gcd 0 0))",
             "(int= 2 (int.gcd -9223372036854775808 6))",
@@ -332,6 +335,24 @@ fn split_and_replace_long_text_with_repeated_partial_matches() {
 #[test]
 fn invalid_arithmetic_and_vector_operations_report_the_offending_call() {
     let cases = [
+        (
+            "(int.abs -9223372036854775808)",
+            "int",
+            "Int overflow",
+            "(- 0 x)",
+        ),
+        (
+            "(int.gcd -9223372036854775808 0)",
+            "int",
+            "Int overflow",
+            "(- 0 x)",
+        ),
+        (
+            "(int.gcd -9223372036854775808 -9223372036854775808)",
+            "int",
+            "Int overflow",
+            "(- 0 x)",
+        ),
         (
             "(int.pow -1 2)",
             "int",

@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 pub enum Instruction {
     Literal(Literal),
     Local(usize),
-    Global(GlobalId),
+    Global(GlobalId, Span),
     Ctor(CtorId, usize),
     Prim(PrimId),
     Closure {

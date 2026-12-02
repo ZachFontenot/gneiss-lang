@@ -64,9 +64,8 @@
         value))
     (entries table)))
 
-; The native interface exposes cardinality only through its sorted entries.
 (decl len : StrMap v -> Int)
-(define (len table) (vec-len (entries table)))
+(define len str-map-len)
 
 (decl is-empty? : StrMap v -> Bool)
 (define (is-empty? table) (int= 0 (len table)))

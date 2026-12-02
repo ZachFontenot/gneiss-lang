@@ -30,7 +30,8 @@
 (define-type (Tree k v)
   Leaf
   (Node Int Int k v (Tree k v) (Tree k v)))
-(define-type (Map k v) (Map (k -> k -> ord.Ordering) (Tree k v)))
+(define-record (Map k v) [contents : Contents k v])
+(define-type (Contents k v) (Members (k -> k -> ord.Ordering) (Tree k v)))
 
 (define-fn height
   [(Leaf) 0]
@@ -87,18 +88,18 @@
         (branch k v left right)))))
 
 (decl empty : (k -> k -> ord.Ordering) -> Map k v)
-(define (empty cmp) (Map cmp Leaf))
+(define (empty cmp) (Map (Members cmp Leaf)))
 (decl singleton : (k -> k -> ord.Ordering) -> k -> v -> Map k v)
-(define (singleton cmp k v) (Map cmp (Node 1 1 k v Leaf Leaf)))
+(define (singleton cmp k v) (Map (Members cmp (Node 1 1 k v Leaf Leaf))))
 (decl len : Map k v -> Int)
 (define-fn len
-  [((Map _ tree)) (size tree)])
+  [((Map (Members _ tree))) (size tree)])
 (decl is-empty? : Map k v -> Bool)
 (define (is-empty? m) (int= (len m) 0))
 
 (decl get : k -> Map k v -> Option v)
 (define (get key m)
-  (let [(Map cmp root) m]
+  (let [(Map (Members cmp root)) m]
     (define (search tree)
       (match tree
         [Leaf None]
@@ -134,7 +135,7 @@
 
 (decl update : k -> (Option v -> Option v) -> Map k v -> Map k v)
 (define (update key change m)
-  (let [(Map cmp root) m]
+  (let [(Map (Members cmp root)) m]
     (define (edit tree)
       (match tree
         [Leaf
@@ -149,7 +150,7 @@
               (match (change (Some v))
                 [None (join-children left right)]
                 [(Some value) (Node h n k value left right)])])]))
-    (Map cmp (edit root))))
+    (Map (Members cmp (edit root)))))
 (decl insert : k -> v -> Map k v -> Map k v)
 (define (insert key value m) (update key (fn [_] (Some value)) m))
 (decl remove : k -> Map k v -> Map k v)
@@ -181,7 +182,7 @@
       [Leaf None]
       [(Node _ _ k v Leaf _) (Some (Pair k v))]
       [(Node _ _ _ _ left _) (first left)]))
-  (let [(Map _ tree) m]
+  (let [(Map (Members _ tree)) m]
     (first tree)))
 (decl max-entry : Map k v -> Option (Pair k v))
 (define (max-entry m)
@@ -190,7 +191,7 @@
       [Leaf None]
       [(Node _ _ k v _ Leaf) (Some (Pair k v))]
       [(Node _ _ _ _ _ right) (last right)]))
-  (let [(Map _ tree) m]
+  (let [(Map (Members _ tree)) m]
     (last tree)))
 
 (decl fold : (b -> k -> v -> b) -> b -> Map k v -> b)
@@ -199,7 +200,7 @@
     (match tree
       [Leaf acc]
       [(Node _ _ k v left right) (walk (f (walk acc left) k v) right)]))
-  (let [(Map _ tree) m]
+  (let [(Map (Members _ tree)) m]
     (walk initial tree)))
 
 ; A binary carry links equal-sized chunks in O(1) per merge. The newest
@@ -267,11 +268,11 @@
       [(Node h n k v left right)
         (let [new-left (walk left)]
           (Node h n k (f v) new-left (walk right)))]))
-  (let [(Map cmp tree) m]
-    (Map cmp (walk tree))))
+  (let [(Map (Members cmp tree)) m]
+    (Map (Members cmp (walk tree)))))
 (decl filter : (k -> v -> Bool) -> Map k v -> Map k v)
 (define (filter pred m)
-  (let [(Map cmp _) m]
+  (let [(Map (Members cmp _)) m]
     (fold
       (fn [acc k v]
         (if (pred k v) (insert k v acc) acc))

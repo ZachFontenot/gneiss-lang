@@ -266,3 +266,64 @@ fn persistent_maps_at_scale() {
         assert_eq!(execute(&source).0, 1, "{prefix} map");
     }
 }
+
+#[test]
+fn bitwise_operations_and_data_last_shifts() {
+    for (expression, expected) in [
+        ("(bit-and 12 10)", 8),
+        ("(bit-or 12 10)", 14),
+        ("(bit-xor 12 10)", 6),
+        ("(bit-not 0)", -1),
+        ("(bit-not -9223372036854775808)", i64::MAX),
+        ("(bit-shl 0 -7)", -7),
+        ("(bit-shl 63 1)", i64::MIN),
+        ("(bit-shl 1 -9223372036854775808)", 0),
+        ("(bit-shr 1 -7)", -4),
+        ("(bit-shr 63 -7)", -1),
+        ("(bit-ushr 1 -1)", i64::MAX),
+        ("(bit-ushr 63 -1)", 1),
+        ("(bit-ushr 0 -1)", -1),
+    ] {
+        assert_eq!(execute(expression).0, expected, "{expression}");
+    }
+}
+
+#[test]
+fn shifts_reject_invalid_counts_at_call_span() {
+    for op in ["bit-shl", "bit-shr", "bit-ushr"] {
+        for count in [-1, 64, i64::MIN, i64::MAX] {
+            let expression = format!("({op} {count} 1)");
+            let source = format!("(module primitives) (define (main args) {expression})");
+            let resolved = resolve::resolve_source(&source).unwrap();
+            let core = infer::infer(&resolved).unwrap();
+            let mut vm = Vm::new(compile::compile(&core).unwrap());
+            let trap = vm.run(&DefId("primitives.main".into()), &[]).unwrap_err();
+            assert!(
+                trap.message.contains("shift count out of range"),
+                "{trap:?}"
+            );
+            let start = source.find(&expression).unwrap();
+            assert_eq!(
+                trap.span,
+                gneiss::span::Span::new(0, start, start + expression.len())
+            );
+        }
+    }
+}
+
+#[test]
+fn native_map_lengths_preserve_snapshots() {
+    for (kind, key) in [("int", "7"), ("str", "\"é\"")] {
+        let expression = format!(
+            r#"(let [empty {kind}-map-empty
+            one ({kind}-map-insert {key} 1 empty)
+            replaced ({kind}-map-insert {key} 2 one)
+            removed ({kind}-map-remove {key} replaced)]
+          (+ ({kind}-map-len empty)
+             (+ (* 10 ({kind}-map-len one))
+                (+ (* 100 ({kind}-map-len replaced))
+                   (* 1000 ({kind}-map-len removed))))))"#
+        );
+        assert_eq!(execute(&expression).0, 110);
+    }
+}

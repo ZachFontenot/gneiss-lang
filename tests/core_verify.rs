@@ -16,17 +16,32 @@ fn lit(n: i64) -> CoreExpr {
     }
 }
 fn program(body: CoreExpr, ty: CoreType) -> CoreProgram {
+    let mut types = std::collections::BTreeSet::new();
+    let mut pending = vec![&ty];
+    if let CoreExpr::Case { scrutinee_ty, .. } = &body {
+        pending.push(scrutinee_ty);
+    }
+    while let Some(ty) = pending.pop() {
+        match ty {
+            CoreType::Adt(id, args) => {
+                types.insert(*id);
+                pending.extend(args);
+            }
+            CoreType::Fun(a, b) => {
+                pending.push(a);
+                pending.push(b);
+            }
+            CoreType::Vec(t) | CoreType::IntMap(t) | CoreType::StrMap(t) => pending.push(t),
+            _ => {}
+        }
+    }
     CoreProgram {
         types: prims::prelude_types(),
         defs: vec![CoreDef {
             id: DefId("test.value".into()),
             scheme: TypeScheme::mono(ty),
             body,
-            deps: vec![
-                DepRef::Type { id: prims::OPTION },
-                DepRef::Type { id: prims::RESULT },
-                DepRef::Type { id: prims::PAIR },
-            ],
+            deps: types.into_iter().map(|id| DepRef::Type { id }).collect(),
             span: span(),
         }],
     }
@@ -490,4 +505,190 @@ fn rejects_boolean_case_missing_false() {
         false,
     ))
     .unwrap();
+}
+
+#[test]
+fn rejects_unused_and_duplicate_dependencies() {
+    let mut p = program(lit(0), int());
+    p.defs[0].deps.push(DepRef::Type { id: prims::OPTION });
+    reject(p.clone(), "unused Core type dependency");
+    p.defs[0].deps.push(DepRef::Type { id: prims::OPTION });
+    reject(p, "duplicate type dependency");
+
+    let mut p = program(lit(0), int());
+    let mut target = p.defs[0].clone();
+    target.id = DefId("test.target".into());
+    p.defs[0].deps.push(DepRef::Def {
+        id: target.id.clone(),
+        expected_scheme: target.scheme.clone(),
+    });
+    p.defs.push(target);
+    reject(p.clone(), "unused Core global dependency");
+    let duplicate = p.defs[0].deps[0].clone();
+    p.defs[0].deps.push(duplicate);
+    reject(p, "duplicate global dependency");
+}
+
+#[test]
+fn rejects_top_level_non_function_cycles() {
+    for count in [1, 2] {
+        let mut p = program(lit(0), int());
+        p.defs = (0..count)
+            .map(|i| CoreDef {
+                id: DefId(format!("test.value{i}")),
+                scheme: TypeScheme::mono(int()),
+                body: CoreExpr::Global {
+                    id: DefId(format!("test.value{}", (i + 1) % count)),
+                    ty_args: vec![],
+                    span: span(),
+                },
+                deps: vec![DepRef::Def {
+                    id: DefId(format!("test.value{}", (i + 1) % count)),
+                    expected_scheme: TypeScheme::mono(int()),
+                }],
+                span: span(),
+            })
+            .collect();
+        reject(p, "recursive cycle requires a syntactic Lam body");
+    }
+}
+
+#[test]
+fn rejects_hostile_type_and_expression_depth_before_recursive_operations() {
+    let mut ty = int();
+    for _ in 0..32_000 {
+        ty = CoreType::vec(ty);
+    }
+    let mut p = program(lit(0), ty);
+    let err = verify(&p).unwrap_err();
+    assert!(err.message.contains("nesting depth limit exceeded"));
+    assert_eq!(err.span, span());
+    // The caller owns malformed IR; dismantle it iteratively as well.
+    let mut ty = std::mem::replace(&mut p.defs[0].scheme.body, int());
+    while let CoreType::Vec(inner) = ty {
+        ty = *inner;
+    }
+
+    let mut body = lit(0);
+    for _ in 0..32_000 {
+        body = CoreExpr::If {
+            cond: Box::new(CoreExpr::Lit {
+                val: Literal::Bool(true),
+                span: span(),
+            }),
+            then_br: Box::new(body),
+            else_br: Box::new(lit(0)),
+            span: span(),
+        };
+    }
+    let mut p = program(body, int());
+    let err = verify(&p).unwrap_err();
+    assert!(err.message.contains("nesting depth limit exceeded"));
+    assert_eq!(err.span, span());
+    let mut body = std::mem::replace(&mut p.defs[0].body, lit(0));
+    while let CoreExpr::If { then_br, .. } = body {
+        body = *then_br;
+    }
+}
+
+#[test]
+fn accepts_type_and_expression_at_depth_limit() {
+    let mut ty = int();
+    for _ in 1..MAX_CORE_DEPTH {
+        ty = CoreType::vec(ty);
+    }
+    let mut p = program(lit(0), int());
+    p.defs[0].scheme = TypeScheme::mono(CoreType::fun(ty.clone(), ty.clone()));
+    p.defs[0].body = identity(0, ty);
+    // The function wrapper itself puts this scheme one past the boundary.
+    reject(p, "nesting depth limit exceeded");
+
+    let mut body = lit(0);
+    for _ in 1..MAX_CORE_DEPTH {
+        body = CoreExpr::If {
+            cond: Box::new(CoreExpr::Lit {
+                val: Literal::Bool(true),
+                span: span(),
+            }),
+            then_br: Box::new(body),
+            else_br: Box::new(lit(0)),
+            span: span(),
+        };
+    }
+    verify(&program(body, int())).unwrap();
+}
+
+#[test]
+fn rejects_generated_types_exceeding_depth_limit() {
+    // Flat constructor metadata must be bounded before building a function chain.
+    let id = TypeId(999);
+    let ctor = CtorId { ty: id, tag: 0 };
+    let mut p = program(
+        CoreExpr::Ctor {
+            id: ctor,
+            ty_args: vec![],
+            span: span(),
+        },
+        int(),
+    );
+    p.types.push(CoreTypeDecl {
+        id,
+        name: "Wide".into(),
+        params: vec![],
+        span: span(),
+        ctors: vec![CoreCtorDecl {
+            id: ctor,
+            name: "Wide".into(),
+            fields: vec![int(); 32_000],
+        }],
+    });
+    p.defs[0].deps.push(DepRef::Type { id });
+    reject(p, "nesting depth limit exceeded");
+
+    let mut ty = int();
+    for _ in 1..MAX_CORE_DEPTH {
+        ty = CoreType::vec(ty);
+    }
+    reject(
+        program(
+            CoreExpr::VecLit {
+                elem_ty: ty.clone(),
+                elems: vec![],
+                span: span(),
+            },
+            int(),
+        ),
+        "nesting depth limit exceeded",
+    );
+    reject(
+        program(identity(0, ty), int()),
+        "nesting depth limit exceeded",
+    );
+
+    // Individually bounded generic scheme and argument can substitute to an
+    // over-deep type. Reject before cloning that substituted recursive value.
+    let var = TyVarId(0);
+    let mut body = CoreType::Var(var);
+    let mut arg = int();
+    for _ in 0..MAX_CORE_DEPTH / 2 {
+        body = CoreType::vec(body);
+        arg = CoreType::vec(arg);
+    }
+    let mut target = program(lit(0), body).defs.remove(0);
+    target.id = DefId("test.generic".into());
+    target.scheme.vars.push(var);
+    let mut p = program(
+        CoreExpr::Global {
+            id: target.id.clone(),
+            ty_args: vec![arg],
+            span: span(),
+        },
+        int(),
+    );
+    p.defs[0].deps.push(DepRef::Def {
+        id: target.id.clone(),
+        expected_scheme: target.scheme.clone(),
+    });
+    p.defs.push(target);
+    reject(p, "nesting depth limit exceeded");
 }

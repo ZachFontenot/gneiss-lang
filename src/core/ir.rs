@@ -1,6 +1,9 @@
 use crate::span::Span;
 use crate::vm::prims::PrimOp;
 
+/// Maximum accepted nesting at the Core trust boundary.
+pub const MAX_CORE_DEPTH: usize = 1024;
+
 // Stable & revision-level identities
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TypeId(pub u64); // SCC-aware content-addressed / revision-distinct ADT identity

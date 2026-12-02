@@ -191,7 +191,7 @@ impl Compiler {
         match e {
             Lit { val, .. } => o.push(I::Literal(val.clone())),
             Local { id, .. } => o.push(I::Local(slots.bindings[id])),
-            Global { id, .. } => o.push(I::Global(self.globals[id])),
+            Global { id, span, .. } => o.push(I::Global(self.globals[id], *span)),
             Ctor { id, .. } => o.push(I::Ctor(*id, self.ctors[id])),
             Prim { op, .. } => o.push(I::Prim(PrimId::from_op(op).expect("verified primitive"))),
             Lam { .. } => {
@@ -826,7 +826,7 @@ mod tests {
         );
         let code = compiler.function(&expression, &[], None);
         assert!(matches!(compiler.code[code].instructions.as_slice(), [
-            Instruction::Global(GlobalId(0)), Instruction::Literal(Literal::Int(12)),
+            Instruction::Global(GlobalId(0), _), Instruction::Literal(Literal::Int(12)),
             Instruction::Apply { tail: false, span: first }, Instruction::Literal(Literal::Int(7)),
             Instruction::Apply { tail: true, span: second }, Instruction::Return,
         ] if *first == span(2) && *second == span(3)));

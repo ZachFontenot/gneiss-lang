@@ -39,11 +39,12 @@
 
 ; Buckets are newest-first with strictly increasing power-of-two chunk counts.
 ; Each chunk participates in at most log N merges, preserving insertion order.
-(define-type StrBuilder
+(define-type Contents
   NoChunks
-  (Chunks Int String StrBuilder))
+  (Chunks Int String Contents))
+(define-record StrBuilder [contents : Contents])
 (decl builder-empty : StrBuilder)
-(define builder-empty NoChunks)
+(define builder-empty (StrBuilder NoChunks))
 
 (define (carry count chunk buckets)
   (match buckets
@@ -54,7 +55,8 @@
         (Chunks count chunk buckets))]))
 
 (decl builder-push : String -> StrBuilder -> StrBuilder)
-(define (builder-push chunk builder) (carry 1 chunk builder))
+(define (builder-push chunk builder)
+  (StrBuilder (carry 1 chunk (str-builder-contents builder))))
 
 (decl builder-push-char : Char -> StrBuilder -> StrBuilder)
 (define (builder-push-char c builder) (builder-push (chars->str [c]) builder))
@@ -69,7 +71,7 @@
     (match buckets
       [NoChunks acc]
       [(Chunks _ chunk rest) (go (str-concat chunk acc) rest)]))
-  (go "" builder))
+  (go "" (str-builder-contents builder)))
 
 (decl empty : String)
 (define empty "")
@@ -263,7 +265,18 @@
     [_
       (if (or
             (control? (char->int c))
-            (or (unicode-space? (char->int c)) (contains-char? c "()[];\"{}")))
+            (or
+              (unicode-space? (char->int c))
+              (match c
+                [#\u{28} true]
+                [#\u{29} true]
+                [#\u{5b} true]
+                [#\u{5d} true]
+                [#\u{3b} true]
+                [#\u{22} true]
+                [#\u{7b} true]
+                [#\u{7d} true]
+                [_ false])))
         (str-concat "#" (unicode-escape c))
         (str-concat "#\\" (chars->str [c])))]))
 
