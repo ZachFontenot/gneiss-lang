@@ -19,10 +19,15 @@
 (define-type (Tree a)
   Leaf
   (Node Int a (Tree a) (Tree a)))
-(define-record (Heap a)
+(define-record (Contents a)
   [cmp : a -> a -> ord.Ordering]
   [tree : Tree a]
   [size : Int])
+
+(define-record (Heap a) [contents : Contents a])
+(define (heap-cmp value) (contents-cmp (heap-contents value)))
+(define (heap-tree value) (contents-tree (heap-contents value)))
+(define (heap-size value) (contents-size (heap-contents value)))
 
 (define (rank tree)
   (match tree
@@ -46,9 +51,9 @@
             (node x left (meld cmp right second)))])]))
 
 (decl empty : (a -> a -> ord.Ordering) -> Heap a)
-(define (empty cmp) (Heap cmp Leaf 0))
+(define (empty cmp) (Heap (Contents cmp Leaf 0)))
 (decl singleton : (a -> a -> ord.Ordering) -> a -> Heap a)
-(define (singleton cmp x) (Heap cmp (Node 1 x Leaf Leaf) 1))
+(define (singleton cmp x) (Heap (Contents cmp (Node 1 x Leaf Leaf) 1)))
 (decl len : Heap a -> Int)
 (define len heap-size)
 (decl is-empty? : Heap a -> Bool)
@@ -63,13 +68,15 @@
 (define (merge first second)
   (let [cmp (heap-cmp second)]
     (Heap
-      cmp
-      (meld cmp (heap-tree first) (heap-tree second))
-      (+ (len first) (len second)))))
+      (Contents
+        cmp
+        (meld cmp (heap-tree first) (heap-tree second))
+        (+ (len first) (len second))))))
 (decl push : a -> Heap a -> Heap a)
 (define (push x h)
   (let [cmp (heap-cmp h)]
-    (Heap cmp (meld cmp (Node 1 x Leaf Leaf) (heap-tree h)) (+ 1 (len h)))))
+    (Heap
+      (Contents cmp (meld cmp (Node 1 x Leaf Leaf) (heap-tree h)) (+ 1 (len h))))))
 (decl from-vec : (a -> a -> ord.Ordering) -> [a] -> Heap a)
 (define (from-vec cmp xs) (vec-fold (fn [h x] (push x h)) (empty cmp) xs))
 (decl pop : Heap a -> Option (Pair a (Heap a)))
@@ -78,7 +85,8 @@
     [Leaf None]
     [(Node _ x left right)
       (let [cmp (heap-cmp h)]
-        (Some (Pair x (Heap cmp (meld cmp left right) (- (len h) 1)))))]))
+        (Some
+          (Pair x (Heap (Contents cmp (meld cmp left right) (- (len h) 1))))))]))
 (decl to-sorted-vec : Heap a -> [a])
 (define (to-sorted-vec heap)
   (define (loop h out)

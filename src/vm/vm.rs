@@ -159,7 +159,7 @@ impl Vm {
         let global = self.generation.definitions[id];
         if self.globals[global.0 as usize].is_none() {
             let code = self.generation.code[global.0 as usize];
-            let value = self.eval_code(code)?;
+            let value = self.eval_live(CodeId(code as u32))?;
             self.globals[global.0 as usize] = Some(value);
             if self.functions[global.0 as usize] {
                 self.function_entries.insert(code, value);
@@ -169,6 +169,9 @@ impl Vm {
     }
     pub fn eval_live(&mut self, code: CodeId) -> RuntimeResult<Value> {
         let result = self.eval_code(code.0 as usize);
+        self.clear_after_error(result)
+    }
+    fn clear_after_error<T>(&mut self, result: RuntimeResult<T>) -> RuntimeResult<T> {
         // Runtime errors must not leave an active frame that blocks publication.
         if result.is_err() {
             self.frames.clear();
@@ -236,8 +239,8 @@ impl Vm {
         self.stack.clear();
         self.frames.clear();
         self.locals.clear();
-        self.dispatch(func, arg, 0)?;
-        self.execute()
+        let result = self.dispatch(func, arg, 0).and_then(|()| self.execute());
+        self.clear_after_error(result)
     }
     pub fn global(&self, id: &DefId) -> Option<Value> {
         self.generation
@@ -360,7 +363,8 @@ impl Vm {
                     let v = self.frame_locals()[*id];
                     self.stack.push(v)
                 }
-                I::Global(id) => {
+                I::Global(id, span) => {
+                    self.span = *span;
                     let name = &self.evaluation_generation.names[id.0 as usize];
                     let v = self
                         .global_value(*id)
@@ -779,6 +783,35 @@ mod tests {
     use super::*;
     use crate::vm::compile::compile;
     use crate::vm::prims::{self, PrimOp};
+    #[test]
+    fn trapped_boundaries_clear_stacks_and_global_reads_keep_spans() {
+        let source =
+            "(module cleanup) (define value 42) (define bad value) (define (fail x) (/ x 0))";
+        let resolved = crate::resolve::resolve_source(source).unwrap();
+        let core = crate::types::infer::infer(&resolved).unwrap();
+        let mut vm = Vm::new(compile(&core).unwrap());
+        let error = vm.initialize_def(&DefId("cleanup.bad".into())).unwrap_err();
+        assert!(error.message.contains("uninitialized global cleanup.value"));
+        let start = source.find("bad value").unwrap() + 4;
+        assert_eq!(error.span, Span::new(0, start, start + 5));
+        assert!(vm.frames.is_empty());
+        assert!(vm.stack.is_empty());
+        assert!(vm.locals.is_empty());
+        vm.initialize().unwrap();
+        let fail = vm.global(&DefId("cleanup.fail".into())).unwrap();
+        let error = vm.call(fail, Value::Int(7)).unwrap_err();
+        assert!(error.message.contains("division by zero"));
+        let start = source.find("(/ x 0)").unwrap();
+        assert_eq!(error.span, Span::new(0, start, start + 7));
+        assert!(vm.frames.is_empty());
+        assert!(vm.stack.is_empty());
+        assert!(vm.locals.is_empty());
+        vm.install_live(
+            vm.code_store.clone(),
+            vm.generation.clone(),
+            Default::default(),
+        );
+    }
     fn s() -> Span {
         Span::new(0, 4, 9)
     }
@@ -823,11 +856,7 @@ mod tests {
                 id: id.clone(),
                 scheme: TypeScheme::mono(ty),
                 body: e,
-                deps: vec![
-                    DepRef::Type { id: prims::OPTION },
-                    DepRef::Type { id: prims::RESULT },
-                    DepRef::Type { id: prims::PAIR },
-                ],
+                deps: vec![],
                 span: s(),
             }],
         };

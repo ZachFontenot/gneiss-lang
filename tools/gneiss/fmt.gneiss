@@ -27,7 +27,17 @@
   (match delimiter
     [reader.Paren ")"]
     [reader.Bracket "]"]))
-(define (columns text) (vec-len (str->chars text)))
+; UTF-8 continuation bytes do not start a scalar.
+(define (columns text)
+  (let [end (str-byte-len text)]
+    (define (scan i count)
+      (if (int= i end)
+        count
+        (let [byte (str-byte-at i text)]
+          (scan
+            (+ i 1)
+            (+ count (if (or (int< byte 128) (int>= byte 192)) 1 0))))))
+    (scan 0 0)))
 
 ; Stop at the soft width: there is no need to flatten a large subtree merely
 ; to discover that it does not fit on the current line.
@@ -80,26 +90,52 @@
 (define-record Output
   [chunks : str.StrBuilder]
   [column : Int]
-  [breaks : Int])
+  [breaks : Int]
+  [indents : IntMap String])
 (define (put text out)
   (if (str= text "")
     out
     (Output
       (str.builder-push text (output-chunks out))
       (+ (output-column out) (columns text))
-      0)))
+      0
+      (output-indents out))))
 (define (line out)
   (if (int> (output-breaks out) 0)
     out
-    (Output (str.builder-push "\n" (output-chunks out)) 0 1)))
+    (Output
+      (str.builder-push "\n" (output-chunks out))
+      0
+      1
+      (output-indents out))))
 (define (blank out)
   (let [out (line out)]
     (if (int>= (output-breaks out) 2)
       out
-      (Output (str.builder-push "\n" (output-chunks out)) 0 2))))
+      (Output
+        (str.builder-push "\n" (output-chunks out))
+        0
+        2
+        (output-indents out)))))
+; The width of cached ASCII padding is already known; do not rescan it.
+(define (put-indent amount padding out)
+  (Output
+    (str.builder-push padding (output-chunks out))
+    amount
+    0
+    (output-indents out)))
 (define (indent amount out)
-  (if (int= (output-column out) 0)
-    (put (str.repeat amount " ") out)
+  (if (and (int= (output-column out) 0) (int> amount 0))
+    (match (int-map-get amount (output-indents out))
+      [(Some padding) (put-indent amount padding out)]
+      [None
+        (let [padding (str.repeat amount " ")]
+          (put-indent
+            amount
+            padding
+            (output-with-indents
+              (int-map-insert amount padding (output-indents out))
+              out)))])
     out))
 
 ; Escape every third quote in a run; one scalar pass preserves CR and blank lines.
@@ -128,7 +164,8 @@
           (Output
             (str.builder-push "\"\"\"" (str.builder-push padding chunks))
             (+ start 3)
-            0))
+            0
+            (output-indents out)))
         (let [c (vec-get i parts)]
           (if (char= c #\newline)
             (scan (+ i 1) 0 true (str.builder-push "\n" chunks))
@@ -365,7 +402,7 @@
                     out))])))]))
   (go
     (Sequence -1 0 "" false (reader.cst-file-nodes file) 0 0 Done)
-    (Output str.builder-empty 0 2)))
+    (Output str.builder-empty 0 2 int-map-empty)))
 
 (decl format-source : Int -> String -> Result span.Diagnostic String)
 (define (format-source file-id source)

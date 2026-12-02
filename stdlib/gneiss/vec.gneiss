@@ -63,9 +63,10 @@
 ; Buckets are newest first, with strictly increasing power-of-two sizes.
 ; Each carry merges an older bucket before the newer one. An element is
 ; copied at most once per level, giving O(N log N) total construction work.
-(define-type (VecBuilder a) (VecBuilder (list.List (Pair Int [a]))))
+(define-record (VecBuilder a) [contents : Contents a])
+(define-type (Contents a) (Buckets (list.List (Pair Int [a]))))
 (decl builder-empty : VecBuilder a)
-(define builder-empty (VecBuilder list.Nil))
+(define builder-empty (VecBuilder (Buckets list.Nil)))
 (define (carry size chunk buckets)
   (match buckets
     [list.Nil (list.Cons (Pair size chunk) list.Nil)]
@@ -75,14 +76,14 @@
         (list.Cons (Pair size chunk) buckets))]))
 (decl builder-push : a -> VecBuilder a -> VecBuilder a)
 (define (builder-push x builder)
-  (let [(VecBuilder buckets) builder]
-    (VecBuilder (carry 1 [x] buckets))))
+  (let [(VecBuilder (Buckets buckets)) builder]
+    (VecBuilder (Buckets (carry 1 [x] buckets)))))
 (decl builder-push-all : [a] -> VecBuilder a -> VecBuilder a)
 (define (builder-push-all xs builder)
   (vec-fold (fn [b x] (builder-push x b)) builder xs))
 (decl builder-finish : VecBuilder a -> [a])
 (define (builder-finish builder)
-  (let [(VecBuilder buckets) builder]
+  (let [(VecBuilder (Buckets buckets)) builder]
     (list.foldl
       (fn [acc bucket]
         (let [(Pair _ chunk) bucket]

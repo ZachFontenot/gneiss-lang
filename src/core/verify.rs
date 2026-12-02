@@ -5,7 +5,10 @@ use crate::{
     span::Span,
     vm::prims,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+};
 
 type Locals = BTreeMap<LocalId, TypeScheme>;
 type Vars = BTreeSet<TyVarId>;
@@ -35,12 +38,236 @@ pub fn substitute(ty: &CoreType, subst: &BTreeMap<TyVarId, CoreType>) -> CoreTyp
         Adt(id, ts) => Adt(*id, ts.iter().map(|t| substitute(t, subst)).collect()),
     }
 }
+/// Walk before any recursive comparison, clone, or substitution of untrusted IR.
+fn check_type_depth(ty: &CoreType, span: Span) -> Result<()> {
+    check_substitution_depth(ty, &BTreeMap::new(), span)
+}
+fn check_substitution_depth(
+    ty: &CoreType,
+    subst: &BTreeMap<TyVarId, CoreType>,
+    span: Span,
+) -> Result<()> {
+    check_substitution_depth_at(ty, subst, span, 1)
+}
+fn check_substitution_depth_at(
+    ty: &CoreType,
+    subst: &BTreeMap<TyVarId, CoreType>,
+    span: Span,
+    depth: usize,
+) -> Result<()> {
+    let mut pending = vec![(ty, depth, true)];
+    while let Some((ty, depth, replace)) = pending.pop() {
+        if depth > MAX_CORE_DEPTH {
+            return error(span, "Core nesting depth limit exceeded");
+        }
+        match ty {
+            CoreType::Var(v) if replace => {
+                if let Some(replacement) = subst.get(v) {
+                    pending.push((replacement, depth, false));
+                }
+            }
+            CoreType::Vec(t) | CoreType::IntMap(t) | CoreType::StrMap(t) => {
+                pending.push((t, depth + 1, replace));
+            }
+            CoreType::Fun(a, b) => {
+                pending.push((a, depth + 1, replace));
+                pending.push((b, depth + 1, replace));
+            }
+            CoreType::Adt(_, args) => {
+                pending.extend(args.iter().map(|t| (t, depth + 1, replace)));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+fn check_program_depth(program: &CoreProgram) -> Result<()> {
+    for decl in &program.types {
+        for ctor in &decl.ctors {
+            for field in &ctor.fields {
+                check_type_depth(field, decl.span)?;
+            }
+        }
+    }
+    for def in &program.defs {
+        check_type_depth(&def.scheme.body, def.span)?;
+        for dep in &def.deps {
+            if let DepRef::Def {
+                expected_scheme, ..
+            } = dep
+            {
+                check_type_depth(&expected_scheme.body, def.span)?;
+            }
+        }
+        let mut pending = vec![(&def.body, 1)];
+        while let Some((expr, depth)) = pending.pop() {
+            use CoreExpr::*;
+            let span = match expr {
+                Lit { span, .. }
+                | Local { span, .. }
+                | Global { span, .. }
+                | Ctor { span, .. }
+                | Prim { span, .. }
+                | Lam { span, .. }
+                | App { span, .. }
+                | Let { span, .. }
+                | LetRec { span, .. }
+                | If { span, .. }
+                | VecLit { span, .. }
+                | Case { span, .. } => *span,
+            };
+            if depth > MAX_CORE_DEPTH {
+                return error(span, "Core nesting depth limit exceeded");
+            }
+            match expr {
+                Lit { .. } => {}
+                Local { ty_args, .. }
+                | Global { ty_args, .. }
+                | Ctor { ty_args, .. }
+                | Prim { ty_args, .. } => {
+                    for ty in ty_args {
+                        check_type_depth(ty, span)?;
+                    }
+                }
+                Lam { param_ty, body, .. } => {
+                    check_type_depth(param_ty, span)?;
+                    pending.push((body, depth + 1));
+                }
+                App { func, arg, .. } => {
+                    pending.push((func, depth + 1));
+                    pending.push((arg, depth + 1));
+                }
+                Let {
+                    val_ty, rhs, body, ..
+                } => {
+                    check_type_depth(val_ty, span)?;
+                    pending.push((rhs, depth + 1));
+                    pending.push((body, depth + 1));
+                }
+                LetRec { bindings, body, .. } => {
+                    for binding in bindings {
+                        check_type_depth(&binding.ty, span)?;
+                        pending.push((&binding.rhs, depth + 1));
+                    }
+                    pending.push((body, depth + 1));
+                }
+                If {
+                    cond,
+                    then_br,
+                    else_br,
+                    ..
+                } => {
+                    pending.push((cond, depth + 1));
+                    pending.push((then_br, depth + 1));
+                    pending.push((else_br, depth + 1));
+                }
+                VecLit { elem_ty, elems, .. } => {
+                    check_type_depth(elem_ty, span)?;
+                    pending.extend(elems.iter().map(|e| (e, depth + 1)));
+                }
+                Case {
+                    scrutinee,
+                    scrutinee_ty,
+                    result_ty,
+                    arms,
+                    default,
+                    ..
+                } => {
+                    check_type_depth(scrutinee_ty, span)?;
+                    check_type_depth(result_ty, span)?;
+                    pending.push((scrutinee, depth + 1));
+                    for arm in arms {
+                        let body = match arm {
+                            CoreCaseArm::Ctor { binders, body, .. } => {
+                                for (_, ty) in binders {
+                                    check_type_depth(ty, span)?;
+                                }
+                                body
+                            }
+                            CoreCaseArm::Lit { body, .. } => body,
+                        };
+                        pending.push((body, depth + 1));
+                    }
+                    if let Some(body) = default {
+                        pending.push((body, depth + 1));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Iterative Kosaraju: a long dependency chain must not consume the host stack.
+fn check_top_level_cycles(program: &CoreProgram) -> Result<()> {
+    let indices: BTreeMap<_, _> = program
+        .defs
+        .iter()
+        .enumerate()
+        .map(|(i, def)| (&def.id, i))
+        .collect();
+    let mut edges = vec![Vec::new(); program.defs.len()];
+    let mut reverse = edges.clone();
+    for (i, def) in program.defs.iter().enumerate() {
+        for dep in &def.deps {
+            if let DepRef::Def { id, .. } = dep {
+                let target = indices[id]; // All dependencies were validated first.
+                edges[i].push(target);
+                reverse[target].push(i);
+            }
+        }
+    }
+    let mut seen = vec![false; edges.len()];
+    let mut order = Vec::new();
+    for start in 0..edges.len() {
+        let mut pending = vec![(start, false)];
+        while let Some((node, finished)) = pending.pop() {
+            if finished {
+                order.push(node);
+            } else if !seen[node] {
+                seen[node] = true;
+                pending.push((node, true));
+                pending.extend(edges[node].iter().map(|&next| (next, false)));
+            }
+        }
+    }
+    seen.fill(false);
+    for start in order.into_iter().rev() {
+        if seen[start] {
+            continue;
+        }
+        let mut pending = vec![start];
+        let mut component = Vec::new();
+        while let Some(node) = pending.pop() {
+            if !seen[node] {
+                seen[node] = true;
+                component.push(node);
+                pending.extend(&reverse[node]);
+            }
+        }
+        if component.len() > 1 || edges[start].contains(&start) {
+            for node in component {
+                let def = &program.defs[node];
+                if !matches!(def.body, CoreExpr::Lam { .. }) {
+                    return error(
+                        def.span,
+                        "Core recursive cycle requires a syntactic Lam body",
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 struct Checker<'a> {
     types: BTreeMap<TypeId, &'a CoreTypeDecl>,
     defs: BTreeMap<DefId, &'a CoreDef>,
     type_deps: BTreeSet<TypeId>,
     def_deps: BTreeSet<DefId>,
     check_deps: bool,
+    used_types: RefCell<BTreeSet<TypeId>>,
+    used_defs: RefCell<BTreeSet<DefId>>,
 }
 impl Checker<'_> {
     fn ty(&self, ty: &CoreType, vars: &Vars, span: Span) -> Result<()> {
@@ -60,6 +287,9 @@ impl Checker<'_> {
                     .ok_or_else(|| Diagnostic::new(span, "unknown Core TypeId"))?;
                 if self.check_deps && !self.type_deps.contains(id) {
                     return error(span, "undeclared Core type dependency");
+                }
+                if self.check_deps {
+                    self.used_types.borrow_mut().insert(*id);
                 }
                 if args.len() != decl.params.len() {
                     return error(span, "Core type constructor arity mismatch");
@@ -93,15 +323,14 @@ impl Checker<'_> {
         for t in args {
             self.ty(t, vars, span)?;
         }
-        let ty = substitute(
-            &scheme.body,
-            &scheme
-                .vars
-                .iter()
-                .copied()
-                .zip(args.iter().cloned())
-                .collect(),
-        );
+        let subst = scheme
+            .vars
+            .iter()
+            .copied()
+            .zip(args.iter().cloned())
+            .collect();
+        check_substitution_depth(&scheme.body, &subst, span)?;
+        let ty = substitute(&scheme.body, &subst);
         self.ty(&ty, vars, span)?;
         Ok(ty)
     }
@@ -129,6 +358,9 @@ impl Checker<'_> {
                     .defs
                     .get(id)
                     .ok_or_else(|| Diagnostic::new(*span, "unknown Core global"))?;
+                self.used_defs.borrow_mut().insert(id.clone());
+                let scheme_vars = self.extend_vars(&Vars::new(), &def.scheme.vars, *span)?;
+                self.ty(&def.scheme.body, &scheme_vars, *span)?;
                 self.instantiate(&def.scheme, ty_args, vars, *span)
             }
             Ctor { id, ty_args, span } => {
@@ -141,6 +373,14 @@ impl Checker<'_> {
                     .iter()
                     .find(|c| c.id == *id)
                     .ok_or_else(|| Diagnostic::new(*span, "unknown constructor tag"))?;
+                if ctor.fields.len() >= MAX_CORE_DEPTH {
+                    return error(*span, "Core nesting depth limit exceeded");
+                }
+                // A flat constructor declaration synthesizes a curried function.
+                // Check its eventual depth before constructing that recursive type.
+                for (index, field) in ctor.fields.iter().enumerate() {
+                    check_substitution_depth_at(field, &BTreeMap::new(), *span, index + 2)?;
+                }
                 let mut body = CoreType::Adt(
                     id.ty,
                     decl.params.iter().map(|v| CoreType::Var(*v)).collect(),
@@ -177,10 +417,10 @@ impl Checker<'_> {
                     TypeScheme::mono(param_ty.clone()),
                     *span,
                 )?;
-                Ok(CoreType::fun(
-                    param_ty.clone(),
-                    self.expr(body, &inner, vars)?,
-                ))
+                let result = self.expr(body, &inner, vars)?;
+                check_substitution_depth_at(param_ty, &BTreeMap::new(), *span, 2)?;
+                check_substitution_depth_at(&result, &BTreeMap::new(), *span, 2)?;
+                Ok(CoreType::fun(param_ty.clone(), result))
             }
             App { func, arg, span } => {
                 let f = self.expr(func, locals, vars)?;
@@ -301,6 +541,7 @@ impl Checker<'_> {
                 for e in elems {
                     equal(&self.expr(e, locals, vars)?, elem_ty, *span)?;
                 }
+                check_substitution_depth_at(elem_ty, &BTreeMap::new(), *span, 2)?;
                 Ok(CoreType::vec(elem_ty.clone()))
             }
             Case {
@@ -345,6 +586,7 @@ impl Checker<'_> {
                                 .collect();
                             for ((local, ty), field) in binders.iter().zip(&c.fields) {
                                 self.ty(ty, vars, *span)?;
+                                check_substitution_depth(field, &subst, *span)?;
                                 equal(ty, &substitute(field, &subst), *span)?;
                                 self.bind(&mut inner, *local, TypeScheme::mono(ty.clone()), *span)?;
                             }
@@ -382,12 +624,15 @@ impl Checker<'_> {
 }
 /// Verify all declarations and bodies before bytecode compilation. Input may be hostile or buggy Core.
 pub fn verify(program: &CoreProgram) -> Result<()> {
+    check_program_depth(program)?;
     let mut checker = Checker {
         types: BTreeMap::new(),
         defs: BTreeMap::new(),
         type_deps: BTreeSet::new(),
         def_deps: BTreeSet::new(),
         check_deps: false,
+        used_types: RefCell::new(BTreeSet::new()),
+        used_defs: RefCell::new(BTreeSet::new()),
     };
     for decl in &program.types {
         if checker.types.insert(decl.id, decl).is_some() {
@@ -458,6 +703,8 @@ pub fn verify(program: &CoreProgram) -> Result<()> {
                 checker.ty(&expected_scheme.body, &vars, def.span)?;
             }
         }
+        checker.used_types.borrow_mut().clear();
+        checker.used_defs.borrow_mut().clear();
         let vars = checker.extend_vars(&Vars::new(), &def.scheme.vars, def.span)?;
         checker.ty(&def.scheme.body, &vars, def.span)?;
         equal(
@@ -465,6 +712,12 @@ pub fn verify(program: &CoreProgram) -> Result<()> {
             &def.scheme.body,
             def.span,
         )?;
+        if *checker.used_defs.borrow() != checker.def_deps {
+            return error(def.span, "unused Core global dependency");
+        }
+        if *checker.used_types.borrow() != checker.type_deps {
+            return error(def.span, "unused Core type dependency");
+        }
     }
-    Ok(())
+    check_top_level_cycles(program)
 }

@@ -59,6 +59,8 @@ impl Object {
 pub struct Heap {
     slots: Vec<Option<Object>>,
     free: Vec<u32>,
+    generations: Vec<u64>,
+    next_generation: u64,
     pub collections: usize,
     pub reclaimed: usize,
     /// Maximum allocated, unreclaimed objects, sampled on every allocation.
@@ -66,12 +68,18 @@ pub struct Heap {
 }
 impl Heap {
     pub fn alloc(&mut self, obj: Object) -> Value {
+        self.next_generation = self
+            .next_generation
+            .checked_add(1)
+            .expect("heap generation space exhausted");
         let id = if let Some(id) = self.free.pop() {
             self.slots[id as usize] = Some(obj);
+            self.generations[id as usize] = self.next_generation;
             id
         } else {
             let id = u32::try_from(self.slots.len()).expect("heap handle space exhausted");
             self.slots.push(Some(obj));
+            self.generations.push(self.next_generation);
             id
         };
         self.peak_live = self.peak_live.max(self.live());
@@ -79,6 +87,13 @@ impl Heap {
     }
     pub fn get_opt(&self, id: GcId) -> Option<&Object> {
         self.slots.get(id.0 as usize)?.as_ref()
+    }
+    pub fn alloc_generation(&self, id: GcId) -> Option<u64> {
+        self.get_opt(id)?;
+        Some(self.generations[id.0 as usize])
+    }
+    pub fn get_with_gen(&self, id: GcId, generation: u64) -> Option<&Object> {
+        (self.alloc_generation(id)? == generation).then(|| self.get(id))
     }
     pub fn live_ids(&self) -> Vec<GcId> {
         self.slots
@@ -131,6 +146,28 @@ impl Heap {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reused_slots_reject_stale_generations() {
+        let mut heap = Heap::default();
+        let Value::Heap(id) = heap.alloc(Object::String("old".into())) else {
+            unreachable!()
+        };
+        let generation = heap.alloc_generation(id).unwrap();
+        assert!(heap.get_with_gen(id, generation).is_some());
+        heap.collect([]);
+        assert_eq!(heap.alloc_generation(id), None);
+        assert!(heap.get_with_gen(id, generation).is_none());
+        let Value::Heap(reused) = heap.alloc(Object::String("new".into())) else {
+            unreachable!()
+        };
+        assert_eq!(reused, id);
+        let new_generation = heap.alloc_generation(reused).unwrap();
+        assert!(new_generation > generation);
+        assert!(heap.get_with_gen(reused, generation).is_none());
+        assert!(
+            matches!(heap.get_with_gen(reused, new_generation), Some(Object::String(text)) if text == "new")
+        );
+    }
     #[test]
     fn cyclic_closures_are_reclaimed() {
         let mut h = Heap::default();

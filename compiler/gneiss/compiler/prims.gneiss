@@ -98,7 +98,16 @@
     "io-print"
     "io-println"
     "io-eprintln"
-    "io-read-line"])
+    "io-read-line"
+    "bit-and"
+    "bit-or"
+    "bit-xor"
+    "bit-not"
+    "bit-shl"
+    "bit-shr"
+    "bit-ushr"
+    "int-map-len"
+    "str-map-len"])
 
 ; The vector lists argument types followed by the result, just as the seed table.
 (define (signature vars types)
@@ -108,7 +117,7 @@
       (loop (- index 1) (core.TyFun (vec-get index types) body))))
   (Some (loop (- (vec-len types) 2) (vec-get (- (vec-len types) 1) types))))
 (decl prim-signature : String -> Option core.TypeScheme)
-(define (prim-signature name)
+(define (build-signature name)
   (let [i (core.TyPrim core.PrimInt)
         b (core.TyPrim core.PrimBool)
         c (core.TyPrim core.PrimChar)
@@ -125,6 +134,15 @@
       ["*" (signature [] [i i i])]
       ["/" (signature [] [i i i])]
       ["mod" (signature [] [i i i])]
+      ["bit-and" (signature [] [i i i])]
+      ["bit-or" (signature [] [i i i])]
+      ["bit-xor" (signature [] [i i i])]
+      ["bit-not" (signature [] [i i])]
+      ["bit-shl" (signature [] [i i i])]
+      ["bit-shr" (signature [] [i i i])]
+      ["bit-ushr" (signature [] [i i i])]
+      ["int-map-len" (signature [0] [(core.TyIntMap a) i])]
+      ["str-map-len" (signature [0] [(core.TyStrMap a) i])]
       ["neg" (signature [] [i i])]
       ["int=" (signature [] [i i b])]
       ["int<" (signature [] [i i b])]
@@ -183,3 +201,14 @@
       ["io-eprintln" (signature [] [s u])]
       ["io-read-line" (signature [] [u (opt s)])]
       [_ None])))
+
+(decl signatures : StrMap core.TypeScheme)
+(define signatures
+  (vec-fold
+    (fn [table name]
+      (match (build-signature name)
+        [(Some scheme) (str-map-insert name scheme table)]
+        [None table]))
+    str-map-empty
+    prim-names))
+(define (prim-signature name) (str-map-get name signatures))

@@ -15,7 +15,7 @@ struct TestFile(PathBuf);
 
 impl Drop for TestFile {
     fn drop(&mut self) {
-        fs::remove_file(&self.0).unwrap();
+        let _ = fs::remove_file(&self.0);
     }
 }
 
@@ -369,4 +369,76 @@ fn dijkstra_relaxes_weighted_edges_and_skips_stale_routes() {
 (check "unreachable" (not (m.contains? (Pos 9 9) distances)))
 "#,
     );
+}
+
+#[test]
+fn collection_contents_and_updaters_are_private() {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    for (module, item) in [
+        ("queue", "Contents"),
+        ("queue", "queue-with-size"),
+        ("queue", "queue-with-front"),
+        ("heap", "Contents"),
+        ("heap", "heap-with-cmp"),
+        ("heap", "heap-with-size"),
+        ("map", "Members"),
+        ("vec", "Buckets"),
+        ("str", "Chunks"),
+        ("str", "NoChunks"),
+    ] {
+        let source =
+            format!("(module test)\n(import gneiss.{module} [{item}])\n(define main (fn [_] 0))");
+        let input = TestFile(std::env::temp_dir().join(format!(
+            "gneiss-private-containers-{}-{}.gneiss",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        )));
+        fs::write(&input.0, &source).unwrap();
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("stdlib");
+        let diagnostic = resolve::load_with_roots(&input.0, &[root]).unwrap_err();
+        assert!(
+            diagnostic
+                .message
+                .contains(&format!("item {item} is not exported")),
+            "{module}.{item}: {diagnostic}"
+        );
+        let start = source.find("(import").unwrap();
+        let end = source[start..].find(')').unwrap() + start + 1;
+        assert_eq!(diagnostic.span, gneiss::span::Span::new(0, start, end));
+    }
+}
+
+#[test]
+fn collection_wrappers_reject_forged_payloads() {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    for (module, expression, argument) in [
+        ("queue", "(c.Queue list.Nil list.Nil 7)", "list.Nil"),
+        ("heap", "(c.Heap ord.compare-int)", "ord.compare-int"),
+        ("map", "(c.Map ord.compare-int)", "ord.compare-int"),
+        ("vec", "(c.VecBuilder list.Nil)", "list.Nil"),
+        ("str", "(c.StrBuilder 7)", "7"),
+    ] {
+        let source = format!("(module test)\n(import gneiss.{module} as c)\n(import gneiss.list as list)\n(import gneiss.ord as ord)\n(define forged {expression})");
+        let input = TestFile(std::env::temp_dir().join(format!(
+            "gneiss-forged-containers-{}-{}.gneiss",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        )));
+        fs::write(&input.0, &source).unwrap();
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("stdlib");
+        let resolved = resolve::load_with_roots(&input.0, &[root]).unwrap();
+        let diagnostic = infer::infer(&resolved).unwrap_err();
+        assert!(
+            diagnostic
+                .message
+                .contains("has the wrong type: expected `Contents"),
+            "{module}: {diagnostic}"
+        );
+        let start = source.find(expression).unwrap() + expression.find(argument).unwrap();
+        assert_eq!(
+            diagnostic.span,
+            gneiss::span::Span::new(0, start, start + argument.len()),
+            "{module}: {diagnostic}"
+        );
+    }
 }

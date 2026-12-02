@@ -42,12 +42,12 @@
 (decl odd? : Int -> Bool)
 (define (odd? x) (not (even? x)))
 
-; Round toward negative infinity, including for a negative divisor.
+; Choose the quotient whose remainder is nonnegative for either divisor sign.
 (decl div-euclid : Int -> Int -> Int)
 (define (div-euclid d x)
   (let [q (/ x d)]
-    (if (and (not (bool= (int< x 0) (int< d 0))) (not (int= (mod x d) 0)))
-      (- q 1)
+    (if (int< (mod x d) 0)
+      (if (int< d 0) (+ q 1) (- q 1))
       q)))
 
 ; Subtract a negative divisor directly so its magnitude need not fit in Int.
