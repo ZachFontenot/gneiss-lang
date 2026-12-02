@@ -79,12 +79,15 @@ pub struct GenId(pub u64);
 
 - **`Generation`** (`GenId`, starting at `GenId(1)` on initial load and monotonically incrementing by `+1` on every committed publication):
   - `id: GenId`
-  - `table: Rc<GenTable>` — immutable `DefId -> GlobalId` registry and `GlobalId -> CodeId` dispatch table. Compatible updates **preserve every existing `GlobalId`**; newly added definitions append fresh `GlobalId`s and never renumber existing ones.
+  - `table: Rc<GenTable>` — immutable `DefId -> GlobalId` registry and `GlobalId -> CodeId` dispatch table. Compatible updates **and remove-then-reintroduce cycles preserve every `DefId`'s session-lifetime `GlobalId`** (separate from active definition membership), so cached content-addressed revision bytecode never references stale global slots; newly seen definitions append fresh `GlobalId`s and never renumber existing ones.
   - `modules: BTreeMap<String, LoadedModule>` — current authoritative source text, optional disk path, `FileId`, exports, resolved value/type scope, and top-level form index for each loaded module.
   - `types: BTreeMap<TypeId, CoreTypeDecl>` — active nominal type declarations (plus per-type `doc`, `record_fields`, and originating module).
   - `revisions: BTreeMap<DefId, RevisionId>` — installed revision per definition.
   - `constants: BTreeMap<GlobalId, Value>` — evaluated values of installed pure non-function constants.
   - Reverse dependency index (`type_dependents: BTreeMap<TypeId, BTreeSet<DefId>>`, `def_dependents: BTreeMap<DefId, BTreeSet<DefId>>`) derived directly from verified `CoreDef.deps`.
+  - External heap handles (`GcId`) exposed through inspection carry an allocation generation/epoch so reclaimed and reused slab slots never alias stale client handles (`UnknownGcId`).
+  - Leading doc-comment scanning in `splice` and `store` is lexically aware (constrained to trivia after the preceding top-level form, never splicing through multiline string literals).
+  - Manifest persistence treats atomic `rename` as the durable commit point (post-rename directory `fsync` errors do not roll back an already-renamed generation in memory).
 - **`LiveRoot`**:
   - Named session root: `roots: BTreeMap<String, LiveRoot>` with `LiveRoot { value: Value, ty: CoreType, created_gen: GenId, origin_revision: Option<RevisionId> }`.
   - All `LiveRoot.value`s and `Generation.constants` values are GC roots for `Vm::collect`.

@@ -50,15 +50,15 @@ Layer 2 (depends on Layer 0–1):
 - `is-lt?`, `is-eq?`, `is-gt? : Ordering -> Bool`
 
 ### 2.2 `gneiss.int` (`stdlib/gneiss/int.gneiss`)
-- `abs : Int -> Int`
+- `abs : Int -> Int` (traps on `i64::MIN` overflow)
 - `min : Int -> Int -> Int`
 - `max : Int -> Int -> Int`
 - `clamp : Int -> Int -> Int -> Int` (`clamp lo hi x`)
 - `signum : Int -> Int` (`-1`, `0`, `1`)
 - `even? : Int -> Bool`
 - `odd? : Int -> Bool`
-- `div-euclid : Int -> Int -> Int` (`div-euclid divisor n` — note: check data-last! Wait: `div-euclid n d` vs `mod-euclid d n` — use explicit doc + clear order: `mod-euclid : Int -> Int -> Int` where `(mod-euclid m x)` computes `x mod m` in `0..m-1` for `m > 0`, data-last for piping `(~> x (mod-euclid 10))`; similarly `div-euclid : Int -> Int -> Int` where `(div-euclid d x)` is floor division of `x` by `d`!)
-- `gcd : Int -> Int -> Int` (non-negative, handles negatives & 0 cleanly)
+- `div-euclid : Int -> Int -> Int` and `mod-euclid : Int -> Int -> Int` (data-last `(div-euclid d x)` and `(mod-euclid d x)` forming a true Euclidean pair matching Rust `i64::div_euclid`/`rem_euclid`: `d * q + r == x` with `0 <= r < |d|` for all non-zero `d`, including negative `d`; traps on `d = 0` or `i64::MIN / -1`)
+- `gcd : Int -> Int -> Int` (non-negative; handles negatives and `0`, trapping on unrepresentable `i64::MIN` magnitude such as `gcd MIN 0` or `gcd MIN MIN`)
 - `lcm : Int -> Int -> Int` (non-negative; returns `0` if either arg is `0`)
 - `pow : Int -> Int -> Int` (`(pow exp base)` -> `base^exp` for `exp >= 0` in $O(\log \text{exp})$ binary exponentiation; traps cleanly on negative `exp`)
 - `parse : String -> Option Int` (wrapper over `str->int`)
@@ -125,7 +125,7 @@ Preserve all existing exports; add:
 
 ### 3.1 Native-Backed Maps: `gneiss.int-map` & `gneiss.str-map`
 Thin ergonomic modules over the native persistent AVL primitives (`IntMap v` / `StrMap v`):
-- `empty`, `singleton`, `from-entries`, `entries`, `keys`, `values`, `len`, `is-empty?`
+- `empty`, `singleton`, `from-entries`, `entries`, `keys`, `values`, `len` ($O(1)$ via `int-map-len`/`str-map-len`), `is-empty?` ($O(1)$)
 - `contains?`, `get`, `get-or`, `insert`, `remove`
 - `update : Key -> (Option v -> Option v) -> Map v -> Map v`
 - `insert-with : (v -> v -> v) -> Key -> v -> Map v -> Map v`
@@ -135,27 +135,27 @@ Thin ergonomic modules over the native persistent AVL primitives (`IntMap v` / `
 - `union-with : (v -> v -> v) -> Map v -> Map v -> Map v`
 
 ### 3.2 Native-Backed Sets: `gneiss.int-set` & `gneiss.str-set`
-Opaque record wrappers (`IntSet` / `StrSet`) over `IntMap Unit` / `StrMap Unit`:
+Opaque record wrappers (`IntSet` / `StrSet`, sealing internal state in a private `Contents` record) over `IntMap Unit` / `StrMap Unit`:
 - `empty`, `singleton`, `from-vec`, `to-vec`, `len`, `is-empty?`
 - `contains?`, `insert`, `remove`
 - `union`, `intersection`, `difference`, `is-subset?`
 - `fold`, `filter`
 
 ### 3.3 Generic FIFO Queue: `gneiss.queue` (`Queue a`)
-Amortized $O(1)$ Okasaki two-list queue (`List a` front + `List a` reversed back + cached `size : Int`):
+Sealed wrapper (private `Contents` record) around an Okasaki two-list queue (`List a` front + `List a` reversed back + cached `size : Int`), amortized $O(1)$ along linear single-threaded consumption (persistent branching on a single retained pre-reversal queue repeats the $O(N)$ reversal per branch):
 - `empty : Queue a`
 - `singleton : a -> Queue a`
 - `is-empty? : Queue a -> Bool`
 - `len : Queue a -> Int` ($O(1)$)
 - `push : a -> Queue a -> Queue a` ($O(1)$)
 - `push-all : [a] -> Queue a -> Queue a`
-- `pop : Queue a -> Option (Pair a (Queue a))` (amortized $O(1)$)
+- `pop : Queue a -> Option (Pair a (Queue a))` (amortized $O(1)$ for linear use)
 - `peek : Queue a -> Option a`
 - `from-vec : [a] -> Queue a`
 - `to-vec : Queue a -> [a]`
 
 ### 3.4 Generic Ordered Map: `gneiss.map` (`Map k v`)
-Purely functional height-balanced AVL tree carrying its comparator `cmp : k -> k -> ord.Ordering` and cached `size : Int`:
+Sealed wrapper (private `Contents` record pairing comparator and tree) around a purely functional height-balanced AVL tree carrying its comparator `cmp : k -> k -> ord.Ordering` and cached `size : Int` (likewise `gneiss.heap.Heap`, `gneiss.vec.VecBuilder`, and `gneiss.str.StrBuilder` seal their internal invariants in private `Contents` types so external callers cannot forge inconsistent states):
 - `empty : (k -> k -> ord.Ordering) -> Map k v`
 - `singleton : (k -> k -> ord.Ordering) -> k -> v -> Map k v`
 - `from-entries : (k -> k -> ord.Ordering) -> [Pair k v] -> Map k v`

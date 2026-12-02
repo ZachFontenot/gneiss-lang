@@ -230,7 +230,7 @@ Desugars to:
 
 ### 3.3 Implicit Stage 0 Prelude & Built-in Primitives
 
-Every module starts with the Stage 0 prelude automatically in scope (shadowable by explicit imports or local bindings), containing all primitives below plus three canonical stdlib ADTs:
+Every module starts with the Stage 0 prelude automatically in scope (value bindings and prelude ADTs `Option`/`Result`/`Pair` are shadowable by explicit imports or local bindings). Built-in primitive type names (`Int`, `Bool`, `Unit`, `Char`, `String`, `Vec`, `IntMap`, `StrMap`) are reserved and may not be shadowed by local `define-type` or `define-record` declarations. The prelude contains all primitives below plus three canonical stdlib ADTs:
 
 ```scheme
 (define-type (Option a) None (Some a))
@@ -238,19 +238,20 @@ Every module starts with the Stage 0 prelude automatically in scope (shadowable 
 (define-type (Pair a b) (Pair a b))
 ```
 
-All arithmetic and equality primitives are **monomorphic**. Overflow on `Int` (including `i64::MIN / -1`), division/modulo by zero, out-of-bounds indexing or slicing, non-UTF-8 byte slice boundaries, and `panic` abort the current evaluation with a structured runtime trap (never UB).
+All arithmetic, bitwise, and equality primitives are **monomorphic**. Overflow on `Int` (including `i64::MIN / -1`), division/modulo by zero, negative or `>= 64` bit shift counts, out-of-bounds indexing or slicing, non-UTF-8 byte slice boundaries, and `panic` abort the current evaluation with a structured runtime trap (never UB).
 
 - **Signed division & modulo:** `/` and `mod` truncate toward zero (matching Rust `/` and `%`).
+- **Bitwise operations (two's-complement 64-bit `i64`):** `bit-and`, `bit-or`, `bit-xor : Int -> Int -> Int`; `bit-not : Int -> Int`; `bit-shl`, `bit-shr` (arithmetic sign-extending right shift), `bit-ushr` (logical zero-filling right shift) : `Int -> Int -> Int` in data-last order `(bit-shl count value)`, trapping when `count < 0` or `count >= 64`.
 - **Slice bounds:** `vec-slice start end xs` and `str-slice-bytes start end s` take half-open indices (`start` inclusive, `end` exclusive, requiring `0 <= start <= end <= len`), matching `Span` offsets directly. `str-slice-bytes` additionally requires `start` and `end` to fall on UTF-8 character boundaries.
 
 | Category | Primitives & Types |
 | --- | --- |
-| **Int** (`i64`, trapping overflow) | `+`, `-`, `*`, `/`, `mod` : `Int -> Int -> Int`; `neg` : `Int -> Int`; `int=`, `int<`, `int<=`, `int>`, `int>=` : `Int -> Int -> Bool`; `int->str` : `Int -> String`; `str->int` : `String -> Option Int` |
+| **Int** (`i64`, trapping overflow) | `+`, `-`, `*`, `/`, `mod` : `Int -> Int -> Int`; `neg` : `Int -> Int`; `bit-and`, `bit-or`, `bit-xor`, `bit-shl`, `bit-shr`, `bit-ushr` : `Int -> Int -> Int`; `bit-not` : `Int -> Int`; `int=`, `int<`, `int<=`, `int>`, `int>=` : `Int -> Int -> Bool`; `int->str` : `Int -> String`; `str->int` : `String -> Option Int` |
 | **Bool** | `not` : `Bool -> Bool`; `bool=` : `Bool -> Bool -> Bool` |
 | **Char** (Unicode scalar) | `char=` : `Char -> Char -> Bool`; `char<` : `Char -> Char -> Bool`; `char->int` : `Char -> Int`; `int->char` : `Int -> Option Char` |
 | **String** (immutable UTF-8) | `str=` : `String -> String -> Bool`; `str<` : `String -> String -> Bool`; `str-concat` : `String -> String -> String`; `str-byte-len` : `String -> Int`; `str-byte-at` : `Int -> String -> Int`; `str-slice-bytes` : `Int -> Int -> String -> String`; `str->chars` : `String -> [Char]`; `chars->str` : `[Char] -> String` |
 | **Vec** (`[a]`, data-last) | `vec-len` : `[a] -> Int`; `vec-get` : `Int -> [a] -> a`; `vec-get-opt` : `Int -> [a] -> Option a`; `vec-push` : `a -> [a] -> [a]` (appends to end); `vec-concat` : `[a] -> [a] -> [a]`; `vec-slice` : `Int -> Int -> [a] -> [a]`; `vec-map` : `(a -> b) -> [a] -> [b]`; `vec-fold` : `(b -> a -> b) -> b -> [a] -> b`; `vec-from-fn` : `Int -> (Int -> a) -> [a]` |
-| **Deterministic Maps** | `int-map-empty` : `IntMap v`; `int-map-get` : `Int -> IntMap v -> Option v`; `int-map-insert` : `Int -> v -> IntMap v -> IntMap v`; `int-map-remove` : `Int -> IntMap v -> IntMap v`; `int-map-entries` : `IntMap v -> [Pair Int v]` (sorted ascending by key). Identical set for `StrMap v` (`str-map-*`, sorted lexicographically). |
+| **Deterministic Maps** | `int-map-empty` : `IntMap v`; `int-map-len` : `IntMap v -> Int` ($O(1)$); `int-map-get` : `Int -> IntMap v -> Option v`; `int-map-insert` : `Int -> v -> IntMap v -> IntMap v`; `int-map-remove` : `Int -> IntMap v -> IntMap v`; `int-map-entries` : `IntMap v -> [Pair Int v]` (sorted ascending by key). Identical set for `StrMap v` (`str-map-*`, sorted lexicographically). |
 | **Errors & Debug** | `panic` : `String -> a` |
 | **Host I/O (seed)** | `io-read-file` : `String -> Result String String`; `io-write-file` : `String -> String -> Result String Unit`; `io-is-file?` : `String -> Bool`; `io-print` : `String -> Unit`; `io-println` : `String -> Unit`; `io-eprintln` : `String -> Unit`; `io-read-line` : `Unit -> Option String` |
 
@@ -400,22 +401,24 @@ enum CoreCaseArm {
 ### 5.2 Rust Verifier Rules & Guarantees
 
 Before any revision is compiled to bytecode or installed into a generation, the Rust Core Verifier checks:
-1. **Well-scopedness:** Every `LocalId`, `TyVarId`, `DefId`, `TypeId`, and `CtorId` is bound; every referenced `DefId` and `TypeId` appears in `CoreDef.deps` with matching `TypeScheme` / `TypeId`.
-2. **Exact type checking (syntax-directed):**
+1. **Well-scopedness & exact minimal dependencies:** Every `LocalId`, `TyVarId`, `DefId`, `TypeId`, and `CtorId` is bound; `CoreDef.deps` contains the **exact minimal set** of referenced `DefId`s (with matching `TypeScheme`) and `TypeId`s (neither missing nor surplus unused dependencies).
+2. **Top-level function-only cycles:** Every top-level `CoreDef` belonging to a recursive `DefId` SCC (including self-recursion) must have a syntactic `CoreExpr::Lam` body; cyclic non-function top-level initializers are rejected statically at verification time.
+3. **Bounded ingestion & verification depth:** Core S-expr parsing and verification enforce an explicit nesting depth limit (returning a structured diagnostic rather than overflowing the host call stack on deeply nested hostile Core).
+4. **Exact type checking (syntax-directed):**
    - `Local`/`Global`/`Ctor`/`Prim` `ty_args` match the arity of the target's `TypeScheme` (empty for monomorphic locals) and substitute cleanly. For a `Ctor` with fields `[F1, ..., Fn]`, its instantiated type is `F1' -> ... -> Fn' -> Adt(ty, ty_args)` (or just `Adt(ty, ty_args)` when nullary).
    - `App(f, a)` requires `f : Fun(A, B)` and `a : A`, yielding `B`.
    - `If(c, t, e)` requires `c : Bool` and `t`, `e` have identical `CoreType`.
    - `Let` checks `rhs` under `ty_params` against `val_ty` (ensuring no `ty_params` escape into the outer environment), then checks `body` with `id : forall ty_params. val_ty`.
    - `LetRec` requires every binding's `rhs` to be a syntactic `CoreExpr::Lam` with `CoreType::Fun`, checks all RHS bodies under `ty_params` with every sibling bound monomorphically (taking no `ty_args`), then checks `body` with each binding generalized to `forall ty_params. ty`.
-3. **Flat `Case` exhaustiveness & soundness:**
+5. **Flat `Case` exhaustiveness & soundness:**
    - For `CoreType::Adt(ty_id, ty_args)`: every `CoreCaseArm::Ctor` belongs to `ty_id`, has no duplicate `CtorId`, and its `binders` match the constructor's substituted field types in count and type. Either every constructor of `ty_id` appears in `arms`, or `default` is `Some(_)`.
    - For `Bool`: either both `true` and `false` appear in `arms`, or `default` is `Some(_)`.
    - For `Unit`: either `()` appears or `default` is `Some(_)`.
    - For `Int`, `Char`, `String`: `default` MUST be `Some(_)`.
    - Every arm body and `default` has type equal to `result_ty`.
-4. **Trust boundary scope:**
-   - **Guaranteed:** Type safety, constructor tag/field layout safety, closure arity safety, and generation linkage consistency.
-   - **Not guaranteed:** Termination, memory exhaustion bounds, or absence of defined runtime traps (`Int` overflow, division by zero, `vec-get` out of bounds, `panic`).
+6. **Trust boundary scope:**
+   - **Guaranteed:** Type safety, constructor tag/field layout safety, closure arity safety, exact minimal dependency metadata, function-only recursive initialization, and generation linkage consistency.
+   - **Not guaranteed:** Termination, memory exhaustion bounds, or absence of defined runtime traps (`Int` overflow, division by zero, invalid shift count, `vec-get` out of bounds, `panic`).
 
 ### 5.3 Execution, GC & Interchange Architecture (Seed VM)
 

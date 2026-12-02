@@ -22,6 +22,7 @@ Language contracts remain authoritative.
 | Pattern-matrix decisions, reachability, bounded frames | `stage3_exhaust` | Retain focused differential cases; do not repeat compiler module compile/format checks |
 | Stage 0 → 1 → 2 → 3 fixed point and S3-N6 self-hosted artifact tamper rejection | `bootstrap` (sole owner) | Share all three verified artifacts through `OnceLock`; retain real CLI checks and exact rejection spans; source formatting stays with `stage2_tools` and `stage3_parser_sexp` |
 | HM behavior, diagnostics, schemes/dependencies, emitted Core and CLI | `stage3_compiler` | Keep every Stage 2 entry, Core verification and execution comparisons; expose library entries separately |
+| Emacs mode, live REPL client, wire decoding, project attachment and formatting | `emacs/gneiss-mode-test.el`, `emacs/gneiss-repl-test.el` | Strict byte-compile (`byte-compile-error-on-warn t`) + batch ERT runs whenever `emacs/` or the wire protocol changes; keep scenarios focused and independently diagnosable |
 
 `parse` delegates to `reader.read` then `parse-forms`. Running that same pipeline
 through a second harness wrapper over the entire corpus adds no distinct grammar
