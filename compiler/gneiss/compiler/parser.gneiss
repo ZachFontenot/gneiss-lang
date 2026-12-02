@@ -1,15 +1,23 @@
 (module gneiss.compiler.parser)
 (import gneiss.reader as reader)
 (import gneiss.compiler.ast as ast)
+(import gneiss.compiler.syntax as syntax)
 (import gneiss.compiler.core as core)
 (import gneiss.span as span)
 (import gneiss.vec as vec)
 (import gneiss.str as str)
 (import gneiss.list as list)
-(export builtin-type-name parse parse-forms parse-expr)
+(export
+  builtin-type-name
+  parse
+  parse-forms
+  parse-expr
+  parse-headers
+  parse-expression-form)
 ; Parsing uses continuation-passing style: recursive descent and every
 ; continuation call are tail calls. Tree depth consumes heap closures, never
 ; VM call frames. Ordered collection loops preserve the seed diagnostic order.
+(define (node-kind node) (reader.sexp-kind (syntax.unwrap-origin node)))
 (define (collect-from start f xs continuation)
   (define (go i out continuation)
     (if (int= i (vec-len xs))
@@ -22,17 +30,17 @@
 (define (tail n xs) (vec-slice n (vec-len xs) xs))
 (define (error s m) (Err (span.Diagnostic (reader.sexp-span s) m)))
 (define (atom-text s)
-  (match (reader.sexp-kind s)
+  (match (node-kind s)
     [(reader.SexpAtom n) n]
     [_ ""]))
 (define (atom s continuation)
-  (match (reader.sexp-kind s)
+  (match (node-kind s)
     [(reader.SexpAtom "...") (error s "unexpected ellipsis")]
     [(reader.SexpKeyword _) (error s "unexpected keyword")]
     [(reader.SexpAtom n) (continuation n)]
     [_ (error s "expected identifier")]))
 (define (items paren s continuation)
-  (match (reader.sexp-kind s)
+  (match (node-kind s)
     [(reader.SexpKeyword _) (error s "unexpected keyword")]
     [(reader.SexpAtom "...") (error s "unexpected ellipsis")]
     [(reader.SexpList d xs)
@@ -43,7 +51,7 @@
         (error s "unexpected delimiter or atom"))]
     [_ (error s "unexpected delimiter or atom")]))
 (define (head s)
-  (match (reader.sexp-kind s)
+  (match (node-kind s)
     [(reader.SexpList reader.Paren xs)
       (if (int= 0 (vec-len xs))
         ""
@@ -178,7 +186,7 @@
     [(reader.LitChar x) (core.LitChar x)]
     [(reader.LitString x) (core.LitString x)]))
 (define (type-atom s continuation)
-  (match (reader.sexp-kind s)
+  (match (node-kind s)
     [(reader.SexpKeyword _) (error s "unexpected keyword")]
     [(reader.SexpAtom "...") (error s "unexpected ellipsis")]
     [(reader.SexpAtom n)
@@ -236,31 +244,37 @@
           (fn [a] (apps (+ start 1) a sp continuation)))))))
 (define (parse-type xs enclosing continuation)
   (parse-type-range xs 0 (vec-len xs) enclosing continuation))
+(define (param-pattern s annotation location continuation)
+  (match (node-kind s)
+    [(reader.SexpAtom "_")
+      (continuation (ast.Param "_" annotation location None))]
+    [(reader.SexpList reader.Paren _)
+      (pattern
+        s
+        true
+        (fn [p] (continuation (ast.Param "_" annotation location (Some p)))))]
+    [_
+      (named
+        false
+        s
+        (fn [name] (continuation (ast.Param name annotation location None))))]))
 (define (param s continuation)
-  (if (str= "_" (atom-text s))
-    (continuation (ast.Param "_" None (reader.sexp-span s)))
-    (match (reader.sexp-kind s)
-      [(reader.SexpList reader.Bracket xs)
-        (if (or
-              (int< (vec-len xs) 3)
-              (not (str= ":" (atom-text (vec-get 1 xs)))))
-          (error s "expected [name : Type]")
-          (named
-            false
-            (vec-get 0 xs)
-            (fn [n]
-              (parse-type-range
-                xs
-                2
-                (vec-len xs)
-                (reader.sexp-span s)
-                (fn [t]
-                  (continuation (ast.Param n (Some t) (reader.sexp-span s))))))))]
-      [_
-        (named
-          false
-          s
-          (fn [n] (continuation (ast.Param n None (reader.sexp-span s)))))])))
+  (match (node-kind s)
+    [(reader.SexpList reader.Bracket xs)
+      (if (or (int< (vec-len xs) 3) (not (str= ":" (atom-text (vec-get 1 xs)))))
+        (error s "expected [name : Type]")
+        (parse-type-range
+          xs
+          2
+          (vec-len xs)
+          (reader.sexp-span s)
+          (fn [t]
+            (param-pattern
+              (vec-get 0 xs)
+              (Some t)
+              (reader.sexp-span s)
+              continuation))))]
+    [_ (param-pattern s None (reader.sexp-span s) continuation)]))
 (define (check-linear ps continuation)
   (define (push i xs rest)
     (if (int< i 0)
@@ -279,6 +293,8 @@
                     (ast.pattern-span p)
                     (str-concat "duplicate pattern variable " n)))]
               [None (go rest (str-map-insert n true names) continuation)])]
+          [(ast.PatOr alternatives)
+            (go (list.Cons (vec-get 0 alternatives) rest) names continuation)]
           [(ast.PatCtor _ xs)
             (go (push (- (vec-len xs) 1) xs rest) names continuation)]
           [_ (go rest names continuation)])]))
@@ -286,7 +302,7 @@
 (define (pattern-inner s is-let continuation)
   (define (finish k continuation)
     (continuation (ast.Pattern k (reader.sexp-span s))))
-  (match (reader.sexp-kind s)
+  (match (node-kind s)
     [(reader.SexpKeyword _) (error s "unexpected keyword")]
     [(reader.SexpAtom "...") (error s "unexpected ellipsis")]
     [(reader.SexpAtom n)
@@ -307,26 +323,47 @@
     [(reader.SexpList reader.Paren xs)
       (if (and (int= 0 (vec-len xs)) (not is-let))
         (finish (ast.PatLit core.LitUnit) continuation)
-        (if (int> (vec-len xs) 1)
-          (atom
-            (vec-get 0 xs)
-            (fn [n]
-              (if (ctor-name n)
-                (collect-from
-                  1
-                  (fn [x continuation] (pattern-inner x is-let continuation))
-                  xs
-                  (fn [ps] (finish (ast.PatCtor n ps) continuation)))
-                (error s "constructor pattern requires uppercase name"))))
-          (error s "invalid pattern")))]
+        (if (and
+              (not is-let)
+              (and (int> (vec-len xs) 0) (str= "or" (atom-text (vec-get 0 xs)))))
+          (if (int< (vec-len xs) 3)
+            (error s "or-pattern requires at least two alternatives")
+            (collect-from
+              1
+              (fn [x k] (pattern-inner x false k))
+              xs
+              (fn [ps] (finish (ast.PatOr ps) continuation))))
+          (if (int> (vec-len xs) 1)
+            (atom
+              (vec-get 0 xs)
+              (fn [n]
+                (if (and (str= n "or") (not is-let))
+                  (if (int< (vec-len xs) 3)
+                    (error s "or-pattern requires at least two alternatives")
+                    (collect-from
+                      1
+                      (fn [x k] (pattern-inner x false k))
+                      xs
+                      (fn [ps] (finish (ast.PatOr ps) continuation))))
+                  (if (ctor-name n)
+                    (collect-from
+                      1
+                      (fn [x k] (pattern-inner x is-let k))
+                      xs
+                      (fn [ps] (finish (ast.PatCtor n ps) continuation)))
+                    (error s "constructor pattern requires uppercase name")))))
+            (error s "invalid pattern"))))]
     [(reader.SexpList reader.Bracket _)
       (if is-let
         (param
           s
           (fn [p]
-            (finish
-              (ast.PatBind (ast.param-name p) (ast.param-annotation p))
-              continuation)))
+            (match (ast.param-pattern p)
+              [None
+                (finish
+                  (ast.PatBind (ast.param-name p) (ast.param-annotation p))
+                  continuation)]
+              [_ (error s "expected [name : Type]")])))
         (error s "invalid pattern"))]))
 (define (pattern s is-let continuation)
   (pattern-inner s is-let (fn [p] (check-linear [p] (fn [_] (continuation p))))))
@@ -350,9 +387,18 @@
 (define (definition-head h)
   (or (str= h "define") (or (str= h "define-fn") (str= h "decl"))))
 (define (expr s continuation)
+  (let [origins (syntax.sexp-origins s)]
+    (if (int= (vec-len origins) 0)
+      (expr-inner s continuation)
+      (expr-inner
+        (syntax.unwrap-origin s)
+        (fn [inner]
+          (continuation
+            (ast.Expr (ast.ExprOrigin origins inner) (reader.sexp-span s))))))))
+(define (expr-inner s continuation)
   (define (finish k continuation)
     (continuation (ast.Expr k (reader.sexp-span s))))
-  (match (reader.sexp-kind s)
+  (match (node-kind s)
     [(reader.SexpKeyword _) (error s "unexpected keyword")]
     [(reader.SexpAtom "...") (error s "unexpected ellipsis")]
     [(reader.SexpLit v) (finish (ast.ExprLit (literal v)) continuation)]
@@ -480,6 +526,20 @@
                               (expr
                                 (vec-get 0 xs)
                                 (fn [f] (apps 1 f continuation)))))))))))))))]))
+(define (clause-body xs location continuation)
+  (if (match (node-kind (vec-get 1 xs))
+        [(reader.SexpKeyword "when") true]
+        [_ false])
+    (if (int< (vec-len xs) 4)
+      (Err (span.Diagnostic location "guarded clause needs guard and body"))
+      (expr
+        (vec-get 2 xs)
+        (fn [guard]
+          (body
+            (tail 3 xs)
+            location
+            (fn [body] (continuation (Pair (Some guard) body)))))))
+    (body (tail 1 xs) location (fn [body] (continuation (Pair None body))))))
 (define (clause c continuation)
   (items
     false
@@ -491,10 +551,12 @@
           (vec-get 0 xs)
           false
           (fn [p]
-            (body
-              (tail 1 xs)
+            (clause-body
+              xs
               (reader.sexp-span c)
-              (fn [b] (continuation (ast.Clause p b (reader.sexp-span c)))))))))))
+              (fn [answer]
+                (let [(Pair guard b) answer]
+                  (continuation (ast.Clause p b (reader.sexp-span c) guard)))))))))))
 (define (fn-clauses cs continuation)
   (define (go i arity out continuation)
     (if (int= i (vec-len cs))
@@ -521,19 +583,41 @@
                         (check-linear
                           ps
                           (fn [_]
-                            (body
-                              (tail 1 a)
+                            (clause-body
+                              a
                               (reader.sexp-span c)
-                              (fn [b]
-                                (go
-                                  (+ i 1)
-                                  (vec-len ps)
-                                  (vec.builder-push
-                                    (ast.FnClause ps b (reader.sexp-span c))
-                                    out)
-                                  continuation))))))))))))))))
+                              (fn [answer]
+                                (let [(Pair guard b) answer]
+                                  (go
+                                    (+ i 1)
+                                    (vec-len ps)
+                                    (vec.builder-push
+                                      (ast.FnClause
+                                        ps
+                                        b
+                                        (reader.sexp-span c)
+                                        guard)
+                                      out)
+                                    continuation)))))))))))))))))
   (go 0 -1 vec.builder-empty continuation))
 (define (definition s xs continuation)
+  (let [origins (syntax.sexp-origins s)]
+    (definition-inner
+      s
+      xs
+      (fn [definition]
+        (let [value (ast.definition-value definition)]
+          (continuation
+            (if (or
+                  (int= (vec-len origins) 0)
+                  (match (ast.expr-kind value)
+                    [(ast.ExprOrigin _ _) true]
+                    [_ false]))
+              definition
+              (ast.definition-with-value
+                (ast.Expr (ast.ExprOrigin origins value) (ast.expr-span value))
+                definition))))))))
+(define (definition-inner s xs continuation)
   (let [sp (reader.sexp-span s)]
     (if (str= "define-fn" (atom-text (vec-get 0 xs)))
       (named
@@ -550,7 +634,7 @@
                   (ast.Expr (ast.ExprMatchFn cs) sp)
                   sp
                   None))))))
-      (match (reader.sexp-kind (vec-get 1 xs))
+      (match (node-kind (vec-get 1 xs))
         [(reader.SexpList reader.Paren h)
           (if (int< (vec-len h) 2)
             (error (vec-get 1 xs) "function requires parameters")
@@ -732,7 +816,7 @@
               (error s "duplicate record field")))))
       (collect
         (fn [c continuation]
-          (match (reader.sexp-kind c)
+          (match (node-kind c)
             [(reader.SexpList reader.Paren a)
               (if (int> (vec-len a) 1)
                 (named
@@ -785,7 +869,7 @@
     (fn [xs]
       (if (int< (vec-len xs) 3)
         (error s "type requires constructors or fields")
-        (match (reader.sexp-kind (vec-get 1 xs))
+        (match (node-kind (vec-get 1 xs))
           [(reader.SexpList reader.Paren h)
             (if (int< (vec-len h) 2)
               (error (vec-get 1 xs) "parameterized type needs parameters")
@@ -980,3 +1064,25 @@
           (span.Diagnostic
             (span.Span file 0 (str-byte-len source))
             "eval requires one expression")))]))
+
+(define (parse-expression-form form) (expr form (fn [value] (Ok value))))
+(define (parse-headers file source)
+  (match (reader.read file source)
+    [(Err error) (Err error)]
+    [(Ok forms)
+      (if (or
+            (int= (vec-len forms) 0)
+            (not (str= (head (vec-get 0 forms)) "module")))
+        (Err
+          (span.Diagnostic
+            (if (int= (vec-len forms) 0)
+              (span.Span file 0 0)
+              (reader.sexp-span (vec-get 0 forms)))
+            "source must begin with (module path)"))
+        (parse-forms
+          file
+          (vec.filter
+            (fn [form]
+              (let [name (head form)]
+                (or (str= name "module") (str= name "import"))))
+            forms)))]))

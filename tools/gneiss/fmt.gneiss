@@ -41,7 +41,7 @@
 
 ; Stop at the soft width: there is no need to flatten a large subtree merely
 ; to discover that it does not fit on the current line.
-(define (flat node)
+(define (flat macros node)
   (define (go work width acc)
     (if (int> width 80)
       None
@@ -68,7 +68,7 @@
             [(reader.CstLit value)
               (go (FlatText (literal-text value) rest) width acc)]
             [(reader.CstList delimiter nodes)
-              (let [head (list-head delimiter nodes)]
+              (let [head (layout-head macros (list-head delimiter nodes))]
                 (if (must-break? head nodes)
                   None
                   (go
@@ -209,7 +209,7 @@
   (if (str= head "~>")
     (match (semantic-at 1 nodes)
       [(Some initial)
-        (match (flat initial)
+        (match (flat false initial)
           [(Some text)
             (if (int<= (+ (+ start 4) (columns text)) 80)
               (+ start 4)
@@ -217,12 +217,28 @@
           [None (+ start 2)])]
       [None (+ start 2)])
     (+ start 2)))
+; Macro patterns and templates are data: preserve their established layout
+; instead of interpreting a pattern head as an invocation of a prelude macro.
+(define (layout-head macros head)
+  (if macros
+    (match head
+      ["cond" ""]
+      ["when" ""]
+      ["unless" ""]
+      ["let-ok" ""]
+      ["let-some" ""]
+      [_ head])
+    head))
 (define (body-form? head)
   (match head
     ["define" true]
     ["fn" true]
     ["define-type" true]
     ["define-record" true]
+    ["when" true]
+    ["unless" true]
+    ["let-ok" true]
+    ["let-some" true]
     [_ (branch-block? head)]))
 (define (branch-block? head)
   (match head
@@ -231,11 +247,20 @@
     ["if" true]
     ["~>" true]
     ["define-fn" true]
+    ["cond" true]
     [_ false]))
 (define (list-head delimiter nodes)
   (match delimiter
     [reader.Paren (head-name nodes)]
-    [reader.Bracket ""]))
+    [reader.Bracket
+      (if (str= (head-name nodes) ":from")
+        ":from"
+        (match (semantic-at 1 nodes)
+          [(Some node)
+            (match (reader.cst-node-kind node)
+              [(reader.CstKeyword name) (if (str= name "when") ":guard" "")]
+              [_ ""])]
+          [None ""]))]))
 (define (node-head node)
   (match (reader.cst-node-kind node)
     [(reader.CstList delimiter nodes) (list-head delimiter nodes)]
@@ -264,6 +289,13 @@
 (define (must-break? head nodes)
   (match head
     ["let" true]
+    ["let-ok" true]
+    ["let-some" true]
+    ["define-syntax" true]
+    ["syntax-rules" (has-child? 2 nodes)]
+    ["cond" (has-child? 1 nodes)]
+    ["when" (has-child? 2 nodes)]
+    ["unless" (has-child? 2 nodes)]
     ["define" (or (definition-break? nodes) (function-body-newline? nodes))]
     ["fn" (definition-break? nodes)]
     ["match" (has-child? 2 nodes)]
@@ -279,12 +311,12 @@
 
 (define-type Work
   Done
-  (Node Int Bool reader.CstNode Work)
-  (Sequence Int Int String Bool [reader.CstNode] Int Int Work)
+  (Node Int Bool Bool reader.CstNode Work)
+  (Sequence Int Int String Bool Bool [reader.CstNode] Int Int Work)
   (Close Int String Work))
 
 ; Sequence carries opening column, body column, head, binding-pair mode,
-; child index, and semantic child count (trivia never counts as an argument).
+; syntax-rules context, child index, and semantic count (trivia is not an argument).
 (decl format-cst : reader.CstFile -> String)
 (define (format-cst file)
   (define (go work out)
@@ -300,7 +332,7 @@
               ""
               (str-concat (str-slice-bytes 0 end text) "\n"))))]
       [(Close start text rest) (go rest (put text (indent start out)))]
-      [(Node start bindings node rest)
+      [(Node start bindings macros node rest)
         (match (reader.cst-node-kind node)
           [(reader.CstAtom text) (go rest (put text out))]
           [(reader.CstKeyword name) (go rest (put name (put ":" out)))]
@@ -320,7 +352,7 @@
           [(reader.CstList delimiter nodes)
             (let [candidate (if (and bindings (has-child? 2 nodes))
                               None
-                              (flat node))
+                              (flat macros node))
                   fitting (match candidate
                             [(Some text)
                               (int<= (+ (output-column out) (columns text)) 80)]
@@ -332,15 +364,21 @@
                 (go
                   (Sequence
                     start
-                    (body-column start (list-head delimiter nodes) nodes)
-                    (list-head delimiter nodes)
+                    (body-column
+                      start
+                      (layout-head macros (list-head delimiter nodes))
+                      nodes)
+                    (layout-head macros (list-head delimiter nodes))
                     bindings
+                    (or
+                      macros
+                      (str= (list-head delimiter nodes) "syntax-rules"))
                     nodes
                     0
                     0
                     (Close start (closing delimiter) rest))
                   (put (opening delimiter) out))))])]
-      [(Sequence start body head bindings nodes i count rest)
+      [(Sequence start body head bindings macros nodes i count rest)
         (if (int= i (vec-len nodes))
           (go rest out)
           (let [node (vec-get i nodes)
@@ -349,6 +387,7 @@
                        body
                        head
                        bindings
+                       macros
                        nodes
                        (+ i 1)
                        count
@@ -369,7 +408,19 @@
                       pair-space (and bindings (int= (mod count 2) 1))
                       header-space (and
                                      (not bindings)
-                                     (and (int= count 1) (body-form? head)))
+                                     (or
+                                       (and
+                                         (int= count 1)
+                                         (and
+                                           (body-form? head)
+                                           (not (str= head "cond"))))
+                                       (or
+                                         (and
+                                           (str= head ":from")
+                                           (int= count 1))
+                                         (and
+                                           (str= head ":guard")
+                                           (or (int= count 1) (int= count 2))))))
                       same-line (or pair-space header-space)
                       target (if top
                                0
@@ -388,24 +439,32 @@
                                 (put " " out))
                               (indent target (line out))))
                       child-start (output-column out)
-                      let-bindings (and (str= head "let") (int= count 1))]
+                      let-bindings (and
+                                     (match head
+                                       ["let" true]
+                                       ["let-ok" true]
+                                       ["let-some" true]
+                                       [_ false])
+                                     (int= count 1))]
                   (go
                     (Node
                       child-start
                       let-bindings
+                      macros
                       node
                       (Sequence
                         start
                         body
                         head
                         bindings
+                        macros
                         nodes
                         (+ i 1)
                         (+ count 1)
                         rest))
                     out))])))]))
   (go
-    (Sequence -1 0 "" false (reader.cst-file-nodes file) 0 0 Done)
+    (Sequence -1 0 "" false false (reader.cst-file-nodes file) 0 0 Done)
     (Output str.builder-empty 0 2 int-map-empty)))
 
 (decl format-source : Int -> String -> Result span.Diagnostic String)

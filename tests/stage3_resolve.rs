@@ -137,7 +137,19 @@ macro_rules! record {
 }
 record!(ast::Type, "Type", kind, span);
 record!(ast::Expr, "Expr", kind, span);
-record!(ast::Param, "Param", name, annotation, span);
+impl Canon for ast::Param {
+    fn canon(&self) -> Node {
+        c(
+            "Param",
+            vec![
+                self.name.canon(),
+                self.annotation.canon(),
+                self.span.canon(),
+                c("None", vec![]),
+            ],
+        )
+    }
+}
 record!(ast::Pattern, "Pattern", kind, span);
 record!(ast::Body, "Body", defs, exprs, span);
 record!(
@@ -149,8 +161,32 @@ record!(
     span,
     decl_span
 );
-record!(ast::Clause, "Clause", pattern, body, span);
-record!(ast::FnClause, "FnClause", patterns, body, span);
+impl Canon for ast::Clause {
+    fn canon(&self) -> Node {
+        c(
+            "Clause",
+            vec![
+                self.pattern.canon(),
+                self.body.canon(),
+                self.span.canon(),
+                c("None", vec![]),
+            ],
+        )
+    }
+}
+impl Canon for ast::FnClause {
+    fn canon(&self) -> Node {
+        c(
+            "FnClause",
+            vec![
+                self.patterns.canon(),
+                self.body.canon(),
+                self.span.canon(),
+                c("None", vec![]),
+            ],
+        )
+    }
+}
 record!(
     ast::TypeDecl,
     "TypeDecl",
@@ -339,6 +375,9 @@ impl Canon for resolve::Program {
                         })
                         .collect(),
                 ),
+                // Stage 0 has no macro expansion provenance or macro environments.
+                Node::V(vec![]),
+                Node::V(vec![]),
             ],
         )
     }
@@ -426,7 +465,7 @@ const RESOLVER_HARNESS: &str = r#"(module test)
 (define (report result)
  (let [(Pair sources outcome) result]
   (match outcome
-   [(Ok program) (Ok program)]
+   [(Ok program) (Ok (r.resolved-program-with-macros str-map-empty program))]
    [(Err diagnostic) (Err (Pair sources (Pair diagnostic (span.format-diagnostic-in sources diagnostic))))])))
 (define (source text) (report (r.resolve-source text)))
 (define (sources first second)

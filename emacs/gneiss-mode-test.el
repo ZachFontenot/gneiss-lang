@@ -325,5 +325,55 @@
         (gneiss-format-buffer)
         (should (equal called "(define   x 1)"))))))
 
+(ert-deftest gneiss-mode-box1-font-lock ()
+  (with-temp-buffer
+    (insert "(define-syntax choose (syntax-rules [:else] [(choose x) x]))\n"
+            "(cond [:else (when true (unless false (let-ok [] (let-some [] (and* true (or* false))))))])\n"
+            "(match x [a :when true a])\n(export [:from m choose])\n")
+    (gneiss-mode)
+    (font-lock-ensure)
+    (dolist (word '("define-syntax" "syntax-rules" "cond" "when" "unless"
+                    "let-ok" "let-some" "and*" "or*"))
+      (goto-char (point-min))
+      (search-forward (concat "(" word))
+      (should (eq (get-text-property (1+ (match-beginning 0)) 'face)
+                  'font-lock-keyword-face)))
+    (dolist (word '(":else" ":when" ":from"))
+      (goto-char (point-min))
+      (search-forward word)
+      (should (eq (get-text-property (match-beginning 0) 'face)
+                  'font-lock-builtin-face)))
+    (goto-char (point-min))
+    (search-forward "choose")
+    (should (eq (get-text-property (match-beginning 0) 'face)
+                'font-lock-function-name-face))))
+
+(ert-deftest gneiss-mode-box1-indentation ()
+  (let ((expected
+         (concat "(define-syntax choose\n"
+                 "  (syntax-rules [:else]\n"
+                 "    [(choose x)\n"
+                 "     x]))\n"
+                 "(cond\n"
+                 "  [true\n"
+                 "   (when true\n"
+                 "     (unless false\n"
+                 "       (let-ok [x (Ok 1)]\n"
+                 "         (let-some [y (Some x)]\n"
+                 "           (and* true\n"
+                 "             (or* false\n"
+                 "               true))))))]\n"
+                 "  [:else ()])\n"
+                 "(match x\n"
+                 "  [(or (Some x) (Some x)) :when true\n"
+                 "   x]\n"
+                 "  [_ 0])\n"
+                 "(export [:from m\n"
+                 "         choose])\n")))
+    (should (equal (gneiss-test--indent
+                    (replace-regexp-in-string "^ +" "" expected))
+                   expected))
+    (should (equal (gneiss-test--indent expected) expected))))
+
 (provide 'gneiss-mode-test)
 ;;; gneiss-mode-test.el ends here

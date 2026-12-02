@@ -3,6 +3,7 @@
 (import gneiss.span as span)
 (import gneiss.vec as vec)
 (import gneiss.list as list)
+(import gneiss.str as str)
 (export
   ScopeSet
   Origin
@@ -18,13 +19,92 @@
   add-scope
   flip-scope
   stamp-origin
-  resolve-binding)
+  origin-notes
+  unwrap-origin
+  sexp-origins
+  resolve-binding
+  hygienic-forms)
 
 (define-record ScopeSet [members : IntMap Bool])
 (define-record Origin
   [call-span : span.Span]
   [macro-name : String]
   [template-span : span.Span])
+(define (origin-notes origins)
+  (vec-map
+    (fn [origin] (Pair (origin-call-span origin) (origin-macro-name origin)))
+    origins))
+; A private reader-impossible wrapper carries occurrence-specific provenance
+; across materialization. The semantic parser unwraps it in every syntax context.
+(define (origin-wrapper-parts node)
+  (match (reader.sexp-kind node)
+    [(reader.SexpList reader.Paren parts)
+      (if (and
+            (int= (vec-len parts) 3)
+            (match (reader.sexp-kind (vec-get 0 parts))
+              [(reader.SexpAtom name) (str= name "$origin:")]
+              [_ false]))
+        (Some parts)
+        None)]
+    [_ None]))
+(decl unwrap-origin : reader.Sexp -> reader.Sexp)
+(define (unwrap-origin node)
+  (match (origin-wrapper-parts node)
+    [(Some parts) (vec-get 2 parts)]
+    [None node]))
+(define (origin-row? fields)
+  (define (loop index)
+    (if (int= index 7)
+      true
+      (and
+        (if (int= index 3)
+          (match (reader.sexp-kind (vec-get index fields))
+            [(reader.SexpLit (reader.LitString _)) true]
+            [_ false])
+          (match (reader.sexp-kind (vec-get index fields))
+            [(reader.SexpLit (reader.LitInt _)) true]
+            [_ false]))
+        (loop (+ index 1)))))
+  (and (int= (vec-len fields) 7) (loop 0)))
+(define (origin-row-int fields index)
+  (match (reader.sexp-kind (vec-get index fields))
+    [(reader.SexpLit (reader.LitInt value)) value]
+    [_ 0]))
+(define (decode-origin-row node)
+  (match (reader.sexp-kind node)
+    [(reader.SexpList reader.Bracket fields)
+      (if (origin-row? fields)
+        (Some
+          (Origin
+            (span.Span
+              (origin-row-int fields 0)
+              (origin-row-int fields 1)
+              (origin-row-int fields 2))
+            (match (reader.sexp-kind (vec-get 3 fields))
+              [(reader.SexpLit (reader.LitString name)) name]
+              [_ ""])
+            (span.Span
+              (origin-row-int fields 4)
+              (origin-row-int fields 5)
+              (origin-row-int fields 6))))
+        None)]
+    [_ None]))
+(decl sexp-origins : reader.Sexp -> [Origin])
+(define (sexp-origins node)
+  (match (origin-wrapper-parts node)
+    [None []]
+    [(Some parts)
+      (match (reader.sexp-kind (vec-get 1 parts))
+        [(reader.SexpList reader.Bracket rows)
+          (vec.builder-finish
+            (vec-fold
+              (fn [out row]
+                (match (decode-origin-row row)
+                  [(Some origin) (vec.builder-push origin out)]
+                  [None out]))
+              vec.builder-empty
+              rows))]
+        [_ []])]))
 (define-type SyntaxKind
   (SynAtom String ScopeSet)
   (SynKeyword String)
@@ -173,3 +253,799 @@
             (loop (+ index 1) size best true))
           (loop (+ index 1) size best tied)))))
   (loop 0 -1 None false))
+
+(define (encode-origin-row at origin)
+  (define (number value)
+    (reader.Sexp (reader.SexpLit (reader.LitInt value)) at))
+  (let [call (origin-call-span origin)
+        template (origin-template-span origin)]
+    (reader.Sexp
+      (reader.SexpList
+        reader.Bracket
+        [(number (span.span-file-id call))
+          (number (span.span-start call))
+          (number (span.span-end call))
+          (reader.Sexp
+            (reader.SexpLit (reader.LitString (origin-macro-name origin)))
+            at)
+          (number (span.span-file-id template))
+          (number (span.span-start template))
+          (number (span.span-end template))])
+      at)))
+(define (h-origin source value)
+  (let [origins (syntax-origin source)
+        at (syntax-span source)]
+    (if (int= (vec-len origins) 0)
+      value
+      (reader.Sexp
+        (reader.SexpList
+          reader.Paren
+          [(reader.Sexp (reader.SexpAtom "$origin:") at)
+            (reader.Sexp
+              (reader.SexpList
+                reader.Bracket
+                (vec.map (encode-origin-row at) origins))
+              at)
+            value])
+        at))))
+(define (h-plain node) (h-origin node (to-sexp node)))
+(define (h-result-kind node) (reader.sexp-kind (unwrap-origin node)))
+
+; Materialize hygienic names only at the parser boundary. Ordinary source names
+; stay byte-for-byte identical; template identifiers retain their definition site.
+(define (h-atom node)
+  (match (syntax-kind node)
+    [(SynAtom name _) name]
+    [_ ""]))
+(define (h-scope-key scopes)
+  (str.builder-finish
+    (vec-fold
+      (fn [out entry]
+        (let [(Pair id _) entry]
+          (str.builder-push "$" (str.builder-push (int->str id) out))))
+      str.builder-empty
+      (int-map-entries (scope-set-members scopes)))))
+(define (h-upper? name)
+  (and
+    (int> (str-byte-len name) 0)
+    (let [first (str-byte-at 0 name)]
+      (and (int>= first 65) (int<= first 90)))))
+(define (h-prefix-value key fallback locals)
+  (match (str-map-get "" locals)
+    [(Some prefixes)
+      (match (str-map-get key prefixes)
+        [(Some (Pair _ prefix)) prefix]
+        [None fallback])]
+    [None fallback]))
+(define (h-generated-prefix upper? locals)
+  (h-prefix-value
+    (if upper? "type" "value")
+    (if upper? "Macro" "$macro")
+    locals))
+(define (h-type-scope-key scopes)
+  (str.builder-finish
+    (vec-fold
+      (fn [out entry]
+        (let [(Pair id _) entry]
+          (str.builder-push "_" (str.builder-push (int->str id) out))))
+      str.builder-empty
+      (int-map-entries (scope-set-members scopes)))))
+(define (h-type-variable-name name scopes locals)
+  (if (int= (int-map-len (scope-set-members scopes)) 0)
+    name
+    (str-concat
+      (h-prefix-value "variable" "macro" locals)
+      (str-concat (h-type-scope-key scopes) name))))
+(define (h-binding-name name scopes locals)
+  (if (int= (int-map-len (scope-set-members scopes)) 0)
+    name
+    (let [upper? (h-upper? name)
+          key (if upper?
+                (h-type-scope-key scopes)
+                (h-scope-key scopes))]
+      (str-concat (h-generated-prefix upper? locals) (str-concat key name)))))
+(define (h-bind-as name scopes value locals)
+  (if (int= (int-map-len (scope-set-members scopes)) 0)
+    locals
+    (let [key (h-scope-key scopes)
+          bindings (match (str-map-get name locals)
+                     [(Some bindings) bindings]
+                     [None str-map-empty])]
+      (str-map-insert
+        name
+        (str-map-insert key (Pair scopes value) bindings)
+        locals))))
+(define (h-bind node locals)
+  (match (syntax-kind node)
+    [(SynAtom name scopes)
+      (if (and (h-special? name) (not (h-upper? name)))
+        locals
+        (h-bind-as name scopes (h-binding-name name scopes locals) locals))]
+    [_ locals]))
+(define (h-binder? name)
+  (and
+    (int> (str-byte-len name) 0)
+    (and
+      (not (str= name "_"))
+      (let [byte (str-byte-at 0 name)]
+        (not (and (int>= byte 65) (int<= byte 90)))))))
+(define (h-bind-pattern node locals)
+  (define (loop work locals)
+    (match work
+      [list.Nil locals]
+      [(list.Cons node rest)
+        (match (syntax-kind node)
+          [(SynAtom name _)
+            (loop rest (if (h-binder? name) (h-bind node locals) locals))]
+          [(SynList delimiter children)
+            (let [start (match delimiter
+                          [reader.Paren 1]
+                          [reader.Bracket 0])
+                  end (if (and
+                            (int>= (vec-len children) 3)
+                            (str= (h-atom (vec-get 1 children)) ":"))
+                        1
+                        (vec-len children))]
+              (define (push index pending)
+                (if (int< index start)
+                  pending
+                  (push
+                    (- index 1)
+                    (list.Cons (vec-get index children) pending))))
+              (loop (push (- end 1) rest) locals))]
+          [_ (loop rest locals)])]))
+  (loop (list.Cons node list.Nil) locals))
+(define (h-bind-params nodes start locals)
+  (define (loop index locals)
+    (if (int= index (vec-len nodes))
+      locals
+      (loop (+ index 1) (h-bind-pattern (vec-get index nodes) locals))))
+  (loop start locals))
+(define (h-target node)
+  (match (syntax-kind node)
+    [(SynList _ children)
+      (if (int> (vec-len children) 0)
+        (vec-get 0 children)
+        node)]
+    [_ node]))
+(define (h-record-prefix name)
+  (str.builder-finish
+    (vec.fold-indexed
+      (fn [out index char]
+        (let [code (char->int char)
+              uppercase (and (int>= code 65) (int<= code 90))]
+          (str.builder-push-char
+            (if uppercase
+              (match (int->char (+ code 32))
+                [(Some lower) lower]
+                [None char])
+              char)
+            (if (and (int> index 0) uppercase)
+              (str.builder-push "-" out)
+              out))))
+      str.builder-empty
+      (str->chars name))))
+(define (h-record-bindings target nodes locals)
+  (match (syntax-kind target)
+    [(SynAtom name scopes)
+      (if (int= (int-map-len (scope-set-members scopes)) 0)
+        locals
+        (let [original (h-record-prefix name)
+              generated (h-record-prefix (h-binding-name name scopes locals))]
+          (define (loop index locals)
+            (if (int= index (vec-len nodes))
+              locals
+              (let [field (h-atom (h-target (vec-get index nodes)))
+                    getter (str-concat original (str-concat "-" field))
+                    setter (str-concat original (str-concat "-with-" field))]
+                (loop
+                  (+ index 1)
+                  (h-bind-as
+                    setter
+                    scopes
+                    (str-concat generated (str-concat "-with-" field))
+                    (h-bind-as
+                      getter
+                      scopes
+                      (str-concat generated (str-concat "-" field))
+                      locals))))))
+          (loop 2 locals)))]
+    [_ locals]))
+(define (h-bind-type-target target locals)
+  (if (h-special? (h-atom target))
+    locals
+    (h-bind target locals)))
+(define (h-definition node locals)
+  (match (syntax-kind node)
+    [(SynList reader.Paren nodes)
+      (if (int>= (vec-len nodes) 2)
+        (let [target (h-target (vec-get 1 nodes))]
+          (match (h-atom (vec-get 0 nodes))
+            ["define" (h-bind target locals)]
+            ["define-fn" (h-bind target locals)]
+            ["define-type"
+              (let [locals (h-bind-type-target target locals)]
+                (define (loop index locals)
+                  (if (int= index (vec-len nodes))
+                    locals
+                    (loop
+                      (+ index 1)
+                      (h-bind (h-target (vec-get index nodes)) locals))))
+                (loop 2 locals))]
+            ["define-record"
+              (h-record-bindings
+                target
+                nodes
+                (h-bind-type-target target locals))]
+            [_ locals]))
+        locals)]
+    [_ locals]))
+(define (h-body-bindings nodes start locals)
+  (define (loop index locals)
+    (if (int= index (vec-len nodes))
+      locals
+      (loop (+ index 1) (h-definition (vec-get index nodes) locals))))
+  (loop start locals))
+(define (h-bound-name name scopes locals)
+  (match (str-map-get name locals)
+    [None None]
+    [(Some bindings)
+      (match (str-map-get (h-scope-key scopes) bindings)
+        [(Some (Pair _ value)) (Some value)]
+        [None
+          (resolve-binding
+            scopes
+            (vec.map
+              (fn [entry]
+                (let [(Pair _ binding) entry]
+                  binding))
+              (str-map-entries bindings)))])]))
+(define (h-special? name)
+  (match name
+    ["_" true]
+    [":" true]
+    ["->" true]
+    ["..." true]
+    ["module" true]
+    ["import" true]
+    ["export" true]
+    ["as" true]
+    ["define" true]
+    ["define-fn" true]
+    ["define-type" true]
+    ["define-record" true]
+    ["define-syntax" true]
+    ["syntax-rules" true]
+    ["decl" true]
+    ["fn" true]
+    ["let" true]
+    ["if" true]
+    ["match" true]
+    ["and" true]
+    ["or" true]
+    ["~>" true]
+    ["Int" true]
+    ["Bool" true]
+    ["Char" true]
+    ["String" true]
+    ["Unit" true]
+    ["Vec" true]
+    ["IntMap" true]
+    ["StrMap" true]
+    [_ false]))
+(define (h-free-name modules name scopes)
+  (if (h-special? name)
+    name
+    (let [owner (vec-fold
+                  (fn [owner entry]
+                    (let [(Pair scope _) entry]
+                      (match (int-map-get scope modules)
+                        [(Some owner-name) (Some owner-name)]
+                        [None owner])))
+                  None
+                  (int-map-entries (scope-set-members scopes)))]
+      (match owner
+        [None name]
+        [(Some owner-name)
+          (if (str= owner-name "")
+            name
+            (str-concat "$scope:" (str-concat owner-name (str-concat "." name))))]))))
+(define (h-name modules locals name scopes)
+  (if (int= (int-map-len (scope-set-members scopes)) 0)
+    name
+    (match (h-bound-name name scopes locals)
+      [(Some bound) bound]
+      [None (h-free-name modules name scopes)])))
+(define (h-type-variable? name)
+  (and
+    (int> (str-byte-len name) 0)
+    (let [first (str-byte-at 0 name)]
+      (and
+        (and (int>= first 97) (int<= first 122))
+        (not (str.contains? "." name))))))
+(define (h-type-node modules locals node)
+  (fold-tree
+    syntax-children
+    (fn [source children]
+      (h-origin
+        source
+        (reader.Sexp
+          (match (syntax-kind source)
+            [(SynAtom name scopes)
+              (reader.SexpAtom
+                (if (h-type-variable? name)
+                  (h-type-variable-name name scopes locals)
+                  (h-name modules locals name scopes)))]
+            [(SynKeyword name) (reader.SexpKeyword name)]
+            [(SynLit value) (reader.SexpLit value)]
+            [(SynList delimiter _) (reader.SexpList delimiter children)])
+          (syntax-span source))))
+    node))
+(define (h-type-items modules locals nodes start out)
+  (define (loop index out)
+    (if (int= index (vec-len nodes))
+      (vec.builder-finish out)
+      (loop
+        (+ index 1)
+        (vec.builder-push
+          (h-type-node modules locals (vec-get index nodes))
+          out))))
+  (loop start out))
+(define (h-list node children)
+  (h-origin
+    node
+    (match (syntax-kind node)
+      [(SynList delimiter _)
+        (reader.Sexp (reader.SexpList delimiter children) (syntax-span node))]
+      [_ (to-sexp node)])))
+(define (h-prefix nodes count)
+  (define (loop index out)
+    (if (int= index count)
+      out
+      (loop (+ index 1) (vec.builder-push (h-plain (vec-get index nodes)) out))))
+  (loop 0 vec.builder-empty))
+(decl
+  h-items
+  :
+  IntMap
+  String
+  ->
+  StrMap
+  (StrMap (Pair ScopeSet String))
+  ->
+  [Syntax]
+  ->
+  Int
+  ->
+  vec.VecBuilder
+  reader.Sexp
+  ->
+  [reader.Sexp])
+(define (h-items modules locals nodes start out)
+  (define (loop index out)
+    (if (int= index (vec-len nodes))
+      (vec.builder-finish out)
+      (loop
+        (+ index 1)
+        (vec.builder-push (h-node modules locals (vec-get index nodes)) out))))
+  (loop start out))
+(decl
+  h-body
+  :
+  IntMap
+  String
+  ->
+  StrMap
+  (StrMap (Pair ScopeSet String))
+  ->
+  [Syntax]
+  ->
+  Int
+  ->
+  vec.VecBuilder
+  reader.Sexp
+  ->
+  [reader.Sexp])
+(define (h-body modules locals nodes start out)
+  (h-items modules (h-body-bindings nodes start locals) nodes start out))
+(decl
+  h-function
+  :
+  IntMap
+  String
+  ->
+  StrMap
+  (StrMap (Pair ScopeSet String))
+  ->
+  Syntax
+  ->
+  [Syntax]
+  ->
+  reader.Sexp)
+(define (h-function modules locals node nodes)
+  (let [params (vec-get 1 nodes)
+        inner (match (syntax-kind params)
+                [(SynList _ parameters) (h-bind-params parameters 0 locals)]
+                [_ (h-bind-pattern params locals)])]
+    (h-list
+      node
+      (h-body
+        modules
+        inner
+        nodes
+        2
+        (vec.builder-push (h-node modules inner params) (h-prefix nodes 1))))))
+(decl
+  h-define
+  :
+  IntMap
+  String
+  ->
+  StrMap
+  (StrMap (Pair ScopeSet String))
+  ->
+  Syntax
+  ->
+  [Syntax]
+  ->
+  reader.Sexp)
+(define (h-define modules locals node nodes)
+  (let [target (vec-get 1 nodes)
+        locals (h-definition node locals)
+        inner (match (syntax-kind target)
+                [(SynList reader.Paren params) (h-bind-params params 1 locals)]
+                [_ locals])]
+    (h-list
+      node
+      (h-body
+        modules
+        inner
+        nodes
+        2
+        (vec.builder-push (h-node modules inner target) (h-prefix nodes 1))))))
+(decl
+  h-let-bindings
+  :
+  IntMap
+  String
+  ->
+  StrMap
+  (StrMap (Pair ScopeSet String))
+  ->
+  [Syntax]
+  ->
+  Pair
+  (StrMap (StrMap (Pair ScopeSet String)))
+  [reader.Sexp])
+(define (h-let-bindings modules locals nodes)
+  (define (loop index locals out)
+    (if (int>= index (vec-len nodes))
+      (Pair locals (vec.builder-finish out))
+      (let [pattern (vec-get index nodes)
+            next (h-bind-pattern pattern locals)
+            out (vec.builder-push (h-node modules next pattern) out)]
+        (if (int= (+ index 1) (vec-len nodes))
+          (Pair next (vec.builder-finish out))
+          (loop
+            (+ index 2)
+            next
+            (vec.builder-push
+              (h-node modules locals (vec-get (+ index 1) nodes))
+              out))))))
+  (loop 0 locals vec.builder-empty))
+(decl
+  h-let
+  :
+  IntMap
+  String
+  ->
+  StrMap
+  (StrMap (Pair ScopeSet String))
+  ->
+  Syntax
+  ->
+  [Syntax]
+  ->
+  reader.Sexp)
+(define (h-let modules locals node nodes)
+  (let [bindings (vec-get 1 nodes)]
+    (match (syntax-kind bindings)
+      [(SynList reader.Bracket pairs)
+        (let [(Pair inner converted) (h-let-bindings modules locals pairs)]
+          (h-list
+            node
+            (h-body
+              modules
+              inner
+              nodes
+              2
+              (vec.builder-push (h-list bindings converted) (h-prefix nodes 1)))))]
+      [_ (h-list node (h-items modules locals nodes 0 vec.builder-empty))])))
+(decl
+  h-clauses
+  :
+  IntMap
+  String
+  ->
+  StrMap
+  (StrMap (Pair ScopeSet String))
+  ->
+  [Syntax]
+  ->
+  Int
+  ->
+  Bool
+  ->
+  vec.VecBuilder
+  reader.Sexp
+  ->
+  [reader.Sexp])
+(define (h-clauses modules locals nodes start function? out)
+  (define (loop index out)
+    (if (int= index (vec-len nodes))
+      (vec.builder-finish out)
+      (let [clause (vec-get index nodes)
+            converted (match (syntax-kind clause)
+                        [(SynList reader.Bracket children)
+                          (if (int= (vec-len children) 0)
+                            (to-sexp clause)
+                            (let [pattern (vec-get 0 children)
+                                  inner (if function?
+                                          (match (syntax-kind pattern)
+                                            [(SynList _ patterns)
+                                              (h-bind-params patterns 0 locals)]
+                                            [_ (h-bind-pattern pattern locals)])
+                                          (h-bind-pattern pattern locals))]
+                              (h-list
+                                clause
+                                (h-body
+                                  modules
+                                  inner
+                                  children
+                                  1
+                                  (vec.builder-push
+                                    (h-node modules inner pattern)
+                                    vec.builder-empty)))))]
+                        [_ (h-node modules locals clause)])]
+        (loop (+ index 1) (vec.builder-push converted out)))))
+  (loop start out))
+(define (h-type-locals target locals)
+  (match (syntax-kind target)
+    [(SynList _ names)
+      (define (loop index locals)
+        (if (int= index (vec-len names))
+          locals
+          (let [param (vec-get index names)]
+            (loop
+              (+ index 1)
+              (match (syntax-kind param)
+                [(SynAtom name scopes)
+                  (if (or (h-upper? name) (h-special? name))
+                    locals
+                    (h-bind-as
+                      name
+                      scopes
+                      (h-type-variable-name name scopes locals)
+                      locals))]
+                [_ locals])))))
+      (loop 1 locals)]
+    [_ locals]))
+(decl
+  h-type-declaration
+  :
+  IntMap
+  String
+  ->
+  StrMap
+  (StrMap (Pair ScopeSet String))
+  ->
+  Syntax
+  ->
+  [Syntax]
+  ->
+  Bool
+  ->
+  reader.Sexp)
+(define (h-type-declaration modules locals node nodes record?)
+  (let [inner (h-type-locals (vec-get 1 nodes) (h-definition node locals))
+        prefix (vec.builder-push
+                 (h-node modules inner (vec-get 1 nodes))
+                 (h-prefix nodes 1))]
+    (define (loop index out)
+      (if (int= index (vec-len nodes))
+        (h-list node (vec.builder-finish out))
+        (let [field (vec-get index nodes)
+              converted (if record?
+                          (match (syntax-kind field)
+                            [(SynList _ parts)
+                              (if (int> (vec-len parts) 0)
+                                (h-list
+                                  field
+                                  (h-type-items
+                                    modules
+                                    inner
+                                    parts
+                                    1
+                                    (h-prefix parts 1)))
+                                (to-sexp field))]
+                            [_ (to-sexp field)])
+                          (h-type-node modules inner field))]
+          (loop (+ index 1) (vec.builder-push converted out)))))
+    (loop 2 prefix)))
+(decl
+  h-node
+  :
+  IntMap
+  String
+  ->
+  StrMap
+  (StrMap (Pair ScopeSet String))
+  ->
+  Syntax
+  ->
+  reader.Sexp)
+(define (h-node modules locals node)
+  (h-origin
+    node
+    (reader.Sexp
+      (match (syntax-kind node)
+        [(SynAtom name scopes)
+          (reader.SexpAtom (h-name modules locals name scopes))]
+        [(SynKeyword name) (reader.SexpKeyword name)]
+        [(SynLit value) (reader.SexpLit value)]
+        [(SynList delimiter nodes)
+          (h-result-kind
+            (if (and
+                  (match delimiter
+                    [reader.Bracket true]
+                    [_ false])
+                  (and
+                    (int>= (vec-len nodes) 3)
+                    (str= (h-atom (vec-get 1 nodes)) ":")))
+              (h-list
+                node
+                (h-type-items
+                  modules
+                  locals
+                  nodes
+                  1
+                  (vec.builder-push
+                    (h-node modules locals (vec-get 0 nodes))
+                    vec.builder-empty)))
+              (let [head (if (and
+                               (match delimiter
+                                 [reader.Paren true]
+                                 [_ false])
+                               (int>= (vec-len nodes) 2))
+                           (h-atom (vec-get 0 nodes))
+                           "")]
+                (match head
+                  ["fn" (h-function modules locals node nodes)]
+                  ["define" (h-define modules locals node nodes)]
+                  ["define-type"
+                    (h-type-declaration modules locals node nodes false)]
+                  ["define-record"
+                    (h-type-declaration modules locals node nodes true)]
+                  ["let" (h-let modules locals node nodes)]
+                  ["decl"
+                    (h-list
+                      node
+                      (h-type-items
+                        modules
+                        locals
+                        nodes
+                        2
+                        (vec.builder-push
+                          (h-node modules locals (vec-get 1 nodes))
+                          (h-prefix nodes 1))))]
+                  [":"
+                    (h-list
+                      node
+                      (h-type-items
+                        modules
+                        locals
+                        nodes
+                        2
+                        (vec.builder-push
+                          (h-node modules locals (vec-get 1 nodes))
+                          (h-prefix nodes 1))))]
+                  ["match"
+                    (h-list
+                      node
+                      (h-clauses
+                        modules
+                        locals
+                        nodes
+                        2
+                        false
+                        (vec.builder-push
+                          (h-node modules locals (vec-get 1 nodes))
+                          (h-prefix nodes 1))))]
+                  ["define-fn"
+                    (let [inner (h-definition node locals)]
+                      (h-list
+                        node
+                        (h-clauses
+                          modules
+                          inner
+                          nodes
+                          2
+                          true
+                          (vec.builder-push
+                            (h-node modules inner (vec-get 1 nodes))
+                            (h-prefix nodes 1)))))]
+                  ["define-syntax" (to-sexp node)]
+                  ["module" (to-sexp node)]
+                  ["import" (to-sexp node)]
+                  ["export" (to-sexp node)]
+                  [_
+                    (h-list
+                      node
+                      (h-items modules locals nodes 0 vec.builder-empty))]))))])
+      (syntax-span node))))
+; Pick prefixes beyond every caller spelling in one linear pass. No source
+; identifier can collide with a generated binder, even deliberately chosen names.
+(define (h-prefix-length byte step name)
+  (define (loop index count)
+    (if (and
+          (int< index (str-byte-len name))
+          (int= (str-byte-at index name) byte))
+      (if (int= step 1)
+        (loop (+ index 1) (+ count 1))
+        (if (and
+              (int< (+ index 1) (str-byte-len name))
+              (int= (str-byte-at (+ index 1) name) 45))
+          (loop (+ index 2) (+ count 1))
+          (+ count 1)))
+      count))
+  (loop 0 0))
+(define (h-initial-locals forms)
+  (define (maximum a b)
+    (if (int> a b) a b))
+  (define (loop work dollars capitals)
+    (match work
+      [list.Nil
+        (let [prefixes (str-map-insert
+                         "value"
+                         (Pair
+                           empty-scopes
+                           (str-concat (str.repeat (+ dollars 1) "$") "macro"))
+                         (str-map-insert
+                           "type"
+                           (Pair
+                             empty-scopes
+                             (str-concat (str.repeat (+ capitals 1) "M") "acro"))
+                           (str-map-insert
+                             "variable"
+                             (Pair
+                               empty-scopes
+                               (str-concat
+                                 (str.repeat (+ capitals 1) "m")
+                                 "acro"))
+                             str-map-empty)))]
+          (str-map-insert "" prefixes str-map-empty))]
+      [(list.Cons node rest)
+        (match (syntax-kind node)
+          [(SynAtom name scopes)
+            (if (int= (int-map-len (scope-set-members scopes)) 0)
+              (loop
+                rest
+                (maximum dollars (h-prefix-length 36 1 name))
+                (maximum
+                  capitals
+                  (maximum
+                    (h-prefix-length 77 1 name)
+                    (maximum
+                      (h-prefix-length 109 1 name)
+                      (h-prefix-length 109 2 name)))))
+              (loop rest dollars capitals))]
+          [(SynList _ children)
+            (loop
+              (vec-fold (fn [work child] (list.Cons child work)) rest children)
+              dollars
+              capitals)]
+          [_ (loop rest dollars capitals)])]))
+  (loop (vec.to-list forms) 0 0))
+(decl hygienic-forms : IntMap String -> [Syntax] -> [reader.Sexp])
+(define (hygienic-forms modules forms)
+  (h-body modules (h-initial-locals forms) forms 0 vec.builder-empty))

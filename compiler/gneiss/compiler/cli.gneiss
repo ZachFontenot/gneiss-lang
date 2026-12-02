@@ -17,11 +17,22 @@
   (let [(Pair sources result) (resolve.load-with-roots path roots)]
     (match result
       [(Err diagnostic)
-        (failure (span.format-diagnostic-in sources diagnostic))]
+        (let [rich (resolve.enrich-error sources diagnostic)]
+          (failure
+            (if (int= (vec-len (diag.rich-diagnostic-notes rich)) 0)
+              (span.format-diagnostic-in sources diagnostic)
+              (diag.render-rich-diagnostic sources rich))))]
       [(Ok resolved)
         (match (infer.infer resolved)
           [(Err diagnostic)
-            (failure (diag.render-rich-diagnostic sources diagnostic))]
+            (failure
+              (diag.render-rich-diagnostic
+                sources
+                (diag.with-origins
+                  (resolve.diagnostic-origins
+                    resolved
+                    (diag.rich-diagnostic-span diagnostic))
+                  diagnostic)))]
           [(Ok core)
             (if (str= command "emit-core")
               (io-print (sexp.format-core core))

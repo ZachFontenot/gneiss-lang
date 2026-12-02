@@ -1,11 +1,14 @@
 (module gneiss.compiler.ast)
 (import gneiss.compiler.core as core)
+(import gneiss.compiler.syntax as syntax)
 (import gneiss.span as span)
 (export
   Type
   TypeKind
   Expr
   ExprKind
+  unwrap-expr
+  expr-origins
   Param
   Pattern
   PatternKind
@@ -29,6 +32,7 @@
   [kind : ExprKind]
   [span : span.Span])
 (define-type ExprKind
+  (ExprOrigin [syntax.Origin] Expr)
   (ExprLit core.Literal)
   (ExprVar String)
   (ExprVec [Expr])
@@ -43,7 +47,8 @@
 (define-record Param
   [name : String]
   [annotation : Option Type]
-  [span : span.Span])
+  [span : span.Span]
+  [pattern : Option Pattern])
 (define-record Pattern
   [kind : PatternKind]
   [span : span.Span])
@@ -51,7 +56,8 @@
   PatWild
   (PatBind String (Option Type))
   (PatLit core.Literal)
-  (PatCtor String [Pattern]))
+  (PatCtor String [Pattern])
+  (PatOr [Pattern]))
 (define-record Body
   [defs : [Definition]]
   [exprs : [Expr]]
@@ -65,11 +71,13 @@
 (define-record Clause
   [pattern : Pattern]
   [body : Body]
-  [span : span.Span])
+  [span : span.Span]
+  [guard : Option Expr])
 (define-record FnClause
   [patterns : [Pattern]]
   [body : Body]
-  [span : span.Span])
+  [span : span.Span]
+  [guard : Option Expr])
 (define-record TypeDecl
   [name : String]
   [params : [String]]
@@ -95,3 +103,14 @@
   [types : [TypeDecl]]
   [defs : [Definition]]
   [span : span.Span])
+
+; Expansion wrappers preserve occurrence identity without changing ordinary
+; Stage 0 expression shapes or source spans.
+(define (unwrap-expr expression)
+  (match (expr-kind expression)
+    [(ExprOrigin _ inner) (unwrap-expr inner)]
+    [_ expression]))
+(define (expr-origins expression)
+  (match (expr-kind expression)
+    [(ExprOrigin origins _) origins]
+    [_ []]))

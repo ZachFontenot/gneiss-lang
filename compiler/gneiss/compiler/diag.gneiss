@@ -10,6 +10,7 @@
   with-title
   with-label
   with-note
+  with-origins
   with-hint
   render-rich-diagnostic
   encode-diagnostic)
@@ -43,6 +44,40 @@
           vec.builder-empty
           (rich-diagnostic-notes value))))
     value))
+(decl
+  with-origins
+  :
+  [Pair span.Span String]
+  ->
+  RichDiagnostic
+  ->
+  RichDiagnostic)
+(define (with-origins origins value)
+  (if (or
+        (int= (vec-len origins) 0)
+        (vec.any?
+          (fn [note]
+            (str.starts-with?
+              "in expansion of macro "
+              (secondary-span-label note)))
+          (rich-diagnostic-notes value)))
+    value
+    (rich-diagnostic-with-notes
+      (vec.builder-finish
+        (vec-fold
+          (fn [builder origin]
+            (let [(Pair location name) origin]
+              (vec.builder-push
+                (SecondarySpan
+                  location
+                  (str.join "" ["in expansion of macro `" name "`"]))
+                builder)))
+          (vec-fold
+            (fn [builder note] (vec.builder-push note builder))
+            vec.builder-empty
+            (rich-diagnostic-notes value))
+          origins))
+      value)))
 (define (offsets location)
   (str.join
     ""

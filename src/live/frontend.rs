@@ -57,6 +57,7 @@ pub struct CompiledProject {
     pub type_metadata: BTreeMap<TypeId, TypeMetadata>,
 }
 pub struct EvalRequest<'a> {
+    pub sources: &'a BTreeMap<String, String>,
     pub module: &'a str,
     pub expr_source: &'a str,
     pub file_id: FileId,
@@ -1210,7 +1211,7 @@ impl Frontend for SelfHostedFrontend {
             .map(|n| raw(n, &declarations))
             .collect::<Result<Vec<_>>>()?
             .join(" ");
-        let text=self.request(&format!("(compile-eval (module {}) (expr {}) (file-id {}) (values ({values})) (types ({types})) (type-decls ({decls})) (globals {}) (roots {}))",quote(req.module),quote(req.expr_source),req.file_id,schemes_doc(req.globals),schemes_doc(req.roots)))?;
+        let text=self.request(&format!("(compile-eval (module {}) (expr {}) (file-id {}) (values ({values})) (types ({types})) (type-decls ({decls})) (globals {}) (roots {}) (sources {}))",quote(req.module),quote(req.expr_source),req.file_id,schemes_doc(req.globals),schemes_doc(req.roots),sources_doc(req.sources)))?;
         let node = response(&text)?;
         sexp::parse_core(0, raw(field(&node, "core")?, &text)?)
     }
@@ -1306,6 +1307,7 @@ mod tests {
         assert_eq!(frontend.service.borrow().vm.heap.live(), initial);
         let error = frontend
             .compile_eval(&EvalRequest {
+                sources: &sources,
                 module: "m",
                 expr_source: "(if 1 2 3)",
                 file_id: 1,
@@ -1324,6 +1326,7 @@ mod tests {
         assert_eq!(error.label.as_deref(), Some("expected `Bool`, got `Int`"));
         let seed_error = SeedFrontend
             .compile_eval(&EvalRequest {
+                sources: &sources,
                 module: "m",
                 expr_source: "(if 1 2 3)",
                 file_id: 1,

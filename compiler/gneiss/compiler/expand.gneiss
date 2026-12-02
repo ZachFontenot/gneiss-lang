@@ -55,7 +55,8 @@
   [span : span.Span])
 (define-record MacroEnv
   [bindings : StrMap MacroDef]
-  [scope-bound : Int])
+  [scope-bound : Int]
+  [definition-sites : IntMap (StrMap MacroDef)])
 (define-record ExpandState
   [scope-id : Int]
   [step-budget : Int]
@@ -69,12 +70,13 @@
   [syntax : syntax.Syntax])
 (define max-expansion-depth 256)
 (define max-expansion-steps 100000)
-(define empty-env (MacroEnv str-map-empty 0))
+(define empty-env (MacroEnv str-map-empty 0 int-map-empty))
 (define initial-state (ExpandState 1 max-expansion-steps 0))
 (define (insert-macro macro env)
   (MacroEnv
     (str-map-insert (macro-def-name macro) macro (macro-env-bindings env))
-    (max-int (macro-env-scope-bound env) (macro-scope-bound macro))))
+    (max-int (macro-env-scope-bound env) (macro-scope-bound macro))
+    (macro-env-definition-sites env)))
 (define (max-int left right)
   (if (int> left right) left right))
 (define (scopes-bound scopes)
@@ -718,7 +720,11 @@
                   (fn [out value] (vec.builder-push value out))
                   origins
                   (syntax.syntax-origin node))]
-    (syntax.syntax-with-origin (vec.builder-finish origins) node)))
+    (syntax.syntax-with-origin
+      (vec.builder-finish origins)
+      (if (int< (macro-def-def-scope macro) 0)
+        (syntax.syntax-with-span (syntax.syntax-span call) node)
+        node))))
 (define (repetition-length call names bindings continuation)
   (define (loop index length)
     (if (int= index (vec-len names))
@@ -915,7 +921,24 @@
     [(syntax.SynList reader.Paren nodes)
       (if (int= (vec-len nodes) 0)
         None
-        (str-map-get (atom (vec-get 0 nodes)) (macro-env-bindings env)))]
+        (match (syntax.syntax-kind (vec-get 0 nodes))
+          [(syntax.SynAtom name scopes)
+            (let [site (vec-fold
+                         (fn [site entry]
+                           (let [(Pair scope _) entry]
+                             (match (int-map-get
+                                      scope
+                                      (macro-env-definition-sites env))
+                               [None site]
+                               [(Some bindings) (Some bindings)])))
+                         None
+                         (int-map-entries (syntax.scope-set-members scopes)))]
+              (str-map-get
+                name
+                (match site
+                  [None (macro-env-bindings env)]
+                  [(Some bindings) bindings])))]
+          [_ None]))]
     [_ None]))
 (define (expand-head env state node)
   (match (head-macro env node)
@@ -1339,7 +1362,7 @@
 ; is read once at module initialization, never on the expansion hot path.
 (define prelude-source
   "(define-syntax cond (syntax-rules [] [(cond [:else body ...]) (let [] body ...)] [(cond [test body ...] rest ...) (if test (let [] body ...) (cond rest ...))]))\n(define-syntax when (syntax-rules [] [(when test body ...) (if test (let [] body ...) ())]))\n(define-syntax unless (syntax-rules [] [(unless test body ...) (if test () (let [] body ...))]))\n(define-syntax let-ok (syntax-rules [] [(let-ok [] body ...) (let [] body ...)] [(let-ok [pat expr rest ...] body ...) (match expr [(Ok pat) (let-ok [rest ...] body ...)] [(Err err) (Err err)])]))\n(define-syntax let-some (syntax-rules [] [(let-some [] body ...) (let [] body ...)] [(let-some [pat expr rest ...] body ...) (match expr [(Some pat) (let-some [rest ...] body ...)] [None None])]))\n(define-syntax and* (syntax-rules [] [(and*) true] [(and* a) a] [(and* a b rest ...) (and a (and* b rest ...))]))\n(define-syntax or* (syntax-rules [] [(or*) false] [(or* a) a] [(or* a b rest ...) (or a (or* b rest ...))]))")
-(define prelude-macros
+(define prelude-macros-unscoped
   (match (reader.read 0 prelude-source)
     [(Err _) (panic "prelude macro reader invariant")]
     [(Ok forms)
@@ -1353,3 +1376,11 @@
             [(Ok macro) (insert-macro macro env)]))
         empty-env
         forms)]))
+
+(define prelude-macros
+  (macro-env-with-definition-sites
+    (int-map-insert
+      -1
+      (macro-env-bindings prelude-macros-unscoped)
+      int-map-empty)
+    prelude-macros-unscoped))

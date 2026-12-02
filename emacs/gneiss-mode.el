@@ -146,9 +146,10 @@ quotes inside a generic string fence retain their literal string meaning."
 (defconst gneiss-mode--keywords
   '("module" "import" "as" "export"
     "define-type" "define-record"
-    "decl" "define" "define-fn"
+    "decl" "define" "define-fn" "define-syntax" "syntax-rules"
     "fn" "let" "if" "match"
-    "and" "or" "~>")
+    "and" "or" "~>" "cond" "when" "unless" "let-ok" "let-some"
+    "and*" "or*")
   "Reserved Gneiss keywords.")
 
 (defconst gneiss-mode--lident-regexp
@@ -189,7 +190,7 @@ quotes inside a generic string fence retain their literal string meaning."
       (,(concat "(\\(define\\)\\_>[ \t]+(\\(" gneiss-mode--lident-regexp "\\)\\_>")
        (1 font-lock-keyword-face)
        (2 font-lock-function-name-face))
-      (,(concat "(\\(define-fn\\|decl\\)\\_>[ \t]+\\(" gneiss-mode--lident-regexp "\\)\\_>")
+      (,(concat "(\\(define-fn\\|define-syntax\\|decl\\)\\_>[ \t]+\\(" gneiss-mode--lident-regexp "\\)\\_>")
        (1 font-lock-keyword-face)
        (2 font-lock-function-name-face))
 
@@ -200,6 +201,9 @@ quotes inside a generic string fence retain their literal string meaning."
       (,(concat "(\\(define\\)\\_>[ \t]+\\(" gneiss-mode--lident-regexp "\\)\\_>")
        (1 font-lock-keyword-face)
        (2 font-lock-variable-name-face))
+
+      ;; Syntactic delimiters are symbols, never runtime values.
+      ("\\_<:[a-z][A-Za-z0-9_?!-]*\\_>" . font-lock-builtin-face)
 
       ;; Keywords
       (,kw-re . font-lock-keyword-face)
@@ -229,6 +233,15 @@ quotes inside a generic string fence retain their literal string meaning."
     ("define-fn"     . 1)
     ("define-type"   . 1)
     ("define-record" . 1)
+    ("define-syntax" . 1)
+    ("syntax-rules"  . 1)
+    ("cond"          . 0)
+    ("when"          . 1)
+    ("unless"        . 1)
+    ("let-ok"        . 1)
+    ("let-some"      . 1)
+    ("and*"          . 0)
+    ("or*"           . 0)
     ("fn"            . 1)
     ("let"           . 1)
     ("match"         . 1)

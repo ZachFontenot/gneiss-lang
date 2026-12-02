@@ -23,7 +23,7 @@ pub mod store;
 use crate::{
     core::{ir::*, verify},
     diag::{Diagnostic, Result},
-    resolve,
+    resolve, sexp_scan,
     span::Span,
     syntax::lexer,
     vm::{
@@ -536,7 +536,7 @@ impl LiveSession {
                 Diagnostic::new(Span::default(), format!("unknown module {module}"))
             })?;
         let file_id = self.active_gen.modules.len() as u32;
-        let forms = lexer::read(file_id, expr_source)?;
+        let forms = sexp_scan::read(file_id, expr_source)?;
         if forms.len() != 1 {
             return Err(Diagnostic::new(
                 Span::new(file_id, 0, expr_source.len()),
@@ -567,6 +567,7 @@ impl LiveSession {
             root_ids.insert(id, root.clone());
         }
         let mut inferred = self.frontend.compile_eval(&EvalRequest {
+            sources: &self.sources,
             module: &module,
             expr_source,
             file_id,
@@ -806,11 +807,11 @@ pub(crate) struct SourceImport {
     pub module: String,
 }
 pub(crate) fn source_header(file: u32, source: &str) -> Result<SourceHeader> {
-    let forms = lexer::read(file, source)?;
+    let forms = sexp_scan::read(file, source)?;
     let mut name = None;
     let mut imports = Vec::new();
     for form in forms {
-        if let lexer::SexpKind::List(_, parts) = &form.kind {
+        if let sexp_scan::SexpKind::List(_, parts) = &form.kind {
             match parts.first().and_then(|part| part.atom()) {
                 Some("module") => {
                     name = parts.get(1).and_then(|part| part.atom()).map(str::to_owned)

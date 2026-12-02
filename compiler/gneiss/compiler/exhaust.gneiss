@@ -4,13 +4,22 @@
 (import gneiss.vec as vec)
 (import gneiss.list as list)
 (import gneiss.str as str)
-(export Pat Alias Column Row CompileOutcome compile compile-checked)
+(export
+  Pat
+  Alias
+  Column
+  Row
+  CompileOutcome
+  compile
+  compile-checked
+  compile-extended)
 
 (define-type Pat
   PatWild
   (PatBind Int core.CoreType)
   (PatLit core.Literal)
-  (PatCtor core.CtorId [Pat]))
+  (PatCtor core.CtorId [Pat])
+  (PatOr [Pat]))
 (define-record Alias
   [id : Int]
   [ty : core.CoreType]
@@ -367,7 +376,7 @@
   Result
   span.Diagnostic
   CompileOutcome)
-(define (compile types initial-local sp result columns rows)
+(define (compile-matrix types initial-local sp result columns rows guards)
   ; Each arm is visited before allocating the next arm's locals. This preserves
   ; the oracle's depth-first numbering while all recursion is tail-position.
   (define (loop work next-local reached value)
@@ -389,15 +398,36 @@
               (let [row (vec-get 0 rows)]
                 (match (first-column (matrix-row-pats row))
                   [None
-                    (loop
-                      rest
-                      next-local
-                      (int-map-insert (matrix-row-index row) true reached)
-                      (Ok (leaf sp columns row)))]
+                    (if (match (int-map-get (matrix-row-index row) guards)
+                          [None false]
+                          [_ true])
+                      (loop
+                        (list.Cons
+                          (Visit
+                            columns
+                            (vec-from-fn
+                              (- (vec-len rows) 1)
+                              (fn [i] (vec-get (+ i 1) rows))))
+                          rest)
+                        next-local
+                        (int-map-insert (matrix-row-index row) true reached)
+                        value)
+                      (loop
+                        rest
+                        next-local
+                        (int-map-insert (matrix-row-index row) true reached)
+                        (Ok (leaf sp columns row))))]
                   [(Some column)
                     (loop
                       (list.Cons
-                        (Next (branches types columns rows column))
+                        (if (vec.any?
+                              (fn [row]
+                                (match (vec-get column (matrix-row-pats row))
+                                  [(PatOr _) true]
+                                  [_ false]))
+                              rows)
+                          (Visit columns (expand-column column rows))
+                          (Next (branches types columns rows column)))
                         rest)
                       next-local
                       reached
@@ -542,6 +572,308 @@
               (compile-outcome-expr outcome)
               (compile-outcome-next-local outcome)))
           (match (int-map-get index (compile-outcome-reached outcome))
+            [(Some _) (check (+ index 1))]
+            [None
+              (Err
+                (span.Diagnostic
+                  (vec-get index clause-spans)
+                  "unreachable pattern clause"))])))
+      (check 0)]))
+
+(define (compile types initial-local sp result columns rows)
+  (compile-matrix types initial-local sp result columns rows int-map-empty))
+; Expand only the active matrix column; nested choices remain shared patterns.
+(define (expand-column column rows)
+  (define (loop work output)
+    (match work
+      [list.Nil (vec.builder-finish output)]
+      [(list.Cons row rest)
+        (match (vec-get column (matrix-row-pats row))
+          [(PatOr alternatives)
+            (loop
+              (vec-fold
+                (fn [work alternative]
+                  (list.Cons
+                    (matrix-row-with-pats
+                      (vec.map-indexed
+                        (fn [index pat]
+                          (if (int= index column) alternative pat))
+                        (matrix-row-pats row))
+                      row)
+                    work))
+                rest
+                (vec.rev alternatives))
+              output)]
+          [_ (loop rest (vec.builder-push row output))])]))
+  (loop (vec.to-list rows) vec.builder-empty))
+
+; Extended patterns use explicit shared joins. A failed guard invokes the next
+; clause, while a failed alternative tries the next alternative of this clause.
+; A pruned summary contains only binder leaves: empty children disappear and a
+; single nonempty child is forwarded unchanged. Flattening therefore visits
+; O(number of binders), even below long constructor/or chains without binders.
+(define-type BinderSummary
+  NoBinders
+  (OneBinder Int core.CoreType)
+  (JoinedBinders BinderSummary BinderSummary))
+(define-type PreparedPat
+  PreparedWild
+  (PreparedBind Int core.CoreType)
+  (PreparedLit core.Literal)
+  (PreparedCtor core.CtorId [PreparedPat])
+  (PreparedOr [PreparedPat] [Pair Int core.CoreType]))
+(define (join-binders left right)
+  (match (Pair left right)
+    [(Pair NoBinders _) right]
+    [(Pair _ NoBinders) left]
+    [_ (JoinedBinders left right)]))
+(define (summary-bindings summary)
+  (define (loop work output)
+    (match work
+      [list.Nil (int-map-entries output)]
+      [(list.Cons summary rest)
+        (match summary
+          [NoBinders (loop rest output)]
+          [(OneBinder id ty) (loop rest (int-map-insert id ty output))]
+          [(JoinedBinders left right)
+            (loop (list.Cons left (list.Cons right rest)) output)])]))
+  (loop (list.Cons summary list.Nil) int-map-empty))
+; CPS annotation visits each pattern once in postorder and keeps VM frames
+; bounded. Only or-nodes cache a flattened summary for their shared join.
+(define (prepare-pattern pat continuation)
+  (match pat
+    [PatWild (continuation PreparedWild NoBinders)]
+    [(PatBind id ty) (continuation (PreparedBind id ty) (OneBinder id ty))]
+    [(PatLit literal) (continuation (PreparedLit literal) NoBinders)]
+    [(PatCtor id fields)
+      (prepare-patterns
+        fields
+        false
+        (fn [fields summary] (continuation (PreparedCtor id fields) summary)))]
+    [(PatOr alternatives)
+      (prepare-patterns
+        alternatives
+        true
+        (fn [alternatives summary]
+          (continuation
+            (PreparedOr alternatives (summary-bindings summary))
+            summary)))]))
+(define (prepare-patterns pats alternatives? continuation)
+  (define (loop index output summary)
+    (if (int= index (vec-len pats))
+      (continuation (vec.builder-finish output) summary)
+      (prepare-pattern
+        (vec-get index pats)
+        (fn [pat binders]
+          (loop
+            (+ index 1)
+            (vec.builder-push pat output)
+            (if (and alternatives? (int> index 0))
+              summary
+              (join-binders summary binders)))))))
+  (loop 0 vec.builder-empty NoBinders))
+(define (prepare-row row)
+  (prepare-patterns
+    (row-pats row)
+    false
+    (fn [pats summary] (Pair pats (summary-bindings summary)))))
+(define (join-expression sp parameters value result)
+  (vec-fold
+    (fn [answer parameter]
+      (let [(Pair value result) answer
+            (Pair id ty) parameter]
+        (Pair (core.Lam id ty value sp) (core.TyFun ty result))))
+    (Pair value result)
+    (vec.rev parameters)))
+(define (join-call sp id parameters)
+  (vec-fold
+    (fn [value parameter]
+      (let [(Pair id _) parameter]
+        (core.App value (core.Local id [] sp) sp)))
+    (core.Local id [] sp)
+    parameters))
+(define (compile-extended
+          types
+          initial-local
+          sp
+          result
+          columns
+          rows
+          guards
+          clause-spans)
+  (define unit-type (core.TyPrim core.PrimUnit))
+  (define prepared-rows (vec-map prepare-row rows))
+  (define (thunk-call id)
+    (core.App (core.Local id [] sp) (core.Lit core.LitUnit sp) sp))
+  (define (thunk id argument value body)
+    (core.Let
+      id
+      []
+      (core.TyFun unit-type result)
+      (core.Lam argument unit-type value sp)
+      body
+      sp))
+  (define (compile-many pats columns index success failure next continuation)
+    (if (int= index (vec-len pats))
+      (continuation success next)
+      (compile-many
+        pats
+        columns
+        (+ index 1)
+        success
+        failure
+        next
+        (fn [suffix next]
+          (compile-one
+            (vec-get index pats)
+            (vec-get index columns)
+            suffix
+            failure
+            next
+            continuation)))))
+  (define (compile-one pat column success failure next continuation)
+    (match pat
+      [PreparedWild (continuation success next)]
+      [(PreparedBind id ty)
+        (continuation (core.Let id [] ty (column-expr column) success sp) next)]
+      [(PreparedLit literal)
+        (continuation
+          (core.Case
+            (column-expr column)
+            (column-ty column)
+            result
+            [(core.ArmLit literal success)]
+            (Some failure)
+            sp)
+          next)]
+      [(PreparedCtor id children)
+        (let [declaration (type-decl types (core.ctor-id-ty id))
+              args (match (column-ty column)
+                     [(core.TyAdt _ args) args]
+                     [_ []])
+              sub (vec.fold-indexed
+                    (fn [sub index param]
+                      (int-map-insert param (vec-get index args) sub))
+                    int-map-empty
+                    (core.core-type-decl-params declaration))
+              field-types (vec-map
+                            (core.substitute sub)
+                            (core.core-ctor-decl-fields
+                              (vec-get
+                                (core.ctor-id-tag id)
+                                (core.core-type-decl-ctors declaration))))
+              binders (vec.map-indexed
+                        (fn [index ty] (Pair (+ next index) ty))
+                        field-types)]
+          (compile-many
+            children
+            (vec-map
+              (fn [binder]
+                (let [(Pair id ty) binder]
+                  (Column (core.Local id [] sp) ty)))
+              binders)
+            0
+            success
+            failure
+            (+ next (vec-len binders))
+            (fn [body next]
+              (continuation
+                (core.Case
+                  (column-expr column)
+                  (column-ty column)
+                  result
+                  [(core.ArmCtor id binders body)]
+                  (if (int= (vec-len (core.core-type-decl-ctors declaration)) 1)
+                    None
+                    (Some failure))
+                  sp)
+                next))))]
+      [(PreparedOr alternatives parameters)
+        (let [empty (int= (vec-len parameters) 0)
+              parameters (if (int= (vec-len parameters) 0)
+                           [(Pair (+ next 1) unit-type)]
+                           parameters)
+              (Pair joined join-type) (join-expression
+                                        sp
+                                        parameters
+                                        success
+                                        result)
+              call (if empty
+                     (thunk-call next)
+                     (join-call sp next parameters))
+              join-id next]
+          (define (alternatives-loop index failure next continuation)
+            (if (int< index 0)
+              (continuation failure next)
+              (let [fallback-id next
+                    argument (+ next 1)]
+                (compile-one
+                  (vec-get index alternatives)
+                  column
+                  call
+                  (thunk-call fallback-id)
+                  (+ next 2)
+                  (fn [matched next]
+                    (alternatives-loop
+                      (- index 1)
+                      (thunk fallback-id argument failure matched)
+                      next
+                      continuation))))))
+          (alternatives-loop
+            (- (vec-len alternatives) 1)
+            failure
+            (+ next 2)
+            (fn [body next]
+              (continuation (core.Let join-id [] join-type joined body sp) next))))]))
+  (define (lower index suffix next)
+    (if (int< index 0)
+      (Ok (Pair suffix next))
+      (let [row (vec-get index rows)
+            (Pair pats parameters) (vec-get index prepared-rows)
+            fallback-id next
+            fallback-argument (+ next 1)
+            failure (thunk-call fallback-id)
+            empty (int= (vec-len parameters) 0)
+            parameters (if empty
+                         [(Pair (+ next 3) unit-type)]
+                         parameters)
+            value (match (int-map-get (row-index row) guards)
+                    [None (row-body row)]
+                    [(Some guard) (core.If guard (row-body row) failure sp)])
+            (Pair joined join-type) (join-expression sp parameters value result)
+            join-id (+ next 2)
+            success (if empty
+                      (thunk-call join-id)
+                      (join-call sp join-id parameters))]
+        (compile-many
+          pats
+          columns
+          0
+          success
+          failure
+          (+ next 4)
+          (fn [matched next]
+            (lower
+              (- index 1)
+              (thunk
+                fallback-id
+                fallback-argument
+                suffix
+                (core.Let join-id [] join-type joined matched sp))
+              next))))))
+  (match (compile-matrix types initial-local sp result columns rows guards)
+    [(Err error) (Err error)]
+    [(Ok coverage)
+      (define (check index)
+        (if (int= index (vec-len clause-spans))
+          (lower
+            (- (vec-len rows) 1)
+            (core.App
+              (core.Prim "panic" [result] sp)
+              (core.Lit (core.LitString "unreachable pattern fallback") sp)
+              sp)
+            initial-local)
+          (match (int-map-get index (compile-outcome-reached coverage))
             [(Some _) (check (+ index 1))]
             [None
               (Err

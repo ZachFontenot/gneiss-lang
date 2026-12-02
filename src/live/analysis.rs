@@ -53,11 +53,11 @@ pub(super) fn analyze(
     let source_forms: BTreeMap<_, BTreeMap<_, _>> = sources
         .iter()
         .map(|(path, source)| {
-            let forms = crate::syntax::lexer::read(0, source).unwrap_or_default();
+            let forms = crate::sexp_scan::read(0, source).unwrap_or_default();
             let definitions = forms
                 .iter()
                 .filter_map(|form| {
-                    let crate::syntax::lexer::SexpKind::List(_, parts) = &form.kind else {
+                    let crate::sexp_scan::SexpKind::List(_, parts) = &form.kind else {
                         return None;
                     };
                     if !matches!(
@@ -68,7 +68,7 @@ pub(super) fn analyze(
                     }
                     let name = parts.get(1).and_then(|p| {
                         p.atom().or_else(|| match &p.kind {
-                            crate::syntax::lexer::SexpKind::List(_, names) => {
+                            crate::sexp_scan::SexpKind::List(_, names) => {
                                 names.first().and_then(|p| p.atom())
                             }
                             _ => None,

@@ -1,5 +1,6 @@
 (module gneiss.compiler.infer)
 (import gneiss.compiler.ast as ast)
+(import gneiss.compiler.syntax as syntax)
 (import gneiss.compiler.core as core)
 (import gneiss.compiler.prims as prims)
 (import gneiss.compiler.resolve as resolve)
@@ -234,6 +235,13 @@
   (match (binding-target binding)
     [(TargetLocal _)
       (env-with-locals (str-map-insert name binding (env-locals env)) env)]
+    [(TargetGlobal id)
+      (env-with-globals
+        (str-map-insert
+          (str-concat "$scope:" id)
+          binding
+          (str-map-insert name binding (env-globals env)))
+        env)]
     [_ (env-with-globals (str-map-insert name binding (env-globals env)) env)]))
 (define (fresh state)
   (let [(Pair id store) (uf.fresh (state-store state))]
@@ -1038,17 +1046,118 @@
                     (vec.builder-push (Pair id ty) output)))))
             state)))))
   (loop 0 env str-map-empty vec.builder-empty))
+(define (parameter-pattern syntax ty env scope seen state)
+  (match (pattern syntax ty env scope seen true state)
+    [(Err error)
+      (Err
+        (if (str.contains? "refutable" (diag.rich-diagnostic-message error))
+          (diag.rich-diagnostic-with-message
+            "refutable pattern in parameter; use match or define-fn"
+            error)
+          error))]
+    [answer answer]))
+; Destructuring parameters are monomorphic and lowered together in one matrix.
+; Keep the original binder-only path untouched for Stage 0 Core parity.
+(define (destructuring-function params contents env scope sp)
+  (define (prepare index env seen binders pats)
+    (if (int= index (vec-len params))
+      (pure
+        (Pair env (Pair (vec.builder-finish binders) (vec.builder-finish pats))))
+      (let [parameter (vec-get index params)
+            syntax (match (ast.param-pattern parameter)
+                     [(Some p) p]
+                     [None
+                       (ast.Pattern
+                         (if (str= (ast.param-name parameter) "_")
+                           ast.PatWild
+                           (ast.PatBind (ast.param-name parameter) None))
+                         (ast.param-span parameter))])]
+        (then
+          (match (ast.param-annotation parameter)
+            [None fresh]
+            [(Some ty) (annotation-type ty scope)])
+          (fn [ty]
+            (then
+              local
+              (fn [id]
+                (then
+                  (parameter-pattern syntax ty env scope seen)
+                  (fn [answer]
+                    (let [(Pair typed (Pair env seen)) answer]
+                      (prepare
+                        (+ index 1)
+                        env
+                        seen
+                        (vec.builder-push (Pair id ty) binders)
+                        (vec.builder-push typed pats))))))))))))
+  (define action
+    (then
+      (prepare 0 env str-map-empty vec.builder-empty vec.builder-empty)
+      (fn [prepared]
+        (let [(Pair env (Pair params pats)) prepared]
+          (then
+            (body contents env scope)
+            (fn [answer]
+              (let [(Pair value result) answer]
+                (then
+                  (each zonk-pattern pats)
+                  (fn [pats]
+                    (then
+                      (each
+                        (fn [param]
+                          (let [(Pair id ty) param]
+                            (then (zonk ty) (fn [ty] (pure (Pair id ty))))))
+                        params)
+                      (fn [params]
+                        (then
+                          (zonk result)
+                          (fn [result]
+                            (then
+                              get-state
+                              (fn [state]
+                                (then
+                                  (lift
+                                    (exhaust.compile
+                                      (state-types state)
+                                      (state-next-local state)
+                                      sp
+                                      result
+                                      (vec-map
+                                        (fn [param]
+                                          (let [(Pair id ty) param]
+                                            (exhaust.Column
+                                              (core.Local id [] sp)
+                                              ty)))
+                                        params)
+                                      [(exhaust.Row pats value 0 [])]))
+                                  (fn [outcome]
+                                    (then
+                                      (put-state
+                                        (state-with-next-local
+                                          (exhaust.compile-outcome-next-local
+                                            outcome)
+                                          state))
+                                      (fn [_]
+                                        (pure
+                                          (wrap-lambdas
+                                            sp
+                                            params
+                                            (Pair
+                                              (exhaust.compile-outcome-expr
+                                                outcome)
+                                              result))))))))))))))))))))))
+  action)
 ; Flatten a curried call once so every argument retains its source span and index.
 (define (application expression env scope)
   (define (collect current args)
-    (match (ast.expr-kind current)
+    (match (ast.expr-kind (ast.unwrap-expr current))
       [(ast.ExprApp function argument)
         (collect
           function
           (list.Cons (Pair argument (ast.expr-span current)) args))]
       [_ (Pair current (vec.from-list args))]))
   (let [(Pair head arguments) (collect expression list.Nil)
-        name (match (ast.expr-kind head)
+        name (match (ast.expr-kind (ast.unwrap-expr head))
                [(ast.ExprVar name) (Some name)]
                [_ None])
         declaration (match name
@@ -1075,56 +1184,62 @@
                           (match resolved
                             [(core.TyFun parameter result)
                               (then
-                                (unify-context
-                                  parameter
-                                  argument-type
-                                  (ast.expr-span argument)
-                                  (Argument name (+ index 1) declaration))
+                                (at-expression
+                                  argument
+                                  (unify-context
+                                    parameter
+                                    argument-type
+                                    (ast.expr-span argument)
+                                    (Argument name (+ index 1) declaration)))
                                 (fn [_] (unify result result-type call-span)))]
                             [(core.TyVar _)
-                              (unify
-                                function-type
-                                (core.TyFun argument-type result-type)
-                                (ast.expr-span argument))]
+                              (at-expression
+                                argument
+                                (unify
+                                  function-type
+                                  (core.TyFun argument-type result-type)
+                                  (ast.expr-span argument)))]
                             [_
-                              (fn [state]
-                                (let [(Pair ty _) (describe-pair
-                                                    resolved
-                                                    resolved
-                                                    (state-types state))
-                                      callee (match name
-                                               [None "This expression"]
-                                               [(Some name)
-                                                 (str.join "" ["`" name "`"])])]
-                                  (Err
-                                    (diag.with-title
-                                      (if (int= index 0)
-                                        "NOT A FUNCTION"
-                                        "TOO MANY ARGUMENTS")
-                                      (diag.diagnostic
+                              (at-expression
+                                (if (int= index 0) head argument)
+                                (fn [state]
+                                  (let [(Pair ty _) (describe-pair
+                                                      resolved
+                                                      resolved
+                                                      (state-types state))
+                                        callee (match name
+                                                 [None "This expression"]
+                                                 [(Some name)
+                                                   (str.join "" ["`" name "`"])])]
+                                    (Err
+                                      (diag.with-title
                                         (if (int= index 0)
-                                          (ast.expr-span head)
-                                          (ast.expr-span argument))
-                                        (if (int= index 0)
-                                          (str.join
-                                            ""
-                                            [callee
-                                              " has type `"
-                                              ty
-                                              "` and cannot be called."])
-                                          (str.join
-                                            ""
-                                            [callee
-                                              " accepts "
-                                              (int->str index)
-                                              (if (int= index 1)
-                                                " argument"
-                                                " arguments")
-                                              ", but was given "
-                                              (int->str (vec-len arguments))
-                                              ". Its result has type `"
-                                              ty
-                                              "`."])))))))])
+                                          "NOT A FUNCTION"
+                                          "TOO MANY ARGUMENTS")
+                                        (diag.diagnostic
+                                          (if (int= index 0)
+                                            (ast.expr-span head)
+                                            (ast.expr-span argument))
+                                          (if (int= index 0)
+                                            (str.join
+                                              ""
+                                              [callee
+                                                " has type `"
+                                                ty
+                                                "` and cannot be called."])
+                                            (str.join
+                                              ""
+                                              [callee
+                                                " accepts "
+                                                (int->str index)
+                                                (if (int= index 1)
+                                                  " argument"
+                                                  " arguments")
+                                                ", but was given "
+                                                (int->str (vec-len arguments))
+                                                ". Its result has type `"
+                                                ty
+                                                "`."]))))))))])
                           (fn [_]
                             (loop
                               (+ index 1)
@@ -1136,9 +1251,34 @@
         (let [(Pair function ty) answer]
           (loop 0 function ty))))))
 
+(define (origin-error origins error)
+  (if (vec.any?
+        (fn [note]
+          (str.starts-with?
+            "in expansion of macro `"
+            (diag.secondary-span-label note)))
+        (diag.rich-diagnostic-notes error))
+    error
+    (diag.with-origins (syntax.origin-notes origins) error)))
+(define (at-origins origins action)
+  (if (int= (vec-len origins) 0)
+    action
+    (fn [state]
+      (match (action state)
+        [(Err error) (Err (origin-error origins error))]
+        [answer answer]))))
+(define (at-expression expression action)
+  (at-origins (ast.expr-origins expression) action))
+(define (at-body-result contents action)
+  (let [expressions (ast.body-exprs contents)]
+    (if (int= (vec-len expressions) 0)
+      action
+      (at-expression (vec-get (- (vec-len expressions) 1) expressions) action))))
 (define (expr expression env scope)
   (let [sp (ast.expr-span expression)]
     (match (ast.expr-kind expression)
+      [(ast.ExprOrigin origins inner)
+        (at-origins origins (expr inner env scope))]
       [(ast.ExprLit literal)
         (pure (Pair (core.Lit literal sp) (core.literal-ty literal)))]
       [(ast.ExprVar name)
@@ -1164,13 +1304,15 @@
                       (fn [answer]
                         (let [(Pair value ty) answer]
                           (then
-                            (unify-context
-                              element-type
-                              ty
-                              (ast.expr-span element)
-                              (Element
-                                (+ index 1)
-                                (ast.expr-span (vec-get 0 expressions))))
+                            (at-expression
+                              element
+                              (unify-context
+                                element-type
+                                ty
+                                (ast.expr-span element)
+                                (Element
+                                  (+ index 1)
+                                  (ast.expr-span (vec-get 0 expressions)))))
                             (fn [_] (pure value))))))))
                 (vec.enumerate expressions))
               (fn [elements]
@@ -1180,24 +1322,33 @@
                     (core.TyVec element-type)))))))]
       [(ast.ExprApp _ _) (application expression env scope)]
       [(ast.ExprFn params contents)
-        (then
-          (parameters params env scope)
-          (fn [parameters]
-            (let [(Pair env params) parameters]
-              (then
-                (body contents env scope)
-                (fn [answer] (pure (wrap-lambdas sp params answer)))))))]
+        (if (vec.any?
+              (fn [p]
+                (match (ast.param-pattern p)
+                  [None false]
+                  [_ true]))
+              params)
+          (destructuring-function params contents env scope sp)
+          (then
+            (parameters params env scope)
+            (fn [parameters]
+              (let [(Pair env params) parameters]
+                (then
+                  (body contents env scope)
+                  (fn [answer] (pure (wrap-lambdas sp params answer))))))))]
       [(ast.ExprIf condition-syntax yes-syntax no-syntax)
         (then
           (expr condition-syntax env scope)
           (fn [condition]
             (let [(Pair condition ct) condition]
               (then
-                (unify-context
-                  (core.TyPrim core.PrimBool)
-                  ct
-                  (ast.expr-span condition-syntax)
-                  Condition)
+                (at-expression
+                  condition-syntax
+                  (unify-context
+                    (core.TyPrim core.PrimBool)
+                    ct
+                    (ast.expr-span condition-syntax)
+                    Condition))
                 (fn [_]
                   (then
                     (expr yes-syntax env scope)
@@ -1208,23 +1359,25 @@
                           (let [(Pair yes at) yes
                                 (Pair no bt) no]
                             (then
-                              (unify-context
-                                at
-                                bt
-                                (ast.expr-span no-syntax)
-                                (IfBranches (ast.expr-span yes-syntax)))
+                              (at-expression
+                                no-syntax
+                                (unify-context
+                                  at
+                                  bt
+                                  (ast.expr-span no-syntax)
+                                  (IfBranches (ast.expr-span yes-syntax))))
                               (fn [_]
                                 (pure (Pair (core.If condition yes no sp) at))))))))))))))]
-      [(ast.ExprAscribe value annotation)
+      [(ast.ExprAscribe value-syntax annotation)
         (then
           (annotation-type annotation scope)
           (fn [annotated]
             (then
-              (expr value env scope)
+              (expr value-syntax env scope)
               (fn [answer]
                 (let [(Pair value inferred) answer]
                   (then
-                    (unify annotated inferred sp)
+                    (at-expression value-syntax (unify annotated inferred sp))
                     (fn [_] (pure (Pair value annotated)))))))))]
       [(ast.ExprLet bindings contents)
         (let-bindings bindings 0 contents env scope)]
@@ -1245,7 +1398,8 @@
                           (ast.FnClause
                             [(ast.clause-pattern clause)]
                             (ast.clause-body clause)
-                            (ast.clause-span clause)))
+                            (ast.clause-span clause)
+                            (ast.clause-guard clause)))
                         clauses)
                       env
                       scope
@@ -1303,7 +1457,9 @@
                 fresh
                 (fn [out]
                   (then
-                    (unify ft (core.TyFun ty out) (ast.expr-span stage))
+                    (at-expression
+                      stage
+                      (unify ft (core.TyFun ty out) (ast.expr-span stage)))
                     (fn [_]
                       (then
                         local
@@ -1402,23 +1558,27 @@
       (fn [answer]
         (let [(Pair value inferred) answer]
           (then
-            (unify-context
-              ty
-              inferred
-              sp
-              (match (ast.definition-decl-span definition)
-                [None General]
-                [(Some note)
-                  (Declaration (ast.definition-name definition) note)]))
+            (at-expression
+              (ast.definition-value definition)
+              (unify-context
+                ty
+                inferred
+                sp
+                (match (ast.definition-decl-span definition)
+                  [None General]
+                  [(Some note)
+                    (Declaration (ast.definition-name definition) note)])))
             (fn [_]
               (then
                 (if (and entry (str= (ast.definition-name definition) "main"))
-                  (unify
-                    ty
-                    (core.TyFun
-                      (core.TyVec (core.TyPrim core.PrimString))
-                      (core.TyPrim core.PrimInt))
-                    sp)
+                  (at-expression
+                    (ast.definition-value definition)
+                    (unify
+                      ty
+                      (core.TyFun
+                        (core.TyVec (core.TyPrim core.PrimString))
+                        (core.TyPrim core.PrimInt))
+                      sp))
                   (pure ()))
                 (fn [_]
                   (then
@@ -1587,7 +1747,12 @@
                                             (item-span first)))))))))))))))))))))))
 (define (definitions defs outer scope module-name entry)
   (then
-    (lift (resolve.groups defs))
+    (lift
+      (resolve.groups-in
+        (match module-name
+          [None ""]
+          [(Some name) name])
+        defs))
     (fn [groups]
       (define (loop index env output state)
         (if (int= index (vec-len groups))
@@ -1667,11 +1832,13 @@
                                   (vec.rev groups))
                                 ty)))))
                       (then
-                        (unify-context
-                          (core.TyPrim core.PrimUnit)
-                          ty
-                          (ast.expr-span expression)
-                          Sequence)
+                        (at-expression
+                          expression
+                          (unify-context
+                            (core.TyPrim core.PrimUnit)
+                            ty
+                            (ast.expr-span expression)
+                            Sequence))
                         (fn [_]
                           (loop
                             (+ index 1)
@@ -2245,6 +2412,10 @@
                 rest
                 fields)
               names)]
+          [(Pair (ast.PatOr alternatives) (exhaust.PatOr pats))
+            (loop
+              (list.Cons (Pair (vec-get 0 alternatives) (vec-get 0 pats)) rest)
+              names)]
           [_ (loop rest names)])]))
   (loop (list.Cons (Pair syntax typed) list.Nil) int-map-empty))
 (define (pattern-fields ty)
@@ -2255,25 +2426,98 @@
       [_ (Pair (vec.builder-finish fields) ty)]))
   (loop ty vec.builder-empty))
 (define (pattern-list pats types env scope seen irrefutable)
+  (pattern-list-using pats types env scope seen irrefutable None))
+(define (pattern-list-using pats types env scope seen irrefutable canonical)
   (define (loop index env seen output)
     (if (int= index (vec-len pats))
       (pure (Pair (vec.builder-finish output) (Pair env seen)))
       (then
-        (pattern
+        (pattern-using
           (vec-get index pats)
           (vec-get index types)
           env
           scope
           seen
-          irrefutable)
+          irrefutable
+          canonical)
         (fn [answer]
           (let [(Pair pat (Pair env seen)) answer]
             (loop (+ index 1) env seen (vec.builder-push pat output)))))))
   (loop 0 env seen vec.builder-empty))
+; The first alternative allocates binders. Later alternatives reuse those IDs
+; while they are inferred, so no typed subtree needs a second renaming pass.
+; Membership checks plus the persistent map's size enforce exact binder sets.
+(define-record CanonicalBinders
+  [env : Env]
+  [names : StrMap Bool]
+  [span : span.Span])
+(define (pattern-local name ty canonical)
+  (match canonical
+    [None local]
+    [(Some bindings)
+      (let [location (canonical-binders-span bindings)]
+        (if (not (has name (canonical-binders-names bindings)))
+          (fail location "or-pattern alternatives must bind the same variables")
+          (match (lookup name (canonical-binders-env bindings))
+            [(Some binding)
+              (match (binding-target binding)
+                [(TargetLocal id)
+                  (then
+                    (unify-context
+                      (core.type-scheme-body (binding-scheme binding))
+                      ty
+                      location
+                      Pattern)
+                    (fn [_] (pure id)))]
+                [_
+                  (fail
+                    location
+                    "or-pattern alternatives must bind the same variables")])]
+            [None
+              (fail
+                location
+                "or-pattern alternatives must bind the same variables")])))]))
+(define (or-pattern alternatives ty env scope seen canonical)
+  (then
+    (pattern-using (vec-get 0 alternatives) ty env scope seen false canonical)
+    (fn [first]
+      (let [(Pair first-pat (Pair first-env first-seen)) first]
+        (define (loop index output)
+          (if (int= index (vec-len alternatives))
+            (pure
+              (Pair
+                (exhaust.PatOr (vec.builder-finish output))
+                (Pair first-env first-seen)))
+            (let [syntax (vec-get index alternatives)
+                  location (ast.pattern-span syntax)]
+              (then
+                (pattern-using
+                  syntax
+                  ty
+                  env
+                  scope
+                  seen
+                  false
+                  (Some (CanonicalBinders first-env first-seen location)))
+                (fn [answer]
+                  (let [(Pair typed (Pair _ alternative-seen)) answer]
+                    (if (not
+                          (int=
+                            (str-map-len first-seen)
+                            (str-map-len alternative-seen)))
+                      (fail
+                        location
+                        "or-pattern alternatives must bind the same variables")
+                      (loop (+ index 1) (vec.builder-push typed output)))))))))
+        (loop 1 (vec.builder-push first-pat vec.builder-empty))))))
 (define (pattern p ty env scope seen irrefutable)
+  (pattern-using p ty env scope seen irrefutable None))
+(define (pattern-using p ty env scope seen irrefutable canonical)
   (let [sp (ast.pattern-span p)]
     (match (ast.pattern-kind p)
       [ast.PatWild (pure (Pair exhaust.PatWild (Pair env seen)))]
+      [(ast.PatOr alternatives)
+        (or-pattern alternatives ty env scope seen canonical)]
       [(ast.PatBind name ann)
         (if (has name seen)
           (fail sp (str.join "" ["duplicate pattern variable `" name "`"]))
@@ -2286,7 +2530,7 @@
                   (fn [annotated] (unify ty annotated sp)))])
             (fn [_]
               (then
-                local
+                (pattern-local name ty canonical)
                 (fn [id]
                   (pure
                     (Pair
@@ -2346,13 +2590,14 @@
                                   (unify-context ty result sp Pattern)
                                   (fn [_]
                                     (then
-                                      (pattern-list
+                                      (pattern-list-using
                                         pats
                                         fields
                                         env
                                         scope
                                         seen
-                                        irrefutable)
+                                        irrefutable
+                                        canonical)
                                       (fn [answer]
                                         (let [(Pair pats context) answer]
                                           (pure
@@ -2362,6 +2607,10 @@
               [_ (fail sp "pattern name is not a constructor")])])])))
 (define (zonk-pattern pat)
   (match pat
+    [(exhaust.PatOr alternatives)
+      (then
+        (each zonk-pattern alternatives)
+        (fn [pats] (pure (exhaust.PatOr pats))))]
     [(exhaust.PatBind id ty)
       (then (zonk ty) (fn [ty] (pure (exhaust.PatBind id ty))))]
     [(exhaust.PatCtor id pats)
@@ -2369,13 +2618,18 @@
         (each zonk-pattern pats)
         (fn [pats] (pure (exhaust.PatCtor id pats))))]
     [_ (pure pat)]))
+(define (extended-pattern? pat)
+  (match pat
+    [(exhaust.PatOr _) true]
+    [(exhaust.PatCtor _ fields) (vec.any? extended-pattern? fields)]
+    [_ false]))
 (define (patterns columns clauses env scope sp)
   (then
     fresh
     (fn [result]
-      (define (rows index output)
+      (define (rows index output guards)
         (if (int= index (vec-len clauses))
-          (pure (vec.builder-finish output))
+          (pure (Pair (vec.builder-finish output) guards))
           (let [clause (vec-get index clauses)
                 pats (ast.fn-clause-patterns clause)
                 csp (ast.fn-clause-span clause)]
@@ -2392,65 +2646,106 @@
                 (fn [answer]
                   (let [(Pair pats (Pair row-env _)) answer]
                     (then
-                      (body (ast.fn-clause-body clause) row-env scope)
-                      (fn [answer]
-                        (let [(Pair row-body ty) answer]
+                      (match (ast.fn-clause-guard clause)
+                        [None (pure guards)]
+                        [(Some syntax)
                           (then
-                            (unify-context
-                              result
-                              ty
-                              csp
-                              (MatchBranch
-                                (+ index 1)
-                                (ast.fn-clause-span (vec-get 0 clauses))))
-                            (fn [_]
-                              (rows
-                                (+ index 1)
-                                (vec.builder-push
-                                  (exhaust.Row pats row-body index [])
-                                  output))))))))))))))
-      (then
-        (rows 0 vec.builder-empty)
-        (fn [rows]
-          (then
-            (each
-              (fn [row]
-                (then
-                  (each zonk-pattern (exhaust.row-pats row))
-                  (fn [pats] (pure (exhaust.row-with-pats pats row)))))
-              rows)
-            (fn [rows]
-              (then
-                (each
-                  (fn [column]
-                    (then
-                      (zonk (exhaust.column-ty column))
-                      (fn [ty]
-                        (pure (exhaust.Column (exhaust.column-expr column) ty)))))
-                  columns)
-                (fn [columns]
-                  (then
-                    (zonk result)
-                    (fn [result]
-                      (then
-                        get-state
-                        (fn [state]
-                          (then
-                            (lift
-                              (exhaust.compile-checked
-                                (state-types state)
-                                (state-next-local state)
-                                sp
-                                result
-                                columns
-                                rows
-                                (vec-map ast.fn-clause-span clauses)))
+                            (expr syntax row-env scope)
                             (fn [answer]
-                              (let [(Pair expression next-local) answer]
+                              (let [(Pair guard ty) answer]
                                 (then
-                                  (put-state
-                                    (state-with-next-local next-local state))
-                                  (fn [_] (pure (Pair expression result))))))))))))))))))))
+                                  (at-expression
+                                    syntax
+                                    (unify-context
+                                      (core.TyPrim core.PrimBool)
+                                      ty
+                                      (ast.expr-span syntax)
+                                      Condition))
+                                  (fn [_]
+                                    (pure (int-map-insert index guard guards)))))))])
+                      (fn [guards]
+                        (then
+                          (body (ast.fn-clause-body clause) row-env scope)
+                          (fn [answer]
+                            (let [(Pair row-body ty) answer]
+                              (then
+                                (at-body-result
+                                  (ast.fn-clause-body clause)
+                                  (unify-context
+                                    result
+                                    ty
+                                    csp
+                                    (MatchBranch
+                                      (+ index 1)
+                                      (ast.fn-clause-span (vec-get 0 clauses)))))
+                                (fn [_]
+                                  (rows
+                                    (+ index 1)
+                                    (vec.builder-push
+                                      (exhaust.Row pats row-body index [])
+                                      output)
+                                    guards)))))))))))))))
+      (then
+        (rows 0 vec.builder-empty int-map-empty)
+        (fn [answer]
+          (let [(Pair rows guards) answer]
+            (then
+              (each
+                (fn [row]
+                  (then
+                    (each zonk-pattern (exhaust.row-pats row))
+                    (fn [pats] (pure (exhaust.row-with-pats pats row)))))
+                rows)
+              (fn [rows]
+                (then
+                  (each
+                    (fn [column]
+                      (then
+                        (zonk (exhaust.column-ty column))
+                        (fn [ty]
+                          (pure
+                            (exhaust.Column (exhaust.column-expr column) ty)))))
+                    columns)
+                  (fn [columns]
+                    (then
+                      (zonk result)
+                      (fn [result]
+                        (then
+                          get-state
+                          (fn [state]
+                            (then
+                              (lift
+                                (if (or
+                                      (int> (int-map-len guards) 0)
+                                      (vec.any?
+                                        (fn [row]
+                                          (vec.any?
+                                            extended-pattern?
+                                            (exhaust.row-pats row)))
+                                        rows))
+                                  (exhaust.compile-extended
+                                    (state-types state)
+                                    (state-next-local state)
+                                    sp
+                                    result
+                                    columns
+                                    rows
+                                    guards
+                                    (vec-map ast.fn-clause-span clauses))
+                                  (exhaust.compile-checked
+                                    (state-types state)
+                                    (state-next-local state)
+                                    sp
+                                    result
+                                    columns
+                                    rows
+                                    (vec-map ast.fn-clause-span clauses))))
+                              (fn [answer]
+                                (let [(Pair expression next-local) answer]
+                                  (then
+                                    (put-state
+                                      (state-with-next-local next-local state))
+                                    (fn [_] (pure (Pair expression result)))))))))))))))))))))
 ; Annotation variables introduced anywhere in a destructuring binder are in
 ; scope for the complete initializer.
 (define (binding-annotations pattern scope state)
@@ -2731,7 +3026,8 @@
                     [(ast.PatBind _ (Some ann))
                       (then
                         (annotation-type ann binding-scope)
-                        (fn [annotated] (unify annotated ty sp)))]
+                        (fn [annotated]
+                          (at-expression e (unify annotated ty sp))))]
                     [_ (pure ())])
                   (fn [_]
                     (then

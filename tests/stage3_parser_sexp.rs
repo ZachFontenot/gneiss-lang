@@ -146,7 +146,19 @@ macro_rules! record {
 }
 record!(ast::Type, "Type", kind, span);
 record!(ast::Expr, "Expr", kind, span);
-record!(ast::Param, "Param", name, annotation, span);
+impl Canon for ast::Param {
+    fn canon(&self) -> Node {
+        c(
+            "Param",
+            vec![
+                self.name.canon(),
+                self.annotation.canon(),
+                self.span.canon(),
+                c("None", vec![]),
+            ],
+        )
+    }
+}
 record!(ast::Pattern, "Pattern", kind, span);
 record!(ast::Body, "Body", defs, exprs, span);
 record!(
@@ -158,8 +170,32 @@ record!(
     span,
     decl_span
 );
-record!(ast::Clause, "Clause", pattern, body, span);
-record!(ast::FnClause, "FnClause", patterns, body, span);
+impl Canon for ast::Clause {
+    fn canon(&self) -> Node {
+        c(
+            "Clause",
+            vec![
+                self.pattern.canon(),
+                self.body.canon(),
+                self.span.canon(),
+                c("None", vec![]),
+            ],
+        )
+    }
+}
+impl Canon for ast::FnClause {
+    fn canon(&self) -> Node {
+        c(
+            "FnClause",
+            vec![
+                self.patterns.canon(),
+                self.body.canon(),
+                self.span.canon(),
+                c("None", vec![]),
+            ],
+        )
+    }
+}
 record!(
     ast::TypeDecl,
     "TypeDecl",

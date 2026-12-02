@@ -1,5 +1,7 @@
 (module gneiss.compiler.service)
 (import gneiss.compiler.ast as ast)
+(import gneiss.compiler.expand as expand)
+(import gneiss.compiler.syntax as syntax)
 (import gneiss.compiler.core as core)
 (import gneiss.compiler.diag as diag)
 (import gneiss.compiler.parser as parser)
@@ -28,7 +30,8 @@
   [types : StrMap resolve.TypeEntry]
   [type-decls : [core.CoreTypeDecl]]
   [globals : StrMap core.TypeScheme]
-  [roots : StrMap core.TypeScheme])
+  [roots : StrMap core.TypeScheme]
+  [sources : StrMap String])
 (define-record Recovery
   [schemes : StrMap core.TypeScheme]
   [types : StrMap core.CoreTypeDecl]
@@ -281,6 +284,14 @@
                                   (sexp.number tag)])
                               output))))]
                     [_ (loop rest output)])]
+                [(ast.PatOr alternatives)
+                  (loop
+                    (vec-fold
+                      (fn [work pat]
+                        (list.Cons (Pattern pat source argument path) work))
+                      rest
+                      (vec.rev alternatives))
+                    output)]
                 [(ast.PatLit _) (loop rest output)]
                 [_
                   (let [name (match (ast.pattern-kind pattern)
@@ -299,7 +310,21 @@
                         output)))]))]
           [(Expression expr)
             (match (ast.expr-kind expr)
-              [(ast.ExprFn _ body) (loop (list.Cons (Body body) rest) output)]
+              [(ast.ExprOrigin _ inner)
+                (loop (list.Cons (Expression inner) rest) output)]
+              [(ast.ExprFn params body)
+                (loop
+                  (vec.fold-indexed
+                    (fn [work i param]
+                      (match (ast.param-pattern param)
+                        [None work]
+                        [(Some pat)
+                          (list.Cons
+                            (Pattern pat (ast.expr-span expr) (Some i) list.Nil)
+                            work)]))
+                    (list.Cons (Body body) rest)
+                    params)
+                  output)]
               [(ast.ExprMatchFn clauses)
                 (loop
                   (vec-fold
@@ -316,7 +341,11 @@
                                   (+ i 1)))
                               list.Nil)
                             work))
-                        (list.Cons (Body (ast.fn-clause-body clause)) work)
+                        (list.Cons
+                          (Body (ast.fn-clause-body clause))
+                          (match (ast.fn-clause-guard clause)
+                            [None work]
+                            [(Some guard) (list.Cons (Expression guard) work)]))
                         (vec.rev (ast.fn-clause-patterns clause))))
                     rest
                     (vec.rev clauses))
@@ -333,7 +362,11 @@
                             (ast.expr-span value)
                             None
                             list.Nil)
-                          (list.Cons (Body (ast.clause-body clause)) work)))
+                          (list.Cons
+                            (Body (ast.clause-body clause))
+                            (match (ast.clause-guard clause)
+                              [None work]
+                              [(Some guard) (list.Cons (Expression guard) work)]))))
                       rest
                       (vec.rev clauses)))
                   output)]
@@ -428,14 +461,14 @@
                                            "values"
                                            [(pairs
                                               value-doc
-                                              (str-map-entries
+                                              (public-scope-entries
                                                 (resolve.resolved-module-values
                                                   scope)))])
                                          (sexp.tag
                                            "types"
                                            [(pairs
                                               type-entry-doc
-                                              (str-map-entries
+                                              (public-scope-entries
                                                 (resolve.resolved-module-types
                                                   scope)))])
                                          (sexp.tag
@@ -495,7 +528,15 @@
                               source-module
                               scope
                               (constructor-spans forms)))))))
-                  (parser.parse-forms file forms))))
+                  (resolve.metadata-module
+                    file
+                    forms
+                    (resolve.resolved-module-defs
+                      (match (str-map-get
+                               (atom (vec-get 1 (parts (vec-get 0 forms))))
+                               scopes)
+                        [(Some scope) scope]
+                        [_ (panic "missing metadata scope")]))))))
             (reader.read-cst file text))))
       (int-map-entries (resolve.resolved-program-sources resolved)))))
 
@@ -515,14 +556,16 @@
   diag.RichDiagnostic
   sexp.Doc)
 (define (compile-project-entry entry sources)
-  (let [(Pair _ loaded) (resolve.resolve-sources sources)]
+  (let [(Pair source-files loaded) (resolve.resolve-sources sources)]
     (result.and-then
       (fn [loaded-program]
         (let [resolved (resolve.ResolvedProgram
                          (resolve.resolved-program-modules loaded-program)
                          (resolve.resolved-program-types loaded-program)
                          entry
-                         (resolve.resolved-program-sources loaded-program))]
+                         (resolve.resolved-program-sources loaded-program)
+                         (resolve.resolved-program-origins loaded-program)
+                         (resolve.resolved-program-macros loaded-program))]
           (result.and-then
             (fn [program]
               (result.map
@@ -584,51 +627,163 @@
                           "pattern-binders"
                           [(group (vec.builder-finish binders))])])))
                 (result.map-err diag.from-diagnostic (metadata resolved))))
-            (infer.infer resolved))))
-      (result.map-err diag.from-diagnostic loaded))))
+            (result.map-err
+              (fn [error]
+                (diag.with-origins
+                  (resolve.diagnostic-origins
+                    resolved
+                    (diag.rich-diagnostic-span error))
+                  error))
+              (infer.infer resolved)))))
+      (result.map-err (resolve.enrich-error source-files) loaded))))
 
+(define-record EvalContext
+  [macros : expand.MacroEnv]
+  [scope : resolve.ResolvedModule])
+(define (eval-context request)
+  (define base
+    (resolve.ResolvedModule
+      (eval-request-owner request)
+      []
+      (eval-request-values request)
+      (eval-request-types request)))
+  (define known-types
+    (vec-fold
+      (fn [out declaration]
+        (str-map-insert (core.core-type-decl-id declaration) true out))
+      str-map-empty
+      (eval-request-type-decls request)))
+  (define (finish env owner scopes)
+    (let [owner (resolve.definition-site-scope owner scopes)
+          values (vec-fold
+                   (fn [out entry]
+                     (let [(Pair name value) entry]
+                       (str-map-insert name value out)))
+                   (vec-fold
+                     (fn [out entry]
+                       (let [(Pair name value) entry]
+                         (if (match value
+                               [(resolve.ValCtor id)
+                                 (match (str-map-get
+                                          (core.ctor-id-ty id)
+                                          known-types)
+                                   [None false]
+                                   [_ true])]
+                               [_ true])
+                           (str-map-insert name value out)
+                           out)))
+                     str-map-empty
+                     (str-map-entries (resolve.resolved-module-values owner)))
+                   (str-map-entries (eval-request-values request)))
+          types (vec-fold
+                  (fn [out entry]
+                    (let [(Pair name value) entry]
+                      (str-map-insert name value out)))
+                  (resolve.resolved-module-types owner)
+                  (str-map-entries (eval-request-types request)))
+           ; Runtime names shadow macros in the active expression environment.
+          bindings (vec-fold
+                     (fn [out entry]
+                       (let [(Pair name _) entry]
+                         (str-map-remove name out)))
+                     (expand.macro-env-bindings env)
+                     (str-map-entries values))
+          bindings (vec-fold
+                     (fn [out entry]
+                       (let [(Pair name _) entry]
+                         (str-map-remove name out)))
+                     bindings
+                     (str-map-entries (eval-request-roots request)))]
+      (Ok
+        (EvalContext
+          (expand.macro-env-with-bindings bindings env)
+          (resolve.ResolvedModule (eval-request-owner request) [] values types)))))
+  (if (int= (str-map-len (eval-request-sources request)) 0)
+    (finish expand.prelude-macros base str-map-empty)
+    (let [(Pair _ loaded) (resolve.resolve-sources
+                            (eval-request-sources request))]
+      (result.and-then
+        (fn [resolved]
+          (let [scopes (vec-fold
+                         (fn [out scope]
+                           (str-map-insert
+                             (resolve.resolved-module-name scope)
+                             scope
+                             out))
+                         str-map-empty
+                         (resolve.resolved-program-modules resolved))
+                owner (match (str-map-get (eval-request-owner request) scopes)
+                        [None base]
+                        [(Some owner) owner])
+                macros (match (str-map-get
+                                (eval-request-owner request)
+                                (resolve.resolved-program-macros resolved))
+                         [None expand.prelude-macros]
+                         [(Some macros) macros])]
+            (finish macros owner scopes)))
+        (result.map-err diag.from-diagnostic loaded)))))
+(define (eval-diagnostic origins error)
+  (let [location (diag.rich-diagnostic-span error)
+        key (str.join
+              ":"
+              [(int->str (span.span-file-id location))
+                (int->str (span.span-start location))
+                (int->str (span.span-end location))])]
+    (diag.with-origins
+      (match (str-map-get key origins)
+        [None []]
+        [(Some origins) (syntax.origin-notes origins)])
+      error)))
 (decl compile-eval : EvalRequest -> Result diag.RichDiagnostic core.CoreProgram)
 (define (compile-eval request)
   (result.and-then
-    (fn [expr]
-      (let [(Pair values globals) (vec-fold
-                                    (fn [state entry]
-                                      (let [(Pair values globals) state
-                                            (Pair name scheme) entry
-                                            id (str-concat "$root." name)]
+    (fn [context]
+      (result.and-then
+        (fn [expanded]
+          (let [(Pair expr origins) expanded
+                owner (eval-context-scope context)
+                (Pair values globals) (vec-fold
+                                        (fn [state entry]
+                                          (let [(Pair values globals) state
+                                                (Pair name scheme) entry
+                                                id (str-concat "$root." name)]
+                                            (Pair
+                                              (str-map-insert
+                                                name
+                                                (resolve.ValGlobal id)
+                                                values)
+                                              (str-map-insert id scheme globals))))
                                         (Pair
-                                          (str-map-insert
-                                            name
-                                            (resolve.ValGlobal id)
-                                            values)
-                                          (str-map-insert id scheme globals))))
-                                    (Pair
-                                      (eval-request-values request)
-                                      (eval-request-globals request))
-                                    (str-map-entries
-                                      (eval-request-roots request)))
-            scope (resolve.ResolvedModule
-                    (eval-request-owner request)
-                    [(ast.Definition
-                       "$eval"
-                       None
-                       expr
-                       (ast.expr-span expr)
-                       None)]
-                    values
-                    (eval-request-types request))]
-        (infer.infer-with-globals
-          (resolve.ResolvedProgram
-            [scope]
-            (eval-request-type-decls request)
-            ""
-            int-map-empty)
-          globals)))
-    (result.map-err
-      diag.from-diagnostic
-      (parser.parse-expr
-        (eval-request-file-id request)
-        (eval-request-expr request)))))
+                                          (resolve.resolved-module-values owner)
+                                          (eval-request-globals request))
+                                        (str-map-entries
+                                          (eval-request-roots request)))
+                scope (resolve.ResolvedModule
+                        (eval-request-owner request)
+                        [(ast.Definition
+                           "$eval"
+                           None
+                           expr
+                           (ast.expr-span expr)
+                           None)]
+                        values
+                        (resolve.resolved-module-types owner))]
+            (result.map-err
+              (eval-diagnostic origins)
+              (infer.infer-with-globals
+                (resolve.ResolvedProgram
+                  [scope]
+                  (eval-request-type-decls request)
+                  ""
+                  int-map-empty
+                  origins
+                  str-map-empty)
+                globals))))
+        (expanded-eval
+          (eval-context-macros context)
+          (eval-request-file-id request)
+          (eval-request-expr request))))
+    (eval-context request)))
 
 (define (definition-id scope def)
   (str-concat
@@ -639,7 +794,9 @@
                             (fn [state scope]
                               (let [(Pair globals recovery) state
                                     defs (resolve.resolved-module-defs scope)]
-                                (match (resolve.groups defs)
+                                (match (resolve.groups-in
+                                         (resolve.resolved-module-name scope)
+                                         defs)
                                   [(Err error)
                                     (Pair
                                       globals
@@ -674,10 +831,22 @@
                                                         (resolve.resolved-program-types
                                                           resolved)
                                                         ""
-                                                        int-map-empty)]
-                                          (match (infer.infer-with-globals
-                                                   partial
-                                                   globals)
+                                                        int-map-empty
+                                                        (resolve.resolved-program-origins
+                                                          resolved)
+                                                        (resolve.resolved-program-macros
+                                                          resolved))]
+                                          (match (result.map-err
+                                                   (fn [error]
+                                                     (diag.with-origins
+                                                       (resolve.diagnostic-origins
+                                                         partial
+                                                         (diag.rich-diagnostic-span
+                                                           error))
+                                                       error))
+                                                   (infer.infer-with-globals
+                                                     partial
+                                                     globals))
                                             [(Err error)
                                               (Pair
                                                 globals
@@ -1074,15 +1243,22 @@
                         (fn [decls]
                           (result.and-then
                             (fn [globals]
-                              (result.map
-                                (EvalRequest
-                                  owner
-                                  expr
-                                  file
-                                  values
-                                  types
-                                  decls
-                                  globals)
+                              (result.and-then
+                                (fn [roots]
+                                  (result.map
+                                    (EvalRequest
+                                      owner
+                                      expr
+                                      file
+                                      values
+                                      types
+                                      decls
+                                      globals
+                                      roots)
+                                    (match (str-map-get "sources" fields)
+                                      [None (Ok str-map-empty)]
+                                      [(Some node)
+                                        (decode-map sexp.decode-string node)])))
                                 (field
                                   request
                                   fields
@@ -1182,3 +1358,44 @@
       (match response
         [(Ok doc) doc]
         [(Err error) (sexp.tag "err" [(rich-doc error)])]))))
+
+(define (expanded-eval env file source)
+  (result.and-then
+    (fn [forms]
+      (if (int= (vec-len forms) 1)
+        (result.and-then
+          (fn [pair]
+            (let [(Pair _ node) pair
+                  origins (resolve.collect-origins [node] str-map-empty)]
+              (result.map
+                (fn [expr] (Pair expr origins))
+                (result.map-err
+                  (fn [error]
+                    (eval-diagnostic origins (diag.from-diagnostic error)))
+                  (parser.parse-expression-form
+                    (vec-get
+                      0
+                      (syntax.hygienic-forms (resolve.macro-scopes env) [node])))))))
+          (result.map-err
+            (fn [error]
+              (diag.with-origins
+                (syntax.origin-notes (expand.expand-error-origin error))
+                (diag.diagnostic
+                  (expand.expand-error-span error)
+                  (expand.expand-error-message error))))
+            (expand.expand-syntax
+              env
+              expand.initial-state
+              (syntax.from-sexp (vec-get 0 forms)))))
+        (Err
+          (diag.diagnostic
+            (span.Span file 0 (str-byte-len source))
+            "eval requires one expression"))))
+    (result.map-err diag.from-diagnostic (reader.read file source))))
+
+(define (public-scope-entries table)
+  (vec.filter
+    (fn [entry]
+      (let [(Pair name _) entry]
+        (not (str.starts-with? "$scope:" name))))
+    (str-map-entries table)))

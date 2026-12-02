@@ -1,6 +1,8 @@
+mod sexp_scan;
 use gneiss::{
     cache,
     core::{ir::DefId, sexp, verify},
+    diag,
     diag::{render_diagnostic, Diagnostic},
     live::{
         frontend::{validate_compiled_project, Frontend, SeedFrontend, SelfHostedFrontend},
@@ -8,11 +10,12 @@ use gneiss::{
     },
     project, resolve,
     resolve::SourceFile,
+    span,
     span::Span,
-    syntax::lexer::{self, Delimiter, SexpKind},
     types::infer,
     vm::{compile, host_io::StdHostIo, vm::Vm},
 };
+use sexp_scan::{self as scanner, Delimiter, SexpKind};
 use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
@@ -317,7 +320,7 @@ fn source_files(sources: &BTreeMap<String, String>) -> Vec<SourceFile> {
 
 // File discovery reads headers only. All language semantics belong to Frontend.
 fn source_headers(text: &str) -> Result<(String, Vec<(String, Span)>), Diagnostic> {
-    let forms = lexer::read(0, text)?;
+    let forms = scanner::read(0, text)?;
     let mut module = String::new();
     let mut imports = Vec::new();
     for form in forms {

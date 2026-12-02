@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
     diag::{Diagnostic, Result},
+    sexp_scan::{self, Delimiter, Sexp, SexpKind},
     span::{FileId, Span},
-    syntax::lexer::{self, Delimiter, Sexp, SexpKind},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -12,6 +12,7 @@ enum Kind {
     Decl,
     Value,
     Type,
+    Macro,
 }
 
 fn item(form: &Sexp) -> Option<(&str, Kind)> {
@@ -20,6 +21,7 @@ fn item(form: &Sexp) -> Option<(&str, Kind)> {
     };
     let kind = match parts.first()?.atom()? {
         "decl" => Kind::Decl,
+        "define-syntax" => Kind::Macro,
         "define" | "define-fn" => Kind::Value,
         "define-type" | "define-record" => Kind::Type,
         _ => return None,
@@ -73,7 +75,7 @@ pub(super) fn leading_doc(
 /// Extract documentation for value, declaration, and nominal type names.
 /// A definition's own documentation takes precedence over its paired declaration.
 pub fn docs(file: FileId, source: &str) -> Result<BTreeMap<String, String>> {
-    let forms = lexer::read(file, source)?;
+    let forms = sexp_scan::read(file, source)?;
     let mut result = BTreeMap::new();
     for (index, form) in forms.iter().enumerate() {
         let previous_end = index
@@ -96,7 +98,7 @@ pub fn docs(file: FileId, source: &str) -> Result<BTreeMap<String, String>> {
 /// Incoming diagnostic spans refer to `form_source`; the frontend subsequently
 /// validates the complete resulting module with its normal source spans.
 pub fn define_form(file: FileId, source: &str, form_source: &str) -> Result<String> {
-    let incoming = lexer::read(file, form_source)?;
+    let incoming = sexp_scan::read(file, form_source)?;
     if incoming.is_empty() {
         return Err(Diagnostic::new(
             Span::new(file, 0, 0),
@@ -119,7 +121,7 @@ pub fn define_form(file: FileId, source: &str, form_source: &str) -> Result<Stri
         }
         names.push(key);
     }
-    let existing = lexer::read(file, source)?;
+    let existing = sexp_scan::read(file, source)?;
     let mut existing_by_name = BTreeMap::new();
     for (index, form) in existing.iter().enumerate() {
         let previous_end = index
@@ -173,7 +175,7 @@ pub fn define_form(file: FileId, source: &str, form_source: &str) -> Result<Stri
 
 /// Remove a named definition and its paired declaration, or a nominal type.
 pub fn undefine(file: FileId, source: &str, name: &str) -> Result<String> {
-    let forms = lexer::read(file, source)?;
+    let forms = sexp_scan::read(file, source)?;
     let mut result = String::with_capacity(source.len());
     let mut cursor = 0;
     for (index, form) in forms.iter().enumerate() {
@@ -194,6 +196,25 @@ pub fn undefine(file: FileId, source: &str, name: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macro_splicing_preserves_extension_syntax_and_documentation() {
+        let old = "(define-syntax choose (syntax-rules [] [(choose x ...) (cond [:else x ...])]))";
+        let new = "(define-syntax choose (syntax-rules [] [(choose x ...) (when true x ...)]))";
+        let sibling = "(define (f (Pair a b)) (match a [(or 0 1) :when true b] [_ 0]))";
+        let source = format!("(module app)\n; choose docs\n{old}\n{sibling}\n");
+        let edited = define_form(7, &source, new).unwrap();
+        assert_eq!(edited, source.replace(old, new));
+        assert_eq!(docs(7, &edited).unwrap()["choose"], "choose docs");
+        assert_eq!(
+            undefine(7, &edited, "choose").unwrap(),
+            format!("(module app)\n\n{sibling}\n")
+        );
+        let incoming = format!("{new} {new}");
+        let error = define_form(7, &source, &incoming).unwrap_err();
+        assert!(error.message.contains("duplicate named top-level form"));
+        assert_eq!(error.span, Span::new(7, new.len() + 1, incoming.len()));
+    }
 
     #[test]
     fn splice_preserves_siblings_and_paired_declarations() {
