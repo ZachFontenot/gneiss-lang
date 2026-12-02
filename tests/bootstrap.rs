@@ -44,6 +44,7 @@ fn cli(args: &[&OsStr], label: &str) -> Output {
     let output = Command::new(env!("CARGO_BIN_EXE_gneiss"))
         .env("GNEISS_NO_CACHE", "1")
         .env_remove("GNEISS_CACHE_DIR")
+        .env_remove("GNEISS_FRONTEND")
         .env_remove("GNEISS_HOME")
         .env_remove("GNEISS_LIB")
         .current_dir(env!("CARGO_MANIFEST_DIR"))
@@ -89,6 +90,9 @@ fn artifacts() -> &'static [Vec<u8>; 3] {
                 ]
                 .map(OsStr::new),
             );
+            if stage == 0 {
+                args.extend([OsStr::new("--frontend"), OsStr::new("seed")]);
+            }
             let name = format!("stage{}.core", stage + 1);
             let output = cli(&args, &format!("Stage {stage} -> {name}"));
             success(&output, true);

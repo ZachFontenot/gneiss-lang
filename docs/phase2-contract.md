@@ -67,7 +67,7 @@ Exposes a pure canonical S-expr request/response handler callable in-memory via 
 - Replace the Rust-coupled `Frontend` trait in `src/live/` with a language-neutral `Frontend` trait (`compile_project`, `compile_eval`, `recover_project`, optional `format_source`).
 - **Trust check:** `validate_compiled_project` runs in Rust after `Frontend::compile_project`: it runs `core::verify::verify(&core)` and verifies that every `DefId`, `TypeId`, and `FileId` referenced in `LoadedModule`/`TypeMetadata` exists in the verified `CoreProgram` / `sources`.
 - `SelfHostedFrontend` runs `service.gneiss` (and `fmt.gneiss`) in a warm in-memory `Vm` under `SandboxHostIo` + fuel guard, loaded via `src/cache.rs` + `core::verify::verify`, running GC between requests to bound memory.
-- `gneiss check`, `gneiss run`, `gneiss emit-core`, and `gneiss serve` accept `--frontend self-hosted|seed` (`GNEISS_FRONTEND`) and `--no-cache`, defaulting to `self-hosted` whenever the discovered sysroot includes `compiler/` (falling back to `seed` only when `--no-stdlib` / minimal sysroot omits `compiler/` or when `--frontend seed` is requested).
+- `gneiss check`, `gneiss run`, `gneiss emit-core`, and `gneiss serve` accept `--frontend self-hosted|seed` (`GNEISS_FRONTEND`) and `--no-cache`, defaulting to `self-hosted` whenever the discovered sysroot includes both `compiler/` and `tools/`, with stdlib enabled (falling back to `seed` only when `--no-stdlib` / minimal sysroot omits `compiler/` or when `--frontend seed` is requested).
 - **Rust front-end freeze:** After Milestone 2.3, `src/syntax/`, `src/resolve.rs`, and `src/types/` are frozen as the Stage 0 bootstrap/recovery seed; all subsequent language features are implemented solely in `compiler/gneiss/compiler/*`.
 
 ---
@@ -90,10 +90,12 @@ Maps are ordered lists of `(key value)` pairs; keys are strings. All source span
 use byte offsets. Core types, schemes and declarations use the existing canonical
 Core schema and `sexp.gneiss` codecs. No host I/O is performed.
 
-- `(compile-project (sources (("path" "source") ...)))` resolves every module,
-  assigns file IDs in sorted path order, and uses the empty entry name (matching
-  Rust `resolve_sources`, so a live module's `main` is unrestricted).
-- Success is `(ok (entry "") (core CORE) (sources ((file path byte-length) ...))
+- `(compile-project (sources (("path" "source") ...)) (entry "module-name")?)`
+  resolves every module and assigns file IDs in sorted path order. The optional
+  `entry` defaults to `""` (matching Rust `resolve_sources`, so a live module's
+  `main` is unrestricted). CLI source commands supply the entry module to enforce
+  `main : [String] -> Int` in the Gneiss inferencer.
+- Success is `(ok (entry ENTRY) (core CORE) (sources ((file path byte-length) ...))
   (modules (...)) (type-metadata (...)) (param-spans (...)) (pattern-binders (...)))`.
 - Each module is `(module (name NAME) (path PATH) (file-id ID) (values MAP)
   (types MAP) (exports (NAME ...)) (forms (FORM ...)) (docs MAP))`.

@@ -63,7 +63,10 @@ all project roots. --no-stdlib suppresses automatic stdlib only, not explicit ro
 
 ## Formatter and CLI
 
-check, run, emit-core and serve accept --sysroot DIR, --no-stdlib and --no-cache.
+check, run, emit-core and serve accept --sysroot DIR, --no-stdlib, --no-cache
+and --frontend self-hosted|seed. The flag overrides GNEISS_FRONTEND; otherwise
+self-hosted is selected when stdlib is enabled and both compiler and tools are
+available. Explicit self-hosted selection requires both optional packages.
 `gneiss fmt [--sysroot DIR] [--no-cache] [FILE | --check FILE... | --write FILE...]` loads
 `tools/gneiss/fmt-cli.gneiss` with tools and stdlib roots, infers and verifies Core,
 and executes its main with live I/O. Verified Core artifacts use the untrusted

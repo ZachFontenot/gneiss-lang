@@ -42,6 +42,9 @@ impl Process {
                 .arg("serve")
                 .env("GNEISS_NO_CACHE", "1")
                 .env_remove("GNEISS_CACHE_DIR")
+                .env_remove("GNEISS_FRONTEND")
+                .env_remove("GNEISS_HOME")
+                .env_remove("GNEISS_LIB")
                 .args(args)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -669,6 +672,7 @@ fn serve_rejects_invalid_flags_and_non_loopback_listeners() {
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_gneiss"))
             .arg("serve")
+            .env_remove("GNEISS_FRONTEND")
             .args(args)
             .output()
             .unwrap();
@@ -863,6 +867,7 @@ fn nonexistent_entry_is_a_startup_error() {
     let entry = dir.0.join("nonexistent.gneiss");
     let output = Command::new(env!("CARGO_BIN_EXE_gneiss"))
         .args(["serve", "--stdio", entry.to_str().unwrap()])
+        .env_remove("GNEISS_FRONTEND")
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(1));
@@ -926,4 +931,105 @@ fn p2_5_live_format_source_preserves_session_after_diagnostic() {
     wire.eval("(+ 1 2)", "3");
     wire.ok("shutdown");
     process.finish();
+}
+
+// One workflow runs through both the direct kernel protocol and the real stdio
+// transport. Existing suites own the individual transaction edge cases.
+fn frontend_workflow(mut request: impl FnMut(&str) -> Response) {
+    let source = "(module app)\n(define (f x) (+ x 1))\n(define (g x) (+ (f x) 1))\n(define (unwrap value) (match value [None 0] [(Some item) (+ item 1)]))";
+    let mut ok = |body: &str| {
+        let response = request(body);
+        assert_eq!(
+            list(&list(&response.tree)[2])[0].atom(),
+            Some("ok"),
+            "{}",
+            response.text
+        );
+        response
+    };
+    ok(&format!(
+        "load-project (sources ((\"app\" {})))",
+        quote(source)
+    ))
+    .contains("published");
+    for (offset, name) in [
+        (source.find("x)").unwrap(), "x"),
+        (source.find("item)").unwrap(), "item"),
+    ] {
+        let response = ok(&format!("type-at (module \"app\") (offset {offset})"));
+        assert_eq!(
+            string(response.field("ty")),
+            "Int",
+            "{name}: {}",
+            response.text
+        );
+        assert_eq!(response.number("start"), offset as u64);
+        assert_eq!(response.number("end"), (offset + name.len()) as u64);
+    }
+    ok("completions (module \"app\") (prefix \"un\")").contains("unwrap");
+    ok("describe-symbol (module \"app\") (name \"g\")").contains("Int -> Int");
+    ok("find-references (def \"app.f\")").contains("app.g");
+    ok("eval (module \"app\") (expr \"40\") (bind-root \"saved\")");
+    assert_eq!(
+        string(ok("eval (module \"app\") (expr \"(f saved)\")").field("value")),
+        "41"
+    );
+    ok("define-form (module \"app\") (source \"(define spare 9)\")").contains("published");
+    ok("undefine (module \"app\") (name \"spare\")").contains("published");
+    let candidate = ok("define-form (module \"app\") (source \"(define (f x) (int->str x))\")");
+    candidate.contains("incompatible-caller");
+    candidate.contains("Int -> String");
+    let id = candidate.number("candidate");
+    let base = candidate.number("base-gen");
+    assert_eq!(
+        string(ok("eval (module \"app\") (expr \"(g saved)\")").field("value")),
+        "42"
+    );
+    ok(&format!("repair-define-form (candidate {id}) (expected-gen {base}) (module \"app\") (source \"(define (g x) (str-byte-len (f x)))\")"));
+    ok(&format!(
+        "repair-retry (candidate {id}) (expected-gen {base})"
+    ))
+    .contains("committed");
+    assert_eq!(
+        string(ok("eval (module \"app\") (expr \"(g saved)\")").field("value")),
+        "2"
+    );
+    ok("shutdown");
+}
+
+#[test]
+fn p2_8_self_hosted_in_process_and_stdio_workflow() {
+    use gneiss::{
+        live::{frontend::SelfHostedFrontend, protocol, LiveSession},
+        project::Sysroot,
+    };
+    use std::{collections::BTreeMap, rc::Rc};
+    let _timing = Timing::new("P2-8 direct and stdio");
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let frontend = SelfHostedFrontend::new(
+        &Sysroot {
+            stdlib: root.join("stdlib"),
+            tools: Some(root.join("tools")),
+            compiler: Some(root.join("compiler")),
+        },
+        true,
+    )
+    .unwrap();
+    let mut session = LiveSession::from_sources_with_frontend(
+        BTreeMap::from([("user".into(), "(module user)".into())]),
+        Rc::new(frontend),
+    )
+    .unwrap();
+    let mut id = 0;
+    frontend_workflow(|body| {
+        id += 1;
+        Response::parse(protocol::handle(&mut session, &format!("(req {id} {body})")).0)
+    });
+    // Explicit seed also exercises the same public service boundary.
+    for args in [&["--stdio"][..], &["--stdio", "--frontend", "seed"][..]] {
+        let mut process = Process::spawn(args);
+        let mut wire = process.wire();
+        frontend_workflow(|body| wire.request(body));
+        process.finish();
+    }
 }

@@ -38,12 +38,17 @@ impl Drop for TempDir {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
+// Repeated commands in one test share a hermetic cache with RAII cleanup.
+thread_local! {
+    static CACHE: TempDir = TempDir::new();
+}
 fn command(cwd: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_gneiss"));
     command
         .current_dir(cwd)
-        .env("GNEISS_NO_CACHE", "1")
-        .env_remove("GNEISS_CACHE_DIR")
+        .env("GNEISS_NO_CACHE", "0")
+        .env("GNEISS_CACHE_DIR", CACHE.with(|cache| cache.0.clone()))
+        .env_remove("GNEISS_FRONTEND")
         .env_remove("GNEISS_HOME")
         .env_remove("GNEISS_LIB");
     command
@@ -452,6 +457,35 @@ fn sysroot_environment_and_explicit_precedence() {
     );
     let output = command(&dir.0)
         .env("GNEISS_LIB", dir.0.join("legacy"))
+        .args(["run", "--frontend", "seed", "main.gneiss"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(13),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // Legacy GNEISS_LIB overrides stdlib while compiler/tools still come from
+    // development discovery. The default compiler therefore needs the complete
+    // stdlib; the marker continues to identify which root was selected.
+    for entry in fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("stdlib/gneiss")).unwrap()
+    {
+        let entry = entry.unwrap();
+        if entry
+            .path()
+            .extension()
+            .is_some_and(|extension| extension == "gneiss")
+        {
+            fs::copy(
+                entry.path(),
+                dir.0.join("legacy/gneiss").join(entry.file_name()),
+            )
+            .unwrap();
+        }
+    }
+    let output = command(&dir.0)
+        .env("GNEISS_LIB", dir.0.join("legacy"))
         .args(["run", "main.gneiss"])
         .output()
         .unwrap();
@@ -497,6 +531,7 @@ fn installed_sysroot_precedes_development_fallback() {
         .current_dir(&dir.0)
         .env("GNEISS_NO_CACHE", "1")
         .env_remove("GNEISS_CACHE_DIR")
+        .env_remove("GNEISS_FRONTEND")
         .env_remove("GNEISS_HOME")
         .env_remove("GNEISS_LIB")
         .args(["run", "main.gneiss"])
@@ -563,6 +598,7 @@ fn p2_4_formatter_cache_hit_corruption_and_disable() {
     assert_eq!(
         success(
             command(&dir.0)
+                .env("GNEISS_NO_CACHE", "1")
                 .env("GNEISS_CACHE_DIR", &cache)
                 .args(["fmt", "input.gneiss"])
                 .output()
@@ -571,4 +607,45 @@ fn p2_4_formatter_cache_hit_corruption_and_disable() {
         expected
     );
     assert!(!cache.exists());
+}
+
+#[test]
+fn p2_8_minimal_sysroot_frontend_fallback_and_explicit_error() {
+    let dir = TempDir::new();
+    fs::create_dir_all(dir.0.join("minimal/stdlib/gneiss")).unwrap();
+    dir.write("main.gneiss", "(module main) (define (main _) 0)");
+    for operation in ["check", "run", "emit-core"] {
+        success(run(
+            &dir.0,
+            &[operation, "--sysroot", "minimal", "main.gneiss"],
+        ));
+        failure(
+            run(
+                &dir.0,
+                &[
+                    operation,
+                    "--sysroot",
+                    "minimal",
+                    "--frontend",
+                    "self-hosted",
+                    "main.gneiss",
+                ],
+            ),
+            "self-hosted frontend requires sysroot packages compiler and tools",
+        );
+    }
+    failure(
+        run(
+            &dir.0,
+            &[
+                "serve",
+                "--stdio",
+                "--sysroot",
+                "minimal",
+                "--frontend",
+                "self-hosted",
+            ],
+        ),
+        "self-hosted frontend requires sysroot packages compiler and tools",
+    );
 }

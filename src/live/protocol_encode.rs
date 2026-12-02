@@ -309,7 +309,7 @@ pub(super) fn inspected(v: &InspectedValue) -> String {
     }
     list(fields)
 }
-// Candidate file ids follow resolve_sources' sorted source keys, including files
+// Candidate file ids follow the compiler service’s sorted source keys, including files
 // that have not yet been installed in the active generation.
 pub(super) fn condition_location(
     session: &LiveSession,
@@ -373,26 +373,11 @@ pub(super) fn diagnostic_fields(d: &Diagnostic, locate: impl Fn(Span) -> String)
     }
     fields.join(" ")
 }
-pub(super) fn conditions(
-    session: &LiveSession,
-    sources: &BTreeMap<String, String>,
-    cs: &[Condition],
-) -> String {
-    // Resolution provides names for new nominal types without running inference
-    // or executing candidate code. Do it once, only for caller conditions.
-    let candidate_types = cs
-        .iter()
-        .any(|c| matches!(c, Condition::IncompatibleCaller { .. }))
-        .then(|| resolve::resolve_sources(sources).ok())
-        .flatten()
-        .map(|program| {
-            let mut types = session.active_gen.types.clone();
-            types.extend(program.types.into_iter().map(|ty| (ty.id, ty)));
-            types
-        });
-    let actual_types = candidate_types
-        .as_ref()
-        .unwrap_or(&session.active_gen.types);
+pub(super) fn conditions(session: &LiveSession, candidate: &Candidate, cs: &[Condition]) -> String {
+    let sources = &candidate.sources;
+    let mut types = session.active_gen.types.clone();
+    types.extend(candidate.recovered_types.clone());
+    let actual_types = &types;
     list(cs.iter().map(|c| match c {
         Condition::CompileError { diagnostic } => format!(
             "(compile-error {} {})",
@@ -525,7 +510,7 @@ fn candidate_result(
         field("base-gen", unsigned(base_gen.0)),
         field(
             "conditions",
-            conditions(session, &session.candidates[&candidate].sources, cs)
+            conditions(session, &session.candidates[&candidate], cs)
         )
     )
 }

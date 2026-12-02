@@ -47,6 +47,8 @@ pub struct LoadedModule {
     pub exports: Vec<String>,
     pub forms: Vec<TopLevelForm>,
     pub docs: BTreeMap<String, String>,
+    pub param_spans: BTreeMap<Span, Vec<Span>>,
+    pub pattern_binders: Vec<super::frontend::PatternEntry>,
 }
 /// Source-ordered index, including structural forms such as imports/exports.
 #[derive(Clone, Debug)]
@@ -84,108 +86,6 @@ pub struct LiveRoot {
     pub origin_revision: Option<RevisionId>,
 }
 
-/// Retain original source-level records and form locations alongside resolved
-/// scopes. Matching canonical names prevents imported aliases from owning docs.
-pub fn module_metadata(
-    resolved: &resolve::Program,
-) -> Result<(
-    BTreeMap<String, LoadedModule>,
-    BTreeMap<TypeId, TypeMetadata>,
-)> {
-    use crate::syntax::{
-        lexer::{self, SexpKind},
-        parser,
-    };
-    let scopes: BTreeMap<_, _> = resolved
-        .modules
-        .iter()
-        .map(|m| (m.name.as_str(), m))
-        .collect();
-    let type_ids: BTreeMap<_, _> = resolved
-        .types
-        .iter()
-        .map(|t| (t.name.as_str(), t.id))
-        .collect();
-    let mut modules = BTreeMap::new();
-    let mut metadata = BTreeMap::new();
-    for (index, source) in resolved.sources.iter().enumerate() {
-        let file_id = index as FileId;
-        let ast = parser::parse(file_id, &source.text)?;
-        let scope = scopes.get(ast.name.as_str()).ok_or_else(|| {
-            Diagnostic::new(ast.span, format!("missing resolved module {}", ast.name))
-        })?;
-        let docs = super::splice::docs(file_id, &source.text)?;
-        for ty in &ast.types {
-            let canonical = format!("{}.{}", ast.name, ty.name);
-            let id = type_ids.get(canonical.as_str()).ok_or_else(|| {
-                Diagnostic::new(ty.span, format!("missing resolved type {canonical}"))
-            })?;
-            metadata.insert(
-                *id,
-                TypeMetadata {
-                    is_record: ty.record_fields.is_some(),
-                    doc: docs.get(&ty.name).cloned(),
-                    record_fields: ty.record_fields.clone().unwrap_or_default(),
-                    module: ast.name.clone(),
-                },
-            );
-        }
-        let forms = lexer::read(file_id, &source.text)?
-            .into_iter()
-            .map(|form| {
-                let (kind, name) = match &form.kind {
-                    SexpKind::List(_, parts) => {
-                        let kind = parts
-                            .first()
-                            .and_then(|p| p.atom())
-                            .unwrap_or("")
-                            .to_owned();
-                        let name = match parts.get(1).map(|p| &p.kind) {
-                            Some(SexpKind::Atom(name)) => Some(name.clone()),
-                            Some(SexpKind::List(_, names)) => {
-                                names.first().and_then(|p| p.atom()).map(str::to_owned)
-                            }
-                            _ => None,
-                        };
-                        (kind, name)
-                    }
-                    _ => (String::new(), None),
-                };
-                TopLevelForm {
-                    kind,
-                    name,
-                    span: form.span,
-                }
-            })
-            .collect();
-        modules.insert(
-            ast.name,
-            LoadedModule {
-                source: source.text.clone(),
-                path: Some(source.path.to_string_lossy().into_owned()),
-                file_id,
-                values: scope.values.clone(),
-                types: scope.types.clone(),
-                exports: ast.exports.unwrap_or_else(|| {
-                    scope
-                        .defs
-                        .iter()
-                        .map(|def| def.name.clone())
-                        .chain(ast.types.iter().map(|ty| ty.name.clone()))
-                        .collect::<BTreeSet<_>>()
-                        .into_iter()
-                        .collect()
-                }),
-                forms,
-                docs,
-            },
-        );
-    }
-    Ok((modules, metadata))
-}
-
-/// Bound variables are ordered by first occurrence; unused quantifiers retain
-/// their cardinality. Free variables and nominal identities are never renamed.
 pub fn canonical_scheme(scheme: &TypeScheme) -> TypeScheme {
     let bound: BTreeSet<_> = scheme.vars.iter().copied().collect();
     let mut names = BTreeMap::new();
@@ -680,7 +580,7 @@ mod tests {
     fn module_metadata_preserves_nominal_docs_record_fields_and_form_spans() {
         let source = "(module app)\n; Box documentation\n(define-record (Box a) [value : a])\n; Choice documentation\n(define-type Choice Yes No)\n; signature docs\n(decl id : Int -> Int)\n(define (id x) x)\n";
         let resolved = resolve::resolve_source(source).unwrap();
-        let (modules, metadata) = module_metadata(&resolved).unwrap();
+        let (modules, metadata) = super::super::frontend::module_metadata(&resolved).unwrap();
         let module = &modules["app"];
         let box_id = module.types["Box"].0;
         let choice_id = module.types["Choice"].0;

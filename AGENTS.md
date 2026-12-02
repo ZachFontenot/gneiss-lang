@@ -29,7 +29,7 @@ Read these before making architectural or language changes:
 ## 2. Architecture & Non-Negotiable Invariants
 
 ### Ownership Boundary
-- **Temporary Rust front end (`src/syntax/`, `src/resolve.rs`, `src/types/`):** Intentionally minimal—just enough to bootstrap Gneiss tooling and the self-hosted compiler. Do not build macros, type classes, optimizers, or LSP features in Rust.
+- **Frozen Stage 0 Bootstrap/Recovery Seed (`src/syntax/`, `src/resolve.rs`, `src/types/`):** Retained only to bootstrap Gneiss tooling and provide explicit recovery. No new language features in Rust; all new language features are implemented in `compiler/gneiss/compiler/*`. Do not build macros, type classes, optimizers, or LSP features in the seed.
 - **Permanent Rust trust boundary (`src/core/`, `src/vm/`):**
   - `src/core/ir.rs`: System F-style explicitly-typed Core IR (`TypeId`, `CtorId`, `DefId`, explicit `ty_args`, function-only `LetRec`, flat single-level `Case`).
   - `src/core/verify.rs`: Independent syntax-directed Core verifier (**zero unification, zero generalization, zero pattern-matrix compilation**). Every `CoreProgram` must pass `core::verify` before bytecode compilation or live publication.

@@ -1,6 +1,8 @@
 //! Verified, transactional live evaluation and compatible publication.
 mod analysis;
 mod formatter;
+pub mod frontend;
+pub use frontend::*;
 pub mod protocol;
 mod protocol_encode;
 pub mod server;
@@ -23,8 +25,7 @@ use crate::{
     diag::{Diagnostic, Result},
     resolve,
     span::Span,
-    syntax::{ast, lexer, parser},
-    types::infer,
+    syntax::lexer,
     vm::{
         bytecode::{CodeStore, GenTable, RevisionId},
         compile,
@@ -39,23 +40,6 @@ use std::{
 };
 pub use store::*;
 
-pub trait Frontend {
-    fn compile(&self, sources: &BTreeMap<String, String>) -> Result<CoreProgram>;
-    fn eval(
-        &self,
-        program: &resolve::Program,
-        globals: &BTreeMap<DefId, TypeScheme>,
-    ) -> Result<CoreProgram> {
-        infer::infer_with_globals(program, globals)
-    }
-}
-#[derive(Default)]
-pub struct SeedFrontend;
-impl Frontend for SeedFrontend {
-    fn compile(&self, sources: &BTreeMap<String, String>) -> Result<CoreProgram> {
-        infer::infer(&resolve::resolve_sources(sources)?)
-    }
-}
 #[derive(Clone, Debug)]
 pub struct EvalOutput {
     pub value: Value,
@@ -120,11 +104,17 @@ impl LiveSession {
     }
 
     pub fn from_sources(sources: BTreeMap<String, String>) -> Result<Self> {
-        Self::with_frontend(sources, Box::new(SeedFrontend))
+        Self::from_sources_with_frontend(sources, Rc::new(SeedFrontend))
     }
     pub fn with_frontend(
         sources: BTreeMap<String, String>,
         frontend: Box<dyn Frontend>,
+    ) -> Result<Self> {
+        Self::from_sources_with_frontend(sources, Rc::from(frontend))
+    }
+    pub fn from_sources_with_frontend(
+        sources: BTreeMap<String, String>,
+        frontend: Rc<dyn Frontend>,
     ) -> Result<Self> {
         let table = Rc::new(GenTable::default());
         let mut session = Self {
@@ -144,7 +134,7 @@ impl LiveSession {
             revisions: BTreeMap::new(),
             snapshots: BTreeMap::new(),
             vm: Vm::new_live(CodeStore::default(), table),
-            frontend: Rc::from(frontend),
+            frontend,
             candidates: BTreeMap::new(),
             next_candidate: 1,
             core: CoreProgram::default(),
@@ -212,7 +202,7 @@ impl LiveSession {
         self.publish(sources)
     }
     pub fn load_module(&mut self, path: Option<&str>, source: &str) -> PublishOutcome {
-        let module = match parser::parse(0, source) {
+        let module = match source_header(0, source) {
             Ok(m) => m,
             Err(_) => {
                 let key = path
@@ -262,7 +252,7 @@ impl LiveSession {
                 let Ok(text) = std::fs::read_to_string(file) else {
                     continue;
                 };
-                if let Ok(imported) = parser::parse(0, &text) {
+                if let Ok(imported) = source_header(0, &text) {
                     // A mismatched disk module must not replace a loaded or pending module.
                     if self.active_gen.modules.contains_key(&imported.name)
                         || (imported.name != import.module
@@ -320,24 +310,33 @@ impl LiveSession {
         self.apply_edits(BTreeMap::from([(module.to_owned(), source)]))
     }
     fn publish(&mut self, sources: BTreeMap<String, String>) -> PublishOutcome {
-        let (prepared, conditions) = analysis::analyze(self, &sources, &BTreeSet::new());
+        let (prepared, conditions, recovered_types) =
+            analysis::analyze(self, &sources, &BTreeSet::new());
         if !conditions.is_empty() {
-            return self.open_candidate(sources, conditions);
+            return self.open_candidate(sources, conditions, recovered_types);
         }
-        let (resolved, core) = prepared.expect("condition-free analysis has verified Core");
-        match self.stage_publication(sources.clone(), resolved, core) {
+        let compiled = prepared.expect("condition-free analysis has verified Core");
+        match self.stage_publication(sources.clone(), compiled) {
             Ok(outcome) => outcome,
-            Err(diagnostic) => {
-                self.open_candidate(sources, vec![Condition::CompileError { diagnostic }])
-            }
+            Err(diagnostic) => self.open_candidate(
+                sources,
+                vec![Condition::CompileError { diagnostic }],
+                recovered_types,
+            ),
         }
     }
     fn stage_publication(
         &mut self,
         sources: BTreeMap<String, String>,
-        resolved: resolve::Program,
-        core: CoreProgram,
+        compiled: CompiledProject,
     ) -> Result<PublishOutcome> {
+        let CompiledProject {
+            core,
+            modules,
+            type_metadata,
+            sources: compiled_sources,
+            ..
+        } = compiled;
         let ids = revision_ids(&core);
         let mut table = (*self.active_gen.table).clone();
         let current: BTreeSet<_> = core.defs.iter().map(|d| d.id.clone()).collect();
@@ -355,7 +354,6 @@ impl LiveSession {
         let snapshot = SnapshotId(self.next_snapshot);
         let mut revisions = self.revisions.clone();
         let mut store = self.vm.code_store.clone();
-        let (modules, type_metadata) = module_metadata(&resolved)?;
         let docs: BTreeMap<_, _> = modules
             .values()
             .map(|module| (module.file_id, &module.docs))
@@ -475,8 +473,7 @@ impl LiveSession {
             snapshot,
             SourceSnapshot {
                 id: snapshot,
-                files: resolved
-                    .sources
+                files: compiled_sources
                     .into_iter()
                     .enumerate()
                     .map(|(i, f)| (i as u32, f))
@@ -495,11 +492,11 @@ impl LiveSession {
                 .filter(|form| form.kind == "import")
                 .filter_map(|form| form.name.as_deref())
                 .collect();
-            self.entry_module = resolved
+            self.entry_module = generation
                 .modules
-                .iter()
-                .find(|module| !imported.contains(module.name.as_str()))
-                .map(|module| module.name.clone());
+                .keys()
+                .find(|name| !imported.contains(name.as_str()))
+                .cloned();
         }
         self.global_slots = global_slots;
         self.next_snapshot += 1;
@@ -546,11 +543,9 @@ impl LiveSession {
                 "eval requires one expression",
             ));
         }
-        let expression = parser::expr(&forms[0])?;
-        let span = expression.span;
+        let span = forms[0].span;
         let eval_id = DefId(format!("$eval.{}", self.next_snapshot));
-        let name = format!("eval{}", self.next_snapshot);
-        let mut values = scope.values.clone();
+        let mut root_schemes = BTreeMap::new();
         let mut globals: BTreeMap<_, _> = self
             .core
             .defs
@@ -560,37 +555,26 @@ impl LiveSession {
         let mut root_ids = BTreeMap::new();
         for root in self.roots.values() {
             let id = DefId(format!("$root.{}", root.name));
-            values.insert(root.name.clone(), resolve::ValueRef::Global(id.clone()));
             let mut vars = BTreeSet::new();
             crate::types::lower::free(&root.ty, &mut vars);
-            globals.insert(
-                id.clone(),
-                TypeScheme {
-                    vars: vars.into_iter().collect(),
-                    body: root.ty.clone(),
-                },
-            );
+            let scheme = TypeScheme {
+                vars: vars.into_iter().collect(),
+                body: root.ty.clone(),
+            };
+            root_schemes.insert(DefId(root.name.clone()), scheme.clone());
+            globals.insert(id.clone(), scheme);
             // Fresh local IDs are chosen after inference below.
             root_ids.insert(id, root.clone());
         }
-        let program = resolve::Program {
-            modules: vec![resolve::ResolvedModule {
-                name: "$eval".into(),
-                defs: vec![ast::Definition {
-                    name,
-                    annotation: None,
-                    decl_span: None,
-                    value: expression,
-                    span,
-                }],
-                values,
-                types: scope.types.clone(),
-            }],
-            types: self.core.types.clone(),
-            entry: String::new(),
-            sources: vec![],
-        };
-        let mut inferred = self.frontend.eval(&program, &globals)?;
+        let mut inferred = self.frontend.compile_eval(&EvalRequest {
+            module: &module,
+            expr_source,
+            file_id,
+            module_scope: scope,
+            type_decls: &self.core.types,
+            globals: &globals,
+            roots: &root_schemes,
+        })?;
         if inferred.defs.len() != 1 {
             return Err(Diagnostic::new(
                 span,
@@ -811,4 +795,41 @@ fn walk_expr(expr: &mut CoreExpr, visit: &mut impl FnMut(&mut CoreExpr)) {
         }
         _ => (),
     }
+}
+
+/// Read only module/import headers; language compilation belongs to Frontend.
+pub(crate) struct SourceHeader {
+    pub name: String,
+    pub imports: Vec<SourceImport>,
+}
+pub(crate) struct SourceImport {
+    pub module: String,
+}
+pub(crate) fn source_header(file: u32, source: &str) -> Result<SourceHeader> {
+    let forms = lexer::read(file, source)?;
+    let mut name = None;
+    let mut imports = Vec::new();
+    for form in forms {
+        if let lexer::SexpKind::List(_, parts) = &form.kind {
+            match parts.first().and_then(|part| part.atom()) {
+                Some("module") => {
+                    name = parts.get(1).and_then(|part| part.atom()).map(str::to_owned)
+                }
+                Some("import") => {
+                    if let Some(module) = parts.get(1).and_then(|part| part.atom()) {
+                        imports.push(SourceImport {
+                            module: module.to_owned(),
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(SourceHeader {
+        name: name.ok_or_else(|| {
+            Diagnostic::new(Span::new(file, 0, source.len()), "missing module header")
+        })?,
+        imports,
+    })
 }

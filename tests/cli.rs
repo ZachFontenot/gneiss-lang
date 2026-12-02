@@ -3,11 +3,34 @@ use std::{
     process::Command,
     sync::atomic::{AtomicUsize, Ordering},
 };
+// Each test thread owns its compiler cache and removes it on thread teardown.
+struct TestCache(std::path::PathBuf);
+impl TestCache {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "gneiss-cli-cache-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+}
+impl Drop for TestCache {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+thread_local! {
+    static CACHE: TestCache = TestCache::new();
+}
 fn gneiss_command() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_gneiss"));
     command
-        .env("GNEISS_NO_CACHE", "1")
-        .env_remove("GNEISS_CACHE_DIR")
+        .env("GNEISS_NO_CACHE", "0")
+        .env("GNEISS_CACHE_DIR", CACHE.with(|cache| cache.0.clone()))
+        .env_remove("GNEISS_FRONTEND")
         .env_remove("GNEISS_HOME")
         .env_remove("GNEISS_LIB");
     command
@@ -552,4 +575,78 @@ fn imported_parse_failures_retain_the_imported_source() {
             assert!(text.contains(part), "{part:?} missing from {text}");
         }
     }
+}
+
+#[test]
+fn p2_8_frontend_selection_and_entry_contract() {
+    let valid = File::new("(module cli) (define (main args) (vec-len args))");
+    for frontend in [None, Some("seed")] {
+        for operation in ["check", "run", "emit-core"] {
+            let mut command = gneiss_command();
+            command.arg(operation).arg(&valid.0);
+            if let Some(frontend) = frontend {
+                command.args(["--frontend", frontend]);
+            }
+            let output = command.output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            if operation == "emit-core" {
+                let core =
+                    gneiss::core::sexp::parse_core(0, std::str::from_utf8(&output.stdout).unwrap())
+                        .unwrap();
+                gneiss::core::verify::verify(&core).unwrap();
+            }
+        }
+    }
+    let invalid = File::new("(module cli)\n(define (main args) true)");
+    for frontend in ["self-hosted", "seed"] {
+        let output = gneiss_command()
+            .args(["check", "--frontend", frontend])
+            .arg(&invalid.0)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("TYPE MISMATCH"), "{stderr}");
+        assert!(
+            stderr.contains("Bool") && stderr.contains("Int"),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains(&format!("{}:2:1", invalid.0.display())),
+            "{stderr}"
+        );
+        assert!(stderr.contains("(define (main args) true)"), "{stderr}");
+    }
+    let output = gneiss_command()
+        .env("GNEISS_FRONTEND", "invalid")
+        .arg("check")
+        .arg(&valid.0)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr)
+        .contains("invalid frontend \"invalid\"; expected self-hosted or seed"));
+    let output = gneiss_command()
+        .env("GNEISS_FRONTEND", "invalid")
+        .args(["check", "--frontend", "seed"])
+        .arg(&valid.0)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let output = gneiss_command()
+        .args(["check", "--frontend", "invalid"])
+        .arg(&valid.0)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr)
+        .contains("invalid frontend \"invalid\"; expected self-hosted or seed"));
 }

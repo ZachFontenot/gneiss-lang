@@ -720,7 +720,12 @@ fn formatter_deep_structural_inputs_use_bounded_vm_frames() {
 
 fn cli(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_gneiss"))
-        .args(["run", "--root"])
+        .env_remove("GNEISS_FRONTEND")
+        .env_remove("GNEISS_HOME")
+        .env_remove("GNEISS_LIB")
+        .env_remove("GNEISS_CACHE_DIR")
+        .env("GNEISS_NO_CACHE", "1")
+        .args(["run", "--frontend", "seed", "--root"])
         .arg(root().join("compiler"))
         .arg("--root")
         .arg(root().join("tools"))

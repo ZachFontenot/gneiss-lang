@@ -241,7 +241,7 @@
                         append (directory-files-recursively
                                 (expand-file-name (concat "../" root) gneiss-test--dir)
                                 "\\.gneiss\\'"))))
-    (should (= (length files) 32))
+    (should (= (length files) 34))
     (dolist (file files)
       (with-temp-buffer
         (insert-file-contents file)

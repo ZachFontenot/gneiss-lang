@@ -587,7 +587,12 @@ fn compiler_cli_subprocess_and_import_root() {
     let _timing = Timing::new("compiler_cli_subprocess_and_import_root");
     let fixture = root().join("tests/fixtures/positive/p3.gneiss");
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_gneiss"))
-        .args(["run", "--root"])
+        .env_remove("GNEISS_FRONTEND")
+        .env_remove("GNEISS_HOME")
+        .env_remove("GNEISS_LIB")
+        .env_remove("GNEISS_CACHE_DIR")
+        .env("GNEISS_NO_CACHE", "1")
+        .args(["run", "--frontend", "seed", "--root"])
         .arg(root().join("compiler"))
         .arg("--root")
         .arg(root().join("tools"))
@@ -983,7 +988,7 @@ fn p2_service_metadata_matches_seed_and_source_spans() {
     .unwrap();
     verify::verify(&core).unwrap();
     let resolved = resolve::resolve_sources(&sources).unwrap();
-    let (modules, types) = gneiss::live::store::module_metadata(&resolved).unwrap();
+    let (modules, types) = gneiss::live::frontend::module_metadata(&resolved).unwrap();
     metadata_expect(metadata_field(response, "entry"), "\"\"");
     let source_items = resolved
         .sources

@@ -177,6 +177,7 @@ pub struct Candidate {
     pub status: CandidateStatus,
     pub sources: BTreeMap<String, String>,
     pub conditions: Vec<Condition>,
+    pub recovered_types: BTreeMap<TypeId, CoreTypeDecl>,
     pub root_plan: BTreeMap<String, RootPlan>,
     pub(super) edits: Vec<SourceEdit>,
 }
@@ -187,6 +188,7 @@ impl Candidate {
         self.edits = Vec::new();
         self.root_plan.clear();
         self.conditions = Vec::new();
+        self.recovered_types.clear();
     }
 }
 impl LiveSession {
@@ -200,6 +202,7 @@ impl LiveSession {
         &mut self,
         sources: BTreeMap<String, String>,
         conditions: Vec<Condition>,
+        recovered_types: BTreeMap<TypeId, CoreTypeDecl>,
     ) -> PublishOutcome {
         let id = CandidateId(self.next_candidate);
         self.next_candidate += 1;
@@ -224,6 +227,7 @@ impl LiveSession {
                 status: CandidateStatus::Open,
                 sources,
                 conditions: conditions.clone(),
+                recovered_types,
                 root_plan: BTreeMap::new(),
                 edits,
             },
@@ -241,7 +245,7 @@ impl LiveSession {
             .and_then(|m| m.path.clone())
             .or_else(|| {
                 candidate.sources.iter().find_map(|(path, source)| {
-                    parser::parse(0, source)
+                    source_header(0, source)
                         .ok()
                         .filter(|m| m.name == module)
                         .map(|_| path.clone())
@@ -249,17 +253,12 @@ impl LiveSession {
             })
             .unwrap_or_else(|| module.to_owned())
     }
-    fn replacement_scope(
-        &self,
-        candidate: &Candidate,
-        resolved: &resolve::Program,
-        core: &CoreProgram,
-    ) -> Result<Self> {
+    fn replacement_scope(&self, candidate: &Candidate, compiled: &CompiledProject) -> Result<Self> {
         let mut staged = self.clone();
-        let (modules, type_metadata) = module_metadata(resolved)?;
+        let core = &compiled.core;
         let mut generation = (*self.active_gen).clone();
-        generation.modules = modules;
-        generation.type_metadata = type_metadata;
+        generation.modules = compiled.modules.clone();
+        generation.type_metadata = compiled.type_metadata.clone();
         generation.types = core.types.iter().map(|t| (t.id, t.clone())).collect();
         generation.def_indices = core
             .defs
@@ -277,11 +276,10 @@ impl LiveSession {
     fn check_replacements(
         &self,
         candidate: &Candidate,
-        resolved: &resolve::Program,
-        core: &CoreProgram,
+        compiled: &CompiledProject,
     ) -> std::result::Result<(), RepairError> {
         let mut scope = self
-            .replacement_scope(candidate, resolved, core)
+            .replacement_scope(candidate, compiled)
             .map_err(RepairError::SpliceFailed)?;
         for (root, plan) in &candidate.root_plan {
             if !self.roots.contains_key(root) {
@@ -409,7 +407,6 @@ impl LiveSession {
                             "eval requires one expression",
                         ));
                     }
-                    parser::expr(&forms[0])?;
                     Ok(())
                 })();
                 parsed.map_err(|diagnostic| RepairError::InvalidReplacement {
@@ -481,10 +478,12 @@ impl LiveSession {
             RetryCommit { .. } => (),
         }
         let skipped = candidate.root_plan.keys().cloned().collect();
-        let (prepared, conditions) = analysis::analyze(self, &candidate.sources, &skipped);
+        let (prepared, conditions, recovered_types) =
+            analysis::analyze(self, &candidate.sources, &skipped);
         candidate.conditions = conditions.clone();
-        if let Some((resolved, core)) = &prepared {
-            self.check_replacements(&candidate, resolved, core)?;
+        candidate.recovered_types = recovered_types;
+        if let Some(compiled) = &prepared {
+            self.check_replacements(&candidate, compiled)?;
         }
         if committing {
             if !conditions.is_empty() {
@@ -493,12 +492,12 @@ impl LiveSession {
                     conditions,
                 });
             }
-            let (resolved, core) = prepared.expect("condition-free candidate has verified Core");
+            let compiled = prepared.expect("condition-free candidate has verified Core");
             let mut staged = self.clone();
             // Preserve old roots as GC roots during constant initialization. They are
             // removed from expression scope only after the generation is staged.
             let published = staged
-                .stage_publication(candidate.sources.clone(), resolved, core)
+                .stage_publication(candidate.sources.clone(), compiled)
                 .map_err(RepairError::RuntimeTrap)?;
             staged
                 .roots

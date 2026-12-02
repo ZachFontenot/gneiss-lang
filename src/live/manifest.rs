@@ -118,7 +118,10 @@ impl ManifestStore {
         Ok(())
     }
 
-    pub fn load(&self) -> Result<Option<LiveSession>, ManifestError> {
+    pub fn load(
+        &self,
+        frontend: Rc<dyn super::Frontend>,
+    ) -> Result<Option<LiveSession>, ManifestError> {
         self.cleanup_temps()?;
         let path = self.dir.join(MANIFEST);
         let text = match fs::read_to_string(&path) {
@@ -131,8 +134,8 @@ impl ManifestStore {
         };
         let parsed = lexer::read(0, &text).map_err(|error| corrupt(&path, error.message))?;
         let manifest = decode(&parsed).map_err(|message| corrupt(&path, message))?;
-        let mut session =
-            LiveSession::from_sources(manifest.sources).map_err(ManifestError::RestoreFailed)?;
+        let mut session = LiveSession::from_sources_with_frontend(manifest.sources, frontend)
+            .map_err(ManifestError::RestoreFailed)?;
         if session.active_gen.revisions != manifest.revisions {
             return Err(corrupt(
                 &path,
@@ -297,7 +300,10 @@ mod tests {
             .dir_sync_warning
             .unwrap()
             .contains("injected directory sync failure"));
-        let mut restored = store.load().unwrap().unwrap();
+        let mut restored = store
+            .load(Rc::new(super::super::SeedFrontend))
+            .unwrap()
+            .unwrap();
         assert_eq!(restored.active_gen.id, session.active_gen.id);
         assert_eq!(
             restored.eval(Some("app"), "(f 40)", None).unwrap().value,

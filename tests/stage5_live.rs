@@ -308,15 +308,19 @@ fn ln1_retained_evaluation_snapshot_dispatches_one_generation() {
 fn untrusted_frontend_is_verified_before_publication() {
     use gneiss::{
         core::ir::{CoreProgram, TypeScheme},
-        live::{Frontend, SeedFrontend},
+        live::{CompiledProject, EvalRequest, Frontend, PartialAnalysis, SeedFrontend},
     };
     use std::cell::Cell;
     struct Untrusted(Rc<Cell<bool>>);
     impl Frontend for Untrusted {
-        fn compile(&self, sources: &BTreeMap<String, String>) -> gneiss::diag::Result<CoreProgram> {
-            let mut program = SeedFrontend.compile(sources)?;
+        fn compile_project(
+            &self,
+            sources: &BTreeMap<String, String>,
+        ) -> gneiss::diag::Result<CompiledProject> {
+            let mut program = SeedFrontend.compile_project(sources)?;
             if self.0.get() {
                 let def = program
+                    .core
                     .defs
                     .iter_mut()
                     .find(|d| d.id.0 == "app.answer")
@@ -327,6 +331,16 @@ fn untrusted_frontend_is_verified_before_publication() {
                 };
             }
             Ok(program)
+        }
+        fn compile_eval(&self, req: &EvalRequest<'_>) -> gneiss::diag::Result<CoreProgram> {
+            SeedFrontend.compile_eval(req)
+        }
+        fn recover_project(
+            &self,
+            sources: &BTreeMap<String, String>,
+            fallback: &BTreeMap<gneiss::core::ir::DefId, TypeScheme>,
+        ) -> PartialAnalysis {
+            SeedFrontend.recover_project(sources, fallback)
         }
     }
     let corrupt = Rc::new(Cell::new(false));

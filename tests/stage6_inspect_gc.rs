@@ -33,7 +33,10 @@ fn ln6_manifest_recovers_last_commit_and_discards_interrupted_write() {
     let started = std::time::Instant::now();
     let dir = TempDir::new();
     let store = ManifestStore::new(&dir.0);
-    assert!(store.load().unwrap().is_none());
+    assert!(store
+        .load(std::rc::Rc::new(gneiss::live::SeedFrontend))
+        .unwrap()
+        .is_none());
     let mut session = LiveSession::from_sources(BTreeMap::from([(
         "app.gneiss".into(),
         "; Unicode and escapes: λ \\\n(module app)\n(define (f x) (+ x 1))\n".into(),
@@ -56,7 +59,10 @@ fn ln6_manifest_recovers_last_commit_and_discards_interrupted_write() {
     assert_eq!(fs::read_to_string(&manifest).unwrap(), committed);
     let interrupted = dir.0.join("manifest.gneiss-gen.tmp.99999.1");
     fs::write(&interrupted, "(gneiss-generation (version").unwrap();
-    let mut restored = store.load().unwrap().unwrap();
+    let mut restored = store
+        .load(std::rc::Rc::new(gneiss::live::SeedFrontend))
+        .unwrap()
+        .unwrap();
     assert!(!interrupted.exists());
     assert_eq!(restored.active_gen.id, GenId(2));
     assert_eq!(restored.active_gen.revisions, session.active_gen.revisions);
@@ -79,7 +85,7 @@ fn ln6_manifest_recovers_last_commit_and_discards_interrupted_write() {
         ("(gneiss-generation (version 1) (generation \"18446744073709551616\") (modules) (revisions))", "identity exceeds u64"),
     ] {
         fs::write(&manifest, source).unwrap();
-        match store.load() {
+        match store.load(std::rc::Rc::new(gneiss::live::SeedFrontend)) {
             Err(ManifestError::CorruptManifest { path, message }) => {
                 assert_eq!(path, manifest);
                 assert!(message.contains(reason), "{message}");
