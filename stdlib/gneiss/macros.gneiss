@@ -1,0 +1,75 @@
+(module gneiss.macros)
+(export cond when unless let-ok let-some and* or*)
+
+(define-syntax
+  cond
+  (syntax-rules
+    []
+    [(cond [:else body ...])
+      (let []
+        body
+        ...)]
+    [(cond [test body ...] rest ...)
+      (if test
+        (let []
+          body
+          ...)
+        (cond rest ...))]))
+(define-syntax
+  when
+  (syntax-rules
+    []
+    [(when test body ...)
+      (if test
+        (let []
+          body
+          ...)
+        ())]))
+(define-syntax
+  unless
+  (syntax-rules
+    []
+    [(unless test body ...)
+      (if test
+        ()
+        (let []
+          body
+          ...))]))
+(define-syntax
+  let-ok
+  (syntax-rules
+    []
+    [(let-ok [] body ...)
+      (let []
+        body
+        ...)]
+    [(let-ok [pat expr rest ...] body ...)
+      (match expr
+        [(Ok pat) (let-ok [rest ...] body ...)]
+        [(Err err) (Err err)])]))
+(define-syntax
+  let-some
+  (syntax-rules
+    []
+    [(let-some [] body ...)
+      (let []
+        body
+        ...)]
+    [(let-some [pat expr rest ...] body ...)
+      (match expr
+        [(Some pat) (let-some [rest ...] body ...)]
+        [None None])]))
+(define-syntax
+  and*
+  (syntax-rules
+    []
+    [(and*) true]
+    [(and* a) a]
+    [(and* a b rest ...) (and a (and* b rest ...))]))
+(define-syntax
+  or*
+  (syntax-rules
+    []
+    [(or*) false]
+    [(or* a) a]
+    [(or* a b rest ...) (or a (or* b rest ...))]))

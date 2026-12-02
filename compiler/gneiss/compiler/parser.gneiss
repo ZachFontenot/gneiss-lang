@@ -27,10 +27,14 @@
     [_ ""]))
 (define (atom s continuation)
   (match (reader.sexp-kind s)
+    [(reader.SexpAtom "...") (error s "unexpected ellipsis")]
+    [(reader.SexpKeyword _) (error s "unexpected keyword")]
     [(reader.SexpAtom n) (continuation n)]
     [_ (error s "expected identifier")]))
 (define (items paren s continuation)
   (match (reader.sexp-kind s)
+    [(reader.SexpKeyword _) (error s "unexpected keyword")]
+    [(reader.SexpAtom "...") (error s "unexpected ellipsis")]
     [(reader.SexpList d xs)
       (if (match d
             [reader.Paren paren]
@@ -175,6 +179,8 @@
     [(reader.LitString x) (core.LitString x)]))
 (define (type-atom s continuation)
   (match (reader.sexp-kind s)
+    [(reader.SexpKeyword _) (error s "unexpected keyword")]
+    [(reader.SexpAtom "...") (error s "unexpected ellipsis")]
     [(reader.SexpAtom n)
       (if (or (reserved n) (or (str= n "_") (str= n ":")))
         (error s "expected type")
@@ -281,6 +287,8 @@
   (define (finish k continuation)
     (continuation (ast.Pattern k (reader.sexp-span s))))
   (match (reader.sexp-kind s)
+    [(reader.SexpKeyword _) (error s "unexpected keyword")]
+    [(reader.SexpAtom "...") (error s "unexpected ellipsis")]
     [(reader.SexpAtom n)
       (if (str= n "_")
         (finish ast.PatWild continuation)
@@ -345,6 +353,8 @@
   (define (finish k continuation)
     (continuation (ast.Expr k (reader.sexp-span s))))
   (match (reader.sexp-kind s)
+    [(reader.SexpKeyword _) (error s "unexpected keyword")]
+    [(reader.SexpAtom "...") (error s "unexpected ellipsis")]
     [(reader.SexpLit v) (finish (ast.ExprLit (literal v)) continuation)]
     [(reader.SexpAtom n)
       (if (or (reserved n) (or (str= n "_") (str= n ":")))

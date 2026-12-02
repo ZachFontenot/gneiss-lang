@@ -63,6 +63,8 @@
         [(FlatNode item rest)
           (match (reader.cst-node-kind item)
             [(reader.CstAtom text) (go (FlatText text rest) width acc)]
+            [(reader.CstKeyword name)
+              (go (FlatText ":" (FlatText name rest)) width acc)]
             [(reader.CstLit value)
               (go (FlatText (literal-text value) rest) width acc)]
             [(reader.CstList delimiter nodes)
@@ -200,6 +202,7 @@
     [(Some node)
       (match (reader.cst-node-kind node)
         [(reader.CstAtom name) name]
+        [(reader.CstKeyword name) (str-concat ":" name)]
         [_ ""])]
     [None ""]))
 (define (body-column start head nodes)
@@ -300,6 +303,7 @@
       [(Node start bindings node rest)
         (match (reader.cst-node-kind node)
           [(reader.CstAtom text) (go rest (put text out))]
+          [(reader.CstKeyword name) (go rest (put name (put ":" out)))]
           [(reader.CstLit value) (go rest (put (literal-text value) out))]
           [(reader.CstMultilineString text)
             (go rest (put-multiline start text out))]

@@ -1,0 +1,1355 @@
+(module gneiss.compiler.expand)
+(import gneiss.compiler.syntax as syntax)
+(import gneiss.reader as reader)
+(import gneiss.span as span)
+(import gneiss.vec as vec)
+(import gneiss.list as list)
+(import gneiss.str-map as map)
+(import gneiss.str as str)
+(export
+  MacroRule
+  MacroDef
+  MacroEnv
+  ExpandState
+  ExpandResult
+  ExpandError
+  empty-env
+  insert-macro
+  initial-state
+  max-expansion-depth
+  max-expansion-steps
+  parse-define-syntax
+  expand-head
+  expand-syntax
+  expand-forms
+  prelude-macros)
+
+; Patterns and templates are compiled once. Sequence windows are indexes; all
+; recursive walks use tail calls and heap continuations rather than VM frames.
+(define-type Pattern
+  PWild
+  (PVar String)
+  (PAtom String syntax.ScopeSet)
+  (PKeyword String)
+  (PLit reader.Literal)
+  (PList reader.Delimiter [Pattern] Int Int Int))
+(define-type Template
+  (TPlain syntax.Syntax)
+  (TVar String)
+  (TList syntax.Syntax [TemplateItem]))
+(define-type TemplateItem
+  (TOnce Template)
+  (TRepeat Template Int))
+(define-record MacroRule
+  [pattern : Pattern]
+  [template : Template]
+  [variables : StrMap Int]
+  [names : [String]]
+  [drivers : IntMap [String]])
+(define-record MacroDef
+  [name : String]
+  [def-module : String]
+  [def-scope : Int]
+  [literals : StrMap syntax.ScopeSet]
+  [rules : [MacroRule]]
+  [span : span.Span])
+(define-record MacroEnv
+  [bindings : StrMap MacroDef]
+  [scope-bound : Int])
+(define-record ExpandState
+  [scope-id : Int]
+  [step-budget : Int]
+  [depth : Int])
+(define-record ExpandError
+  [span : span.Span]
+  [message : String]
+  [origin : [syntax.Origin]])
+(define-record ExpandResult
+  [state : ExpandState]
+  [syntax : syntax.Syntax])
+(define max-expansion-depth 256)
+(define max-expansion-steps 100000)
+(define empty-env (MacroEnv str-map-empty 0))
+(define initial-state (ExpandState 1 max-expansion-steps 0))
+(define (insert-macro macro env)
+  (MacroEnv
+    (str-map-insert (macro-def-name macro) macro (macro-env-bindings env))
+    (max-int (macro-env-scope-bound env) (macro-scope-bound macro))))
+(define (max-int left right)
+  (if (int> left right) left right))
+(define (scopes-bound scopes)
+  (let [entries (int-map-entries (syntax.scope-set-members scopes))]
+    (if (int= (vec-len entries) 0)
+      0
+      (let [(Pair id _) (vec-get (- (vec-len entries) 1) entries)]
+        (max-int 0 (+ id 1))))))
+(define (syntax-scope-bound node)
+  (define (loop work bound)
+    (match work
+      [list.Nil bound]
+      [(list.Cons node rest)
+        (match (syntax.syntax-kind node)
+          [(syntax.SynAtom _ scopes)
+            (loop rest (max-int bound (scopes-bound scopes)))]
+          [(syntax.SynList _ children)
+            (loop
+              (vec-fold (fn [work child] (list.Cons child work)) rest children)
+              bound)]
+          [_ (loop rest bound)])]))
+  (loop (list.Cons node list.Nil) 0))
+(define (template-scope-bound template)
+  (define (loop work bound)
+    (match work
+      [list.Nil bound]
+      [(list.Cons template rest)
+        (match template
+          [(TPlain node) (loop rest (max-int bound (syntax-scope-bound node)))]
+          [(TVar _) (loop rest bound)]
+          [(TList _ items)
+            (loop
+              (vec-fold
+                (fn [work item]
+                  (match item
+                    [(TOnce template) (list.Cons template work)]
+                    [(TRepeat template _) (list.Cons template work)]))
+                rest
+                items)
+              bound)])]))
+  (loop (list.Cons template list.Nil) 0))
+(define (macro-scope-bound macro)
+  (vec-fold
+    (fn [bound rule]
+      (max-int bound (template-scope-bound (macro-rule-template rule))))
+    (map.fold
+      (fn [bound _ scopes] (max-int bound (scopes-bound scopes)))
+      (max-int 0 (+ (macro-def-def-scope macro) 1))
+      (macro-def-literals macro))
+    (macro-def-rules macro)))
+(define (fresh-state env bound state)
+  (expand-state-with-scope-id
+    (max-int
+      (expand-state-scope-id state)
+      (max-int bound (macro-env-scope-bound env)))
+    state))
+(define (bad node message)
+  (Err
+    (ExpandError (syntax.syntax-span node) message (syntax.syntax-origin node))))
+(define (atom node)
+  (match (syntax.syntax-kind node)
+    [(syntax.SynAtom text _) text]
+    [_ ""]))
+(define (ellipsis? node) (str= (atom node) "..."))
+(define (delimiter=? left right)
+  (match left
+    [reader.Paren
+      (match right
+        [reader.Paren true]
+        [_ false])]
+    [reader.Bracket
+      (match right
+        [reader.Bracket true]
+        [_ false])]))
+(define (literal=? left right)
+  (match left
+    [(reader.LitInt a)
+      (match right
+        [(reader.LitInt b) (int= a b)]
+        [_ false])]
+    [(reader.LitBool a)
+      (match right
+        [(reader.LitBool b) (if a b (not b))]
+        [_ false])]
+    [(reader.LitChar a)
+      (match right
+        [(reader.LitChar b) (char= a b)]
+        [_ false])]
+    [(reader.LitString a)
+      (match right
+        [(reader.LitString b) (str= a b)]
+        [_ false])]))
+
+; A pattern list has at most one repeated item. The marker itself is excluded
+; from the compiled vector, and the repeated variable range is recorded once.
+(define (repetition-index nodes continuation)
+  (define (loop index found)
+    (if (int= index (vec-len nodes))
+      (continuation found)
+      (if (ellipsis? (vec-get index nodes))
+        (if (or (int= index 0) (int>= found 0))
+          (bad (vec-get index nodes) "invalid ellipsis in syntax-rules pattern")
+          (loop (+ index 1) (- index 1)))
+        (loop (+ index 1) found))))
+  (loop 0 -1))
+(define-record PatternState
+  [variables : StrMap Int]
+  [names : vec.VecBuilder String]
+  [count : Int])
+(define (compile-pattern literals depth node state continuation)
+  (match (syntax.syntax-kind node)
+    [(syntax.SynAtom name scopes)
+      (if (str= name "...")
+        (bad node "invalid ellipsis in syntax-rules pattern")
+        (if (str= name "_")
+          (continuation PWild state)
+          (match (str-map-get name literals)
+            [(Some scopes) (continuation (PAtom name scopes) state)]
+            [None
+              (match (str-map-get name (pattern-state-variables state))
+                [(Some _)
+                  (bad node "duplicate pattern variable in syntax-rules")]
+                [None
+                  (continuation
+                    (PVar name)
+                    (PatternState
+                      (str-map-insert
+                        name
+                        depth
+                        (pattern-state-variables state))
+                      (vec.builder-push name (pattern-state-names state))
+                      (+ 1 (pattern-state-count state))))])])))]
+    [(syntax.SynKeyword name) (continuation (PKeyword name) state)]
+    [(syntax.SynLit value) (continuation (PLit value) state)]
+    [(syntax.SynList delimiter nodes)
+      (repetition-index
+        nodes
+        (fn [repeat]
+          (compile-pattern-items
+            literals
+            depth
+            delimiter
+            nodes
+            repeat
+            0
+            -1
+            -1
+            vec.builder-empty
+            state
+            continuation)))]))
+(define (compile-pattern-items
+          literals
+          depth
+          delimiter
+          nodes
+          repeat
+          index
+          begin
+          end
+          out
+          state
+          continuation)
+  (if (int= index (vec-len nodes))
+    (continuation
+      (PList delimiter (vec.builder-finish out) repeat begin end)
+      state)
+    (let [repeated (int= index repeat)
+          begin (if repeated (pattern-state-count state) begin)]
+      (compile-pattern
+        literals
+        (if repeated (+ depth 1) depth)
+        (vec-get index nodes)
+        state
+        (fn [pattern state]
+          (compile-pattern-items
+            literals
+            depth
+            delimiter
+            nodes
+            repeat
+            (+ index (if repeated 2 1))
+            begin
+            (if repeated (pattern-state-count state) end)
+            (vec.builder-push pattern out)
+            state
+            continuation))))))
+
+; Each variable occurrence registers with its enclosing ellipses in one pass.
+; No template subtree is rescanned to discover repetition drivers.
+(define-record TemplateState
+  [next : Int]
+  [drivers : IntMap (StrMap Bool)])
+(define (register-drivers name active drivers)
+  (list.foldl
+    (fn [drivers id]
+      (let [members (match (int-map-get id drivers)
+                      [(Some members) members]
+                      [None str-map-empty])]
+        (int-map-insert id (str-map-insert name true members) drivers)))
+    drivers
+    active))
+(define (compile-template variables depth active node state continuation)
+  (match (syntax.syntax-kind node)
+    [(syntax.SynAtom name _)
+      (if (str= name "...")
+        (bad node "invalid ellipsis in syntax-rules template")
+        (match (str-map-get name variables)
+          [None (continuation (TPlain node) state)]
+          [(Some expected)
+            (if (int= expected depth)
+              (continuation
+                (TVar name)
+                (template-state-with-drivers
+                  (register-drivers name active (template-state-drivers state))
+                  state))
+              (bad node "pattern variable ellipsis depth mismatch"))]))]
+    [(syntax.SynList _ nodes)
+      (compile-template-items
+        variables
+        depth
+        active
+        node
+        nodes
+        0
+        vec.builder-empty
+        state
+        continuation)]
+    [_ (continuation (TPlain node) state)]))
+(define (compile-template-items
+          variables
+          depth
+          active
+          node
+          nodes
+          index
+          out
+          state
+          continuation)
+  (if (int= index (vec-len nodes))
+    (continuation (TList node (vec.builder-finish out)) state)
+    (let [child (vec-get index nodes)
+          repeated (and
+                     (int< (+ index 1) (vec-len nodes))
+                     (ellipsis? (vec-get (+ index 1) nodes)))
+          id (template-state-next state)
+          state (if repeated
+                  (TemplateState
+                    (+ id 1)
+                    (int-map-insert
+                      id
+                      str-map-empty
+                      (template-state-drivers state)))
+                  state)]
+      (compile-template
+        variables
+        (if repeated (+ depth 1) depth)
+        (if repeated (list.Cons id active) active)
+        child
+        state
+        (fn [template state]
+          (let [drivers (match (int-map-get id (template-state-drivers state))
+                          [(Some members) members]
+                          [None str-map-empty])]
+            (if (and repeated (int= (str-map-len drivers) 0))
+              (bad
+                child
+                "ellipsis template contains no repeated pattern variables")
+              (compile-template-items
+                variables
+                depth
+                active
+                node
+                nodes
+                (+ index (if repeated 2 1))
+                (vec.builder-push
+                  (if repeated
+                    (TRepeat template id)
+                    (TOnce template))
+                  out)
+                state
+                continuation))))))))
+(define (finish-drivers drivers)
+  (vec-fold
+    (fn [out entry]
+      (let [(Pair id names) entry]
+        (int-map-insert id (map.keys names) out)))
+    int-map-empty
+    (int-map-entries drivers)))
+(define (parse-clause name literals scope clause continuation)
+  (match (syntax.syntax-kind clause)
+    [(syntax.SynList reader.Bracket pair)
+      (if (int= (vec-len pair) 2)
+        (let [pattern (vec-get 0 pair)
+              template (vec-get 1 pair)]
+          (match (syntax.syntax-kind pattern)
+            [(syntax.SynList reader.Paren nodes)
+              (if (and
+                    (int> (vec-len nodes) 0)
+                    (or
+                      (str= (atom (vec-get 0 nodes)) name)
+                      (str= (atom (vec-get 0 nodes)) "_")))
+                (if (and (int> (vec-len nodes) 1) (ellipsis? (vec-get 1 nodes)))
+                  (bad
+                    (vec-get 1 nodes)
+                    "invalid ellipsis in syntax-rules pattern")
+                  (let [head (vec-get 0 nodes)
+                        wildcard (syntax.Syntax
+                                   (syntax.SynAtom "_" syntax.empty-scopes)
+                                   (syntax.syntax-span head)
+                                   (syntax.syntax-origin head))
+                        nodes (vec-from-fn
+                                (vec-len nodes)
+                                (fn [index]
+                                  (if (int= index 0)
+                                    wildcard
+                                    (vec-get index nodes))))
+                        pattern (syntax.syntax-with-kind
+                                  (syntax.SynList reader.Paren nodes)
+                                  pattern)]
+                    (compile-pattern
+                      literals
+                      0
+                      pattern
+                      (PatternState str-map-empty vec.builder-empty 0)
+                      (fn [compiled state]
+                        (compile-template
+                          (pattern-state-variables state)
+                          0
+                          list.Nil
+                          (syntax.add-scope scope template)
+                          (TemplateState 0 int-map-empty)
+                          (fn [template template-state]
+                            (continuation
+                              (MacroRule
+                                compiled
+                                template
+                                (pattern-state-variables state)
+                                (vec.builder-finish (pattern-state-names state))
+                                (finish-drivers
+                                  (template-state-drivers template-state))))))))))
+                (bad
+                  pattern
+                  "syntax-rules pattern must start with macro name or _"))]
+            [_ (bad pattern "expected syntax-rules pattern")]))
+        (bad clause "expected syntax-rules clause"))]
+    [_ (bad clause "expected syntax-rules clause")]))
+(define (identifier? name)
+  (define (loop index)
+    (if (int= index (str-byte-len name))
+      true
+      (and (not (int= (str-byte-at index name) 46)) (loop (+ index 1)))))
+  (and
+    (int> (str-byte-len name) 0)
+    (and
+      (match name
+        ["_" false]
+        [":" false]
+        ["->" false]
+        ["..." false]
+        ["module" false]
+        ["import" false]
+        ["export" false]
+        ["as" false]
+        ["define" false]
+        ["define-fn" false]
+        ["define-type" false]
+        ["define-record" false]
+        ["decl" false]
+        ["fn" false]
+        ["let" false]
+        ["if" false]
+        ["match" false]
+        ["and" false]
+        ["or" false]
+        ["~>" false]
+        [_ true])
+      (loop 0))))
+(define (macro-name? name)
+  (and
+    (identifier? name)
+    (let [byte (str-byte-at 0 name)]
+      (not (and (int>= byte 65) (int<= byte 90))))))
+(define (parse-literals nodes continuation)
+  (define (loop index out)
+    (if (int= index (vec-len nodes))
+      (continuation out)
+      (let [node (vec-get index nodes)]
+        (match (syntax.syntax-kind node)
+          [(syntax.SynAtom name scopes)
+            (if (not (identifier? name))
+              (bad node "invalid syntax-rules literal")
+              (loop (+ index 1) (str-map-insert name scopes out)))]
+          [(syntax.SynKeyword _) (loop (+ index 1) out)]
+          [_ (bad node "invalid syntax-rules literal")]))))
+  (loop 0 str-map-empty))
+(define (parse-rules owner-module scope name form rules literals)
+  (define (loop index out)
+    (if (int= index (vec-len rules))
+      (Ok
+        (MacroDef
+          name
+          owner-module
+          scope
+          literals
+          (vec.builder-finish out)
+          (syntax.syntax-span form)))
+      (parse-clause
+        name
+        literals
+        scope
+        (vec-get index rules)
+        (fn [rule] (loop (+ index 1) (vec.builder-push rule out))))))
+  (loop 2 vec.builder-empty))
+(decl
+  parse-define-syntax
+  :
+  String
+  ->
+  Int
+  ->
+  syntax.Syntax
+  ->
+  Result
+  ExpandError
+  MacroDef)
+(define (parse-define-syntax owner-module scope form)
+  (match (syntax.syntax-kind form)
+    [(syntax.SynList reader.Paren nodes)
+      (if (and
+            (int= (vec-len nodes) 3)
+            (str= (atom (vec-get 0 nodes)) "define-syntax"))
+        (let [name-node (vec-get 1 nodes)
+              name (atom name-node)
+              rules-node (vec-get 2 nodes)]
+          (if (not (macro-name? name))
+            (bad name-node "expected macro name")
+            (match (syntax.syntax-kind rules-node)
+              [(syntax.SynList reader.Paren rules)
+                (if (and
+                      (int>= (vec-len rules) 3)
+                      (str= (atom (vec-get 0 rules)) "syntax-rules"))
+                  (match (syntax.syntax-kind (vec-get 1 rules))
+                    [(syntax.SynList reader.Bracket literals)
+                      (parse-literals
+                        literals
+                        (fn [literals]
+                          (parse-rules
+                            owner-module
+                            scope
+                            name
+                            form
+                            rules
+                            literals)))]
+                    [_
+                      (bad
+                        (vec-get 1 rules)
+                        "expected syntax-rules literal list")])
+                  (bad rules-node "syntax-rules requires at least one clause"))]
+              [_ (bad rules-node "expected syntax-rules")])))
+        (bad form "expected define-syntax"))]
+    [_ (bad form "expected define-syntax")]))
+
+(define-type Capture
+  (Captured syntax.Syntax)
+  (Repeated [Capture]))
+(define (empty-repetitions names begin end)
+  (define (loop index out)
+    (if (int= index end)
+      out
+      (loop
+        (+ index 1)
+        (str-map-insert (vec-get index names) vec.builder-empty out))))
+  (loop begin str-map-empty))
+(define (append-repetitions bindings builders)
+  (map.fold
+    (fn [out name captured]
+      (let [builder (match (str-map-get name out)
+                      [(Some builder) builder]
+                      [None vec.builder-empty])]
+        (str-map-insert name (vec.builder-push captured builder) out)))
+    builders
+    bindings))
+(define (finish-repetitions builders bindings)
+  (map.fold
+    (fn [out name builder]
+      (str-map-insert name (Repeated (vec.builder-finish builder)) out))
+    bindings
+    builders))
+(define (match-pattern intro names pattern node bindings continuation)
+  (match pattern
+    [PWild (continuation bindings)]
+    [(PVar name) (continuation (str-map-insert name (Captured node) bindings))]
+    [(PAtom name scopes)
+      (match (syntax.syntax-kind node)
+        [(syntax.SynAtom actual actual-scopes)
+          (if (and
+                (str= name actual)
+                (syntax.scopes-eq?
+                  scopes
+                  (syntax.scopes-flip intro actual-scopes)))
+            (continuation bindings)
+            None)]
+        [_ None])]
+    [(PKeyword name)
+      (match (syntax.syntax-kind node)
+        [(syntax.SynKeyword actual)
+          (if (str= name actual)
+            (continuation bindings)
+            None)]
+        [_ None])]
+    [(PLit value)
+      (match (syntax.syntax-kind node)
+        [(syntax.SynLit actual)
+          (if (literal=? value actual)
+            (continuation bindings)
+            None)]
+        [_ None])]
+    [(PList delimiter patterns repeat begin end)
+      (match (syntax.syntax-kind node)
+        [(syntax.SynList actual nodes)
+          (let [count (- (vec-len nodes) (- (vec-len patterns) 1))]
+            (if (and
+                  (delimiter=? delimiter actual)
+                  (if (int< repeat 0)
+                    (int= (vec-len nodes) (vec-len patterns))
+                    (int>= count 0)))
+              (match-items
+                intro
+                names
+                patterns
+                nodes
+                repeat
+                begin
+                end
+                count
+                0
+                0
+                bindings
+                continuation)
+              None))]
+        [_ None])]))
+(define (match-items
+          intro
+          names
+          patterns
+          nodes
+          repeat
+          begin
+          end
+          count
+          pattern-index
+          node-index
+          bindings
+          continuation)
+  (if (int= pattern-index (vec-len patterns))
+    (continuation bindings)
+    (if (int= pattern-index repeat)
+      (match-repeated
+        intro
+        names
+        (vec-get pattern-index patterns)
+        nodes
+        node-index
+        count
+        0
+        (empty-repetitions names begin end)
+        (fn [builders]
+          (match-items
+            intro
+            names
+            patterns
+            nodes
+            repeat
+            begin
+            end
+            count
+            (+ pattern-index 1)
+            (+ node-index count)
+            (finish-repetitions builders bindings)
+            continuation)))
+      (match-pattern
+        intro
+        names
+        (vec-get pattern-index patterns)
+        (vec-get node-index nodes)
+        bindings
+        (fn [bindings]
+          (match-items
+            intro
+            names
+            patterns
+            nodes
+            repeat
+            begin
+            end
+            count
+            (+ pattern-index 1)
+            (+ node-index 1)
+            bindings
+            continuation))))))
+(define (match-repeated
+          intro
+          names
+          pattern
+          nodes
+          start
+          count
+          index
+          builders
+          continuation)
+  (if (int= index count)
+    (continuation builders)
+    (match-pattern
+      intro
+      names
+      pattern
+      (vec-get (+ start index) nodes)
+      str-map-empty
+      (fn [bindings]
+        (match-repeated
+          intro
+          names
+          pattern
+          nodes
+          start
+          count
+          (+ index 1)
+          (append-repetitions bindings builders)
+          continuation)))))
+
+(define (introduced macro call node)
+  (let [origin (syntax.Origin
+                 (syntax.syntax-span call)
+                 (macro-def-name macro)
+                 (syntax.syntax-span node))
+        origins (vec-fold
+                  (fn [out value] (vec.builder-push value out))
+                  (vec.builder-push origin vec.builder-empty)
+                  (syntax.syntax-origin call))
+        origins (vec-fold
+                  (fn [out value] (vec.builder-push value out))
+                  origins
+                  (syntax.syntax-origin node))]
+    (syntax.syntax-with-origin (vec.builder-finish origins) node)))
+(define (repetition-length call names bindings continuation)
+  (define (loop index length)
+    (if (int= index (vec-len names))
+      (continuation length)
+      (match (str-map-get (vec-get index names) bindings)
+        [(Some (Repeated values))
+          (let [current (vec-len values)]
+            (if (or (int< length 0) (int= length current))
+              (loop (+ index 1) current)
+              (bad call "mismatched ellipsis repetition lengths")))]
+        [_ (bad call "pattern variable ellipsis depth mismatch")])))
+  (loop 0 -1))
+(define (narrow-captures index names bindings)
+  (vec-fold
+    (fn [out name]
+      (match (str-map-get name bindings)
+        [(Some (Repeated values))
+          (str-map-insert name (vec-get index values) out)]
+        [_ out]))
+    bindings
+    names))
+(define (transcribe macro call drivers bindings template continuation)
+  (match template
+    [(TPlain node) (continuation (introduced macro call node))]
+    [(TVar name)
+      (match (str-map-get name bindings)
+        [(Some (Captured node)) (continuation node)]
+        [_ (bad call "pattern variable ellipsis depth mismatch")])]
+    [(TList node items)
+      (transcribe-items
+        macro
+        call
+        drivers
+        bindings
+        items
+        0
+        vec.builder-empty
+        (fn [children]
+          (match (syntax.syntax-kind node)
+            [(syntax.SynList delimiter _)
+              (continuation
+                (introduced
+                  macro
+                  call
+                  (syntax.syntax-with-kind
+                    (syntax.SynList delimiter children)
+                    node)))]
+            [_ (panic "template list invariant")])))]))
+(define (transcribe-items
+          macro
+          call
+          drivers
+          bindings
+          items
+          index
+          out
+          continuation)
+  (if (int= index (vec-len items))
+    (continuation (vec.builder-finish out))
+    (match (vec-get index items)
+      [(TOnce template)
+        (transcribe
+          macro
+          call
+          drivers
+          bindings
+          template
+          (fn [node]
+            (transcribe-items
+              macro
+              call
+              drivers
+              bindings
+              items
+              (+ index 1)
+              (vec.builder-push node out)
+              continuation)))]
+      [(TRepeat template id)
+        (let [names (match (int-map-get id drivers)
+                      [(Some names) names]
+                      [None (panic "template driver invariant")])]
+          (repetition-length
+            call
+            names
+            bindings
+            (fn [count]
+              (transcribe-repeated
+                macro
+                call
+                drivers
+                bindings
+                template
+                names
+                count
+                0
+                out
+                (fn [out]
+                  (transcribe-items
+                    macro
+                    call
+                    drivers
+                    bindings
+                    items
+                    (+ index 1)
+                    out
+                    continuation))))))])))
+(define (transcribe-repeated
+          macro
+          call
+          drivers
+          bindings
+          template
+          names
+          count
+          index
+          out
+          continuation)
+  (if (int= index count)
+    (continuation out)
+    (transcribe
+      macro
+      call
+      drivers
+      (narrow-captures index names bindings)
+      template
+      (fn [node]
+        (transcribe-repeated
+          macro
+          call
+          drivers
+          bindings
+          template
+          names
+          count
+          (+ index 1)
+          (vec.builder-push node out)
+          continuation)))))
+(define (outer-location node)
+  (let [origins (syntax.syntax-origin node)]
+    (if (int= (vec-len origins) 0)
+      (syntax.syntax-span node)
+      (syntax.origin-call-span (vec-get (- (vec-len origins) 1) origins)))))
+(define (limit-error node message)
+  (Err (ExpandError (outer-location node) message (syntax.syntax-origin node))))
+(define (apply-macro macro state call)
+  (if (int<= (expand-state-step-budget state) 0)
+    (limit-error call "macro expansion step limit exceeded")
+    (if (int>= (expand-state-depth state) max-expansion-depth)
+      (limit-error call "macro expansion depth limit exceeded")
+      (let [intro (expand-state-scope-id state)
+            input (syntax.flip-scope intro call)
+            rules (macro-def-rules macro)
+            next (ExpandState
+                   (+ intro 1)
+                   (- (expand-state-step-budget state) 1)
+                   (+ (expand-state-depth state) 1))]
+        (define (loop index)
+          (if (int= index (vec-len rules))
+            (bad call "no matching syntax-rules clause")
+            (let [rule (vec-get index rules)]
+              (match (match-pattern
+                       intro
+                       (macro-rule-names rule)
+                       (macro-rule-pattern rule)
+                       input
+                       str-map-empty
+                       Some)
+                [None (loop (+ index 1))]
+                [(Some bindings)
+                  (transcribe
+                    macro
+                    call
+                    (macro-rule-drivers rule)
+                    bindings
+                    (macro-rule-template rule)
+                    (fn [output]
+                      (Ok
+                        (Pair true (Pair next (syntax.flip-scope intro output))))))]))))
+        (loop 0)))))
+(decl
+  expand-head
+  :
+  MacroEnv
+  ->
+  ExpandState
+  ->
+  syntax.Syntax
+  ->
+  Result
+  ExpandError
+  (Pair Bool (Pair ExpandState syntax.Syntax)))
+(define (head-macro env node)
+  (match (syntax.syntax-kind node)
+    [(syntax.SynList reader.Paren nodes)
+      (if (int= (vec-len nodes) 0)
+        None
+        (str-map-get (atom (vec-get 0 nodes)) (macro-env-bindings env)))]
+    [_ None]))
+(define (expand-head env state node)
+  (match (head-macro env node)
+    [None (Ok (Pair false (Pair state node)))]
+    [(Some macro)
+      (apply-macro macro (fresh-state env (syntax-scope-bound node) state) node)]))
+(define (expand-head-ready env state node)
+  (match (head-macro env node)
+    [None (Ok (Pair false (Pair state node)))]
+    [(Some macro) (apply-macro macro state node)]))
+
+; Local bindings keep the scopes of their binding identifiers. A binding with
+; caller scopes cannot shadow a definition-site identifier introduced by a macro.
+(define (binder-name? name)
+  (and
+    (int> (str-byte-len name) 0)
+    (and
+      (not (str= name "_"))
+      (let [byte (str-byte-at 0 name)]
+        (and
+          (not (and (int>= byte 65) (int<= byte 90)))
+          (and (not (str= name ":")) (not (str= name "..."))))))))
+(define (scope-key scopes)
+  (str.builder-finish
+    (vec-fold
+      (fn [out entry]
+        (let [(Pair id _) entry]
+          (str.builder-push "," (str.builder-push (int->str id) out))))
+      str.builder-empty
+      (int-map-entries (syntax.scope-set-members scopes)))))
+(define (bind-name name scopes locals)
+  (let [bound (match (str-map-get name locals)
+                [(Some bound) bound]
+                [None str-map-empty])]
+    (str-map-insert name (str-map-insert (scope-key scopes) true bound) locals)))
+(define (bind-pattern pattern locals)
+  (define (loop work locals)
+    (match work
+      [list.Nil locals]
+      [(list.Cons node rest)
+        (match (syntax.syntax-kind node)
+          [(syntax.SynAtom name scopes)
+            (loop
+              rest
+              (if (binder-name? name)
+                (bind-name name scopes locals)
+                locals))]
+          [(syntax.SynList delimiter nodes)
+            (let [start (match delimiter
+                          [reader.Paren 1]
+                          [reader.Bracket 0])
+                  end (if (and
+                            (int= (vec-len nodes) 3)
+                            (str= (atom (vec-get 1 nodes)) ":"))
+                        1
+                        (vec-len nodes))]
+              (define (push index stack)
+                (if (int< index start)
+                  stack
+                  (push (- index 1) (list.Cons (vec-get index nodes) stack))))
+              (loop (push (- end 1) rest) locals))]
+          [_ (loop rest locals)])]))
+  (loop (list.Cons pattern list.Nil) locals))
+(define (bind-atom node locals)
+  (match (syntax.syntax-kind node)
+    [(syntax.SynAtom name scopes) (bind-name name scopes locals)]
+    [_ locals]))
+(define (definition-binding node locals)
+  (match (syntax.syntax-kind node)
+    [(syntax.SynList reader.Paren nodes)
+      (if (int>= (vec-len nodes) 2)
+        (let [head (atom (vec-get 0 nodes))
+              target (vec-get 1 nodes)]
+          (if (or (str= head "define") (str= head "define-fn"))
+            (match (syntax.syntax-kind target)
+              [(syntax.SynList _ names)
+                (if (int> (vec-len names) 0)
+                  (bind-atom (vec-get 0 names) locals)
+                  locals)]
+              [_ (bind-atom target locals)])
+            locals))
+        locals)]
+    [_ locals]))
+(define (body-bindings nodes start locals)
+  (define (loop index locals)
+    (if (int= index (vec-len nodes))
+      locals
+      (loop (+ index 1) (definition-binding (vec-get index nodes) locals))))
+  (loop start locals))
+(define (head-shadowed? locals node)
+  (match (syntax.syntax-kind node)
+    [(syntax.SynList reader.Paren nodes)
+      (if (int= (vec-len nodes) 0)
+        false
+        (match (syntax.syntax-kind (vec-get 0 nodes))
+          [(syntax.SynAtom name scopes)
+            (match (str-map-get name locals)
+              [None false]
+              [(Some bound)
+                (match (str-map-get (scope-key scopes) bound)
+                  [(Some _) true]
+                  [None false])])]
+          [_ false]))]
+    [_ false]))
+(define (prefix-builder nodes count)
+  (define (loop index out)
+    (if (int= index count)
+      out
+      (loop (+ index 1) (vec.builder-push (vec-get index nodes) out))))
+  (loop 0 vec.builder-empty))
+(define (with-children node children)
+  (match (syntax.syntax-kind node)
+    [(syntax.SynList delimiter _)
+      (syntax.syntax-with-kind (syntax.SynList delimiter children) node)]
+    [_ node]))
+(define (expand-node env locals state node continuation)
+  (let [depth (expand-state-depth state)
+        step (if (head-shadowed? locals node)
+               (Ok (Pair false (Pair state node)))
+               (expand-head-ready env state node))]
+    (match step
+      [(Err error) (Err error)]
+      [(Ok (Pair changed (Pair state node)))
+        (if changed
+          (expand-node
+            env
+            locals
+            state
+            node
+            (fn [state node]
+              (continuation (expand-state-with-depth depth state) node)))
+          (expand-children env locals state node continuation))])))
+(define (expand-items env locals state nodes index out continuation)
+  (if (int= index (vec-len nodes))
+    (continuation state (vec.builder-finish out))
+    (expand-node
+      env
+      locals
+      state
+      (vec-get index nodes)
+      (fn [state node]
+        (expand-items
+          env
+          locals
+          state
+          nodes
+          (+ index 1)
+          (vec.builder-push node out)
+          continuation)))))
+(define (expand-body env locals state node nodes start out continuation)
+  (expand-items
+    env
+    (body-bindings nodes start locals)
+    state
+    nodes
+    start
+    out
+    (fn [state children] (continuation state (with-children node children)))))
+(define (bind-parameters nodes start locals)
+  (define (loop index locals)
+    (if (int= index (vec-len nodes))
+      locals
+      (loop (+ index 1) (bind-pattern (vec-get index nodes) locals))))
+  (loop start locals))
+(define (expand-function env locals state node nodes continuation)
+  (let [params (vec-get 1 nodes)
+        locals (match (syntax.syntax-kind params)
+                 [(syntax.SynList _ params) (bind-parameters params 0 locals)]
+                 [_ (bind-pattern params locals)])]
+    (expand-body
+      env
+      locals
+      state
+      node
+      nodes
+      2
+      (prefix-builder nodes 2)
+      continuation)))
+(define (expand-definition env locals state node nodes continuation)
+  (let [target (vec-get 1 nodes)
+        locals (definition-binding node locals)
+        locals (match (syntax.syntax-kind target)
+                 [(syntax.SynList _ params) (bind-parameters params 1 locals)]
+                 [_ locals])]
+    (expand-body
+      env
+      locals
+      state
+      node
+      nodes
+      2
+      (prefix-builder nodes 2)
+      continuation)))
+(define (expand-let-bindings env locals state bindings index out continuation)
+  (if (int>= index (vec-len bindings))
+    (continuation locals state (vec.builder-finish out))
+    (if (int= (+ index 1) (vec-len bindings))
+      (continuation
+        locals
+        state
+        (vec.builder-finish (vec.builder-push (vec-get index bindings) out)))
+      (let [pattern (vec-get index bindings)]
+        (expand-node
+          env
+          locals
+          state
+          (vec-get (+ index 1) bindings)
+          (fn [state rhs]
+            (expand-let-bindings
+              env
+              (bind-pattern pattern locals)
+              state
+              bindings
+              (+ index 2)
+              (vec.builder-push rhs (vec.builder-push pattern out))
+              continuation)))))))
+(define (expand-let env locals state node nodes continuation)
+  (let [binding-node (vec-get 1 nodes)]
+    (match (syntax.syntax-kind binding-node)
+      [(syntax.SynList reader.Bracket bindings)
+        (expand-let-bindings
+          env
+          locals
+          state
+          bindings
+          0
+          vec.builder-empty
+          (fn [locals state bindings]
+            (expand-body
+              env
+              locals
+              state
+              node
+              nodes
+              2
+              (vec.builder-push
+                (with-children binding-node bindings)
+                (vec.builder-push (vec-get 0 nodes) vec.builder-empty))
+              continuation)))]
+      [_
+        (expand-body
+          env
+          locals
+          state
+          node
+          nodes
+          2
+          (prefix-builder nodes 2)
+          continuation)])))
+(define (expand-clauses
+          env
+          locals
+          state
+          clauses
+          index
+          out
+          function?
+          continuation)
+  (if (int= index (vec-len clauses))
+    (continuation state (vec.builder-finish out))
+    (let [clause (vec-get index clauses)]
+      (match (syntax.syntax-kind clause)
+        [(syntax.SynList reader.Bracket children)
+          (if (int> (vec-len children) 0)
+            (let [pattern (vec-get 0 children)
+                  clause-locals (if function?
+                                  (match (syntax.syntax-kind pattern)
+                                    [(syntax.SynList _ patterns)
+                                      (bind-parameters patterns 0 locals)]
+                                    [_ (bind-pattern pattern locals)])
+                                  (bind-pattern pattern locals))]
+              (expand-body
+                env
+                clause-locals
+                state
+                clause
+                children
+                1
+                (prefix-builder children 1)
+                (fn [state clause]
+                  (expand-clauses
+                    env
+                    locals
+                    state
+                    clauses
+                    (+ index 1)
+                    (vec.builder-push clause out)
+                    function?
+                    continuation))))
+            (expand-clauses
+              env
+              locals
+              state
+              clauses
+              (+ index 1)
+              (vec.builder-push clause out)
+              function?
+              continuation))]
+        [_
+          (expand-clauses
+            env
+            locals
+            state
+            clauses
+            (+ index 1)
+            (vec.builder-push clause out)
+            function?
+            continuation)]))))
+(define (expand-children env locals state node continuation)
+  (match (syntax.syntax-kind node)
+    [(syntax.SynList delimiter nodes)
+      (let [count (vec-len nodes)
+            head (if (and (delimiter=? delimiter reader.Paren) (int> count 0))
+                   (atom (vec-get 0 nodes))
+                   "")]
+        (if (int>= count 2)
+          (match head
+            ["fn" (expand-function env locals state node nodes continuation)]
+            ["let" (expand-let env locals state node nodes continuation)]
+            ["define"
+              (expand-definition env locals state node nodes continuation)]
+            ["define-fn"
+              (expand-clauses
+                env
+                (definition-binding node locals)
+                state
+                nodes
+                2
+                (prefix-builder nodes 2)
+                true
+                (fn [state children]
+                  (continuation state (with-children node children))))]
+            ["match"
+              (expand-node
+                env
+                locals
+                state
+                (vec-get 1 nodes)
+                (fn [state value]
+                  (expand-clauses
+                    env
+                    locals
+                    state
+                    nodes
+                    2
+                    (vec.builder-push
+                      value
+                      (vec.builder-push (vec-get 0 nodes) vec.builder-empty))
+                    false
+                    (fn [state children]
+                      (continuation state (with-children node children))))))]
+            ["define-syntax" (continuation state node)]
+            [_
+              (expand-items
+                env
+                locals
+                state
+                nodes
+                0
+                vec.builder-empty
+                (fn [state children]
+                  (continuation state (with-children node children))))])
+          (expand-items
+            env
+            locals
+            state
+            nodes
+            0
+            vec.builder-empty
+            (fn [state children]
+              (continuation state (with-children node children))))))]
+    [_ (continuation state node)]))
+(decl
+  expand-syntax
+  :
+  MacroEnv
+  ->
+  ExpandState
+  ->
+  syntax.Syntax
+  ->
+  Result
+  ExpandError
+  (Pair ExpandState syntax.Syntax))
+(define (expand-syntax env state node)
+  (expand-node
+    env
+    str-map-empty
+    (fresh-state env (syntax-scope-bound node) state)
+    node
+    (fn [state node] (Ok (Pair state node)))))
+(decl
+  expand-forms
+  :
+  MacroEnv
+  ->
+  ExpandState
+  ->
+  [syntax.Syntax]
+  ->
+  Result
+  ExpandError
+  (Pair ExpandState [syntax.Syntax]))
+(define (expand-forms env state nodes)
+  (expand-items
+    env
+    (body-bindings nodes 0 str-map-empty)
+    (fresh-state
+      env
+      (vec-fold
+        (fn [bound node] (max-int bound (syntax-scope-bound node)))
+        0
+        nodes)
+      state)
+    nodes
+    0
+    vec.builder-empty
+    (fn [state nodes] (Ok (Pair state nodes)))))
+
+; Kept byte-for-byte in meaning with stdlib/gneiss/macros.gneiss. This constant
+; is read once at module initialization, never on the expansion hot path.
+(define prelude-source
+  "(define-syntax cond (syntax-rules [] [(cond [:else body ...]) (let [] body ...)] [(cond [test body ...] rest ...) (if test (let [] body ...) (cond rest ...))]))\n(define-syntax when (syntax-rules [] [(when test body ...) (if test (let [] body ...) ())]))\n(define-syntax unless (syntax-rules [] [(unless test body ...) (if test () (let [] body ...))]))\n(define-syntax let-ok (syntax-rules [] [(let-ok [] body ...) (let [] body ...)] [(let-ok [pat expr rest ...] body ...) (match expr [(Ok pat) (let-ok [rest ...] body ...)] [(Err err) (Err err)])]))\n(define-syntax let-some (syntax-rules [] [(let-some [] body ...) (let [] body ...)] [(let-some [pat expr rest ...] body ...) (match expr [(Some pat) (let-some [rest ...] body ...)] [None None])]))\n(define-syntax and* (syntax-rules [] [(and*) true] [(and* a) a] [(and* a b rest ...) (and a (and* b rest ...))]))\n(define-syntax or* (syntax-rules [] [(or*) false] [(or* a) a] [(or* a b rest ...) (or a (or* b rest ...))]))")
+(define prelude-macros
+  (match (reader.read 0 prelude-source)
+    [(Err _) (panic "prelude macro reader invariant")]
+    [(Ok forms)
+      (vec-fold
+        (fn [env form]
+          (match (parse-define-syntax
+                   "gneiss.macros"
+                   -1
+                   (syntax.from-sexp form))
+            [(Err _) (panic "prelude macro definition invariant")]
+            [(Ok macro) (insert-macro macro env)]))
+        empty-env
+        forms)]))

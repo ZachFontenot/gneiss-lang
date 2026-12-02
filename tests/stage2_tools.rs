@@ -85,6 +85,7 @@ const HARNESS: &str = r##"(module test)
   (io-print (str-concat (span-text (r.sexp-span x)) " "))
   (match (r.sexp-kind x)
     [(r.SexpAtom a) (io-println (str-concat "atom " a))]
+    [(r.SexpKeyword k) (io-println (str-concat "keyword " k))]
     [(r.SexpLit lit)
       (io-println (match lit
         [(r.LitInt n) (str-concat "int " (int->str n))]
@@ -181,7 +182,14 @@ fn s2_p5_reader_matches_rust_including_every_node_span() {
             fs::read_to_string(root().join(format!("tests/fixtures/positive/p{i}.gneiss"))).unwrap()
         })
         .collect();
-    inputs.extend(modules().iter().map(|p| fs::read_to_string(p).unwrap()));
+    // The macro prelude deliberately uses post-Stage-0 syntax; its reader and
+    // formatter coverage lives in box1_macros_unit.
+    inputs.extend(
+        modules()
+            .iter()
+            .filter(|p| !p.ends_with("stdlib/gneiss/macros.gneiss"))
+            .map(|p| fs::read_to_string(p).unwrap()),
+    );
     inputs.push(r##"-9223372036854775808 9223372036854775807 1_000 #\λ #\😀 #\space #\newline #\tab #\return #\\ #\u{1f600} "a\n\r\t\0\"\\λ\u{1f600}" ~~ $$ && || ^^ %% a~$&|^% math./ x.y.Some () true false _ : ->"##.into());
     inputs.push("; CRLF\r\n[#\\; #\\( #\\) #\\[ #\\] a b] ; eof".into());
     inputs.push(sexp::format_core(&checked(
@@ -196,6 +204,116 @@ fn s2_p5_reader_matches_rust_including_every_node_span() {
         }
     }
 }
+#[test]
+fn box1_keywords_and_ellipsis_preserve_kind_and_exact_spans() {
+    let source = ":when :else ... : :aZ9-_?!";
+    let expected = "37:0..5 keyword when\n37:6..11 keyword else\n37:12..15 atom ...\n37:16..17 atom :\n37:18..26 keyword aZ9-_?!\n";
+    for mode in ["read", "cst"] {
+        let (code, vm) = run(mode, source);
+        assert_eq!(code, 0, "{}", vm.stdout);
+        assert_eq!(vm.stdout, expected);
+        for bad in [":Foo", ":123", "::", ":a.b", ":a+b", ":a/", ":aλ"] {
+            let source = format!("; λ\n  {bad}");
+            let (code, vm) = run(mode, &source);
+            assert_eq!(code, 1, "{source:?}");
+            let (span, rendered) = vm.stdout.split_once('\n').unwrap();
+            assert_eq!(span, format!("37:7..{}", 7 + bad.len()));
+            assert!(rendered.contains("invalid keyword"), "{rendered}");
+        }
+    }
+}
+
+#[test]
+fn box1_keyword_and_ellipsis_formatting_is_idempotent() {
+    for source in [
+        "(cond [:else body ...])",
+        "(:keyword :when :else ... :)",
+        "(define-syntax when (syntax-rules [] [(when test body ...) (if test (let [] body ...) ())]))",
+        "(cond [condition-with-a-long-name body-with-a-long-name ...] [:else alternate-body-with-a-long-name ...])",
+    ] {
+        let formatted = format(source);
+        assert_eq!(format(&formatted), formatted);
+        let (code, original) = run("read", source);
+        assert_eq!(code, 0, "{}", original.stdout);
+        let (code, rendered) = run("read", &formatted);
+        assert_eq!(code, 0, "{}", rendered.stdout);
+        let kinds = |output: &str| -> Vec<String> {
+            output
+                .lines()
+                .map(|line| line.split_once(' ').map_or(line, |(_, kind)| kind).to_owned())
+                .collect()
+        };
+        assert_eq!(kinds(&original.stdout), kinds(&rendered.stdout));
+    }
+}
+
+#[test]
+fn box1_parser_rejects_keywords_and_ellipsis_at_exact_token_spans() {
+    // Keep the parser graph separate from the reader/formatter harness.
+    let temp = Temp::new();
+    let program = compile::compile(&checked(&temp.write(
+        "test.gneiss",
+        r#"(module test)
+(import gneiss.compiler.parser as parser)
+(import gneiss.span as span)
+(define (report result)
+  (match result
+    [(Ok _) 0]
+    [(Err diagnostic)
+      (let [location (span.diagnostic-span diagnostic)]
+        (io-println (int->str (span.span-file-id location)))
+        (io-println (int->str (span.span-start location)))
+        (io-println (int->str (span.span-end location)))
+        (io-println (span.diagnostic-message diagnostic))
+        1)]))
+(define (main args)
+  (if (str= (vec-get 0 args) "module")
+    (report (parser.parse 37 (vec-get 1 args)))
+    (report (parser.parse-expr 37 (vec-get 1 args)))))"#,
+    )))
+    .unwrap();
+    for (mode, template) in [
+        ("expr", "TOKEN"),
+        ("expr", "(f TOKEN)"),
+        ("expr", "(TOKEN 1)"),
+        ("expr", "(fn [TOKEN] 1)"),
+        ("expr", "(fn [[TOKEN : Int]] 1)"),
+        ("expr", "(fn [[x : TOKEN]] x)"),
+        ("expr", "(fn [[x : [TOKEN]]] x)"),
+        ("expr", "(fn [[x : (Pair Int TOKEN)]] x)"),
+        ("expr", "(fn [[x : Int -> TOKEN]] x)"),
+        ("expr", "(let [TOKEN 1] 1)"),
+        ("expr", "(let [(Some TOKEN) x] 1)"),
+        ("expr", "(match x [TOKEN 1])"),
+        ("expr", "(match x [(Some TOKEN) 1])"),
+        ("expr", "(fn TOKEN 1)"),
+        ("module", "(module test) (define TOKEN 1)"),
+        ("module", "(module test) (define (f TOKEN) 1)"),
+        ("module", "(module test) (define-fn f [(TOKEN) 1])"),
+        ("module", "(module test) (decl f : TOKEN) (define f 1)"),
+        ("module", "(module test) (define-type T (C TOKEN))"),
+        ("module", "(module test) (define-record T [f : TOKEN])"),
+    ] {
+        for (token, reason) in [
+            (":when", "unexpected keyword"),
+            ("...", "unexpected ellipsis"),
+        ] {
+            let source = template.replace("TOKEN", token);
+            let start = source.find(token).unwrap();
+            let mut vm = Vm::new(program.clone());
+            let code = vm
+                .run(&DefId("test.main".into()), &[mode.into(), source.clone()])
+                .unwrap();
+            assert_eq!(code, 1, "{source}");
+            assert_eq!(
+                vm.stdout,
+                format!("37\n{start}\n{}\n{reason}\n", start + token.len()),
+                "{source}"
+            );
+        }
+    }
+}
+
 #[test]
 fn s2_n3_errors_match_byte_spans_and_render_scalar_columns() {
     for (bad, reason) in [
