@@ -124,10 +124,11 @@ inductive MachineStep (generation : GenTable) : MachineState → MachineState �
       (.eval yes env k)
   | ifFalse : MachineStep generation (.returnValue (.lit (.bool false)) (.conditional yes no env :: k))
       (.eval no env k)
-  | caseExpr : MachineStep generation (.eval (.caseExpr scrutinee arms default) env k)
-      (.eval scrutinee env (.caseArms arms default env :: k))
-  | caseSelected : selectArm value env arms = some (body, inner) →
-      MachineStep generation (.returnValue value (.caseArms arms default env :: k)) (.eval body inner k)
+  | caseExpr {fallback : Option ErasedExpr} :
+      MachineStep generation (.eval (.caseExpr scrutinee arms fallback) env k)
+        (.eval scrutinee env (.caseArms arms fallback env :: k))
+  | caseSelected {fallback : Option ErasedExpr} : selectArm value env arms = some (body, inner) →
+      MachineStep generation (.returnValue value (.caseArms arms fallback env :: k)) (.eval body inner k)
   | caseDefault : selectArm value env arms = none →
       MachineStep generation (.returnValue value (.caseArms arms (some body) env :: k)) (.eval body env k)
   | vectorLiteral : MachineStep generation (.eval (.vecLit elements) env k) (.vector [] elements env k)

@@ -31,8 +31,8 @@ theorem HasTypeVal_result_checked (h : HasTypeVal T G vs value ty) : checkTy T v
   induction h with
   | lit => cases ‹Literal› <;> simp [checkTy, Literal.ty]
   | globalVal _ inst => exact (semInstantiate_spec.mp inst).2.2.1
-  | closure code _ _ _ => exact HasType_result_checked code
-  | recClosure code _ _ _ _ _ member _ eq _ =>
+  | closure _ code _ _ _ => exact HasType_result_checked code
+  | recClosure _ code _ _ _ _ _ member _ eq _ =>
     rw [← eq]
     exact HasType_result_checked (code _ member)
   | ctor _ inst _ _ _ | prim _ inst _ _ _ _ | adt _ inst _ _ _ =>

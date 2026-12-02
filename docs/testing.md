@@ -17,7 +17,7 @@ Language contracts remain authoritative.
 | Canonical wire framing, dispatch, stdio/TCP lifecycle and CLI startup (`L10`, `LN7`) | `stage6_server` | Real subprocess pipes and localhost sockets; parse every response; retain sessions across invalid requests and reconnects |
 | Hostile Core rejection | `core_verify` | Direct malformed IR; independent of either front end |
 | Rust/Lean Core acceptance parity | `formal_parity` | Canonical interchange for P1–P6, four representative stdlib entries, every primitive signature, and focused hostile typing/dependency/layout/depth cases; no VM execution or bootstrap duplication |
-| Formal Core verifier soundness, erased runtime, and source/value transport lemmas | `formal/` | Dependency-free Lean 4 build and theorem dependency audit; differential tests supplement rather than establish the proofs |
+| Formal Core verifier/runtime soundness and nominal/global live-update preservation | `formal/` | Dependency-free Lean 4 build and theorem dependency audit; differential tests supplement rather than establish the proofs |
 | Reader/CST and formatter behavior, Stage 2 module formatting | `stage2_tools` | Keep formatting behavior separate from compiler correctness |
 | Full AST/span parser parity and compiler module compile/format checks | `stage3_parser_sexp` | Parse every library file once; exercise `parse-forms` separately on focused cases; own compiler module formatting checks |
 | TypeId, module loading, exports, SCC and source-context parity | `stage3_resolve` | Keep every library entry context, including dependency reloads; expose each entry as a separately named test |
@@ -66,70 +66,79 @@ cleanup. The excessive-depth case checks Rust's direct verifier and parser
 rejections before comparing Lean, since the canonical parser rejects that input
 before a decoded program can reach the verifier.
 
-The formal development proves `verifyExpr_sound`, bounded-to-semantic checker
-bridges, `HasType_subst` for all expression forms, erasure
-invariance, and source typing transport restricted to referenced type/global
-footprints. `HasType_subst` uses identity-or-closed images and a target scope
-contained in the source scope; it supports arbitrary closed instantiation without
-the executable depth cap, but does not prove arbitrary scope-changing substitution
-or alpha-renaming. The CEK relation now covers every expression form, finite mutually
-recursive closures, constructor/primitive saturation, and higher-order vector
-continuations. Pure primitives compute concrete outcomes; only host I/O chooses
-external results. `OperationalExamples.lean` owns focused reduction/trap evidence,
-including an empty slice inside a UTF-8 scalar, global dispatch through a
-non-lambda definition, recursive application, and callback ordering.
+The formal development completes the runtime soundness requirements in
+`docs/formal-contract.md`. `PrimitiveSoundness.lean` proves exhaustive primitive
+preservation and progress, including concrete pure results, defined traps, host
+I/O outcomes, and all three vector callback dispatches. `StateTyping.lean` types
+every CEK state and frame; `Soundness.lean` proves `preservation`, `progress`,
+`init_state_typed`, and finite-execution `type_safety`. Executable closed-expression
+acceptance connects directly through `verifyExpr_sound` and
+`verified_expression_type_safety`, under the stated `WellTypedGeneration` premise.
+These are general theorems, not conclusions inferred from reduction examples or
+Rust/Lean acceptance parity.
 
-`ValueTyping.lean` types erased values and requires canonical prelude layouts in
-`WellFormedTypes`: otherwise, for example, `int->char` could produce a `Some Char`
-under a malformed Option layout demanding a Bool field. `PrimitiveTyping.lean`
-provides canonical forms, ABI input/result decomposition, and typed prelude
-wrappers. `RuntimeFootprint.lean` proves transport preserving only referenced
-DefId schemes (with T unchanged), and a concrete closure example changes both an
-unrelated nominal layout and an unrelated global signature. Neither this example
-nor source transport establishes general nominal transport for runtime values.
+`TypeRenaming.lean` and `OpenSubstitution.lean` prove source alpha-renaming,
+erasure invariance, and unrestricted well-formed type substitution for retained
+values and environments. Fresh source witnesses avoid capture even when local
+schemes reuse type-variable identities. `HasTypeVal_subst` accepts arbitrary
+source/destination scopes and well-formed substitution images; `HasTypeEnv_subst`
+uses freshly renamed local scheme binders. The earlier identity-or-closed helpers
+remain explicitly named `HasTypeVal_subst_closed` and `HasTypeEnv_subst_closed`.
 
-**Milestone 2 is not complete.** General `preservation`, `progress`, `type_safety`,
-and `live_update_preservation` are not declared or claimed. The remaining work
-includes full value substitution, typed frames/continuations/states and their
-initialization, exhaustive primitive progress/preservation, and nominal retained
-value footprints. Erased closure code omits source TypeId annotations; transporting
-its source typing witness therefore needs retained dependency metadata or a
-separate erased-code retyping argument. Whole-environment equality must not be
-substituted for the requested footprint-sensitive update condition.
+Closure typing requires well-scoped source locals and generic captured values.
+This closes a formerly vacuous capture premise: an out-of-scope monotype could
+otherwise conceal a Bool capture in a closure typed as returning Int. Separately,
+the case-entry and selected-arm machine rules now explicitly bind their optional
+fallback; the previous unbound name `default` resolved to Lean's `none`. Exact
+runtime tag and arity checks are unchanged. Focused proofs cover these regressions,
+a single erased identity at Int and Bool, and open substitution across a colliding
+nested type binder.
 
-`GneissCore/Audit.lean` imports the proof and operational-regression modules and
-prints dependencies of every exported theorem. Private helper dependencies are
-included transitively. Only Lean's standard logical foundations may appear.
-A passing build, regression example, or parity suite must not be reported as
-completion of the runtime soundness contract.
+`RuntimeFootprint.lean` proves `live_update_preservation` across both nominal
+layout and global-scheme changes. `CompatibleUpdate` includes a selected old
+source/capture typing certificate because runtime erasure discards annotations.
+Transport checks that certificate's source annotations, generic captures, the
+retained result type, raw reachable constructor tags, and referenced global
+schemes, closed transitively through nominal fields. It assumes no destination
+typing and does not require equality of entire environments. A host that needs
+the original source's dependency provenance must retain the selected certificate;
+the theorem does not reconstruct that provenance from erased code. Positive
+witnesses change an unrelated layout and global signature together. Negative
+witnesses reject referenced constructor-field and global-scheme changes, and
+layout changes beneath empty retained vectors and maps.
 
-The Milestone 2 implementation checkpoint passed all 16 required parity tests
-and the complete 424-test Rust suite (143.81 seconds summed suite execution,
-20.81 seconds test build, serial test execution). A pipe observer recorded every
-individual test's elapsed time. Lean proof work overlapped parts of this run,
-so these are acceptance observations, not isolated performance comparisons.
-The final `lake build` passed without warnings; all 140 exported-theorem audits
+`GneissCore/Audit.lean` imports the proof and regression modules and prints every
+exported theorem's logical dependencies; private helpers are audited transitively.
+Only Lean's standard logical foundations may appear. The final verification
+commands are `lake build`, `GNEISS_REQUIRE_FORMAL=1 cargo test --test formal_parity`,
+`GNEISS_REQUIRE_FORMAL=1 cargo test`, and
+`cargo clippy --all-targets -- -D warnings`. No Rust/Gneiss source, parity fixture,
+test assertion, or corpus was changed by this proof milestone. The final Lean build passed without warnings; all 332 exported-theorem audits
 listed only `propext`, `Classical.choice`, and `Quot.sound`. Source scans found no
-admissions or custom logical declarations. The final parity rerun and
-`cargo clippy --all-targets -- -D warnings` also passed.
-The unchanged two-second review threshold flagged only retained workloads:
+admissions or custom logical declarations. All 16 required parity tests and all
+424 Rust tests passed unchanged, and Clippy passed with warnings denied. The serial full-suite run took 165.67 seconds
+including compilation; a pipe observer timed every individual test. Lean proof
+checks overlapped that run, so these are acceptance observations rather than
+isolated performance benchmarks.
 
-- Shared bootstrap/tampering: 30.55 s; fixed-point self-check: 6.59 s.
-- CLI repeated roots: 3.12 s; exit boundaries: 2.82 s; full positive Core CLI
-  corpus: 4.37 s.
-- Project stdlib flags: 2.23 s; working-directory discovery: 2.51 s; transitive
-  packages: 8.07 s; project/stdlib server: 2.43 s.
-- Self-hosted formatter and formatter CLI: 2.07 / 2.14 s.
-- Server broken-entry repair: 3.42 s; manifest restart: 2.26 s;
-  direct/default-stdio/seed-stdio workflow: 2.47 s.
-- External stdlib CLI execution: 2.15 s.
+The unchanged two-second threshold flagged only retained workloads:
 
-These retain the distinct bootstrap, compiler, and real-process coverage described
-below. No Rust or Gneiss source, test, assertion, or corpus was changed; there is
-no new repeated bootstrap or Gneiss allocation/traversal workload. The new Lean
-runtime uses reversed accumulators for vector evaluation and callback results.
-Primitive list/map operations specify immutable collection semantics rather than
-claiming a performance model of the production VM.
+- Shared bootstrap/tampering: 30.62 s; fixed-point self-check: 6.64 s.
+- CLI repeated roots: 3.10 s; exit boundaries: 2.73 s; Core CLI corpus: 4.45 s.
+- Project stdlib flags: 2.28 s; directory discovery: 2.50 s; transitive packages:
+  8.11 s; project/stdlib server: 2.43 s.
+- Self-hosted formatter and formatter CLI: 2.09 / 2.13 s.
+- Server broken-entry repair: 3.39 s; manifest restart: 2.26 s;
+  in-process/stdio workflow: 2.48 s.
+- External stdlib CLI execution: 2.14 s.
+
+These tests retain the distinct bootstrap, compiler, and real-process coverage
+assigned above. No expensive test was added, duplicated, removed, or weakened.
+The formal changes do not introduce Gneiss allocation or traversal workloads.
+Pure primitive proofs exhaustively cover the ABI; their Lean module builds in
+approximately seven seconds, while the other new proof modules build in under
+two seconds each. This cost protects general primitive soundness rather than
+repeating operational examples.
 
 The earlier Milestone 1 checkpoint passed `lake build`, all 16 required parity tests,
 and the complete 424-test Rust suite (144.62 seconds summed suite execution,

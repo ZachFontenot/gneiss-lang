@@ -1,3 +1,5 @@
+import GneissCore.SoundnessExamples
+import GneissCore.SubstitutionExamples
 import GneissCore.Soundness
 import GneissCore.PrimitiveTyping
 import GneissCore.RuntimeFootprint
@@ -165,3 +167,229 @@ import GneissCore.OperationalExamples
 #print axioms GneissCore.map_callback_order
 #print axioms GneissCore.fold_callback_order
 #print axioms GneissCore.generation_callback_indices
+
+-- ValueSubstitution (Milestone 2B)
+#print axioms GneissCore.shadow_images
+#print axioms GneissCore.LocalsClosed.subst
+#print axioms GneissCore.substBinding_id
+#print axioms GneissCore.substBinding_ty
+#print axioms GneissCore.substBinding_rhs
+#print axioms GneissCore.subst_groupLocals
+#print axioms GneissCore.groupLocals_closed
+#print axioms GneissCore.HasTypeVal_subst_closed
+#print axioms GneissCore.HasTypeEnv_subst_closed
+#print axioms GneissCore.SafeSubst.of_closed_bindings
+#print axioms GneissCore.substOfList_zip_checked
+#print axioms GneissCore.HasTypeEnv_lookup_closed
+#print axioms GneissCore.unscoped_capture_rejected
+#print axioms GneissCore.unscoped_capture_locals_rejected
+
+-- TypeRenaming (Milestone 2B)
+#print axioms GneissCore.substOfList_rename_keys
+#print axioms GneissCore.renameTy_instantiate
+#print axioms GneissCore.checkTy_rename
+#print axioms GneissCore.semInstantiate_rename
+#print axioms GneissCore.extendVars_rename
+#print axioms GneissCore.erase_renameExpr
+#print axioms GneissCore.erase_renameBinding
+#print axioms GneissCore.erase_renameArm
+#print axioms GneissCore.lookup_renameLocals
+#print axioms GneissCore.bindLocal_rename
+#print axioms GneissCore.renameScheme_mono
+#print axioms GneissCore.recLocalStep_rename
+#print axioms GneissCore.recLocals_rename
+#print axioms GneissCore.semArmLocals_rename
+#print axioms GneissCore.exhaustive_renameArms
+#print axioms GneissCore.exhaustive_rename
+#print axioms GneissCore.HasType_rename
+
+-- OpenSubstitution (Milestone 2B)
+#print axioms GneissCore.BoundedSubst.shadow
+#print axioms GneissCore.instantiateLocalType_bounded_subst
+#print axioms GneissCore.semInstantiate_bounded_subst
+#print axioms GneissCore.extendVars_bounded
+#print axioms GneissCore.LocalsAbove.bind
+#print axioms GneissCore.recLocalStep_above
+#print axioms GneissCore.recLocals_above
+#print axioms GneissCore.semArmLocals_above
+#print axioms GneissCore.HasType_bounded_subst
+#print axioms GneissCore.renameBinding_rhs
+#print axioms GneissCore.renameBinding_ty
+#print axioms GneissCore.renameBinding_id
+#print axioms GneissCore.renameArm_body
+#print axioms GneissCore.renameExpr_above
+#print axioms GneissCore.LocalsClosed.rename
+#print axioms GneissCore.renameLocals_above
+#print axioms GneissCore.scopeCutoff_above
+#print axioms GneissCore.freshSubst_bounded
+#print axioms GneissCore.freshSubst_shift
+#print axioms GneissCore.freshSubst_rename
+#print axioms GneissCore.erase_freshenExpr
+#print axioms GneissCore.HasType_fresh_subst
+#print axioms GneissCore.freshenScheme_body
+#print axioms GneissCore.captureSubst_images
+#print axioms GneissCore.lookup_freshenLocals
+#print axioms GneissCore.LocalsClosed.freshen
+#print axioms GneissCore.freshenBinding_id
+#print axioms GneissCore.freshenBinding_rhs
+#print axioms GneissCore.freshenBinding_ty
+#print axioms GneissCore.erase_freshenBinding
+#print axioms GneissCore.rename_groupLocals
+#print axioms GneissCore.freshen_groupLocals
+#print axioms GneissCore.HasTypeVal_subst
+#print axioms GneissCore.HasTypeVal_weaken
+#print axioms GneissCore.HasTypeEnv_weaken
+#print axioms GneissCore.HasTypeEnv_lookup
+#print axioms GneissCore.HasTypeEnv_subst
+
+-- StateTyping (Milestone 2B)
+#print axioms GneissCore.init_state_typed
+#print axioms GneissCore.terminal_value_typed
+
+-- MachineProgress (Milestone 2B)
+#print axioms GneissCore.lookup_mapped_schemes
+#print axioms GneissCore.semCtorScheme_layout
+#print axioms GneissCore.arrows_function_prefix_lt
+#print axioms GneissCore.arrows_nominal_length
+#print axioms GneissCore.typed_constructor_partial_arity
+#print axioms GneissCore.typed_constructor_full_arity
+#print axioms GneissCore.typed_recursive_body
+#print axioms GneissCore.apply_progress
+#print axioms GneissCore.eval_progress
+
+-- PrimitiveSoundness (Milestone 2B)
+#print axioms GneissCore.primStep_preservation
+#print axioms GneissCore.primStep_progress
+
+-- CaseProgress (Milestone 2B)
+#print axioms GneissCore.case_select_progress
+#print axioms GneissCore.case_frame_progress
+
+-- AdministrativePreservation (Milestone 2B)
+#print axioms GneissCore.preservation_functionReady
+#print axioms GneissCore.preservation_argumentReady
+#print axioms GneissCore.preservation_globalReady
+#print axioms GneissCore.preservation_ifTrue
+#print axioms GneissCore.preservation_ifFalse
+#print axioms GneissCore.preservation_vectorDone
+#print axioms GneissCore.preservation_vectorNext
+#print axioms GneissCore.preservation_vectorReady
+#print axioms GneissCore.preservation_mapDone
+#print axioms GneissCore.preservation_mapNext
+#print axioms GneissCore.preservation_mapReady
+#print axioms GneissCore.preservation_foldDone
+#print axioms GneissCore.preservation_foldNext
+#print axioms GneissCore.preservation_foldFunctionReady
+#print axioms GneissCore.preservation_foldReady
+#print axioms GneissCore.preservation_generateDone
+#print axioms GneissCore.preservation_generateNext
+#print axioms GneissCore.preservation_generateReady
+#print axioms GneissCore.erase_caseExpr
+#print axioms GneissCore.HasTypeEnv.total
+#print axioms GneissCore.HasTypeEnv.capture
+#print axioms GneissCore.preservation_literal
+#print axioms GneissCore.preservation_lambda
+#print axioms GneissCore.preservation_application
+#print axioms GneissCore.preservation_conditional
+#print axioms GneissCore.preservation_vectorLiteral
+#print axioms GneissCore.preservation_caseExpr
+#print axioms GneissCore.progress_vector
+#print axioms GneissCore.progress_mapValues
+#print axioms GneissCore.progress_foldValues
+#print axioms GneissCore.progress_generateValues
+#print axioms GneissCore.preservation_mapStart
+#print axioms GneissCore.preservation_foldStart
+#print axioms GneissCore.preservation_generateStart
+#print axioms GneissCore.preservation_primitiveValue
+
+-- ApplicationPreservation (Milestone 2B)
+#print axioms GneissCore.WellFormedTypes.wellScoped
+#print axioms GneissCore.WellTypedGeneration.globals_closed
+#print axioms GneissCore.HasTypeEnv.cons
+#print axioms GneissCore.preservation_applyClosure
+#print axioms GneissCore.arrows_append
+#print axioms GneissCore.typed_zip_snoc
+#print axioms GneissCore.arrowArity_subst_le
+#print axioms GneissCore.arrowArity_arrows
+#print axioms GneissCore.fun_of_arrowArity_pos
+#print axioms GneissCore.preservation_applyPrimitiveFull
+#print axioms GneissCore.preservation_applyPrimitivePartial
+#print axioms GneissCore.substOfList_zip_self
+#print axioms GneissCore.semCtorScheme_instantiated
+#print axioms GneissCore.preservation_applyConstructorPartial
+#print axioms GneissCore.preservation_applyConstructorFull
+#print axioms GneissCore.HasTypeCode.constructor
+#print axioms GneissCore.HasTypeCode.primitive
+#print axioms GneissCore.preservation_constructorNullary
+#print axioms GneissCore.preservation_constructorFunction
+#print axioms GneissCore.preservation_primitiveNullary
+#print axioms GneissCore.preservation_primitiveFunction
+#print axioms GneissCore.GenTable.lookup_schemes
+#print axioms GneissCore.HasTypeCode.global
+#print axioms GneissCore.preservation_globalFunction
+
+-- GlobalPreservation (Milestone 2B)
+#print axioms GneissCore.global_entry_code
+#print axioms GneissCore.preservation_applyGlobal
+#print axioms GneissCore.preservation_globalConstant
+#print axioms GneissCore.preservation_localVar
+
+-- RecursivePreservation (Milestone 2B)
+#print axioms GneissCore.HasTypeEnv.group
+#print axioms GneissCore.LocalsClosed.group
+#print axioms GneissCore.recursiveEnv_source
+#print axioms GneissCore.recursiveBody_source
+#print axioms GneissCore.recursive_group_values
+#print axioms GneissCore.preservation_applyRecursive
+
+-- LetPreservation (Milestone 2B)
+#print axioms GneissCore.bindLocal_fresh
+#print axioms GneissCore.lookup_cons_none
+#print axioms GneissCore.recLocalStep_shape
+#print axioms GneissCore.recLocalFold_shape
+#print axioms GneissCore.HasTypeEnv.polyGroup
+#print axioms GneissCore.extendVars_outer_subset
+#print axioms GneissCore.extendVars_reorder
+#print axioms GneissCore.preservation_letExpr
+#print axioms GneissCore.preservation_letReady
+#print axioms GneissCore.preservation_letRec
+
+-- CasePreservation (Milestone 2B)
+#print axioms GneissCore.preservation_caseSelected
+#print axioms GneissCore.preservation_caseDefault
+
+-- RuntimeFootprint (Milestone 2B)
+#print axioms GneissCore.FootprintedValue.transport
+#print axioms GneissCore.live_update_preservation
+#print axioms GneissCore.CompatibleUpdate.type_agreement
+#print axioms GneissCore.CompatibleUpdate.def_agreement
+#print axioms GneissCore.FootprintExample.unrelated_update_compatible
+#print axioms GneissCore.FootprintExample.simultaneous_layout_and_global_update
+#print axioms GneissCore.FootprintExample.retained_constructor_typed
+#print axioms GneissCore.FootprintExample.referenced_constructor_field_change_rejected
+#print axioms GneissCore.FootprintExample.retained_global_typed
+#print axioms GneissCore.FootprintExample.referenced_global_scheme_change_rejected
+#print axioms GneissCore.FootprintExample.retained_empty_vector_typed
+#print axioms GneissCore.FootprintExample.retained_empty_map_typed
+#print axioms GneissCore.FootprintExample.empty_vector_element_layout_change_rejected
+#print axioms GneissCore.FootprintExample.empty_map_element_layout_change_rejected
+#print axioms GneissCore.HasTypeVal.footprinted_all
+#print axioms GneissCore.CompatibleUpdate.refl
+
+-- Soundness (Milestone 2B)
+#print axioms GneissCore.progress
+#print axioms GneissCore.preservation
+#print axioms GneissCore.preservation_steps
+#print axioms GneissCore.type_safety
+#print axioms GneissCore.verified_expression_type_safety
+
+-- SoundnessExamples (Milestone 2B)
+#print axioms GneissCore.fallback_example_typed
+#print axioms GneissCore.fallback_case_execution
+#print axioms GneissCore.selected_arm_with_fallback
+
+-- SubstitutionExamples (Milestone 2B)
+#print axioms GneissCore.SubstitutionExample.identity_source_typed
+#print axioms GneissCore.SubstitutionExample.identity_value_generic
+#print axioms GneissCore.SubstitutionExample.retained_identity_two_instances
+#print axioms GneissCore.SubstitutionExample.open_instance_avoids_nested_capture
