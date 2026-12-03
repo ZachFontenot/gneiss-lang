@@ -1,66 +1,387 @@
 (module gneiss.harness.main)
-(export init-state handle-request refresh-user-view)
+(import gneiss.compiler.core as core)
+(import gneiss.compiler.diag as diag)
+(import gneiss.compiler.expand as expand)
+(import gneiss.compiler.infer as infer)
+(import gneiss.compiler.resolve as resolve)
+(import gneiss.compiler.sexp as sexp)
+(import gneiss.harness.channel as channel)
+(import gneiss.harness.graph as graph)
+(import gneiss.harness.knowledge as knowledge)
+(import gneiss.harness.protocol as wire)
+(import gneiss.harness.registry as registry)
+(import gneiss.harness.repair as repair)
+(import gneiss.harness.session as session)
+(import gneiss.harness.tools as tools)
+(import gneiss.option as opt)
+(import gneiss.result as result)
+(import gneiss.reader as reader)
+(import gneiss.span as span)
+(import gneiss.list as list)
+(import gneiss.str-map as map)
+(import gneiss.str as str)
+(import gneiss.vec as vec)
+(export
+  init-state
+  HarnessState
+  handle-request
+  refresh-user-view
+  preserve-user-session)
 
-; The prototype state is the last canonical User VM summary.
-(decl init-state : String)
-(define init-state "")
+(define-record HarnessState
+  [user : session.Session]
+  [graph : graph.GraphStore]
+  [tools : registry.ToolRegistry Unit]
+  [load-tools : Bool])
+(define init-state
+  (HarnessState session.empty graph.empty-store registry.empty-registry true))
 
-(decl rpc : String -> String)
-(define (rpc frame)
+(define (kernel-frame frame)
   (io-print frame)
   (match (io-read-line ())
-    [(Some reply) reply]
+    [(Some line) line]
     [None (panic "missing kernel response")]))
 
-; The kernel calls this on the restored state after switch, pop, or rollback.
-(decl refresh-user-view : String -> String)
-(define (refresh-user-view state) (rpc "(kreq user-summary)"))
+(define (preserve-user-session outgoing restored)
+  (harness-state-with-user (harness-state-user outgoing) restored))
 
-; Rust validates the frame. Scan only the three header tokens; the argument
-; suffix can carry an entire quoted Core program and stays opaque here.
-(define (skip-space index text)
-  (if (and (int< index (str-byte-len text)) (int<= (str-byte-at index text) 32))
-    (skip-space (+ index 1) text)
-    index))
-(define (token-end index text)
-  (cond
-    [(int>= index (str-byte-len text)) index]
-    [(int<= (str-byte-at index text) 32) index]
-    [(int= (str-byte-at index text) 41) index]
-    [:else (token-end (+ index 1) text)]))
+(define (ephemeral user)
+  (knowledge.ephemeral
+    (session.session-gen user)
+    (session.session-project user)))
 
-(define (response id body)
-  (str-concat "(res " (str-concat id (str-concat " " (str-concat body ")")))))
+(define (refresh-user-view state)
+  (let [user (session.refresh (harness-state-user state))
+        durable (knowledge.reload kernel-frame)
+        scratch (graph.graph-store-scratch (harness-state-graph state))]
+    (HarnessState
+      user
+      (graph.GraphStore (ephemeral user) scratch durable)
+      (harness-state-tools state)
+      (harness-state-load-tools state))))
 
-(define (wire-body reply)
-  (if (str= "(kok" (str-slice-bytes 0 4 reply))
-    (str-concat "(ok" (str-slice-bytes 4 (str-byte-len reply) reply))
-    (str-concat "(err" (str-slice-bytes 5 (str-byte-len reply) reply))))
+(define (register-tools state)
+  (if (harness-state-load-tools state)
+    (let [registered (vec-fold
+                       (fn [tools-table (Pair name description)]
+                         (registry.register-tool
+                           (registry.ToolDef
+                             name
+                             description
+                             []
+                             (fn [ctx args]
+                               (Ok (Pair ctx (tools.invoke name args)))))
+                           tools-table))
+                       (registry.register-tool
+                         registry.expand-form-tool
+                         registry.empty-registry)
+                       (tools.tool-descriptions ()))]
+      (harness-state-with-load-tools
+        false
+        (harness-state-with-tools registered state)))
+    state))
 
-(define (kernel-op op)
-  (match op
-    ["eval" "eval-live"]
-    [(or "define-form" "stage-user") "stage-and-commit \"user\""]
-    [(or "harness-edit" "stage-harness") "stage-and-commit \"harness\""]
-    ["status" "user-summary"]
-    [_ op]))
+(define (tool-info (registry.ToolDef name description params _))
+  (wire.WireTool
+    name
+    description
+    (vec.map
+      (fn [(registry.ToolParam n ty doc)] (wire.WireParam n ty doc))
+      params)))
 
-(decl handle-request : String -> String -> String -> Pair String [String])
-(define (handle-request state channel line)
-  (let [start (skip-space 0 line)
-        req-start (skip-space (+ start 1) line)
-        id-start (skip-space (token-end req-start line) line)
-        id-end (token-end id-start line)
-        id (str-slice-bytes id-start id-end line)
-        op-start (skip-space id-end line)
-        op-end (token-end op-start line)
-        op (str-slice-bytes op-start op-end line)
-        suffix (str-slice-bytes op-end (str-byte-len line) line)]
-    (match op
-      [(or "version" "ping") (Pair state [(response id "(ok \"pong-A\")")])]
-      ["echo" (Pair state [(response id (str-concat "(ok" suffix))])]
-      [_
-        (let [reply (rpc
-                      (str-concat "(kreq " (str-concat (kernel-op op) suffix)))
-              next-state (if (str= op "status") reply state)]
-          (Pair next-state [(response id (wire-body reply))]))])))
+(define (number n)
+  (match n
+    [(wire.SmallUnsigned i) (int->str i)]
+    [(wire.LargeUnsigned s) (wire.encode-string s)]))
+(define (compiler-error d)
+  (repair.KernelRejected
+    "compile-error"
+    (diag.rich-diagnostic-message d)
+    [(diag.encode-diagnostic d)]))
+(define (module-view owner)
+  (result.map
+    (fn [(Pair _ fields)] (session.fields fields))
+    (session.rpc "harness-module" [(wire.encode-string owner)])))
+(define (elements node)
+  (match (reader.sexp-kind node)
+    [(reader.SexpList _ xs) xs]
+    [_ []]))
+(define (atom node)
+  (match (reader.sexp-kind node)
+    [(reader.SexpAtom s) s]
+    [_ ""]))
+; A changed macro, import, export, type, or top-level name can alter other
+; modules at compile time. For those edits compile the complete project.
+(define (interface source)
+  (result.map
+    (vec.map
+      (fn [form]
+        (let [xs (elements form)]
+          (match (vec.first xs)
+            [(Some head) :when (and*
+                                 (int>= (vec-len xs) 2)
+                                 (match (atom head)
+                                   [(or "define" "define-fn") true]
+                                   [_ false]))
+              (let [binder (vec-get 1 xs)]
+                (match (vec.first (elements binder))
+                  [(Some name) (atom name)]
+                  [None (atom binder)]))]
+            [_
+              (let [(span.Span _ start end) (reader.sexp-span form)]
+                (str-slice-bytes start end source))]))))
+    (result.map-err
+      (fn [d] (compiler-error (diag.from-diagnostic d)))
+      (reader.read 0 source))))
+(define (same-interface? a b)
+  (and*
+    (int= (vec-len a) (vec-len b))
+    (vec.all? (fn [(Pair x y)] (str= x y)) (vec.zip a b))))
+(define (module-compile gen owner source path inputs globals)
+  (let [(Pair files loaded) (resolve.resolve-sources inputs)]
+    (let-ok [resolved (result.map-err
+                        (fn [e] (compiler-error (resolve.enrich-error files e)))
+                        loaded)]
+      (let [edited (vec.filter
+                     (fn [m] (str= owner (resolve.resolved-module-name m)))
+                     (resolve.resolved-program-modules resolved))]
+        (let-ok [(core.CoreProgram types defs) (result.map-err
+                                                 compiler-error
+                                                 (infer.infer-with-globals
+                                                   (resolve.resolved-program-with-modules
+                                                     edited
+                                                     resolved)
+                                                   globals))]
+          (let [keys (map.keys inputs)
+                file (opt.unwrap-or -1 (vec.find-index (str= path) keys))
+                program (core.CoreProgram
+                          (vec.filter
+                            (fn [ty]
+                              (int=
+                                file
+                                (span.span-file-id
+                                  (core.core-type-decl-span ty))))
+                            types)
+                          defs)
+                paths (str.join
+                        ""
+                        ["("
+                          (str.join " " (vec.map wire.encode-string keys))
+                          ")"])]
+            (session.rpc-body
+              "stage-harness-module"
+              [(number gen)
+                (wire.encode-string (sexp.format-core program))
+                (wire.encode-string owner)
+                (wire.encode-string path)
+                (wire.encode-string source)
+                paths])))))))
+(define (stage-module gen owner source view)
+  (define (schedule imports pending)
+    (vec-fold
+      (fn [tasks node] (list.Cons (session.token node) tasks))
+      pending
+      (elements imports)))
+  (define path (session.token (session.field "path" view)))
+  (define (walk pending seen inputs globals)
+    (match pending
+      [list.Nil (module-compile gen owner source path inputs globals)]
+      [(list.Cons next rest) :when (map.contains? next seen)
+        (walk rest seen inputs globals)]
+      [(list.Cons next rest)
+        (let-ok [dependency (module-view next)]
+          (let [path (session.token (session.field "path" dependency))
+                text (session.token (session.field "source" dependency))
+                schemes (session.map-node
+                          (fn [node]
+                            (match (sexp.decode-scheme node)
+                              [(Ok scheme) scheme]
+                              [_ (panic "invalid active scheme")]))
+                          (session.field "schemes" dependency))]
+            (walk
+              (schedule (session.field "imports" dependency) rest)
+              (map.insert next true seen)
+              (map.insert path text inputs)
+              (map.fold
+                (fn [table name scheme] (map.insert name scheme table))
+                globals
+                schemes))))]))
+  (walk
+    (schedule (session.field "imports" view) list.Nil)
+    (map.singleton owner true)
+    (map.singleton path source)
+    map.empty))
+(define (stage-source gen owner source)
+  (let-ok [view (module-view owner)
+           was (interface (session.token (session.field "source" view)))
+           now (interface source)]
+    (if (same-interface? was now)
+      (stage-module gen owner source view)
+      (stage-project gen owner source))))
+(define (stage-project gen owner source)
+  (let-ok [(Pair _ values) (session.rpc
+                             "harness-sources"
+                             [(wire.encode-string owner)])]
+    (let [fields (session.fields values)
+          path (session.token (session.field "path" fields))
+          inputs (map.insert
+                   path
+                   source
+                   (session.map-node
+                     session.token
+                     (session.field "sources" fields)))
+          (Pair files loaded) (resolve.resolve-sources inputs)]
+      (let-ok [program (result.map-err
+                         compiler-error
+                         (result.and-then
+                           infer.infer
+                           (result.map-err (resolve.enrich-error files) loaded)))]
+        (let [pairs (vec.map
+                      (fn [(Pair key val)]
+                        (str.join
+                          ""
+                          ["("
+                            (wire.encode-string key)
+                            " "
+                            (wire.encode-string val)
+                            ")"]))
+                      (str-map-entries inputs))
+              meta (str.join "" ["(sources (" (str.join " " pairs) "))"])]
+          (session.rpc-body
+            "stage-harness-project"
+            [(number gen)
+              (wire.encode-string (sexp.format-core program))
+              (wire.encode-string meta)
+              "\"()\""]))))))
+
+(define (dispatch id request state)
+  (define user (harness-state-user state))
+  (define store (harness-state-graph state))
+  (define (ok body) (Pair state (wire.encode-ok id body)))
+  (define (error code msg)
+    (Pair state (wire.encode-err id (wire.WireError id code msg []))))
+  (define (reply edited r)
+    (match r
+      [(Ok body)
+        (Pair
+          (if edited
+            (harness-state-with-load-tools true state)
+            state)
+          (wire.encode-ok id body))]
+      [(Err e) (Pair state (wire.encode-repair-error id e))]))
+  (define (snapshot op args) (reply false (session.rpc-body op args)))
+  (define (fact change layer entity pred val)
+    (let [(Pair next line) (knowledge.change
+                             kernel-frame
+                             id
+                             change
+                             layer
+                             entity
+                             pred
+                             val
+                             store)]
+      (Pair (harness-state-with-graph next state) line)))
+  (tools.before-request (wire.request-op request))
+  (match request
+    [(wire.ReqExpandForm source owner)
+      (let [name (opt.unwrap-or (session.session-entry user) owner)
+            project (session.session-project user)]
+        (match (map.get name (repair.active-project-module-paths project))
+          [None (error "unknown-module" (str-concat "unknown module " name))]
+          [(Some path)
+            (match (registry.expand-form
+                     (map.get-or
+                       ""
+                       path
+                       (repair.active-project-sources project))
+                     source)
+              [(Ok (registry.ExpansionResult expanded origins))
+                (ok (wire.encode-expand-form expanded origins))]
+              [(Err (expand.ExpandError at msg _))
+                (Pair
+                  state
+                  (wire.encode-err
+                    id
+                    (wire.WireError
+                      id
+                      "invalid-request"
+                      msg
+                      [(diag.encode-diagnostic (diag.diagnostic at msg))])))])]))]
+    [(wire.ReqGraphAssert e p v layer) (fact wire.FactAsserted layer e p v)]
+    [(wire.ReqGraphRetract e p v layer) (fact wire.FactRetracted layer e p v)]
+    [(wire.ReqGraphPromote e p v)
+      (fact wire.FactPromoted wire.DurableLayer e p v)]
+    [(wire.ReqGraphQuery clauses) (ok (knowledge.query clauses store))]
+    [(wire.ReqGraphReachable start pred depth)
+      (ok
+        (knowledge.reachable
+          start
+          pred
+          (match depth
+            [(wire.SmallUnsigned n) n]
+            [_ 9223372036854775807])
+          store))]
+    [(wire.ReqSnapshotPush label)
+      (snapshot "snapshot-push" [(wire.encode-string label)])]
+    [wire.ReqSnapshotList (snapshot "snapshot-list" [])]
+    [(wire.ReqSnapshotSwitch n) (snapshot "snapshot-switch" [(number n)])]
+    [wire.ReqSnapshotPop (snapshot "snapshot-pop" [])]
+    [wire.ReqHarnessConfirm (snapshot "harness-confirm" [])]
+    [wire.ReqListTools
+      (ok
+        (wire.encode-list-tools
+          (vec.map tool-info (registry.list-tools (harness-state-tools state)))))]
+    [(wire.ReqInvokeTool name args)
+      (match (registry.invoke-tool name () args (harness-state-tools state))
+        [(Ok (Pair _ text)) (ok (wire.encode-invoke-tool text))]
+        [(Err msg) (error "tool-error" msg)])]
+    [(wire.ReqHarnessEdit gen program metadata plan)
+      (reply
+        true
+        (session.rpc-body
+          "stage-and-commit"
+          ["\"harness\""
+            (number gen)
+            (wire.encode-string program)
+            (wire.encode-string metadata)
+            (wire.encode-string plan)]))]
+    [(wire.ReqHarnessSource gen owner source)
+      (reply true (stage-source gen owner source))]
+    [_
+      (let [(Pair next line) (session.dispatch id request user)
+            next-store (if (int=
+                             (session.session-gen next)
+                             (session.session-gen user))
+                         store
+                         (graph.store-replace-ephemeral (ephemeral next) store))]
+        (Pair
+          (harness-state-with-user
+            next
+            (harness-state-with-graph next-store state))
+          line))]))
+
+(decl
+  handle-request
+  :
+  HarnessState
+  ->
+  channel.ChannelId
+  ->
+  String
+  ->
+  Pair
+  HarnessState
+  [channel.ChannelOut])
+(define (handle-request state destination line)
+  (let [(Pair next frame) (match (wire.decode-request line)
+                            [(Err e)
+                              (Pair
+                                state
+                                (wire.encode-err (wire.wire-error-id e) e))]
+                            [(Ok (Pair id request))
+                              (dispatch id request (register-tools state))])]
+    (Pair
+      next
+      [(channel.SendFrame
+         destination
+         (opt.unwrap-or frame (str.strip-suffix "\n" frame)))])))

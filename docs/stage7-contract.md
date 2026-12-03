@@ -133,7 +133,7 @@ Every mutating User/Harness kernel op requires an explicit `expected-gen` guard 
 5. **Bounded Heap Inspection & Revision GC:**
    - `(kreq inspect-root <target> <name> <depth> <items>)`
    - `(kreq inspect-gc <target> <gc-id> <depth> <items>)`
-   - `(kreq scan-obstacles <target> <changed-types-sexp> <changed-defs-sexp>)`
+   - `(kreq scan-obstacles <target> <changed-types-sexp> <changed-defs-sexp>)` returns a list of structured heap observations. A retained value is `(value root gc-id path old-type-id type-name)`. A retained closure is `(closure root gc-id path revision def-id target reason)`, where target is `(def name)` or `(type-id id)`. Optional IDs use `nil`; type and revision IDs are decimal strings. Each path begins at a named root and records the shortest retaining sequence of typed steps. The harness uses these observations to render Stage 6 repair conditions.
    - `(kreq why-live <target> <rev-id>)`
    - `(kreq gc-revisions <target>)`
 6. **Rewindable Harness Snapshot Stack:**
@@ -216,6 +216,39 @@ Query: *"Find every note `?n`, its text `?t`, and every target `?d` that the ref
   - `expand-form`, `graph-assert`, `graph-retract`, `graph-promote`, `graph-query`, `graph-reachable`, `snapshot-push`, `snapshot-list`, `snapshot-switch`, `snapshot-pop`, `harness-confirm`, `list-tools`, `invoke-tool`.
 
 ---
+
+### Live source edits and tool registration
+
+The source form of `harness-edit` takes a complete module and an expected
+Harness generation. For example, `(req 8 harness-edit (expected-gen 1)
+(module "gneiss.harness.tools") (source "..."))` compiles the new source inside
+the running Harness. The Core form accepts `core`, `metadata`, and `root-plan`
+string fields in place of `module` and `source`. Both forms cross the same
+verified publication boundary and enter probation. For ordinary value-body
+edits the Harness resolves the module's import closure and infers its definitions
+against the active schemes of its imports. The kernel maps fragment spans into
+the source snapshot and verifies the linked program, including every existing
+caller. Changes to compile-time forms or top-level names rebuild the whole
+project so dependent macro expansions and module scopes remain coherent.
+When a raw Core edit supplies source metadata, the kernel compares its Core
+with a compilation of those sources before installing the new generation.
+
+The independently compilable `gneiss.harness.tools` module exports three hooks.
+`before-request : String -> Unit` receives the decoded operation name.
+`tool-descriptions : Unit -> [Pair String String]` returns tool names and
+documentation. `invoke : String -> [String] -> String` handles their arguments.
+After a successful edit, the next request registers these functions in the live
+registry. A snapshot retains the registry and the generation that implements
+its tools. An ill-typed source edit returns a `compile-error` with the
+compiler diagnostic and byte span, and leaves the previous generation active.
+
+In the ephemeral graph the entity `user` has a `user/generation` integer.
+Every live definition has a `def:<qualified-name>` entity with a `def/name`
+string and a `def/depends-on` reference for each direct Core dependency.
+Definition references use the same entity name. Type references use
+`type:<qualified-name>#<hex-type-id>`. Graph mutation defaults to scratch.
+A durable assertion or retraction is acknowledged after its journal record
+is synced. Promoting one scratch triple moves it to the durable layer.
 
 ## 6. Staged Milestones & Cutover Plan
 

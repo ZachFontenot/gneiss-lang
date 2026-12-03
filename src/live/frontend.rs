@@ -21,7 +21,7 @@ use crate::{
     },
 };
 use std::{
-    cell::RefCell,
+    cell::{OnceCell, RefCell},
     collections::{BTreeMap, BTreeSet},
     rc::Rc,
 };
@@ -56,6 +56,78 @@ pub struct CompiledProject {
     pub modules: BTreeMap<String, LoadedModule>,
     pub type_metadata: BTreeMap<TypeId, TypeMetadata>,
 }
+impl CompiledProject {
+    /// Metadata the VM needs to install verified Core and retain source
+    /// provenance. Editor metadata is built from typed compiler data by the
+    /// harness. Source order is the compiler's FileId assignment.
+    pub(super) fn from_core_sources(
+        core: CoreProgram,
+        entry: String,
+        sources: Vec<SourceFile>,
+    ) -> Result<Self> {
+        let mut modules = BTreeMap::new();
+        for (index, file) in sources.iter().enumerate() {
+            let file_id = index as FileId;
+            let header = super::source_header(file_id, &file.text)?;
+            let forms = header
+                .imports
+                .into_iter()
+                .map(|import| TopLevelForm {
+                    kind: "import".into(),
+                    name: Some(import.module),
+                    span: import.span,
+                })
+                .collect();
+            let module = LoadedModule {
+                source: file.text.clone(),
+                path: Some(file.path.to_string_lossy().into_owned()),
+                file_id,
+                forms,
+                values: BTreeMap::new(),
+                types: BTreeMap::new(),
+                exports: vec![],
+                docs: BTreeMap::new(),
+                param_spans: BTreeMap::new(),
+                pattern_binders: vec![],
+            };
+            if modules.insert(header.name.clone(), module).is_some() {
+                return Err(Diagnostic::new(
+                    Span::new(file_id, 0, file.text.len()),
+                    format!("duplicate module {}", header.name),
+                ));
+            }
+        }
+        for d in &core.defs {
+            if let Some((owner, name)) = d.id.0.rsplit_once('.') {
+                if let Some(module) = modules.get_mut(owner) {
+                    module
+                        .values
+                        .insert(name.into(), ValueRef::Global(d.id.clone()));
+                }
+            }
+        }
+        for t in &core.types {
+            if let Some((owner, name)) = t.name.rsplit_once('.') {
+                if let Some(module) = modules.get_mut(owner) {
+                    module.types.insert(name.into(), (t.id, t.params.len()));
+                    for c in &t.ctors {
+                        module.values.insert(
+                            c.name.rsplit('.').next().unwrap().into(),
+                            ValueRef::Ctor(c.id),
+                        );
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            core,
+            entry,
+            sources,
+            modules,
+            type_metadata: BTreeMap::new(),
+        })
+    }
+}
 pub struct EvalRequest<'a> {
     pub sources: &'a BTreeMap<String, String>,
     pub module: &'a str,
@@ -74,6 +146,9 @@ pub struct PartialAnalysis {
     pub errors: Vec<Diagnostic>,
 }
 pub trait Frontend {
+    fn is_seed(&self) -> bool {
+        false
+    }
     fn compile_project(&self, sources: &BTreeMap<String, String>) -> Result<CompiledProject>;
     fn compile_entry(
         &self,
@@ -222,6 +297,9 @@ impl SeedFrontend {
     }
 }
 impl Frontend for SeedFrontend {
+    fn is_seed(&self) -> bool {
+        true
+    }
     fn compile_project(&self, sources: &BTreeMap<String, String>) -> Result<CompiledProject> {
         self.project(sources, "")
     }
@@ -282,10 +360,6 @@ pub fn module_metadata(
     BTreeMap<String, LoadedModule>,
     BTreeMap<TypeId, TypeMetadata>,
 )> {
-    use crate::syntax::{
-        lexer::{self, SexpKind},
-        parser,
-    };
     let scopes: BTreeMap<_, _> = resolved
         .modules
         .iter()
@@ -304,7 +378,8 @@ pub fn module_metadata(
         let scope = scopes.get(ast.name.as_str()).ok_or_else(|| {
             Diagnostic::new(ast.span, format!("missing resolved module {}", ast.name))
         })?;
-        let docs = super::splice::docs(file_id, &source.text)?;
+        let forms = seed_forms(file_id, &source.text)?;
+        let docs = super::store::seed_docs(&source.text, &forms);
         for ty in &ast.types {
             let canonical = format!("{}.{}", ast.name, ty.name);
             let id = type_ids.get(canonical.as_str()).ok_or_else(|| {
@@ -320,34 +395,6 @@ pub fn module_metadata(
                 },
             );
         }
-        let forms = lexer::read(file_id, &source.text)?
-            .into_iter()
-            .map(|form| {
-                let (kind, name) = match &form.kind {
-                    SexpKind::List(_, parts) => {
-                        let kind = parts
-                            .first()
-                            .and_then(|p| p.atom())
-                            .unwrap_or("")
-                            .to_owned();
-                        let name = match parts.get(1).map(|p| &p.kind) {
-                            Some(SexpKind::Atom(name)) => Some(name.clone()),
-                            Some(SexpKind::List(_, names)) => {
-                                names.first().and_then(|p| p.atom()).map(str::to_owned)
-                            }
-                            _ => None,
-                        };
-                        (kind, name)
-                    }
-                    _ => (String::new(), None),
-                };
-                TopLevelForm {
-                    kind,
-                    name,
-                    span: form.span,
-                }
-            })
-            .collect();
         modules.insert(
             ast.name.clone(),
             LoadedModule {
@@ -374,6 +421,37 @@ pub fn module_metadata(
         );
     }
     Ok((modules, metadata))
+}
+
+fn seed_forms(file_id: FileId, text: &str) -> Result<Vec<TopLevelForm>> {
+    Ok(lexer::read(file_id, text)?
+        .into_iter()
+        .map(|form| {
+            let (kind, name) = match &form.kind {
+                SexpKind::List(_, parts) => {
+                    let kind = parts
+                        .first()
+                        .and_then(|p| p.atom())
+                        .unwrap_or("")
+                        .to_owned();
+                    let name = match parts.get(1).map(|p| &p.kind) {
+                        Some(SexpKind::Atom(name)) => Some(name.clone()),
+                        Some(SexpKind::List(_, names)) => {
+                            names.first().and_then(|p| p.atom()).map(str::to_owned)
+                        }
+                        _ => None,
+                    };
+                    (kind, name)
+                }
+                _ => (String::new(), None),
+            };
+            TopLevelForm {
+                kind,
+                name,
+                span: form.span,
+            }
+        })
+        .collect())
 }
 
 fn collect_parameters(file: FileId, source: &str) -> Result<BTreeMap<Span, Vec<Span>>> {
@@ -686,13 +764,40 @@ fn recover_seed(
 
 #[derive(Clone)]
 pub struct SelfHostedFrontend {
-    service: Rc<RefCell<WarmService>>,
+    service: Rc<OnceCell<Result<RefCell<WarmService>>>>,
+    sysroot: Sysroot,
+    no_cache: bool,
+    include_scope: bool,
 }
 struct WarmService {
     vm: Vm,
 }
 impl SelfHostedFrontend {
     pub fn new(sysroot: &Sysroot, no_cache: bool) -> Result<Self> {
+        let frontend = Self {
+            include_scope: true,
+            ..Self::batch(sysroot, no_cache)
+        };
+        frontend.service()?;
+        Ok(frontend)
+    }
+    /// Batch commands and manifest authentication need verified Core and source
+    /// provenance. Start the compiler on the first request and omit editor metadata.
+    pub fn batch(sysroot: &Sysroot, no_cache: bool) -> Self {
+        Self {
+            service: Default::default(),
+            sysroot: sysroot.clone(),
+            no_cache,
+            include_scope: false,
+        }
+    }
+    fn service(&self) -> Result<&RefCell<WarmService>> {
+        self.service
+            .get_or_init(|| Self::boot(&self.sysroot, self.no_cache))
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+    fn boot(sysroot: &Sysroot, no_cache: bool) -> Result<RefCell<WarmService>> {
         let compiler = sysroot.compiler.as_ref().ok_or_else(|| {
             Diagnostic::new(Span::default(), "sysroot package compiler is unavailable")
         })?;
@@ -713,12 +818,10 @@ impl SelfHostedFrontend {
         vm.fuel = Some(2_000_000_000);
         vm.initialize()
             .map_err(|t| Diagnostic::new(t.span, t.message))?;
-        Ok(Self {
-            service: Rc::new(RefCell::new(WarmService { vm })),
-        })
+        Ok(RefCell::new(WarmService { vm }))
     }
     fn request(&self, text: &str) -> Result<String> {
-        let mut service = self.service.borrow_mut();
+        let mut service = self.service()?.borrow_mut();
         let vm = &mut service.vm;
         vm.fuel = Some(2_000_000_000);
         let result = (|| {
@@ -802,28 +905,9 @@ fn tid(node: &Sexp) -> Result<TypeId> {
         .map(TypeId)
         .map_err(|_| invalid())
 }
-fn span(node: &Sexp) -> Result<Span> {
-    let p = list(node)?;
-    if p.len() != 3 {
-        return Err(invalid());
-    }
-    Ok(Span {
-        file_id: number(&p[0])?,
-        start: number(&p[1])?,
-        end: number(&p[2])?,
-    })
-}
 fn raw<'a>(node: &Sexp, text: &'a str) -> Result<&'a str> {
     text.get(node.span.start as usize..node.span.end as usize)
         .ok_or_else(invalid)
-}
-fn optional<T>(node: &Sexp, decode: impl FnOnce(&Sexp) -> Result<T>) -> Result<Option<T>> {
-    let p = list(node)?;
-    match p.first().and_then(Sexp::atom) {
-        Some("none") if p.len() == 1 => Ok(None),
-        Some("some") if p.len() == 2 => decode(&p[1]).map(Some),
-        _ => Err(invalid()),
-    }
 }
 fn diagnostic(node: &Sexp) -> Result<Diagnostic> {
     let p = tagged(node, "span")?;
@@ -890,7 +974,7 @@ fn sources_doc(sources: &BTreeMap<String, String>) -> String {
             .join(" ")
     )
 }
-fn scheme_doc(scheme: &TypeScheme) -> String {
+pub(super) fn scheme_doc(scheme: &TypeScheme) -> String {
     let core = CoreProgram {
         types: vec![],
         defs: vec![CoreDef {
@@ -993,8 +1077,13 @@ impl Frontend for SelfHostedFrontend {
         sources: &BTreeMap<String, String>,
         entry: &str,
     ) -> Result<CompiledProject> {
+        let operation = if self.include_scope {
+            "compile-project"
+        } else {
+            "compile-image"
+        };
         let text = self.request(&format!(
-            "(compile-project (sources {}) (entry {}))",
+            "({operation} (sources {}) (entry {}))",
             sources_doc(sources),
             quote(entry)
         ))?;
@@ -1016,158 +1105,22 @@ impl Frontend for SelfHostedFrontend {
                 text: source.clone(),
             });
         }
-        let mut modules = BTreeMap::new();
-        for item in list(field(&node, "modules")?)? {
-            let name = string(field(item, "name")?)?;
-            let file_id = number(field(item, "file-id")?)?;
-            let source = files
-                .get(file_id as usize)
-                .ok_or_else(invalid)?
-                .text
-                .clone();
-            let docs = list(field(item, "docs")?)?
-                .iter()
-                .map(|entry| {
-                    let p = list(entry)?;
-                    if p.len() != 2 {
-                        return Err(invalid());
-                    }
-                    Ok((string(&p[0])?, string(&p[1])?))
-                })
-                .collect::<Result<_>>()?;
-            let forms = list(field(item, "forms")?)?
-                .iter()
-                .map(|entry| {
-                    let p = list(entry)?;
-                    if p.len() != 4 {
-                        return Err(invalid());
-                    }
-                    Ok(TopLevelForm {
-                        kind: string(&p[1])?,
-                        name: optional(&p[2], string)?,
-                        span: span(&p[3])?,
-                    })
-                })
-                .collect::<Result<_>>()?;
-            modules.insert(
-                name,
-                LoadedModule {
-                    source,
-                    path: Some(string(field(item, "path")?)?),
-                    file_id,
-                    values: decode_values(field(item, "values")?)?,
-                    types: decode_types(field(item, "types")?)?,
-                    exports: list(field(item, "exports")?)?
-                        .iter()
-                        .map(string)
-                        .collect::<Result<_>>()?,
-                    forms,
-                    docs,
-                    param_spans: BTreeMap::new(),
-                    pattern_binders: vec![],
-                },
-            );
-        }
-        let mut type_metadata = BTreeMap::new();
-        for item in list(field(&node, "type-metadata")?)? {
-            let is_record = match &field(item, "is-record")?.kind {
-                SexpKind::Lit(Literal::Bool(b)) => *b,
-                _ => return Err(invalid()),
-            };
-            type_metadata.insert(
-                tid(field(item, "id")?)?,
-                TypeMetadata {
-                    is_record,
-                    doc: optional(field(item, "doc")?, string)?,
-                    record_fields: list(field(item, "record-fields")?)?
-                        .iter()
-                        .map(string)
-                        .collect::<Result<_>>()?,
-                    module: string(field(item, "module")?)?,
-                },
-            );
-        }
-        let owners: BTreeMap<_, _> = modules
-            .iter()
-            .map(|(name, m)| (m.file_id, name.clone()))
-            .collect();
-        for item in list(field(&node, "param-spans")?)? {
-            let p = list(item)?;
-            if p.len() != 2 {
-                return Err(invalid());
+        let mut project =
+            CompiledProject::from_core_sources(core, string(field(&node, "entry")?)?, files)?;
+        // The direct compiler API also supports stand-alone eval against an
+        // imported scope. Only those name tables cross the service boundary.
+        if self.include_scope {
+            for item in list(field(&node, "modules")?)? {
+                let name = string(field(item, "name")?)?;
+                let module = project.modules.get_mut(&name).ok_or_else(invalid)?;
+                module.values = decode_values(field(item, "values")?)?;
+                module.types = decode_types(field(item, "types")?)?;
+                module.exports = list(field(item, "exports")?)?
+                    .iter()
+                    .map(string)
+                    .collect::<Result<_>>()?;
             }
-            let key = span(&p[0])?;
-            let owner = owners.get(&key.file_id).ok_or_else(invalid)?;
-            modules
-                .get_mut(owner)
-                .ok_or_else(invalid)?
-                .param_spans
-                .insert(key, list(&p[1])?.iter().map(span).collect::<Result<_>>()?);
         }
-        for item in list(field(&node, "pattern-binders")?)? {
-            let p = list(item)?;
-            let tag = p.first().and_then(Sexp::atom).ok_or_else(invalid)?;
-            if (tag == "binder" && p.len() != 6)
-                || (tag == "constructor" && p.len() != 8)
-                || !matches!(tag, "binder" | "constructor")
-            {
-                return Err(invalid());
-            }
-            let name = string(&p[1])?;
-            let token = span(&p[2])?;
-            let source_span = span(&p[3])?;
-            let arg_index = optional(&p[4], |n| number(n).map(|n| n as usize))?;
-            let steps = list(&p[5])?
-                .iter()
-                .map(|s| {
-                    let p = list(s)?;
-                    if p.len() != 4 {
-                        return Err(invalid());
-                    }
-                    Ok(PatternStep {
-                        ctor: CtorId {
-                            ty: tid(&p[1])?,
-                            tag: u16::try_from(number(&p[2])?).map_err(|_| invalid())?,
-                        },
-                        field_index: number(&p[3])? as usize,
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let entry = if tag == "binder" {
-                PatternEntry::Binder {
-                    name,
-                    span: token,
-                    source_span,
-                    arg_index,
-                    steps,
-                }
-            } else {
-                PatternEntry::Constructor {
-                    name,
-                    token_span: token,
-                    source_span,
-                    arg_index,
-                    steps,
-                    ctor: CtorId {
-                        ty: tid(&p[6])?,
-                        tag: u16::try_from(number(&p[7])?).map_err(|_| invalid())?,
-                    },
-                }
-            };
-            let owner = owners.get(&token.file_id).ok_or_else(invalid)?;
-            modules
-                .get_mut(owner)
-                .ok_or_else(invalid)?
-                .pattern_binders
-                .push(entry);
-        }
-        let project = CompiledProject {
-            core,
-            entry: string(field(&node, "entry")?)?,
-            sources: files,
-            modules,
-            type_metadata,
-        };
         validate_compiled_project(&project)?;
         Ok(project)
     }
@@ -1291,6 +1244,7 @@ mod tests {
                 stdlib: root.join("stdlib"),
                 tools: Some(root.join("tools")),
                 compiler: Some(root.join("compiler")),
+                harness: Some(root.join("harness")),
             },
             true,
         )
@@ -1300,11 +1254,11 @@ mod tests {
         let sources = BTreeMap::from([("m.gneiss".into(), "(module m) (define (id x) x)".into())]);
         let compiled = frontend.compile_project(&sources).unwrap();
         validate_compiled_project(&compiled).unwrap();
-        let initial = frontend.service.borrow().vm.heap.live();
+        let initial = frontend.service().unwrap().borrow().vm.heap.live();
         for _ in 0..2 {
             clone.compile_project(&sources).unwrap();
         }
-        assert_eq!(frontend.service.borrow().vm.heap.live(), initial);
+        assert_eq!(frontend.service().unwrap().borrow().vm.heap.live(), initial);
         let error = frontend
             .compile_eval(&EvalRequest {
                 sources: &sources,
@@ -1340,6 +1294,6 @@ mod tests {
         assert_eq!(error.message, seed_error.message);
         assert_eq!(error.title, seed_error.title);
         assert_eq!(error.label, seed_error.label);
-        assert_eq!(frontend.service.borrow().vm.heap.live(), initial);
+        assert_eq!(frontend.service().unwrap().borrow().vm.heap.live(), initial);
     }
 }

@@ -1,0 +1,162 @@
+(module gneiss.harness.knowledge)
+(import gneiss.harness.graph as graph)
+(import gneiss.harness.protocol as wire)
+(import gneiss.harness.repair as repair)
+(import gneiss.compiler.core as core)
+(import gneiss.reader as reader)
+(import gneiss.str-map as map)
+(import gneiss.vec as vec)
+(import gneiss.str as str)
+(import gneiss.span as span)
+(export ephemeral reload change query reachable)
+
+(define (ephemeral gen project)
+  (let [types (repair.active-project-types project)]
+    (define (definition out name def)
+      (let [entity (str-concat "def:" name)]
+        (vec-fold
+          (fn [out dep]
+            (let [target (match dep
+                           [(core.DepDef name _) (str-concat "def:" name)]
+                           [(core.DepType id)
+                             (match (str-map-get id types)
+                               [(Some ty)
+                                 (str.join
+                                   ""
+                                   ["type:"
+                                     (core.core-type-decl-name ty)
+                                     "#"
+                                     id])]
+                               [None (str-concat "type:" id)])])]
+              (graph.assert-fact
+                (graph.Fact entity "def/depends-on" (graph.VRef target))
+                out)))
+          (graph.assert-fact
+            (graph.Fact entity "def/name" (graph.VStr name))
+            out)
+          (core.core-def-deps def))))
+    (map.fold
+      definition
+      (graph.assert-fact
+        (graph.Fact "user" "user/generation" (graph.VInt gen))
+        graph.empty-graph)
+      (repair.active-project-defs project))))
+
+(define (value val)
+  (match val
+    [(wire.FactString s) (graph.VStr s)]
+    [(wire.FactInt n) (graph.VInt n)]
+    [(wire.FactBool b) (graph.VBool b)]
+    [(wire.FactReference s) (graph.VRef s)]
+    [(wire.FactSexp s) (graph.VSexp s)]))
+(define (wire-value val)
+  (match val
+    [(graph.VStr s) (wire.FactString s)]
+    [(graph.VInt n) (wire.FactInt n)]
+    [(graph.VBool b) (wire.FactBool b)]
+    [(graph.VRef s) (wire.FactReference s)]
+    [(graph.VSexp s) (wire.FactSexp s)]))
+(define (term t)
+  (match t
+    [(wire.QueryVar name) (graph.Var name)]
+    [(wire.QueryConst v) (graph.Const (value v))]))
+(define (query clauses store)
+  (let [rows (graph.query
+               graph.LayerAll
+               (vec.map
+                 (fn [(wire.WireClause e p v)]
+                   (graph.Clause (term e) (term p) (term v)))
+                 clauses)
+               store)]
+    (wire.encode-graph-query (vec.map (map.map-values wire-value) rows))))
+(define (reachable start pred depth store)
+  (wire.encode-graph-reachable
+    (vec.map
+      (fn [(graph.ReachPath target path)] (Pair target path))
+      (graph.reachable graph.LayerAll pred start depth store))))
+
+(define journal-path "\".gneiss/knowledge.sexp\"")
+(define (reload rpc)
+  (let [text (rpc
+               (str-concat "(kreq journal-read " (str-concat journal-path ")")))]
+    (match (reader.read 0 text)
+      [(Ok forms)
+        (match (vec.first forms)
+          [(Some (reader.Sexp (reader.SexpList _ parts) _))
+            (match (vec-get-opt 1 parts)
+              [(Some (reader.Sexp (reader.SexpList _ field) _))
+                (match (vec-get-opt 1 field)
+                  [(Some (reader.Sexp (reader.SexpList _ records) _))
+                    (let [lines (vec.map
+                                  (fn [(reader.Sexp _ (span.Span _ lo hi))]
+                                    (str-slice-bytes lo hi text))
+                                  records)]
+                      (match (graph.replay-journal
+                               (if (int= 0 (vec-len lines))
+                                 ""
+                                 (str-concat (str.join "\n" lines) "\n")))
+                        [(Ok (Pair durable _)) durable]
+                        [(Err (span.Diagnostic _ message)) (panic message)]))]
+                  [_ (panic "invalid journal records")])]
+              [_ (panic text)])]
+          [_ (panic "invalid journal reply")])]
+      [(Err (span.Diagnostic _ message)) (panic message)])))
+
+(define (change rpc id action layer entity pred val store)
+  (let [f (graph.Fact entity pred (value val))
+        asserted (match action
+                   [wire.FactRetracted false]
+                   [_ true])
+        promote (match action
+                  [wire.FactPromoted true]
+                  [_ false])
+        durable (match layer
+                  [wire.DurableLayer true]
+                  [_ false])]
+    (if (and
+          promote
+          (not (graph.has-fact? f (graph.graph-store-scratch store))))
+      (Pair
+        store
+        (wire.encode-err
+          id
+          (wire.WireError id "unknown-fact" "scratch fact does not exist" [])))
+      (let [journal (if durable
+                      (rpc
+                        (str.join
+                          ""
+                          ["(kreq journal-append "
+                            journal-path
+                            " "
+                            (wire.encode-string
+                              (if asserted
+                                (graph.encode-journal-assert f)
+                                (graph.encode-journal-retract f)))
+                            ")"]))
+                      "(kok)")]
+        (if (str.starts-with? "(kerr " journal)
+          (Pair
+            store
+            (str.join
+              ""
+              ["(res "
+                (int->str id)
+                " (err "
+                (str-slice-bytes 6 (str-byte-len journal) journal)
+                ")"]))
+          (let [next (if durable
+                       (if asserted
+                         (graph.store-assert-durable
+                           f
+                           (if promote
+                             (graph.store-retract-scratch f store)
+                             store))
+                         (graph.store-retract-durable f store))
+                       (if asserted
+                         (graph.store-assert-scratch f store)
+                         (graph.store-retract-scratch f store)))]
+            (Pair
+              next
+              (wire.encode-ok
+                id
+                (wire.encode-graph-change action entity pred val)))))))))

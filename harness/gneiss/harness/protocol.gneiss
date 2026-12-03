@@ -48,6 +48,7 @@
   ReclaimReport
   encode-reclaim-report
   encode-repair-error
+  diagnostic-details
   WireFactValue
   FactChange
   encode-graph-change
@@ -147,6 +148,7 @@
   ReqListTools
   (ReqInvokeTool String [String])
   (ReqHarnessEdit WireUnsigned String String String)
+  (ReqHarnessSource WireUnsigned String String)
   ReqHostRollback)
 
 (define (request-op request)
@@ -196,6 +198,7 @@
     [ReqListTools "list-tools"]
     [(ReqInvokeTool _ _) "invoke-tool"]
     [(ReqHarnessEdit _ _ _ _) "harness-edit"]
+    [(ReqHarnessSource _ _ _) "harness-edit"]
     [ReqHostRollback "host-rollback"]))
 
 ; The wire uses the six Rust quote escapes. Other Unicode scalars are literal.
@@ -881,6 +884,11 @@
                       (vec.traverse-result request-literal)
                       (request-list "args" fields))]
         (Ok (ReqInvokeTool name args)))]
+    ["harness-edit" :when (smap.contains? "source" fields)
+      (let-ok [gen (request-number "expected-gen" fields)
+               owner (request-text "module" fields)
+               source (request-source "source" fields)]
+        (Ok (ReqHarnessSource gen owner source)))]
     ["harness-edit"
       (let-ok [expected-gen (request-number "expected-gen" fields)
                core (request-text "core" fields)
@@ -1650,6 +1658,15 @@
     [(repair.NamedLocation named) (repair-location-doc named)]
     [(repair.AnonymousLocation file at line column)
       (source-location-doc None file at line column)]))
+(define (diagnostic-details diagnostic location notes)
+  (vec.map
+    render-wire
+    (diagnostic-docs
+      vec.builder-empty
+      diagnostic-location-doc
+      diagnostic
+      location
+      notes)))
 (define (encode-repair-error id error)
   (define (error-frame code message details)
     (encode-err id (WireError id code message (vec.map render-wire details))))

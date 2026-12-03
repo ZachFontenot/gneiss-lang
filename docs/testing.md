@@ -11,9 +11,9 @@ Language contracts remain authoritative.
 | --- | --- | --- |
 | Surface behavior and runtime traps | `conformance`, `primitives`, `gc`, `cli` | Small programs with observable results and precise failures |
 | Live evaluation, compatible publication and purity (`L1`, `L2`, `L3a`, `L8`, `LN1`, `LN2`) | `stage5_live` | Small real-source sessions; verify retained-root behavior and precise diagnostics |
-| Candidate repair, stale guards and atomic root commits (`L3b`–`L6`, `LN3`–`LN5`) | `stage6_repair` | In-process source edits isolate transactional invariants |
-| Impact analysis, dependency changes and obstacle classification | `stage6_analysis` | Focused source graphs isolate analysis decisions |
-| Information queries, retained provenance, revision GC and manifest recovery (`L7`, `L9`, `LN6`) | `stage6_inspect_gc` | In-process metadata assertions and RAII manifest directories |
+| Candidate repair, stale guards and atomic root commits (`L3b`–`L6`, `LN3`–`LN5`) | `stage6_repair` | Canonical wire edits through HarnessKernel isolate transactional invariants |
+| Impact analysis, dependency changes and obstacle classification | `stage6_analysis` | Focused source graphs exercise Gneiss repair decisions through HarnessKernel |
+| Information queries, retained provenance, revision GC and manifest recovery (`L7`, `L9`, `LN6`) | `stage6_inspect_gc` | HarnessKernel information queries, direct kernel heap/GC checks and RAII manifest directories |
 | Canonical wire framing, dispatch, stdio/TCP lifecycle and CLI startup (`L10`, `LN7`) | `stage6_server` | Real subprocess pipes and localhost sockets; parse every response; retain sessions across invalid requests and reconnects |
 | Hostile Core rejection | `core_verify` | Direct malformed IR; independent of either front end |
 | Rust/Lean Core acceptance parity | `formal_parity` | Canonical interchange for P1–P6, four representative stdlib entries, every primitive signature, and focused hostile typing/dependency/layout/depth cases; no VM execution or bootstrap duplication |
@@ -170,6 +170,76 @@ preserve output assertions. Passing a timing check alone never proves correctnes
 For a test removal, identify its remaining coverage owner. For a scheduling change,
 retain all inputs and assertions. For a compiler optimization, require semantic
 parity plus before/after measurements of the affected workload.
+
+## Stage 7 cutover
+
+`stage6_server` retains its subprocess stdio and TCP tests. P2-8 also submits
+the same requests directly to `HarnessKernel::handle_wire_request`.
+`stage6_repair` and `stage6_analysis` exercise candidate state, atomic edits,
+dependency changes, purity and retaining paths through the wire interface.
+`stage6_inspect_gc` checks information queries through that interface and
+keeps direct assertions on heap reachability, revision reclamation and manifest
+recovery. `stage5_live` continues to exercise compatible publication directly.
+
+| Stage 7 suite | Coverage |
+| --- | --- |
+| `stage7_vertical_slice` | Small harness fixture exercising ABI checks, checkpoint pins, cancellation, generation guards and rollback independently of production policy |
+| `stage7_graph_project` | Gneiss graph joins, traversal, project roots and source-preserving splices, including paired forms, Unicode docs and precise failure spans |
+| `stage7_info_registry` | Typed information index, expansion provenance and tool registration |
+| `stage7_protocol_repair` | Canonical wire goldens and Gneiss repair policy, including simultaneous static and live obstacles |
+| `stage7_self_mod` | Real server processes exercising live tools, macro origins, failed edits, watchdog and explicit rollback, closure survival, graph joins, snapshot switch/pop, journal restart and explicit seed recovery |
+| Emacs mode and REPL ERT suites | Existing editor workflow and stdio/TCP integration with the production harness |
+
+The release measurement used a fresh temporary working directory and cache for
+each frontend. Startup measures process creation through the first `status`
+reply. Warm startup is the median of three launches. Edit times are medians of
+five successful publications of a one-definition module within a running server.
+
+| Release frontend | Empty cache startup | Warm cache startup | Warm `define-form` | Warm `load-module` |
+| --- | ---: | ---: | ---: | ---: |
+| Self-hosted | 697 ms | 567 ms | 8.06 ms | 7.88 ms |
+| Seed | 680 ms | 561 ms | 8.10 ms | 8.04 ms |
+
+Cargo uses the Stage 0 driver in `harness/build-image.gneiss` to run the
+self-hosted resolver and inference passes, verifies the resulting program, and
+embeds its canonical Core. Keep this driver with the installed harness tier. Startup reads the transitive sources, matches their content
+key, verifies Core, and initializes the Harness VM. A changed sysroot compiles
+its own image. Warm requests reuse the running harness and compiler. Explicit
+seed recovery selects the Rust frontend for User Session compilation.
+
+The six retired Rust policy files contained 3,156 lines. The kernel now spans
+3,138 lines across `kernel.rs`, `kernel_user.rs`, `kernel_wire.rs` and
+`harness_module.rs`, including the pre-existing Wave 2A kernel. Transport,
+manifest persistence, heap observation and revision storage have separate
+owners. CLI and manifest authentication use the compiler's compact
+`compile-image` response with Core, entry module and source-file provenance.
+Interactive information queries use the compiler's typed data inside the harness.
+
+The two-second debug review flagged the three-process broken-entry workflow
+(5.20 s), manifest restart (5.27 s), and P2-8 (4.72 s) in a serial run.
+Each exercises a distinct process boundary. In release the five full-server
+Stage 7 cases took 0.63–6.24 s individually. The 6.24 s case edits both the
+tool registry and an imported graph handler, checks expansion provenance, and
+rejects an ill-typed edit. The 5.13 s graph case publishes gen 2, rewinds
+harness snapshots around a live candidate, writes the durable journal and
+compares query results across restart. Recompiling only the owner of a changed
+function body reduced a standalone graph-handler edit from 130.62 s to 5.55 s.
+Changes to macros, imports, declarations or top-level names compile the full
+harness so their dependents see the change.
+
+The cutover passed all 499 Cargo tests with formal parity required and all 50
+Emacs tests with warning-free byte compilation. The full Cargo run took
+208.09 s of summed test-binary elapsed time. With per-test timing enabled, 84
+tests crossed the two-second debug review threshold. Bootstrap and tampering
+share the three compiler generations (66.73 s maximum including self-check).
+The graph/project, info/registry and protocol/repair fixtures compile once per
+suite; parallel tests include time waiting for that program (7.33 s, 28.58 s
+and 32.57 s maxima). The vertical slice shares a smaller fixture (2.16 s).
+The remaining flagged tests exercise Box 1 expansion, library-entry compilation,
+parser spans, module resolution, process-level CLI and project discovery, warm
+service reuse, and real live sessions. Their maxima ranged from 2.20 s for
+parser parity to 9.31 s for Box 1. The release latency measurements above ran
+separately after the full suite.
 
 ## Stage 3 audit checkpoint
 

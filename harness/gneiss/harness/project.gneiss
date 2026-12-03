@@ -5,7 +5,14 @@
 (import gneiss.vec as vec)
 (import gneiss.list as list)
 (import gneiss.str-map as maps)
-(export Manifest Dependency Spec Directory parse-manifest resolve-roots)
+(export
+  Manifest
+  Dependency
+  Spec
+  Directory
+  parse-manifest
+  resolve-roots
+  module-search-paths)
 
 (define-type Spec
   (Path String)
@@ -343,3 +350,14 @@
     str-map-empty
     (vec.fold (fn [acc path] (add-root acc (normalize path))) empty-ordered cli)
     vec.builder-empty))
+
+; A live load reuses the launcher's roots and gives imports next to the edited
+; file precedence. Apply the same path normalization and first-hit ordering
+; used for manifest dependencies.
+(define (module-search-paths roots module-name)
+  (let [relative (str-concat (str.replace "." "/" module-name) ".gneiss")
+        ordered (vec.fold
+                  (fn [out dir] (add-root out (join-path dir relative)))
+                  empty-ordered
+                  roots)]
+    (vec.builder-finish (ordered-paths ordered))))

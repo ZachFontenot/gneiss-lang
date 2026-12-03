@@ -1,17 +1,65 @@
 //! Deterministic shortest retaining paths through the live heap.
-use super::{
-    repair::{Condition, ObstacleTarget, PathStep, RetainingPath},
-    store::compatible_schemes,
-    LiveSession,
-};
+use super::{store::compatible_schemes, LiveSession};
 use crate::{
     core::ir::{CoreType, DefId, DepRef, TypeId, TypeScheme},
+    diag::Diagnostic,
+    span::Span,
     vm::{
-        bytecode::CodeId,
-        heap::{Object, Value},
+        bytecode::{CodeId, RevisionId},
+        heap::{GcId, Object, Value},
     },
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CandidateId(pub u64);
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PathStep {
+    Root(String),
+    VecIndex(usize),
+    AdtField { ctor: String, field: usize },
+    ClosureCapture { index: usize, name: String },
+    CtorArg(usize),
+    PrimArg(usize),
+    IntMapValue(i64),
+    StrMapValue(String),
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RetainingPath(pub Vec<PathStep>);
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ObstacleTarget {
+    Def(DefId),
+    Type(TypeId),
+}
+#[derive(Clone, Debug)]
+pub enum Condition {
+    CompileError {
+        diagnostic: Diagnostic,
+    },
+    IncompatibleCaller {
+        def_id: DefId,
+        changed_target: DefId,
+        expected_scheme: TypeScheme,
+        actual_scheme: Option<TypeScheme>,
+        span: Span,
+    },
+    LiveClosureObstacle {
+        root: String,
+        path: RetainingPath,
+        gc_id: Option<GcId>,
+        revision: RevisionId,
+        def_id: Option<DefId>,
+        changed_target: ObstacleTarget,
+        reason: String,
+    },
+    LiveValueObstacle {
+        root: String,
+        path: RetainingPath,
+        gc_id: Option<GcId>,
+        old_type_id: TypeId,
+        type_name: String,
+    },
+}
 
 fn removed_types(ty: &CoreType, types: &BTreeSet<TypeId>, out: &mut BTreeSet<TypeId>) {
     match ty {

@@ -1,0 +1,898 @@
+(module gneiss.harness.session)
+(import gneiss.harness.protocol as wire)
+(import gneiss.harness.repair as repair)
+(import gneiss.harness.splice as splice)
+(import gneiss.harness.project as project)
+(import gneiss.harness.info as info)
+(import gneiss.compiler.ast as ast)
+(import gneiss.compiler.parser as parser)
+(import gneiss.compiler.core as core)
+(import gneiss.compiler.resolve as resolve)
+(import gneiss.compiler.infer as infer)
+(import gneiss.compiler.sexp as sexp)
+(import gneiss.compiler.service as service)
+(import gneiss.compiler.hash as hash)
+(import gneiss.compiler.diag as diag)
+(import gneiss.fmt as fmt)
+(import gneiss.reader as reader)
+(import gneiss.span as span)
+(import gneiss.list as list)
+(import gneiss.str as str)
+(import gneiss.vec as vec)
+(import gneiss.str-map as map)
+(import gneiss.result as result)
+(import gneiss.option as opt)
+(export Session empty refresh dispatch rpc-body rpc map-node fields field token)
+
+(define-record Session
+  [gen : Int]
+  [entry : String]
+  [project : repair.ActiveProject]
+  [index : Option info.InfoIndex]
+  [compiled : Option (Pair resolve.ResolvedProgram core.CoreProgram)]
+  [roots : StrMap core.TypeScheme]
+  [repairs : repair.RepairStore]
+  [search-roots : [String]]
+  [seed : Bool])
+(define empty
+  (Session
+    0
+    "user"
+    (repair.active-project map.empty (core.CoreProgram [] []))
+    None
+    None
+    map.empty
+    repair.empty-store
+    []
+    false))
+(define (parts node)
+  (match (reader.sexp-kind node)
+    [(reader.SexpList _ xs) xs]
+    [_ (panic "expected kernel list")]))
+(define (token node)
+  (match (reader.sexp-kind node)
+    [(reader.SexpAtom s) s]
+    [(reader.SexpLit (reader.LitString s)) s]
+    [_ (panic "expected kernel text")]))
+(define (integer node)
+  (match (reader.sexp-kind node)
+    [(reader.SexpLit (reader.LitInt n)) n]
+    [_ (panic "expected kernel integer")]))
+(define (optional-text node)
+  (match (reader.sexp-kind node)
+    [(reader.SexpLit (reader.LitString s)) (Some s)]
+    [_ None]))
+(define (raw text node)
+  (let [(span.Span _ a b) (reader.sexp-span node)]
+    (str-slice-bytes a b text)))
+(define (must value)
+  (match value
+    [(Ok x) x]
+    [(Err _) (panic "malformed kernel reply")]))
+(define (fields xs)
+  (vec-fold
+    (fn [table field]
+      (let [pair (parts field)]
+        (map.insert (token (vec-get 0 pair)) (vec-get 1 pair) table)))
+    map.empty
+    xs))
+(define (field name table)
+  (match (map.get name table)
+    [(Some x) x]
+    [None (panic (str-concat "missing kernel field " name))]))
+(define (map-node f node)
+  (vec-fold
+    (fn [out item]
+      (let [pair (parts item)]
+        (map.insert (token (vec-get 0 pair)) (f (vec-get 1 pair)) out)))
+    map.empty
+    (parts node)))
+(define (rpc op args)
+  (io-print (str.join "" ["(kreq " op " " (str.join " " args) ")"]))
+  (let [line (opt.unwrap-or "" (io-read-line ()))
+        children (parts (vec-get 0 (must (reader.read 0 line))))]
+    (if (str= (token (vec-get 0 children)) "kok")
+      (Ok (Pair line (vec-slice 1 (vec-len children) children)))
+      (Err
+        (repair.KernelRejected
+          (token (vec-get 1 children))
+          (token (vec-get 2 children))
+          [])))))
+(define (rpc-body op args)
+  (let-ok [(Pair line children) (rpc op args)]
+    (Ok (str.join " " (vec.map (raw line) children)))))
+(define (summary-data state)
+  (let [(Pair _ xs) (must (rpc "user-summary" []))
+        summary (fields xs)
+        gen (integer (field "gen" summary))
+        roots (map-node
+                (fn [x] (must (sexp.decode-scheme x)))
+                (field "root-schemes" summary))
+        revisions (map-node integer (field "revisions" summary))
+        sources (map-node token (field "sources" summary))
+        cached (match (session-compiled state)
+                 [(Some p) :when (int= gen (session-gen state)) p]
+                 [_
+                   (let [(Pair _ loaded) (resolve.resolve-sources sources)
+                         resolved (must loaded)]
+                     (Pair resolved (must (infer.infer resolved))))])
+        (Pair resolved program) cached
+        project (if (int= gen (session-gen state))
+                  (session-project state)
+                  (repair.active-project sources program))
+        index (must
+                (info.build-index-with-revisions
+                  resolved
+                  program
+                  roots
+                  revisions))]
+    (Session
+      gen
+      (token (field "entry" summary))
+      project
+      (Some index)
+      (Some cached)
+      roots
+      (session-repairs state)
+      (vec.map token (parts (field "search-roots" summary)))
+      (str= "seed" (token (field "frontend" summary))))))
+(define (refresh state) (summary-data state))
+
+(define (error code message) (Err (repair.KernelRejected code message [])))
+(define (diag-error code diagnostic locate)
+  (repair.KernelRejected
+    code
+    (diag.rich-diagnostic-message diagnostic)
+    (wire.diagnostic-details
+      diagnostic
+      (locate (diag.rich-diagnostic-span diagnostic))
+      (repair.located-notes locate diagnostic))))
+(define (diagnose state source file code diagnostic)
+  (let [fragment (repair.fragment-locator file source)
+        files (repair.active-project-files (session-project state))]
+    (diag-error
+      code
+      diagnostic
+      (fn [at]
+        (if (int= (span.span-file-id at) file)
+          (fragment at)
+          (opt.map repair.NamedLocation (repair.locate files at)))))))
+(define (node-span node)
+  (let [xs (parts node)]
+    (span.Span
+      (integer (vec-get 0 xs))
+      (integer (vec-get 1 xs))
+      (integer (vec-get 2 xs)))))
+(define (runtime-diagnostic xs)
+  (diag.RichDiagnostic
+    (node-span (vec-get 2 xs))
+    (token (vec-get 3 xs))
+    (optional-text (vec-get 4 xs))
+    (optional-text (vec-get 5 xs))
+    (vec.map
+      (fn [n]
+        (let [p (parts n)]
+          (diag.SecondarySpan (node-span (vec-get 0 p)) (token (vec-get 1 p)))))
+      (parts (vec-get 6 xs)))
+    (optional-text (vec-get 7 xs))))
+(define (module-path state name)
+  (match (map.get
+           name
+           (repair.active-project-module-paths (session-project state)))
+    [None (Err (repair.UnknownModule name))]
+    [(Some key) (Ok key)]))
+(define q wire.encode-string)
+(define (group xs) (str.join "" ["(" (str.join " " xs) ")"]))
+(define (root-inputs roots)
+  (group
+    (vec.map
+      (fn [key] (group [(q key) (q (str-concat "$root." key))]))
+      (map.keys roots))))
+(define (eval-source owner expr bind state)
+  (let [project (session-project state)
+        sources (repair.active-project-sources project)
+        file (map.len sources)
+        roots (session-roots state)
+        owner (opt.unwrap-or (session-entry state) owner)]
+    (let-ok [_ (module-path state owner)
+             text (if (session-seed state)
+                    (Ok "nil")
+                    (result.map
+                      (fn [program] (q (sexp.format-core program)))
+                      (result.map-err
+                        (diagnose state expr file "invalid-request")
+                        (service.compile-eval
+                          (service.EvalRequest
+                            owner
+                            expr
+                            file
+                            map.empty
+                            map.empty
+                            (map.values (repair.active-project-types project))
+                            (repair.active-project-schemes project)
+                            roots
+                            sources)))))
+             (Pair line items) (rpc
+                                 "eval-fragment"
+                                 [(int->str (session-gen state))
+                                   (q owner)
+                                   (q expr)
+                                   text
+                                   (root-inputs roots)
+                                   (opt.unwrap-or "nil" (opt.map q bind))])]
+      (let [item (vec-get 0 items)
+            xs (parts item)]
+        (match (reader.sexp-kind (vec-get 0 xs))
+          [(reader.SexpAtom "diagnostic")
+            (Err
+              (diagnose
+                state
+                expr
+                file
+                (token (vec-get 1 xs))
+                (runtime-diagnostic xs)))]
+          [_
+            (Ok
+              (Pair
+                (if (opt.is-some? bind) (refresh state) state)
+                (raw line item)))])))))
+(define (call-user-root root args owner bind state)
+  (if (map.contains? root (session-roots state))
+    ; decode-request validates every argument and root identifier before
+    ; embedding them. Newlines terminate trailing comments in each argument.
+    (eval-source
+      owner
+      (if (int= 0 (vec-len args))
+        root
+        (str.join "" ["(" root "\n" (str.join "\n" args) "\n)"]))
+      bind
+      state)
+    (Err (repair.UnknownRoot root))))
+
+(define (number-text n)
+  (match n
+    [(wire.SmallUnsigned i) (int->str i)]
+    [(wire.LargeUnsigned s) s]))
+(define (small n)
+  (match n
+    [(wire.SmallUnsigned i) i]
+    [_ -1]))
+(define (kind k)
+  (match k
+    ["def" wire.SymbolDef]
+    ["ctor" wire.SymbolCtor]
+    ["type" wire.SymbolType]
+    ["record" wire.SymbolRecord]
+    ["prim" wire.SymbolPrim]
+    ["macro" wire.SymbolMacro]
+    [_ wire.SymbolRoot]))
+(define (wire-location (info.SourceLocation path at line col))
+  (wire.WireLocation (Some path) at line col))
+(define (wire-symbol symbol)
+  (let [(info.SymbolDescription
+          name
+          k
+          id
+          scheme
+          ty
+          doc
+          where
+          declaration
+          fields
+          constructors
+          revision
+          deps
+          users
+          _) symbol]
+    (wire.WireSymbol
+      (kind k)
+      (if (str= k "root") name id)
+      ty
+      scheme
+      (opt.map
+        (fn [t]
+          (wire.WireTypeDecl
+            (core.core-type-decl-id t)
+            (core.core-type-decl-name t)
+            (core.core-type-decl-params t)
+            (vec.map
+              (fn [(info.ConstructorInfo c fs)] (wire.WireCtor c fs))
+              constructors)
+            fields))
+        declaration)
+      (opt.map wire-location where)
+      doc
+      (opt.map wire.unsigned-decimal revision)
+      deps
+      users)))
+(define (unknown-symbol name owner)
+  (repair.KernelRejected
+    "unknown-symbol"
+    (str.join "" ["unknown symbol " name " in module " owner])
+    []))
+(define (index-query req state)
+  (let [index (match (session-index state)
+                [(Some idx) idx]
+                [_ (panic "missing info index")])]
+    (match req
+      [(wire.ReqDescribeSymbol owner name)
+        (let-ok [_ (module-path state owner)
+                 s (result.map-err
+                     (fn [_] (unknown-symbol name owner))
+                     (info.describe-symbol index owner name))]
+          (Ok (wire.encode-describe-symbol (wire-symbol s))))]
+      [(wire.ReqTypeAt offset owner)
+        (let-ok [path (module-path state owner)]
+          (let [len (str-byte-len
+                      (map.get-or
+                        ""
+                        path
+                        (repair.active-project-sources (session-project state))))
+                i (small offset)]
+            (cond
+              [(or (int< i 0) (int> i len))
+                (error
+                  "offset-out-of-range"
+                  (str.join
+                    ""
+                    ["offset "
+                      (number-text offset)
+                      " out of range (len "
+                      (int->str len)
+                      ")"]))]
+              [:else
+                (match (info.type-at index owner i)
+                  [None
+                    (error
+                      "no-expression"
+                      (str.join
+                        ""
+                        ["no expression at offset "
+                          (int->str i)
+                          " in module "
+                          owner]))]
+                  [(Some (info.TypeAtResult at _ ty symbol))
+                    (Ok (wire.encode-type-at ty at symbol))])])))]
+      [(wire.ReqFindReferences target)
+        (let [name (match target
+                     [(wire.ReferenceDef d) d]
+                     [(wire.ReferenceType n)
+                       (opt.unwrap-or
+                         ""
+                         (vec.find
+                           (fn [id] (str= (hash.hex16->dec id) (number-text n)))
+                           (map.keys
+                             (repair.active-project-types
+                               (session-project state)))))])
+              sites (match (info.find-references
+                             index
+                             (session-entry state)
+                             name)
+                      [(Ok sites) sites]
+                      [_ []])]
+          (Ok
+            (wire.encode-find-references
+              (vec.map
+                (fn [(info.ReferenceSite d loc)] (Pair d (wire-location loc)))
+                sites))))]
+      [wire.ReqListModules
+        (Ok
+          (wire.encode-list-modules
+            (vec.map
+              (fn [(info.ModuleSummary n p xs d t)]
+                (wire.WireModule n (Some p) xs d t))
+              (info.list-modules index))))]
+      [(wire.ReqListModule owner)
+        (let-ok [(info.ModuleDetail n p syms) (result.map-err
+                                                (fn [_]
+                                                  (repair.UnknownModule owner))
+                                                (info.list-module index owner))]
+          (Ok (wire.encode-list-module n (Some p) (vec.map wire-symbol syms))))]
+      [(wire.ReqCompletions owner prefix)
+        (let-ok [_ (module-path state owner)]
+          (Ok
+            (wire.encode-completions
+              (vec.map
+                (fn [(info.CompletionItem label k ty doc)]
+                  (wire.WireCompletion (kind k) label ty doc))
+                (info.completions index owner prefix)))))]
+      [_ (error "invalid-request" "unknown info operation")])))
+
+(define (step node)
+  (let [xs (parts node)
+        x (vec-get 1 xs)]
+    (match (token (vec-get 0 xs))
+      ["root" (repair.RootStep (token x))]
+      ["vec-index" (repair.VecIndex (integer x))]
+      ["adt-field" (repair.AdtField (token x) (integer (vec-get 2 xs)))]
+      ["closure-capture"
+        (repair.ClosureCapture (integer x) (token (vec-get 2 xs)))]
+      ["ctor-arg" (repair.CtorArg (integer x))]
+      ["prim-arg" (repair.PrimArg (integer x))]
+      ["int-map-value" (repair.IntMapValue (integer x))]
+      ["str-map-value" (repair.StrMapValue (token x))]
+      [_ (panic "unknown retention path step")])))
+(define (obstacle node)
+  (let [xs (parts node)
+        root (token (vec-get 1 xs))
+        gc (match (reader.sexp-kind (vec-get 2 xs))
+             [(reader.SexpLit (reader.LitInt n)) (Some n)]
+             [_ None])
+        path (vec.map step (parts (vec-get 3 xs)))
+        extra (token (vec-get 4 xs))]
+    (repair.RetainedObstacleCondition
+      root
+      gc
+      path
+      (match (token (vec-get 0 xs))
+        ["value" (repair.RetainedValue extra (token (vec-get 5 xs)))]
+        ["closure"
+          (let [target (parts (vec-get 6 xs))
+                name (token (vec-get 1 target))]
+            (repair.RetainedClosure
+              extra
+              (optional-text (vec-get 5 xs))
+              (if (str= "def" (token (vec-get 0 target)))
+                (repair.TargetDef name)
+                (repair.TargetType name))
+              (token (vec-get 7 xs))))]
+        [_ (panic "unknown kernel obstacle")]))))
+(define (scan types defs)
+  (let [(Pair _ xs) (must
+                      (rpc
+                        "scan-obstacles"
+                        [(q "user")
+                          (group
+                            (vec.map (fn [t] (q (hash.hex16->dec t))) types))
+                          (group (vec.map q defs))]))]
+    (vec.map obstacle (parts (vec-get 0 xs)))))
+(define (splice-at file old incoming)
+  (result.map-err
+    (fn [(span.Diagnostic (span.Span _ start end) msg)]
+      (diag.diagnostic (span.Span file start end) msg))
+    (splice.splice-forms old incoming)))
+(define (context state)
+  (repair.RepairContext
+    (session-gen state)
+    (session-project state)
+    (session-entry state)
+    (session-roots state)
+    scan
+    splice-at))
+(define (source-field sources)
+  (group
+    ["sources"
+      (group
+        (vec.map (fn [(Pair k v)] (group [(q k) (q v)])) (map.entries sources)))]))
+(define (commit state prepared sources actions replacements)
+  (let [visible (map.fold
+                  (fn [roots name _] (map.remove name roots))
+                  (session-roots state)
+                  actions)
+        inputs (root-inputs visible)
+        plan (vec.map
+               (fn [(Pair name action)]
+                 (match action
+                   [repair.ReleaseRoot (group ["release" (q name)])]
+                   [(repair.ReplaceRoot owner _)
+                     (match (map.get name replacements)
+                       [(Some program)
+                         (group
+                           ["replace"
+                             (q name)
+                             (q (sexp.format-core program))
+                             (q
+                               (str-concat
+                                 (opt.unwrap-or (session-entry state) owner)
+                                 ".$eval"))
+                             inputs
+                             "10000000"])]
+                       [_ (panic "missing prepared replacement")])]))
+               (map.entries actions))
+        (Pair _ program) prepared
+        text (sexp.format-core program)
+        args [(int->str (session-gen state))
+               (q text)
+               (source-field sources)
+               (group plan)]]
+    (let-ok [(Pair _ xs) (if (session-seed state)
+                           (rpc "stage-seed-sources" args)
+                           (rpc
+                             "stage-and-commit"
+                             (vec-concat [(q "user")] args)))]
+      (let [first (parts (vec-get 0 xs))]
+        (if (str= "replacement" (token (vec-get 0 first)))
+          (let [name (token (vec-get 1 first))
+                d (runtime-diagnostic (parts (vec-get 2 first)))
+                file (map.len sources)
+                files (repair.source-index sources)
+                expr (match (map.get name actions)
+                       [(Some (repair.ReplaceRoot _ expr)) expr]
+                       [_ ""])
+                fragment (repair.fragment-locator file expr)]
+            (Err
+              (diag-error
+                "runtime-trap"
+                d
+                (fn [at]
+                  (if (int= (span.span-file-id at) file)
+                    (fragment at)
+                    (opt.map repair.NamedLocation (repair.locate files at)))))))
+          (let [data (fields xs)
+                get-defs (fn [k]
+                           (match (map.get k data)
+                             [(Some x) (vec.map token (parts x))]
+                             [_ []]))]
+            (Ok
+              (Pair
+                (refresh
+                  (session-with-project
+                    (repair.active-project sources program)
+                    (session-with-gen
+                      (integer (field "gen" data))
+                      (session-with-compiled (Some prepared) state))))
+                (Pair (get-defs "updated-defs") (get-defs "unchanged-defs"))))))))))
+; User revision collection traces candidate closure revisions even after the
+; live root that produced an obstacle has been released.
+(define (pin-candidate gen c)
+  (let [revisions (vec.filter-map
+                    (fn [condition]
+                      (match condition
+                        [(repair.RetainedObstacleCondition
+                           _
+                           _
+                           _
+                           (repair.RetainedClosure revision _ _ _))
+                          (Some (q revision))]
+                        [_ None]))
+                    (repair.candidate-conditions c))]
+    (rpc-body
+      "candidate-pins"
+      [(int->str gen) (int->str (repair.candidate-id c)) (group revisions)])))
+(define (propose sources history state)
+  (let [gen (session-gen state)
+        proposal (repair.analyze-prepared
+                   (session-project state)
+                   sources
+                   repair.empty-plan
+                   scan)
+        conditions (repair.proposal-conditions proposal)]
+    (match (repair.proposal-compiled proposal)
+      [(Some prepared) :when (int= 0 (vec-len conditions))
+        (let-ok [(Pair active (Pair updated unchanged)) (commit
+                                                          state
+                                                          prepared
+                                                          sources
+                                                          map.empty
+                                                          map.empty)]
+          (Ok
+            (Pair
+              active
+              (wire.encode-published (session-gen active) updated unchanged))))]
+      [_
+        (let [(Pair c store) (repair.remember-proposal
+                               gen
+                               sources
+                               history
+                               conditions
+                               (session-repairs state))]
+          (let-ok [_ (pin-candidate gen c)]
+            (Ok
+              (Pair
+                (session-with-repairs store state)
+                (wire.encode-needs-repair c)))))])))
+(define (propose-all sources state)
+  (propose
+    sources
+    (repair.initial-edits
+      (repair.active-project-sources (session-project state))
+      sources)
+    state))
+(define (edit-module owner source remove state)
+  (let-ok [path (module-path state owner)]
+    (let [project (session-project state)
+          sources (repair.active-project-sources project)
+          old (map.get-or "" path sources)
+          file (map.get-or 0 path (repair.active-project-file-ids project))]
+      (if remove
+        (let-ok [_ (index-query (wire.ReqDescribeSymbol owner source) state)
+                 new (result.map-err
+                       (fn [d]
+                         (diagnose
+                           state
+                           old
+                           file
+                           "invalid-request"
+                           (diag.from-diagnostic d)))
+                       (splice.undefine-form old source))]
+          (propose-all (map.insert path new sources) state))
+        (let-ok [new (result.map-err
+                       (diagnose state source file "invalid-request")
+                       (splice-at file old source))]
+          (propose
+            (map.insert path new sources)
+            (list.Cons (repair.SpliceForm path source) list.Nil)
+            state))))))
+(define (apply-edits edits state)
+  (let [project (session-project state)]
+    (propose-all
+      (map.fold
+        (fn [sources k src]
+          (map.insert
+            (map.get-or k k (repair.active-project-module-paths project))
+            src
+            sources))
+        (repair.active-project-sources project)
+        edits)
+      state)))
+
+(define (parent-dir path)
+  (define (back i)
+    (cond
+      [(int< i 0) "."]
+      [(int= (str-byte-at i path) 47)
+        (if (int= i 0) "/" (str-slice-bytes 0 i path))]
+      [:else (back (- i 1))]))
+  (back (- (str-byte-len path) 1)))
+(define (disk-module dirs name)
+  (let [paths (project.module-search-paths dirs name)]
+    (define (search i)
+      (if (int= i (vec-len paths))
+        None
+        (let [path (vec-get i paths)
+              (Pair _ payload) (must (rpc "read-module-source" [(q path)]))]
+          (match (optional-text (vec-get 0 payload))
+            [(Some source) (Some (Pair path source))]
+            [None (search (+ i 1))]))))
+    (search 0)))
+(define (load-module path source state)
+  (let [p (session-project state)
+        sources (repair.active-project-sources p)
+        known (repair.active-project-module-paths p)
+        dirs (match path
+               [(Some path)
+                 (vec-concat [(parent-dir path)] (session-search-roots state))]
+               [None (session-search-roots state)])]
+    (match (parser.parse-headers 0 source)
+      [(Err _)
+        (let [fallback (if (int= (map.len sources) 1)
+                         (vec-get 0 (map.keys sources))
+                         "<module>")]
+          (propose-all
+            (map.insert (opt.unwrap-or fallback path) source sources)
+            state))]
+      [(Ok header)
+        (let [name (ast.module-name header)
+              key (map.get-or (opt.unwrap-or name path) name known)]
+          (define (enqueue hdr pending)
+            (vec-fold
+              (fn [jobs imp] (list.Cons (ast.import-path imp) jobs))
+              pending
+              (ast.module-imports hdr)))
+          (define (discover pending seen srcs)
+            (match pending
+              [list.Nil srcs]
+              [(list.Cons next rest) :when (or
+                                             (map.contains? next seen)
+                                             (map.contains? next known))
+                (discover rest seen srcs)]
+              [(list.Cons next rest)
+                (let [seen (map.insert next true seen)]
+                  (match (disk-module dirs next)
+                    [None (discover rest seen srcs)]
+                    [(Some (Pair k text))
+                      (match (parser.parse-headers 0 text)
+                        [(Ok hdr) :when (and*
+                                          (not
+                                            (map.contains?
+                                              (ast.module-name hdr)
+                                              known))
+                                          (or
+                                            (str= (ast.module-name hdr) next)
+                                            (not
+                                              (map.contains?
+                                                (ast.module-name hdr)
+                                                seen))))
+                          (discover
+                            (enqueue hdr rest)
+                            (map.insert (ast.module-name hdr) true seen)
+                            (map.insert k text srcs))]
+                        [(Err _) (discover rest seen (map.insert k text srcs))]
+                        [_ (discover rest seen srcs)])]))]))
+          (propose-all
+            (discover
+              (enqueue header list.Nil)
+              (map.singleton name true)
+              (map.insert key source sources))
+            state))])))
+
+(define (repair-request req state)
+  (let [ctx (context state)
+        store (session-repairs state)]
+    (define (updated id variant changed)
+      (let-ok [next changed
+               candidate (repair.lookup-candidate (small id) next)
+               _ (pin-candidate (session-gen state) candidate)]
+        (Ok
+          (Pair
+            (session-with-repairs next state)
+            (wire.encode-repair-reply (variant candidate))))))
+    (match req
+      [(wire.ReqCandidateStatus id)
+        (let-ok [c (repair.lookup-candidate (small id) store)]
+          (Ok (Pair state (wire.encode-candidate-status c))))]
+      [(wire.ReqRepairDefineForm id gen owner source)
+        (updated
+          id
+          wire.UpdatedReply
+          (repair.repair-define-form
+            (small gen)
+            (small id)
+            owner
+            source
+            ctx
+            store))]
+      [(wire.ReqRepairEdit id gen edits)
+        (updated
+          id
+          wire.UpdatedReply
+          (repair.repair-edit (small gen) (small id) edits ctx store))]
+      [(wire.ReqRepairReplaceRoot id gen root owner expr)
+        (updated
+          id
+          wire.UpdatedReply
+          (repair.repair-replace-root
+            (small gen)
+            (small id)
+            root
+            owner
+            expr
+            ctx
+            store))]
+      [(wire.ReqRepairReleaseRoot id gen root)
+        (updated
+          id
+          wire.UpdatedReply
+          (repair.repair-release-root (small gen) (small id) root ctx store))]
+      [(wire.ReqRepairRebase id)
+        (updated
+          id
+          wire.RebasedReply
+          (repair.repair-rebase (session-gen state) (small id) ctx store))]
+      [(wire.ReqRepairShelve id gen)
+        (updated
+          id
+          (fn [c] (wire.ShelvedReply (repair.candidate-id c)))
+          (repair.repair-shelve (small gen) (small id) ctx store))]
+      [(wire.ReqRepairDiscard id gen)
+        (updated
+          id
+          (fn [c] (wire.DiscardedReply (repair.candidate-id c)))
+          (repair.repair-discard (small gen) (small id) ctx store))]
+      [(wire.ReqRepairRetry id gen)
+        (let [publish (fn [_ ready]
+                        (let [c (repair.ready-to-commit-candidate ready)
+                              actions (repair.root-plan-actions
+                                        (repair.candidate-root-plan c))
+                              replaced (map.keys
+                                         (repair.ready-to-commit-replacements
+                                           ready))
+                              released (vec.filter-map
+                                         (fn [(Pair k a)]
+                                           (match a
+                                             [repair.ReleaseRoot (Some k)]
+                                             [_ None]))
+                                         (map.entries actions))]
+                          (let-ok [(Pair active (Pair up same)) (commit
+                                                                  state
+                                                                  (repair.ready-to-commit-project
+                                                                    ready)
+                                                                  (repair.candidate-sources
+                                                                    c)
+                                                                  actions
+                                                                  (repair.ready-to-commit-replacements
+                                                                    ready))]
+                            (Ok
+                              (Pair
+                                active
+                                (wire.encode-repair-reply
+                                  (wire.CommittedReply
+                                    (session-gen active)
+                                    up
+                                    same
+                                    replaced
+                                    released)))))))]
+          (let-ok [(Pair next (Pair published reply)) (repair.repair-commit
+                                                        (small gen)
+                                                        (small id)
+                                                        ctx
+                                                        publish
+                                                        store)]
+            (let [active (session-with-repairs next published)]
+              (let-ok [_ (pin-candidate
+                           (session-gen active)
+                           (must (repair.lookup-candidate (small id) next)))]
+                (Ok (Pair active reply))))))]
+      [_ (error "invalid-request" "unknown repair operation")])))
+(define (execute req state)
+  (define (keep result) (result.map (Pair state) result))
+  (match req
+    [wire.ReqStatus
+      (let [open (vec.filter-map
+                   (fn [(Pair id c)]
+                     (match (repair.candidate-status c)
+                       [repair.CandActive (Some id)]
+                       [_ None]))
+                   (int-map-entries
+                     (repair.repair-store-candidates (session-repairs state))))]
+        (Ok
+          (Pair
+            state
+            (wire.encode-status
+              (session-gen state)
+              (map.len
+                (repair.active-project-module-paths (session-project state)))
+              (map.len (session-roots state))
+              open))))]
+    [(wire.ReqEval expr owner bind) (eval-source owner expr bind state)]
+    [(wire.ReqCallRoot root args owner bind)
+      (call-user-root root args owner bind state)]
+    [wire.ReqListRoots (keep (rpc-body "root-details" []))]
+    [(wire.ReqReleaseRoot root)
+      (let-ok [out (rpc-body
+                     "release-root"
+                     [(int->str (session-gen state)) (q root)])]
+        (Ok (Pair (refresh state) out)))]
+    [wire.ReqShutdown (Ok (Pair state "(shutdown true)"))]
+    [(wire.ReqFormatSource source)
+      (keep
+        (result.map
+          wire.encode-formatted
+          (result.map-err
+            (fn [d]
+              (diagnose
+                state
+                source
+                0
+                "invalid-request"
+                (diag.from-diagnostic d)))
+            (fmt.format-source 0 source))))]
+    [(wire.ReqDefineForm owner source) (edit-module owner source false state)]
+    [(wire.ReqUndefine owner name) (edit-module owner name true state)]
+    [(wire.ReqLoadModule path source) (load-module path source state)]
+    [(wire.ReqLoadProject sources) (propose-all sources state)]
+    [(wire.ReqApplyEdits edits) (apply-edits edits state)]
+    [(or
+       (wire.ReqCandidateStatus _)
+       (wire.ReqRepairDefineForm _ _ _ _)
+       (wire.ReqRepairEdit _ _ _)
+       (wire.ReqRepairReplaceRoot _ _ _ _ _)
+       (wire.ReqRepairReleaseRoot _ _ _)
+       (wire.ReqRepairRetry _ _)
+       (wire.ReqRepairRebase _)
+       (wire.ReqRepairShelve _ _)
+       (wire.ReqRepairDiscard _ _))
+      (repair-request req state)]
+    [(or
+       (wire.ReqDescribeSymbol _ _)
+       (wire.ReqTypeAt _ _)
+       (wire.ReqFindReferences _)
+       wire.ReqListModules
+       (wire.ReqListModule _)
+       (wire.ReqCompletions _ _))
+      (keep (index-query req state))]
+    [(wire.ReqInspectRoot root)
+      (keep (rpc-body "inspect-user-root" [(q root)]))]
+    [(wire.ReqInspectGc id) (keep (rpc-body "inspect-user-gc" [(int->str id)]))]
+    [(wire.ReqWhyLive n)
+      (keep (rpc-body "why-live" [(q "user") (q (number-text n))]))]
+    [wire.ReqGcRevisions (keep (rpc-body "gc-revisions" [(q "user")]))]
+    [_
+      (error
+        "invalid-request"
+        (str-concat "unknown user operation " (wire.request-op req)))]))
+(decl dispatch : Int -> wire.WireRequest -> Session -> Pair Session String)
+(define (dispatch id req state)
+  (match (execute req state)
+    [(Ok (Pair next payload)) (Pair next (wire.encode-ok id payload))]
+    [(Err e) (Pair state (wire.encode-repair-error id e))]))

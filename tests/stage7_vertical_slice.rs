@@ -2,8 +2,9 @@
 use gneiss::{
     core::{ir::CoreProgram, sexp::format_core},
     live::{
-        kernel::{compile_harness, HarnessKernel, KernelConfig},
-        CompiledProject, LiveSession, ManifestStore, SeedFrontend, ValueDetails,
+        kernel::{HarnessKernel, KernelConfig},
+        CompiledProject, Frontend, LiveSession, ManifestStore, SeedFrontend, SelfHostedFrontend,
+        ValueDetails,
     },
     project::discover_sysroot,
     resolve::resolve_source,
@@ -25,7 +26,31 @@ fn boot_project() -> &'static CompiledProject {
     static PROJECT: OnceLock<CompiledProject> = OnceLock::new();
     PROJECT.get_or_init(|| {
         let root = discover_sysroot(Some(Path::new(env!("CARGO_MANIFEST_DIR")))).unwrap();
-        compile_harness(&root).unwrap()
+        let sources = [
+            (
+                "gneiss/harness/main.gneiss",
+                include_str!("fixtures/stage7/vertical/main.gneiss"),
+            ),
+            (
+                "gneiss/harness/channel.gneiss",
+                include_str!("../harness/gneiss/harness/channel.gneiss"),
+            ),
+            (
+                "gneiss/str-map.gneiss",
+                include_str!("../stdlib/gneiss/str-map.gneiss"),
+            ),
+            (
+                "gneiss/option.gneiss",
+                include_str!("../stdlib/gneiss/option.gneiss"),
+            ),
+        ]
+        .into_iter()
+        .map(|(path, text)| (path.into(), text.into()))
+        .collect();
+        SelfHostedFrontend::new(&root, false)
+            .unwrap()
+            .compile_entry(&sources, "gneiss.harness.main")
+            .unwrap()
     })
 }
 
@@ -109,8 +134,8 @@ fn stage_harness(id: i64, expected: u64, handler: Handler) -> String {
             };
             let replacement = core(&format!(
                 "(module gneiss.harness.main)
-                 (decl handle-request : String -> String -> String -> Pair String [String])
-                 (define (handle-request state channel request)
+                 (decl handle-payload : String -> String -> String -> Pair String [String])
+                 (define (handle-payload state channel request)
                    (define (spin n) (spin n))
                    {announce}
                    (spin 0))"
@@ -118,7 +143,7 @@ fn stage_harness(id: i64, expected: u64, handler: Handler) -> String {
             let def = replacement
                 .defs
                 .into_iter()
-                .find(|def| def.id.0 == "gneiss.harness.main.handle-request")
+                .find(|def| def.id.0 == "gneiss.harness.main.handle-payload")
                 .unwrap();
             let entry = program
                 .defs

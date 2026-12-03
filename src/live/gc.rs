@@ -1,7 +1,7 @@
 //! Reachability across heap objects, code, revisions, and source snapshots.
 use super::{
-    obstacles::retaining_values, CandidateId, CandidateStatus, Condition, GenId, Generation,
-    LiveSession, PathStep, RetainingPath,
+    obstacles::retaining_values, CandidateId, GenId, Generation, LiveSession, PathStep,
+    RetainingPath,
 };
 use crate::{
     core::ir::DefId,
@@ -53,6 +53,15 @@ pub struct ReclaimReport {
     pub live_snapshots: usize,
 }
 impl LiveSession {
+    /// Retain the exact User VM revisions named by an open or shelved harness
+    /// candidate. The candidate may outlive its root or its base generation.
+    pub(super) fn set_candidate_pins(&mut self, id: CandidateId, revisions: BTreeSet<RevisionId>) {
+        if revisions.is_empty() {
+            self.candidate_pins.remove(&id);
+        } else {
+            self.candidate_pins.insert(id, revisions);
+        }
+    }
     /// Pin the current immutable generation until explicitly released.
     pub fn pin_generation(&mut self) -> GenId {
         let id = self.active_gen.id;
@@ -140,20 +149,10 @@ impl LiveSession {
                 }
             }
         }
-        for candidate in self.candidates.values() {
-            let retains_revision = candidate.conditions.iter().any(|condition| {
-                matches!(condition, Condition::LiveClosureObstacle { revision: id, .. } if *id == revision)
-            });
-            if matches!(
-                candidate.status,
-                CandidateStatus::Open | CandidateStatus::Shelved
-            ) && retains_revision
-            {
-                reasons.push(RetentionReason::Candidate {
-                    candidate: candidate.id,
-                });
-            }
-        }
+        reasons.extend(self.candidate_pins.iter().filter_map(|(id, pins)| {
+            pins.contains(&revision)
+                .then_some(RetentionReason::Candidate { candidate: *id })
+        }));
         reasons
     }
     fn closure_codes(&self, gc_id: GcId) -> Vec<CodeId> {
@@ -181,18 +180,7 @@ impl LiveSession {
             )
             .chain(self.roots.values().filter_map(|r| r.origin_revision))
             .collect();
-        for candidate in self.candidates.values() {
-            if matches!(
-                candidate.status,
-                CandidateStatus::Open | CandidateStatus::Shelved
-            ) {
-                for condition in &candidate.conditions {
-                    if let Condition::LiveClosureObstacle { revision, .. } = condition {
-                        revisions.insert(*revision);
-                    }
-                }
-            }
-        }
+        revisions.extend(self.candidate_pins.values().flatten().copied());
         let mut codes: BTreeSet<_> = self
             .vm
             .active_frame_codes()

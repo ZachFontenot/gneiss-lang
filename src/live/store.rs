@@ -336,6 +336,64 @@ pub fn revision_ids(program: &CoreProgram) -> BTreeMap<DefId, RevisionId> {
     revisions
 }
 
+/// Metadata for direct seed clients. Forms have already been read by the
+/// seed parser, so comments within string literals cannot attach to a sibling.
+pub(super) fn seed_docs(source: &str, forms: &[TopLevelForm]) -> BTreeMap<String, String> {
+    let mut docs = BTreeMap::new();
+    let mut previous_end = 0;
+    for form in forms {
+        if matches!(
+            form.kind.as_str(),
+            "define" | "define-record" | "define-type" | "decl"
+        ) {
+            if let (Some(name), Some((_, doc))) = (
+                &form.name,
+                preceding_doc(source, previous_end, form.span.start as usize),
+            ) {
+                if form.kind == "decl" {
+                    docs.entry(name.clone()).or_insert(doc);
+                } else {
+                    docs.insert(name.clone(), doc);
+                }
+            }
+        }
+        previous_end = form.span.end as usize;
+    }
+    docs
+}
+
+fn preceding_doc(source: &str, previous_end: usize, offset: usize) -> Option<(usize, String)> {
+    let previous_form_end = previous_end;
+    let prefix = &source[..offset];
+    let line_start = prefix.rfind('\n').map_or(0, |i| i + 1);
+    if !prefix[line_start..].trim().is_empty() {
+        return None;
+    }
+    let mut end = line_start;
+    let mut lines = Vec::new();
+    let mut start = end;
+    while end > previous_end {
+        let previous_end = end - 1;
+        let previous_start = source[..previous_end].rfind('\n').map_or(0, |i| i + 1);
+        if previous_start < previous_form_end {
+            break;
+        }
+        let line = source[previous_start..previous_end].trim();
+        let Some(comment) = line.strip_prefix(';') else {
+            break;
+        };
+        lines.push(comment.trim_start_matches(';').trim_start().to_owned());
+        start = previous_start;
+        end = previous_start;
+    }
+    if lines.is_empty() {
+        None
+    } else {
+        lines.reverse();
+        Some((start, lines.join("\n")))
+    }
+}
+
 /// Extract only the contiguous comment block immediately before a form.
 pub fn leading_doc(source: &str, span: Span) -> Option<String> {
     let forms = crate::syntax::lexer::read(span.file_id, source).ok()?;
@@ -344,7 +402,7 @@ pub fn leading_doc(source: &str, span: Span) -> Option<String> {
         .take_while(|form| form.span.end <= span.start)
         .last()
         .map_or(0, |form| form.span.end as usize);
-    super::splice::leading_doc(source, previous_end, span.start as usize).map(|(_, doc)| doc)
+    preceding_doc(source, previous_end, span.start as usize).map(|(_, doc)| doc)
 }
 
 pub(super) fn children(expr: &CoreExpr) -> Vec<&CoreExpr> {
@@ -600,10 +658,7 @@ mod tests {
             &source[record.span.start as usize..record.span.end as usize],
             "(define-record (Box a) [value : a])"
         );
-        assert_eq!(
-            super::super::splice::docs(0, source).unwrap()["id"],
-            "signature docs"
-        );
+        assert_eq!(module.docs["id"], "signature docs");
     }
 
     #[test]

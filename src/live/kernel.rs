@@ -1,6 +1,6 @@
 //! Stage 7 request boundary. Only the reader and its cancellation token cross
 //! threads. Values, code stores and generation handles stay on their owning VM.
-use super::{protocol_encode::quote, *};
+use super::{kernel_wire::quote, *};
 use crate::{
     syntax::lexer::{Delimiter, Sexp, SexpKind},
     vm::{
@@ -17,6 +17,9 @@ use std::{
     rc::Weak,
     sync::{atomic::AtomicBool, Arc},
 };
+
+#[path = "harness_module.rs"]
+mod harness_module;
 
 type KResult<T> = std::result::Result<T, (&'static str, String)>;
 fn invalid(message: impl Into<String>) -> (&'static str, String) {
@@ -110,18 +113,10 @@ fn needs_harness_vm(form: &Sexp) -> bool {
     let Ok([_, op, target, ..]) = list(form) else {
         return false;
     };
-    op.atom().is_some_and(targeted) && string(target) == Ok("harness")
-}
-fn valid_request(wire: &str, id: i64, op: &str) -> bool {
-    let Ok(form) = parse_one(wire) else {
-        return false;
-    };
-    let Ok([req, number, verb, ..]) = list(&form) else {
-        return false;
-    };
-    req.atom() == Some("req")
-        && number.kind == SexpKind::Lit(Literal::Int(id))
-        && verb.atom() == Some(op)
+    matches!(
+        op.atom(),
+        Some("stage-harness-module" | "stage-harness-project")
+    ) || op.atom().is_some_and(targeted) && string(target) == Ok("harness")
 }
 fn successful_reply(wire: &str, id: i64) -> bool {
     let Ok(form) = parse_one(wire) else {
@@ -139,6 +134,88 @@ fn successful_reply(wire: &str, id: i64) -> bool {
             == Some("ok")
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ChannelAbi {
+    channel: CtorId,
+    send: CtorId,
+    broadcast: CtorId,
+    stdio: CtorId,
+    tcp: CtorId,
+    emacs: CtorId,
+}
+
+impl ChannelAbi {
+    fn read(core: &CoreProgram) -> KResult<Self> {
+        let ty = |name: &str| {
+            core.types
+                .iter()
+                .find(|t| t.name == name && t.params.is_empty())
+                .ok_or_else(|| ("harness-abi", format!("missing channel type {name}")))
+        };
+        let ctor = |ty: &CoreTypeDecl, name: &str, fields: &[CoreType]| {
+            ty.ctors
+                .iter()
+                .find(|c| c.name == name && c.fields == fields)
+                .map(|c| c.id)
+                .ok_or_else(|| ("harness-abi", format!("invalid channel constructor {name}")))
+        };
+        let id = ty("gneiss.harness.channel.ChannelId")?;
+        let kind = ty("gneiss.harness.channel.ChannelKind")?;
+        let out = ty("gneiss.harness.channel.ChannelOut")?;
+        let string = CoreType::Prim(PrimType::String);
+        Ok(Self {
+            channel: ctor(id, "ChannelId", std::slice::from_ref(&string))?,
+            send: ctor(
+                out,
+                "SendFrame",
+                &[CoreType::Adt(id.id, vec![]), string.clone()],
+            )?,
+            broadcast: ctor(
+                out,
+                "BroadcastFrame",
+                &[CoreType::Adt(kind.id, vec![]), string],
+            )?,
+            stdio: ctor(kind, "StdioRepl", &[])?,
+            tcp: ctor(kind, "TcpClient", &[])?,
+            emacs: ctor(kind, "EmacsWire", &[])?,
+        })
+    }
+
+    fn frames(self, vm: &Vm, outputs: &[Value], transport: &str) -> KResult<Vec<String>> {
+        let mut delivered = Vec::new();
+        for value in outputs {
+            let Object::Adt(ctor, fields) = object(vm, *value)? else {
+                return Err(invalid("expected ChannelOut constructor"));
+            };
+            let [destination, frame] = fields[..] else {
+                return Err(invalid("invalid ChannelOut fields"));
+            };
+            let Object::Adt(tag, dest) = object(vm, destination)? else {
+                return Err(invalid("invalid channel destination"));
+            };
+            let matches = if *ctor == self.send && *tag == self.channel {
+                matches!(&dest[..], [v] if matches!(object(vm,*v)?, Object::String(s) if s == transport))
+            } else if *ctor == self.broadcast {
+                *tag == self.emacs
+                    || if transport == "tcp" {
+                        *tag == self.tcp
+                    } else {
+                        *tag == self.stdio
+                    }
+            } else {
+                return Err(invalid("invalid ChannelOut constructor"));
+            };
+            if matches {
+                let Object::String(frame) = object(vm, frame)? else {
+                    return Err(invalid("expected wire frame"));
+                };
+                delivered.push(frame.clone());
+            }
+        }
+        Ok(delivered)
+    }
+}
+
 fn check_abi(core: &CoreProgram) -> KResult<CoreType> {
     let init = entry("init-state");
     let state = core
@@ -150,11 +227,15 @@ fn check_abi(core: &CoreProgram) -> KResult<CoreType> {
         .body
         .clone();
     let text = CoreType::Prim(PrimType::String);
-    let outputs = CoreType::Vec(Box::new(text.clone()));
+    let channel = ChannelAbi::read(core)?;
+    let outputs = CoreType::Vec(Box::new(CoreType::Adt(channel.send.ty, vec![])));
     let result = CoreType::Adt(PAIR, vec![state.clone(), outputs]);
     let handler = CoreType::fun(
         state.clone(),
-        CoreType::fun(text.clone(), CoreType::fun(text, result)),
+        CoreType::fun(
+            CoreType::Adt(channel.channel.ty, vec![]),
+            CoreType::fun(text, result),
+        ),
     );
     for (name, ty) in [
         ("handle-request", handler),
@@ -172,6 +253,16 @@ fn check_abi(core: &CoreProgram) -> KResult<CoreType> {
             return Err(("harness-abi", format!("missing or incompatible {}", id.0)));
         }
     }
+    if let Some(merge) = core
+        .defs
+        .iter()
+        .find(|d| d.id == entry("preserve-user-session"))
+    {
+        let merge_type = CoreType::fun(state.clone(), CoreType::fun(state.clone(), state.clone()));
+        if merge.scheme != TypeScheme::mono(merge_type) {
+            return Err(("harness-abi", "incompatible preserve-user-session".into()));
+        }
+    }
     Ok(state)
 }
 
@@ -180,13 +271,15 @@ pub struct KernelConfig {
     pub harness_fuel: u64,
     pub probation_fuel: u64,
     pub manifest: Option<ManifestStore>,
+    pub project_dir: Option<PathBuf>,
 }
 impl Default for KernelConfig {
     fn default() -> Self {
         Self {
-            harness_fuel: 10_000_000,
-            probation_fuel: 1_000_000,
+            harness_fuel: 32_000_000_000,
+            probation_fuel: 10_000_000,
             manifest: None,
+            project_dir: None,
         }
     }
 }
@@ -268,6 +361,7 @@ struct Control {
     next_id: u64,
     next_gen: u64,
     action: Option<Boundary>,
+    outgoing_state: Option<Value>,
 }
 
 fn checkpoint(
@@ -297,11 +391,12 @@ impl Control {
     fn pins(&mut self) {
         let s = &mut self.harness;
         s.transient_roots.clear();
+        s.transient_roots.extend(self.outgoing_state);
         if let Some(Boundary::Publish(candidate)) = &self.action {
             s.transient_roots
                 .extend(candidate.vm.checkpoint_slots().0.into_iter().flatten());
         }
-        // Expose the prototype state via the same typed root inspection API.
+        // Expose the current handler state via the same typed root inspection API.
         s.roots.insert(
             "state".into(),
             LiveRoot {
@@ -327,6 +422,7 @@ impl Control {
         }
         s.active_gen = pin.generation.clone();
         s.vm.restore_slots(pin.generation.table.clone(), &pin.globals, &pin.functions);
+        self.outgoing_state = Some(self.state_root);
         self.state_root = pin.state_root;
         self.checkpoints.borrow_mut().good = pin.clone();
         self.status = Status::Confirmed;
@@ -400,11 +496,39 @@ impl Control {
         Ok(refresh)
     }
 
-    fn stage_harness(&mut self, args: &[Sexp]) -> KResult<String> {
+    fn stage_harness(&mut self, args: &[Sexp], compiled_here: bool) -> KResult<String> {
         let [gen, _, _, _] = args else {
             return Err(invalid("expected generation, Core, metadata and root plan"));
         };
-        let expected = number(gen)?;
+        self.stage_harness_with(number(gen)?, |candidate| {
+            ops::run(candidate, None, "stage-and-commit", args, true)?;
+            // A public raw Core submission can supply independent source metadata.
+            // Check it against the compiler before publishing the staged image.
+            if !compiled_here && !list(ops::sexp_arg(&args[2])?.as_ref())?.is_empty() {
+                let sysroot = candidate
+                    .sysroot
+                    .clone()
+                    .map_or_else(|| crate::project::discover_sysroot(None), Ok)
+                    .map_err(|message| ("sysroot-error", message))?;
+                let checked = SelfHostedFrontend::batch(&sysroot, candidate.cache_disabled)
+                    .compile_entry(&candidate.sources, MAIN)
+                    .map_err(|diagnostic| ("compile-error", diagnostic.to_string()))?;
+                if checked.core != candidate.core {
+                    return Err((
+                        "metadata-mismatch",
+                        "source metadata and supplied Core do not agree".into(),
+                    ));
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn stage_harness_with(
+        &mut self,
+        expected: u64,
+        stage: impl FnOnce(&mut LiveSession) -> KResult<()>,
+    ) -> KResult<String> {
         let active = self.harness.active_gen.id.0;
         if expected != active {
             return Err((
@@ -432,7 +556,16 @@ impl Control {
                 table.names[gid.0 as usize] = name.clone();
             }
         }
-        ops::run(&mut candidate, None, "stage-and-commit", args, true)?;
+        let io = candidate.vm.host_io.clone();
+        candidate.vm.set_host_io(Rc::new(InitializerIo));
+        stage(&mut candidate)?;
+        candidate.vm.set_host_io(io);
+        if ChannelAbi::read(&candidate.core)? != ChannelAbi::read(&self.harness.core)? {
+            return Err((
+                "harness-abi",
+                "incompatible retained wire channel types".into(),
+            ));
+        }
         let new_id = self.next_gen;
         self.next_gen += 1;
         Rc::make_mut(&mut candidate.active_gen).id = GenId(new_id);
@@ -480,7 +613,7 @@ impl Control {
             let mut report = session.gc_revisions();
             session.snapshots.extend(saved);
             report.live_snapshots = session.snapshots.len();
-            Ok(super::protocol_encode::reclaim(&report))
+            Ok(super::kernel_wire::reclaim(&report))
         } else {
             for p in checkpoints.iter() {
                 let name = format!("snapshot/{}/state", p.id.0);
@@ -529,7 +662,8 @@ impl Control {
             (false, args)
         };
         if self.action.is_some()
-            && (harness && op == "stage-and-commit"
+            && (matches!(op, "stage-harness-module" | "stage-harness-project")
+                || harness && op == "stage-and-commit"
                 || matches!(
                     op,
                     "snapshot-push" | "snapshot-pop" | "snapshot-switch" | "harness-confirm"
@@ -541,18 +675,32 @@ impl Control {
             ));
         }
         match (op, args) {
-            ("stage-and-commit", _) if harness => self.stage_harness(args),
+            ("stage-and-commit", _) if harness => self.stage_harness(args, false),
+            ("stage-harness-project", _) => self.stage_harness(args, true),
             ("gc-revisions" | "why-live", _) if harness => self.retention_query(op, args),
+            ("stage-harness-module", _) => self.stage_harness_module(args),
+            ("harness-module", [owner]) => self.harness_module(owner),
+            ("harness-sources", [owner]) => {
+                let name = string(owner)?;
+                let module =
+                    self.harness.active_gen.modules.get(name).ok_or_else(|| {
+                        ("unknown-module", format!("unknown harness module {name}"))
+                    })?;
+                Ok(format!(
+                    "(gen {}) (path {}) {}",
+                    self.harness.active_gen.id.0,
+                    quote(module.path.as_deref().unwrap_or(name)),
+                    ops::sources(&self.harness)
+                ))
+            }
             ("snapshot-list", []) => Ok(format!(
                 "(snapshots {})",
-                super::protocol_encode::list(self.checkpoints.borrow().stack.iter().map(
-                    |p| format!(
-                        "({} {} {} confirmed)",
-                        p.id.0,
-                        p.generation.id.0,
-                        quote(&p.label)
-                    )
-                ))
+                super::kernel_wire::list(self.checkpoints.borrow().stack.iter().map(|p| format!(
+                    "({} {} {} confirmed)",
+                    p.id.0,
+                    p.generation.id.0,
+                    quote(&p.label)
+                )))
             )),
             ("snapshot-push", [label]) => {
                 let label = string(label)?.to_owned();
@@ -589,7 +737,9 @@ impl Control {
                 self.action = Some(Boundary::Confirm);
                 Ok(format!("(gen {})", self.harness.active_gen.id.0))
             }
-            ("journal-read" | "journal-append" | "journal-compact", _) => journal(op, args),
+            ("journal-read" | "journal-append" | "journal-compact", _) => {
+                journal(op, args, &self.config)
+            }
             _ if harness => ops::run(&mut self.harness, None, op, args, true),
             _ => ops::run(
                 &mut self.user,
@@ -607,6 +757,33 @@ impl Control {
     }
 }
 
+// Harness constants include tools whose handlers perform I/O, and compiler
+// tables with unreachable panic branches. Run their eager initialization with
+// no host capabilities. A trap aborts the staged generation before publication.
+struct InitializerIo;
+impl HostIo for InitializerIo {
+    fn capture_in_vm_buffer(&self) -> bool {
+        false
+    }
+    fn read_file(&self, path: &str) -> std::result::Result<String, HostError> {
+        SandboxHostIo.read_file(path)
+    }
+    fn write_file(&self, path: &str, text: &str) -> std::result::Result<(), HostError> {
+        SandboxHostIo.write_file(path, text)
+    }
+    fn is_file(&self, path: &str) -> std::result::Result<bool, HostError> {
+        SandboxHostIo.is_file(path)
+    }
+    fn read_line(&self) -> std::result::Result<Option<String>, String> {
+        SandboxHostIo.read_line()
+    }
+    fn write_stdout(&self, _: &str) -> std::result::Result<(), String> {
+        Err("live purity: harness initializer attempted output".into())
+    }
+    fn write_stderr(&self, _: &str) -> std::result::Result<(), String> {
+        Err("live purity: harness initializer attempted output".into())
+    }
+}
 pub struct KernelHostIo {
     control: Weak<RefCell<Control>>,
     pending: Rc<Cell<bool>>,
@@ -661,10 +838,10 @@ impl HostIo for KernelHostIo {
             }
         };
         if self.refreshing.get()
-            && !matches!(list(&form),Ok([k,op]) if k.atom()==Some("kreq") && op.atom()==Some("user-summary"))
+            && !matches!(list(&form),Ok([k,op, ..]) if k.atom()==Some("kreq") && matches!(op.atom(),Some("user-summary" | "journal-read")))
         {
             self.reply(Err(invalid(
-                "only user-summary is available during a view refresh",
+                "only user-summary and journal-read are available during a view refresh",
             )));
             return Ok(());
         }
@@ -685,6 +862,8 @@ impl HostIo for KernelHostIo {
 }
 
 pub struct HarnessKernel {
+    channel: ChannelAbi,
+    transport: &'static str,
     control: Rc<RefCell<Control>>,
     io: Rc<KernelHostIo>,
     // The live VM is parked in its session between calls. This empty slot
@@ -692,18 +871,22 @@ pub struct HarnessKernel {
     evaluator: Vm,
     access: HostAccess,
     cancel: Arc<AtomicBool>,
+    shutdown: bool,
 }
 
 impl HarnessKernel {
-    /// Boot the prototype from its source using the specified compiler sysroot.
+    /// Load the verified harness for this sysroot and initialize its User VM view.
     pub fn boot(
         user: LiveSession,
         sysroot: &crate::project::Sysroot,
         config: KernelConfig,
     ) -> Result<Self> {
-        let project = compile_harness(sysroot)?;
-        let kernel = Self::new(user, project, config)?;
+        let project = load_harness(sysroot, user.cache_disabled)?;
+        let mut kernel = Self::new(user, project, config)?;
         kernel.control.borrow_mut().harness.sysroot = Some(sysroot.clone());
+        kernel
+            .refresh()
+            .map_err(|(_, message)| Diagnostic::new(Span::default(), message))?;
         Ok(kernel)
     }
 
@@ -715,9 +898,10 @@ impl HarnessKernel {
         config: KernelConfig,
     ) -> Result<Self> {
         validate_compiled_project(&project)?;
-        check_purity(&project.core)?;
         let state_type =
             check_abi(&project.core).map_err(|(_, m)| Diagnostic::new(Span::default(), m))?;
+        let channel = ChannelAbi::read(&project.core)
+            .map_err(|(_, m)| Diagnostic::new(Span::default(), m))?;
         let mut harness = LiveSession::empty(user.frontend.clone());
         harness.sysroot.clone_from(&user.sysroot);
         harness.cache_disabled = user.cache_disabled;
@@ -729,6 +913,7 @@ impl HarnessKernel {
         let cancel = Arc::new(AtomicBool::new(false));
         harness.vm.cancel = Some(cancel.clone());
         harness.vm.fuel = Some(config.harness_fuel);
+        harness.vm.set_host_io(Rc::new(InitializerIo));
         harness.stage_publication(sources, project)?;
         user.vm
             .cancel
@@ -757,6 +942,7 @@ impl HarnessKernel {
             next_id: 1,
             next_gen: 2,
             action: None,
+            outgoing_state: None,
         }));
         control.borrow_mut().pins();
         let io = Rc::new(KernelHostIo {
@@ -776,9 +962,16 @@ impl HarnessKernel {
             control,
             io,
             access,
+            channel,
+            transport: "stdio",
             evaluator: Vm::new_live(CodeStore::default(), Rc::default()),
             cancel,
+            shutdown: false,
         })
+    }
+
+    pub(super) fn set_transport(&mut self, name: &'static str) {
+        self.transport = name;
     }
 
     pub fn with_user<T>(&self, read: impl FnOnce(&LiveSession) -> T) -> T {
@@ -787,6 +980,57 @@ impl HarnessKernel {
     pub fn with_harness<T>(&self, read: impl FnOnce(&LiveSession) -> T) -> T {
         read(&self.control.borrow().harness)
     }
+    pub(super) fn shutdown_requested(&self) -> bool {
+        self.shutdown
+    }
+
+    fn load_sources(
+        &mut self,
+        sources: &BTreeMap<String, String>,
+    ) -> std::result::Result<(), String> {
+        let pairs = kernel_wire::list(
+            sources
+                .iter()
+                .map(|(path, source)| format!("({} {})", quote(path), quote(source))),
+        );
+        let replies = self.handle_wire_request(&format!("(req 0 load-project (sources {pairs}))"));
+        if replies.len() == 1 && successful_reply(&replies[0], 0) {
+            Ok(())
+        } else {
+            Err(replies.join("\n"))
+        }
+    }
+
+    /// Publish a new user's sources using the same Gneiss policy as subsequent
+    /// edits. A readable broken entry starts in the usable default generation
+    /// and opens candidate 1 against that generation.
+    pub fn load_initial_project(
+        &mut self,
+        sources: &BTreeMap<String, String>,
+    ) -> std::result::Result<(), String> {
+        self.load_sources(sources)?;
+        if self.with_user(|user| user.active_gen.id.0 != 0) {
+            return Ok(());
+        }
+        {
+            let mut control = self.control.borrow_mut();
+            control.state_root = control
+                .harness
+                .vm
+                .global(&entry("init-state"))
+                .expect("checked harness ABI");
+            control.user.candidate_pins.clear();
+            control.pins();
+        }
+        self.refresh()
+            .map_err(|(kind, message)| format!("{kind}: {message}"))?;
+        self.load_sources(&BTreeMap::from([("user".into(), "(module user)\n".into())]))?;
+        if self.with_user(|user| user.active_gen.id.0 == 0) {
+            return Err("default user module failed to publish".into());
+        }
+        self.load_sources(sources)
+    }
+
     fn cancel_token(&self) -> Arc<AtomicBool> {
         self.cancel.clone()
     }
@@ -816,7 +1060,17 @@ impl HarnessKernel {
 
     fn refresh(&mut self) -> KResult<()> {
         self.io.refreshing.set(true);
-        let result = self.evaluate(|vm, root| call(vm, "refresh-user-view", root));
+        let outgoing = self.control.borrow_mut().outgoing_state.take();
+        let result = self.evaluate(|vm, restored| {
+            let mut state = restored;
+            if let (Some(outgoing), Some(merge)) =
+                (outgoing, vm.global(&entry("preserve-user-session")))
+            {
+                let f = vm.call(merge, outgoing).map_err(runtime_error)?;
+                state = vm.call(f, restored).map_err(runtime_error)?;
+            }
+            call(vm, "refresh-user-view", state)
+        });
         self.io.refreshing.set(false);
         let state = result?;
         let mut c = self.control.borrow_mut();
@@ -853,35 +1107,27 @@ impl HarnessKernel {
     ) -> Vec<String> {
         let header = wire_header(wire);
         let id = header.map_or(0, |h| h.0);
-        let valid = header.is_some_and(|(id, op, _)| valid_request(wire, id, op));
-        let result = if !valid {
-            Err(invalid("expected (req <id:Int> <op:Atom> ...)"))
-        } else {
-            self.evaluate(|vm, state| {
-                let f = call(vm, "handle-request", state)?;
-                let channel = vm.string("wire");
-                let f = vm.call(f, channel).map_err(runtime_error)?;
-                let request = vm.string(wire);
-                let pair = vm.call(f, request).map_err(runtime_error)?;
-                let Object::Adt(_, fields) = object(vm, pair)? else {
-                    return Err(invalid("expected handler result pair"));
-                };
-                let [state, outputs] = fields[..] else {
-                    return Err(invalid("expected handler result pair"));
-                };
-                let Object::Vector(outputs) = object(vm, outputs)? else {
-                    return Err(invalid("expected handler outputs"));
-                };
-                let outputs = outputs
-                    .iter()
-                    .map(|v| match object(vm, *v)? {
-                        Object::String(s) => Ok(s.clone()),
-                        _ => Err(invalid("expected channel output string")),
-                    })
-                    .collect::<KResult<Vec<_>>>()?;
-                Ok((state, outputs))
-            })
-        };
+        let channel_abi = self.channel;
+        let transport = self.transport;
+        let result = self.evaluate(|vm, state| {
+            let f = call(vm, "handle-request", state)?;
+            let name = vm.string(transport);
+            let channel = vm.heap.alloc(Object::Adt(channel_abi.channel, vec![name]));
+            let f = vm.call(f, channel).map_err(runtime_error)?;
+            let request = vm.string(wire);
+            let pair = vm.call(f, request).map_err(runtime_error)?;
+            let Object::Adt(_, fields) = object(vm, pair)? else {
+                return Err(invalid("expected handler result pair"));
+            };
+            let [state, outputs] = fields[..] else {
+                return Err(invalid("expected handler result pair"));
+            };
+            let Object::Vector(outputs) = object(vm, outputs)? else {
+                return Err(invalid("expected handler outputs"));
+            };
+            let outputs = channel_abi.frames(vm, outputs, transport)?;
+            Ok((state, outputs))
+        });
         if !finish() {
             let mut c = self.control.borrow_mut();
             c.action = None;
@@ -904,6 +1150,8 @@ impl HarnessKernel {
                         return vec![wire_error(id, e)];
                     }
                 }
+                self.shutdown |= matches!(header, Some((_, "shutdown", _)))
+                    && outputs.iter().any(|reply| successful_reply(reply, id));
                 outputs
             }
             Err(e) => {
@@ -945,26 +1193,41 @@ fn wire_error(id: i64, (code, msg): (&str, String)) -> String {
     format!("(res {id} (err {code} {}))", quote(&msg))
 }
 
-/// Compile the Box-1 entry through the self-hosted front end before installing it.
-/// The prototype has no explicit imports and uses the implicit macro prelude.
-pub fn compile_harness(
-    sysroot: &crate::project::Sysroot,
-) -> crate::diag::Result<super::CompiledProject> {
-    use super::{Frontend, SelfHostedFrontend};
-    let sources = std::collections::BTreeMap::from([(
-        "gneiss/harness/main.gneiss".into(),
-        include_str!("../../harness/gneiss/harness/main.gneiss").into(),
-    )]);
-    let project =
-        SelfHostedFrontend::new(sysroot, false)?.compile_entry(&sources, "gneiss.harness.main")?;
-    crate::core::verify::verify(&project.core)?;
-    Ok(project)
+/// Select the image by content across the harness and compiler dependency graphs.
+pub fn compile_harness(sysroot: &crate::project::Sysroot) -> Result<CompiledProject> {
+    load_harness(sysroot, false)
+}
+
+fn load_harness(sysroot: &crate::project::Sysroot, no_cache: bool) -> Result<CompiledProject> {
+    use crate::{cache, core::sexp, harness_image};
+    let diagnostic = |message| Diagnostic::new(Span::default(), message);
+    let inputs = harness_image::inputs(sysroot).map_err(diagnostic)?;
+    let dir = cache::cache_dir(no_cache);
+    let core = if let Some(core) = dir
+        .as_ref()
+        .and_then(|d| cache::load_verified(d, &inputs.key))
+    {
+        core
+    } else {
+        let core = if inputs.key == include_str!(concat!(env!("OUT_DIR"), "/harness.key")) {
+            sexp::parse_core(0, include_str!(concat!(env!("OUT_DIR"), "/harness.core")))?
+        } else {
+            sexp::parse_core(0, &inputs.compile(dir.as_deref()).map_err(diagnostic)?)?
+        };
+        verify::verify(&core)?;
+        if let Some(dir) = &dir {
+            cache::store_atomic(dir, &inputs.key, &core);
+        }
+        core
+    };
+    CompiledProject::from_core_sources(core, MAIN.into(), inputs.sources)
 }
 mod ops {
+    include!("kernel_user.rs");
     use crate::{
         core::{ir::*, sexp, verify},
         diag::Diagnostic,
-        live::{self, protocol_encode as wire, *},
+        live::{self, kernel_wire as wire, *},
         syntax::lexer::{Delimiter, Sexp, SexpKind},
         vm::{
             bytecode::RevisionId,
@@ -998,7 +1261,7 @@ mod ops {
             string(s).map(Some)
         }
     }
-    fn sexp_arg(s: &Sexp) -> Result<std::borrow::Cow<'_, Sexp>> {
+    pub(super) fn sexp_arg(s: &Sexp) -> Result<std::borrow::Cow<'_, Sexp>> {
         if let SexpKind::Lit(Literal::String(raw)) = &s.kind {
             Ok(std::borrow::Cow::Owned(parse_one(raw)?))
         } else {
@@ -1057,17 +1320,41 @@ mod ops {
             })),
         )
     }
+    pub(super) fn sources(s: &LiveSession) -> String {
+        wire::field(
+            "sources",
+            wire::list(
+                s.sources
+                    .iter()
+                    .map(|(k, v)| format!("({} {})", wire::quote(k), wire::quote(v))),
+            ),
+        )
+    }
     pub(super) fn summary(s: &LiveSession) -> String {
-        format!(
-            "(gen {}) (modules {}) {} (sources {})",
-            s.active_gen.id.0,
-            wire::list(s.active_gen.modules.keys().map(|m| wire::quote(m))),
-            roots(s),
-            wire::list(s.sources.iter().map(|(k, v)| format!(
+        let revisions = wire::list(
+            s.active_gen
+                .revisions
+                .iter()
+                .map(|(def, r)| format!("({} {})", wire::quote(&def.0), r.0 as i64)),
+        );
+        let schemes = wire::list(s.roots.values().map(|r| {
+            let mut vars = BTreeSet::new();
+            crate::types::lower::free(&r.ty, &mut vars);
+            let scheme = TypeScheme {
+                vars: vars.into_iter().collect(),
+                body: r.ty.clone(),
+            };
+            format!(
                 "({} {})",
-                wire::quote(k),
-                wire::quote(v)
-            )))
+                wire::quote(&r.name),
+                frontend::scheme_doc(&scheme)
+            )
+        }));
+        format!("(gen {}) (modules {}) {} {} (entry {}) (frontend {}) (revisions {revisions}) (root-schemes {schemes}) (search-roots {})",
+            s.active_gen.id.0, wire::list(s.active_gen.modules.keys().map(|m| wire::quote(m))),
+            roots(s), sources(s), wire::quote(s.entry_module.as_deref().unwrap_or("")),
+            if s.frontend.is_seed() { "seed" } else { "self" },
+            wire::list(s.search_roots.iter().map(|p| wire::quote(&p.to_string_lossy())))
         )
     }
     fn get_root<'a>(s: &'a LiveSession, name: &str) -> Result<&'a LiveRoot> {
@@ -1084,6 +1371,7 @@ mod ops {
         meta: &Sexp,
         durable: bool,
         harness: bool,
+        seed_sources: bool,
     ) -> Result<(BTreeMap<String, String>, CompiledProject)> {
         let meta = sexp_arg(meta)?;
         let fields = seq(&meta)?;
@@ -1106,44 +1394,58 @@ mod ops {
             }
             _ => return Err(invalid("expected () or (sources ((path source) ...))")),
         };
-        let project = if durable || !fields.is_empty() {
-            let mut project = if harness {
-                let sysroot = match &session.sysroot {
-                    Some(root) => root.clone(),
-                    None => {
-                        crate::project::discover_sysroot(None).map_err(|e| ("sysroot-error", e))?
-                    }
-                };
-                SelfHostedFrontend::new(&sysroot, session.cache_disabled)
-                    .and_then(|frontend| frontend.compile_entry(&sources, super::MAIN))
+        let project =
+            if !fields.is_empty() && (harness || (!durable && !session.frontend.is_seed())) {
+                // The in-process Gneiss compiler assigns file IDs in path order.
+                // Rich editor metadata remains a typed value in that same VM.
+                let files = sources
+                    .iter()
+                    .map(|(path, text)| crate::resolve::SourceFile {
+                        path: path.into(),
+                        text: text.clone(),
+                    })
+                    .collect();
+                CompiledProject::from_core_sources(
+                    core,
+                    session.entry_module.clone().unwrap_or_default(),
+                    files,
+                )
+                .map_err(diagnostic)?
+            } else if durable || !fields.is_empty() {
+                let mut project = session
+                    .frontend
+                    .compile_project(&sources)
+                    .map_err(diagnostic)?;
+                if seed_sources {
+                    verify::verify(&core).map_err(diagnostic)?;
+                } else if project.core != core {
+                    return Err((
+                        "metadata-mismatch",
+                        "source metadata and supplied Core do not agree".into(),
+                    ));
+                }
+                if !seed_sources {
+                    project.core = core;
+                }
+                project
             } else {
-                session.frontend.compile_project(&sources)
-            }
-            .map_err(diagnostic)?;
-            if project.core != core {
-                return Err((
-                    "metadata-mismatch",
-                    "source metadata and supplied Core do not agree".into(),
-                ));
-            }
-            project.core = core;
-            project
-        } else {
-            let files = session
-                .active_snapshot
-                .and_then(|id| session.snapshots.get(&id))
-                .map(|snap| snap.files.values().cloned().collect())
-                .unwrap_or_default();
-            CompiledProject {
-                core,
-                sources: files,
-                modules: session.active_gen.modules.clone(),
-                type_metadata: session.active_gen.type_metadata.clone(),
-                entry: session.entry_module.clone().unwrap_or_default(),
-            }
-        };
+                let files = session
+                    .active_snapshot
+                    .and_then(|id| session.snapshots.get(&id))
+                    .map(|snap| snap.files.values().cloned().collect())
+                    .unwrap_or_default();
+                CompiledProject {
+                    core,
+                    sources: files,
+                    modules: session.active_gen.modules.clone(),
+                    type_metadata: session.active_gen.type_metadata.clone(),
+                    entry: session.entry_module.clone().unwrap_or_default(),
+                }
+            };
         validate_compiled_project(&project).map_err(diagnostic)?;
-        check_purity(&project.core).map_err(diagnostic)?;
+        if !harness {
+            check_purity(&project.core).map_err(diagnostic)?;
+        }
         for ty in &project.core.types {
             if let Some(old) = session.active_gen.types.get(&ty.id) {
                 if old.ctors != ty.ctors || old.params != ty.params || old.name != ty.name {
@@ -1173,6 +1475,53 @@ mod ops {
             } => format!("{} depends on incompatible {}", def_id.0, changed_target.0),
         }
     }
+    fn obstacle(c: &Condition) -> String {
+        match c {
+            Condition::LiveValueObstacle {
+                root,
+                path,
+                gc_id,
+                old_type_id,
+                type_name,
+            } => format!(
+                "(value {} {} {} {} {})",
+                wire::quote(root),
+                wire::gc(*gc_id),
+                wire::path(path),
+                wire::quote(&old_type_id.0.to_string()),
+                wire::quote(type_name)
+            ),
+            Condition::LiveClosureObstacle {
+                root,
+                path,
+                gc_id,
+                revision,
+                def_id,
+                changed_target,
+                reason,
+            } => {
+                let target = match changed_target {
+                    ObstacleTarget::Def(d) => wire::field("def", wire::quote(&d.0)),
+                    ObstacleTarget::Type(t) => {
+                        wire::field("type-id", wire::quote(&t.0.to_string()))
+                    }
+                };
+                format!(
+                    "(closure {} {} {} {} {} {} {})",
+                    wire::quote(root),
+                    wire::gc(*gc_id),
+                    wire::path(path),
+                    wire::quote(&revision.0.to_string()),
+                    def_id
+                        .as_ref()
+                        .map_or_else(|| "nil".into(), |d| wire::quote(&d.0)),
+                    target,
+                    wire::quote(reason)
+                )
+            }
+            _ => unreachable!("heap scan only returns live obstacles"),
+        }
+    }
     fn stage(
         s: &mut LiveSession,
         persist: Option<&ManifestStore>,
@@ -1180,6 +1529,7 @@ mod ops {
         metadata: &Sexp,
         plan: &Sexp,
         harness: bool,
+        seed_sources: bool,
     ) -> Result<String> {
         let core = sexp::parse_core(0, string(core)?).map_err(diagnostic)?;
         if harness {
@@ -1198,7 +1548,8 @@ mod ops {
                 ));
             }
         }
-        let (sources, project) = prepare_project(s, core, metadata, persist.is_some(), harness)?;
+        let (sources, project) =
+            prepare_project(s, core, metadata, persist.is_some(), harness, seed_sources)?;
         let plan = sexp_arg(plan)?;
         let mut changed_roots = BTreeSet::new();
         let mut replacements = BTreeMap::new();
@@ -1239,23 +1590,37 @@ mod ops {
         }
         // Stage initializers in a fuel-limited VM, even when a User Session was
         // opened with the Stage 6 default (unlimited). Save and restore the outer budget.
-        let publish = |session: &mut LiveSession| -> Result<()> {
+        let publish = |session: &mut LiveSession| -> Result<String> {
             let old_fuel = session.vm.fuel;
             session.vm.fuel.get_or_insert(10_000_000);
             let result = session.stage_publication(sources, project);
             session.vm.fuel = old_fuel;
-            result.map_err(diagnostic)?;
+            let PublishOutcome::Published {
+                new_gen,
+                updated_defs,
+                unchanged_defs,
+            } = result.map_err(diagnostic)?
+            else {
+                return Err(invalid("verified publication did not install a generation"));
+            };
+            let ids = |defs: &[DefId]| wire::list(defs.iter().map(|d| wire::quote(&d.0)));
+            let reply = format!(
+                "(gen {}) (updated-defs {}) (unchanged-defs {})",
+                new_gen.0,
+                ids(&updated_defs),
+                ids(&unchanged_defs)
+            );
             session.roots.retain(|n, _| !changed_roots.contains(n));
             session.refresh_gc_roots();
-            Ok(())
+            Ok(reply)
         };
         // Releases alone cannot fail after publication. Replacements and persistence
         // use a private candidate until all checks, evaluations, and the rename succeed.
         if persist.is_none() && replacements.is_empty() {
-            publish(s)?;
+            publish(s)
         } else {
             let mut staged = s.clone();
-            publish(&mut staged)?;
+            let reply = publish(&mut staged)?;
             let io = Rc::clone(&staged.vm.host_io);
             staged.vm.set_host_io(Rc::new(SandboxOutput::default()));
             for (name, (core, entry, inputs, fuel)) in replacements {
@@ -1263,7 +1628,15 @@ mod ops {
                 if inputs.values().any(|r| changed_roots.contains(&r.name)) {
                     return Err(invalid("replacement inputs must be surviving roots"));
                 }
-                eval(&mut staged, core, entry, inputs, Some(name), fuel)?;
+                if let Some(diagnostic) =
+                    eval_replacement(&mut staged, core, entry, inputs, name, fuel)?
+                {
+                    return Ok(format!(
+                        "(replacement {} {})",
+                        wire::quote(name),
+                        diagnostic_node("runtime-trap", &diagnostic)
+                    ));
+                }
             }
             staged.vm.set_host_io(io);
             let warning = if let Some(manifest) = persist {
@@ -1276,14 +1649,10 @@ mod ops {
             };
             *s = staged;
             if let Some(warning) = warning {
-                return Ok(format!(
-                    "(gen {}) (warning {})",
-                    s.active_gen.id.0,
-                    wire::quote(&warning)
-                ));
+                return Ok(format!("{reply} (warning {})", wire::quote(&warning)));
             }
+            Ok(reply)
         }
-        Ok(format!("(gen {})", s.active_gen.id.0))
     }
 
     // Eval accepts a fragment (just its entry), or the same entry bundled with its
@@ -1405,7 +1774,7 @@ mod ops {
         format!(
             "(value {}) (ty {}) (stdout {}) (stderr {}) (root {})",
             wire::quote(&s.preview(v).summary),
-            wire::quote(&info::format_type(ty, &s.active_gen.types)),
+            wire::quote(&format_type(ty, &s.active_gen.types)),
             wire::quote(&s.vm.stdout),
             wire::quote(&s.vm.stderr),
             bind.map_or_else(|| "nil".into(), wire::quote)
@@ -1706,9 +2075,25 @@ mod ops {
     ) -> Result<String> {
         match (op, args) {
             ("user-summary", []) => Ok(summary(s)),
-            ("stage-and-commit", [expected, core, metadata, plan]) => {
+            ("candidate-pins", [gen, id, revisions]) if !harness => {
+                guard(s, gen)?;
+                let id = CandidateId(number(id)?);
+                let pins = seq(revisions)?
+                    .iter()
+                    .map(|r| number(r).map(RevisionId))
+                    .collect::<Result<_>>()?;
+                s.set_candidate_pins(id, pins);
+                Ok("(pinned)".into())
+            }
+            ("stage-and-commit" | "stage-seed-sources", [expected, core, metadata, plan]) => {
+                let seed_sources = op == "stage-seed-sources";
+                if seed_sources && (harness || !s.frontend.is_seed()) {
+                    return Err(invalid(
+                        "seed source publication requires the seed user frontend",
+                    ));
+                }
                 guard(s, expected)?;
-                stage(s, manifest, core, metadata, plan, harness)
+                stage(s, manifest, core, metadata, plan, harness, seed_sources)
             }
             ("list-roots", []) => Ok(format!("(gen {}) {}", s.active_gen.id.0, roots(s))),
             ("release-root", [expected, name]) => {
@@ -1779,9 +2164,10 @@ mod ops {
                 Ok(wire::list(
                     live::obstacles::scan(s, &defs, &types, &BTreeSet::new())
                         .iter()
-                        .map(|c| wire::quote(&condition(c))),
+                        .map(obstacle),
                 ))
             }
+            _ if !harness => run_session_op(s, op, args),
             _ => Err(invalid(format!(
                 "unknown kernel operation or wrong arguments for {op}"
             ))),
@@ -1818,13 +2204,14 @@ mod transport {
 
     enum Work {
         Request(String),
+        InvalidFrame,
         Rollback(i64),
         Eof(io::Result<()>),
     }
 
     #[derive(Default)]
     struct Inbox {
-        requests: VecDeque<String>,
+        requests: VecDeque<Work>,
         rollbacks: VecDeque<i64>,
         active: bool,
         eof: Option<io::Result<()>>,
@@ -1836,8 +2223,8 @@ mod transport {
                 return Some(Work::Rollback(id));
             }
             if let Some(frame) = self.requests.pop_front() {
-                self.active = true;
-                return Some(Work::Request(frame));
+                self.active = matches!(frame, Work::Request(_));
+                return Some(frame);
             }
             self.eof.take().map(Work::Eof)
         }
@@ -1848,7 +2235,7 @@ mod transport {
         /// cancellation flag cross threads: both heaps stay on their owner.
         pub fn serve_stream(
             &mut self,
-            reader: impl BufRead + Send + 'static,
+            mut reader: impl BufRead + Send + 'static,
             mut writer: impl Write,
         ) -> io::Result<()> {
             let queue = Arc::new((Mutex::new(Inbox::default()), Condvar::new()));
@@ -1859,19 +2246,30 @@ mod transport {
                 thread::Builder::new()
                     .name("harness-reader".into())
                     .spawn(move || {
-                        for result in reader.lines() {
+                        let mut bytes = Vec::new();
+                        loop {
+                            bytes.clear();
+                            let result = reader.read_until(b'\n', &mut bytes);
+                            if matches!(result, Ok(0)) {
+                                break;
+                            }
                             let Some(queue) = inbox.upgrade() else { return };
                             let mut state = queue.0.lock().unwrap();
                             match result {
-                                Ok(frame) if frame.trim().is_empty() => continue,
-                                Ok(frame) => match wire_header(&frame) {
-                                    Some((id, "host-rollback", rest)) if rest.trim() == ")" => {
-                                        state.rollbacks.push_back(id);
-                                        if state.active {
-                                            reader_cancel.store(true, Ordering::Release);
+                                Ok(_) => match std::str::from_utf8(&bytes) {
+                                    Err(_) => state.requests.push_back(Work::InvalidFrame),
+                                    Ok(frame) if frame.trim().is_empty() => continue,
+                                    Ok(frame) => match wire_header(frame) {
+                                        Some((id, "host-rollback", rest)) if rest.trim() == ")" => {
+                                            state.rollbacks.push_back(id);
+                                            if state.active {
+                                                reader_cancel.store(true, Ordering::Release);
+                                            }
                                         }
-                                    }
-                                    _ => state.requests.push_back(frame),
+                                        _ => state.requests.push_back(Work::Request(
+                                            frame.trim_end_matches(['\n', '\r']).to_owned(),
+                                        )),
+                                    },
                                 },
                                 Err(error) => {
                                     state.eof = Some(Err(error));
@@ -1897,6 +2295,10 @@ mod transport {
                 };
                 drop(inbox);
                 let replies = match work {
+                    Work::InvalidFrame => vec![super::wire_error(
+                        0,
+                        ("parse-error", "request is not UTF-8".into()),
+                    )],
                     Work::Eof(result) => {
                         reader_thread
                             .join()
@@ -1935,6 +2337,9 @@ mod transport {
                     writeln!(writer, "{}", reply.trim_end_matches('\n'))?;
                 }
                 writer.flush()?;
+                if self.shutdown {
+                    return Ok(());
+                }
             }
         }
     }
@@ -2064,11 +2469,25 @@ mod journal_io {
         result
     }
 
-    pub(super) fn journal(op: &str, args: &[Sexp]) -> KResult<String> {
+    pub(super) fn journal(
+        op: &str,
+        args: &[Sexp],
+        config: &super::KernelConfig,
+    ) -> KResult<String> {
         let (name, rest) = args
             .split_first()
             .ok_or_else(|| invalid("missing journal path"))?;
         let path = Path::new(string(name)?);
+        let project_path = (path == Path::new(".gneiss/knowledge.sexp"))
+            .then(|| {
+                config
+                    .manifest
+                    .as_ref()
+                    .map(|m| m.dir.join("knowledge.sexp"))
+                    .or_else(|| config.project_dir.as_ref().map(|d| d.join(path)))
+            })
+            .flatten();
+        let path = project_path.as_deref().unwrap_or(path);
         let dir = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())

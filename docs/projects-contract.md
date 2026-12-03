@@ -6,9 +6,9 @@ Module names remain unchanged through the directory migration.
 
 ## Sysroot
 
-A full sysroot contains `stdlib/gneiss` (17 standard modules), `tools/gneiss`
-(span, reader, fmt, fmt-cli), and `compiler/gneiss/compiler` (11 compiler modules).
-Only stdlib is available implicitly. Tools depend on stdlib; compiler includes tools.
+A full sysroot contains `stdlib/gneiss`, `tools/gneiss`, `compiler/gneiss/compiler`,
+and `harness/gneiss/harness`. Only stdlib is available implicitly. The harness
+includes the compiler and its tools.
 Discovery precedence is explicit `--sysroot DIR`, `GNEISS_HOME`, installed
 `<exe-dir>/../share/gneiss` (using `current_exe()` to locate the executable), then `env!("CARGO_MANIFEST_DIR")` when its
 `stdlib/gneiss` exists. Explicit/environment full roots must contain stdlib/gneiss.
@@ -36,8 +36,8 @@ wrong delimiters, arities or value kinds are errors. Roots, entry and path deps
 are nonempty relative paths resolved against the manifest directory (parent
 components are allowed). Roots defaults to ["src"] if that directory exists,
 otherwise ["."]. Entry and deps are optional. Dependency names must be nonempty
-and unique; specs are exactly `(path "relative-directory")` or
-`(sysroot "tools")` / `(sysroot "compiler")`. Schema and lexer errors carry the
+and unique; specs are exactly `(path "relative-directory")` or a
+`sysroot` form naming `tools`, `compiler`, or `harness`. Schema and lexer errors carry the
 exact offending span and title `PROJECT MANIFEST ERROR`.
 
 The nearest gneiss-project.sexp is discovered upward from an explicit entry's
@@ -51,7 +51,7 @@ entry when present and otherwise starts the usual user module.
 2. CLI --root / -I directories in argument order.
 3. Project roots in manifest order.
 4. Path dependency roots in depth-first declaration order.
-5. Opted-in sysroot packages (compiler followed by tools for compiler requests).
+5. Opted-in sysroot packages (harness, compiler, and tools for harness requests).
 6. Sysroot stdlib, unless --no-stdlib.
 
 Deduplication preserves first occurrence. Path dependencies with manifests use
@@ -85,7 +85,7 @@ Formatter lookup is independent of the project's module roots.
 - PRJ-P6: external stdio serve loads local and stdlib imports without --root.
 - PRJ-N1: malformed form/name/path schema rejects with exact diagnostic span.
 - PRJ-N2: duplicate/unknown clauses and duplicate dependency names reject precisely.
-- PRJ-N3: unknown sysroot package lists tools and compiler at its source span.
+- PRJ-N3: unknown sysroot package lists the available package names at its source span.
 - PRJ-N4: missing path dependency reports its directory.
 - PRJ-N5: cyclic path dependencies report the canonical cycle path.
 

@@ -1896,12 +1896,37 @@
                     (ast.module-span header)
                     (str-concat "unknown export " (form-atom item)))
                   (export-one item available output))])))))
+    ; The seed accepts both a local type and its own constructor in one export
+    ; list. Restrict the bundle once when every item names a distinct local.
+    (define (local-items nodes)
+      (define (loop i seen names)
+        (if (int= i (vec-len nodes))
+          (Some (vec.builder-finish names))
+          (let [item (vec-get i nodes)
+                name (form-atom item)]
+            (if (and
+                  (not (has name seen))
+                  (and
+                    (not (has name (exports-macros own)))
+                    (or
+                      (has name (exports-values own))
+                      (has name (exports-types own)))))
+              (loop
+                (+ 1 i)
+                (str-map-insert name true seen)
+                (vec.builder-push name names))
+              None))))
+      (loop 1 str-map-empty vec.builder-empty))
     (define (find index)
       (if (int= index (vec-len forms))
         (Ok own)
         (let [form (vec-get index forms)]
           (if (str= (form-head form) "export")
-            (select (form-parts form) 1 empty-exports)
+            (let [nodes (form-parts form)]
+              (match (local-items nodes)
+                [(Some names)
+                  (restrict-exports (ast.module-span header) (Some names) own)]
+                [None (select nodes 1 empty-exports)]))
             (find (+ index 1))))))
     (find 0)))
 ; Introduced free names use definition-site aliases, including private helpers
@@ -1911,7 +1936,12 @@
     (vec-fold
       (fn [out entry]
         (let [(Pair name value) entry]
-          (str-map-insert (str.join "" ["$scope:" prefix "." name]) value out)))
+          ; A qualified hygienic name already identifies its definition site.
+          ; Prefixing it again creates unreachable aliases and multiplies
+          ; the scope at every subsequent macro-using module.
+          (if (str.starts-with? "$scope:" name)
+            out
+            (str-map-insert (str.join "" ["$scope:" prefix "." name]) value out))))
       output
       (str-map-entries table)))
   (let [all (str-map-insert

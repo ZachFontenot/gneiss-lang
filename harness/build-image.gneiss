@@ -1,0 +1,50 @@
+(module build-image)
+(import gneiss.compiler.resolve as resolve)
+(import gneiss.compiler.core as core)
+(import gneiss.compiler.infer as infer)
+(import gneiss.compiler.diag as diag)
+(import gneiss.compiler.sexp as sexp)
+(import gneiss.span as span)
+(import gneiss.vec as vec)
+(export main)
+
+; Keep only inferred schemes between modules. A single large pretty-print in
+; the compiler heap would retain every document fragment until the final write.
+(define (emit resolved)
+  (let [modules (resolve.resolved-program-modules resolved)
+        types (resolve.resolved-program-types resolved)
+        files (resolve.resolved-program-sources resolved)]
+    (define (loop index globals)
+      (if (int= index (vec-len modules))
+        0
+        (let [source (vec-get index modules)
+              fragment (resolve.resolved-program-with-modules [source] resolved)]
+          (match (infer.infer-with-globals fragment globals)
+            [(Err error)
+              (io-eprintln (diag.render-rich-diagnostic files error))
+              1]
+            [(Ok (core.CoreProgram _ defs))
+              (let [next (vec-fold
+                           (fn [table def]
+                             (io-print
+                               (sexp.format-core (core.CoreProgram [] [def])))
+                             (str-map-insert
+                               (core.core-def-id def)
+                               (core.core-def-scheme def)
+                               table))
+                           globals
+                           defs)]
+                (loop (+ index 1) next))]))))
+    (io-print (sexp.format-core (core.CoreProgram types [])))
+    (loop 0 str-map-empty)))
+
+(decl main : [String] -> Int)
+(define (main args)
+  (let [(Pair files loaded) (resolve.load-with-roots
+                              (vec-get 0 args)
+                              (vec-slice 1 (vec-len args) args))]
+    (match loaded
+      [(Err diagnostic)
+        (io-eprintln (span.format-diagnostic-in files diagnostic))
+        1]
+      [(Ok resolved) (emit resolved)])))

@@ -7,7 +7,7 @@
 (import gneiss.compiler.resolve as resolve)
 (import gneiss.compiler.infer as infer)
 (import gneiss.compiler.service as service)
-(import gneiss.compiler.sexp as sexp)
+(import gneiss.result as result)
 (import gneiss.reader as reader)
 (import gneiss.list as list)
 (import gneiss.option as option)
@@ -46,6 +46,11 @@
   lookup-candidate
   open-candidate
   open-with-edits
+  initial-edits
+  remember-proposal
+  module-name
+  fragment-locator
+  located-notes
   repair-edit
   repair-define-form
   repair-replace-root
@@ -117,7 +122,7 @@
   [next-id : Int]
   [candidates : IntMap Candidate])
 (define-record Proposal
-  [compiled : Option sexp.Doc]
+  [compiled : Option (Pair resolve.ResolvedProgram core.CoreProgram)]
   [conditions : [Condition]]
   [schemes : StrMap core.TypeScheme]
   [types : StrMap core.CoreTypeDecl])
@@ -644,12 +649,19 @@
   (let [(Pair files load) (resolve.resolve-sources sources)]
     (match load
       [(Err error) (Err (resolve.enrich-error files error))]
-      [(Ok resolved) (infer.infer resolved)])))
+      [(Ok resolved) (result.map (Pair resolved) (infer.infer resolved))])))
 
 (define (failed-proposal active sources error)
   (let [recovery (service.recover-project
                    sources
-                   (active-project-schemes active))]
+                   (active-project-schemes active))
+        recovery (match (purity-error
+                          (smap.values (service.recovery-defs recovery)))
+                   [None recovery]
+                   [(Some reason)
+                     (service.recovery-with-errors
+                       (vec-concat (service.recovery-errors recovery) [reason])
+                       recovery)])]
     (Proposal
       None
       (vec.builder-finish
@@ -657,46 +669,43 @@
       (service.recovery-schemes recovery)
       (service.recovery-types recovery))))
 
-; compile-project returns the complete publication document; its Core is
-; already serialized. Obtain the typed program for purity and compatibility
-; directly, without a reader round trip or treating recovery as executable.
+; Publication, repair and the next info index share one resolved, typed project.
 (define (prepare-proposal active sources)
-  (match (service.compile-project sources)
+  (match (typed-project sources)
     [(Err error) (failed-proposal active sources error)]
-    [(Ok doc)
-      (match (typed-project sources)
-        [(Err error) (failed-proposal active sources error)]
-        [(Ok (core.CoreProgram types defs))
-          (let [schemes (vec-fold
-                          (fn [out def]
-                            (str-map-insert
-                              (core.core-def-id def)
-                              (core.core-def-scheme def)
-                              out))
-                          smap.empty
-                          defs)
-                declarations (vec-fold
-                               (fn [out ty]
-                                 (str-map-insert
-                                   (core.core-type-decl-id ty)
-                                   ty
-                                   out))
-                               smap.empty
-                               types)]
-            (match (purity-error defs)
-              [None (Proposal (Some doc) vec.empty schemes declarations)]
-              [(Some error)
-                (Proposal
-                  None
-                  [(CompileErrorCondition
-                     error
-                     (locate
-                       (source-index sources)
-                       (diag.rich-diagnostic-span error))
-                     vec.empty)]
-                  schemes
-                  declarations)]))])]))
-
+    [(Ok (Pair resolved program))
+      (let [(core.CoreProgram types defs) program
+            schemes (vec-fold
+                      (fn [out def]
+                        (str-map-insert
+                          (core.core-def-id def)
+                          (core.core-def-scheme def)
+                          out))
+                      smap.empty
+                      defs)
+            declarations (vec-fold
+                           (fn [out ty]
+                             (str-map-insert (core.core-type-decl-id ty) ty out))
+                           smap.empty
+                           types)]
+        (match (purity-error defs)
+          [None
+            (Proposal
+              (Some (Pair resolved program))
+              vec.empty
+              schemes
+              declarations)]
+          [(Some error)
+            (Proposal
+              None
+              [(CompileErrorCondition
+                 error
+                 (locate
+                   (source-index sources)
+                   (diag.rich-diagnostic-span error))
+                 vec.empty)]
+              schemes
+              declarations)]))]))
 (decl
   analyze-prepared
   :
@@ -771,7 +780,7 @@
 ; The store remains open until the kernel acknowledges successful publication.
 (define-record ReadyToCommit
   [candidate : Candidate]
-  [project : sexp.Doc]
+  [project : Pair resolve.ResolvedProgram core.CoreProgram]
   [replacements : StrMap core.CoreProgram])
 
 (define empty-store (RepairStore 1 imap.empty))
@@ -822,6 +831,20 @@
           [_ (list.Cons (SetModule key source) edits)]))
       removed
       (str-map-entries sources))))
+(define (remember-proposal expected sources edits conditions store)
+  (let [id (repair-store-next-id store)
+        candidate (Candidate
+                    id
+                    expected
+                    CandActive
+                    sources
+                    empty-plan
+                    conditions
+                    edits)]
+    (Pair
+      candidate
+      (save-candidate candidate (repair-store-with-next-id (+ id 1) store)))))
+
 (define (open-with-edits expected sources edits ctx store)
   (let-ok [_ (generation expected ctx)]
     (let [id (repair-store-next-id store)

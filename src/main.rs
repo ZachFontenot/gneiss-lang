@@ -6,6 +6,7 @@ use gneiss::{
     diag::{render_diagnostic, Diagnostic},
     live::{
         frontend::{validate_compiled_project, Frontend, SeedFrontend, SelfHostedFrontend},
+        kernel::{HarnessKernel, KernelConfig},
         LiveServer, LiveSession, ManifestStore,
     },
     project, resolve,
@@ -92,8 +93,7 @@ fn execute() -> Result<i64, String> {
     let (core, entry, sources) = if frontend {
         let (sources, entry) = collect_sources(&file, &roots)?;
         let source_files = source_files(&sources);
-        let frontend =
-            SelfHostedFrontend::new(&sysroot, no_cache).map_err(|error| error.to_string())?;
+        let frontend = SelfHostedFrontend::batch(&sysroot, no_cache);
         let compiled = frontend
             .compile_entry(&sources, &entry)
             .map_err(|error| render_diagnostic(&error, &source_files))?;
@@ -197,7 +197,7 @@ fn execute_serve(mut args: impl Iterator<Item = String>) -> Result<i64, String> 
             .map(|path| path.to_string_lossy().into_owned())
     });
     let frontend: Rc<dyn Frontend> = if frontend {
-        Rc::new(SelfHostedFrontend::new(&sysroot, no_cache).map_err(|error| error.to_string())?)
+        Rc::new(SelfHostedFrontend::batch(&sysroot, no_cache))
     } else {
         Rc::new(SeedFrontend)
     };
@@ -207,53 +207,47 @@ fn execute_serve(mut args: impl Iterator<Item = String>) -> Result<i64, String> 
         .transpose()
         .map_err(|error| error.to_string())?
         .flatten();
-    let mut session = match restored {
-        Some(session) => session,
-        None => {
-            let default_sources = || BTreeMap::from([("user".into(), "(module user)\n".into())]);
-            let session = match entry {
-                Some(entry) => {
-                    // Unreadable entry files are CLI errors; readable but broken
-                    // programs belong in the live repair workflow.
-                    let entry_text =
-                        fs::read_to_string(&entry).map_err(|error| format!("{entry}: {error}"))?;
-                    let sources = match collect_sources(Path::new(&entry), &roots) {
-                        Ok((sources, _)) => sources,
-                        Err(_) => BTreeMap::from([(entry, entry_text)]),
-                    };
-                    match LiveSession::from_sources_with_frontend(sources.clone(), frontend.clone())
-                    {
-                        Ok(session) => session,
-                        Err(_) => {
-                            let mut session = LiveSession::from_sources_with_frontend(
-                                default_sources(),
-                                frontend.clone(),
-                            )
-                            .map_err(|error| error.to_string())?;
-                            session.set_search_roots(roots.clone());
-                            session.load_project(sources);
-                            session
-                        }
-                    }
-                }
-                None => {
-                    LiveSession::from_sources_with_frontend(default_sources(), frontend.clone())
-                        .map_err(|error| error.to_string())?
-                }
-            };
-            if let Some(manifest) = &manifest {
-                manifest.save(&session).map_err(|error| error.to_string())?;
+    let mut initial_sources = None;
+    let mut session = if let Some(session) = restored {
+        session
+    } else {
+        let sources = match entry {
+            Some(entry) => {
+                let source =
+                    fs::read_to_string(&entry).map_err(|error| format!("{entry}: {error}"))?;
+                collect_sources(Path::new(&entry), &roots)
+                    .map(|(s, _)| s)
+                    .unwrap_or_else(|_| BTreeMap::from([(entry, source)]))
             }
-            session
-        }
+            None => BTreeMap::from([("user".into(), "(module user)\n".into())]),
+        };
+        initial_sources = Some(sources);
+        LiveSession::empty(frontend)
     };
     session.set_search_roots(roots);
-    session.set_sysroot(sysroot);
+    session.set_sysroot(sysroot.clone());
     session.set_cache_disabled(no_cache);
-    let mut server = match manifest {
-        Some(manifest) => LiveServer::with_manifest(session, manifest),
-        None => LiveServer::new(session),
+    let mut config = KernelConfig {
+        manifest,
+        project_dir: project.manifest_dir.or(Some(cwd)),
+        ..Default::default()
     };
+    for (name, limit) in [
+        ("GNEISS_HARNESS_FUEL", &mut config.harness_fuel),
+        ("GNEISS_PROBATION_FUEL", &mut config.probation_fuel),
+    ] {
+        if let Some(value) = env::var_os(name) {
+            *limit = value
+                .to_str()
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(|| format!("{name} requires an unsigned integer"))?;
+        }
+    }
+    let mut kernel = HarnessKernel::boot(session, &sysroot, config).map_err(|e| e.to_string())?;
+    if let Some(sources) = initial_sources {
+        kernel.load_initial_project(&sources)?;
+    }
+    let mut server = LiveServer::new(kernel);
     if let Some(addr) = listen {
         server
             .serve_tcp(&addr, |address| {

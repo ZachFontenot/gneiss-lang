@@ -33,6 +33,7 @@
   [roots : StrMap core.TypeScheme]
   [sources : StrMap String])
 (define-record Recovery
+  [defs : StrMap core.CoreDef]
   [schemes : StrMap core.TypeScheme]
   [types : StrMap core.CoreTypeDecl]
   [failed-defs : StrMap diag.RichDiagnostic]
@@ -540,13 +541,43 @@
             (reader.read-cst file text))))
       (int-map-entries (resolve.resolved-program-sources resolved)))))
 
-(decl compile-project : StrMap String -> Result diag.RichDiagnostic sexp.Doc)
-(define (compile-project sources)
-  (compile-project-entry "" sources))
+(define (project-metadata-fields resolved)
+  (result.map
+    (fn [entries]
+      (let [modules (vec.map
+                      (fn [entry]
+                        (let [(Pair scope _) entry]
+                          scope))
+                      entries)
+            types (vec-fold
+                    (fn [out entry]
+                      (let [(Pair _ (Pair types _)) entry]
+                        (vec.builder-push-all types out)))
+                    vec.builder-empty
+                    entries)
+            params (vec-fold
+                     (fn [out entry]
+                       (let [(Pair _ (Pair _ (Pair params _))) entry]
+                         (vec.builder-push-all params out)))
+                     vec.builder-empty
+                     entries)
+            binders (vec-fold
+                      (fn [out entry]
+                        (let [(Pair _ (Pair _ (Pair _ binders))) entry]
+                          (vec.builder-push-all binders out)))
+                      vec.builder-empty
+                      entries)]
+        [(sexp.tag "modules" [(group modules)])
+          (sexp.tag "type-metadata" [(group (vec.builder-finish types))])
+          (sexp.tag "param-spans" [(group (vec.builder-finish params))])
+          (sexp.tag "pattern-binders" [(group (vec.builder-finish binders))])]))
+    (result.map-err diag.from-diagnostic (metadata resolved))))
 
 (decl
   compile-project-entry
   :
+  Bool
+  ->
   String
   ->
   StrMap
@@ -555,78 +586,37 @@
   Result
   diag.RichDiagnostic
   sexp.Doc)
-(define (compile-project-entry entry sources)
-  (let [(Pair source-files loaded) (resolve.resolve-sources sources)]
+(define (compile-project-entry include-metadata entry sources)
+  (let [(Pair files loaded) (resolve.resolve-sources sources)]
     (result.and-then
       (fn [loaded-program]
-        (let [resolved (resolve.ResolvedProgram
-                         (resolve.resolved-program-modules loaded-program)
-                         (resolve.resolved-program-types loaded-program)
+        (let [resolved (resolve.resolved-program-with-entry
                          entry
-                         (resolve.resolved-program-sources loaded-program)
-                         (resolve.resolved-program-origins loaded-program)
-                         (resolve.resolved-program-macros loaded-program))]
+                         loaded-program)]
           (result.and-then
             (fn [program]
-              (result.map
-                (fn [entries]
-                  (let [modules (vec.map
-                                  (fn [entry]
-                                    (let [(Pair scope _) entry]
-                                      scope))
-                                  entries)
-                        types (vec-fold
-                                (fn [out entry]
-                                  (let [(Pair _ (Pair types _)) entry]
-                                    (vec.builder-push-all types out)))
-                                vec.builder-empty
-                                entries)
-                        params (vec-fold
-                                 (fn [out entry]
-                                   (let [(Pair _ (Pair _ (Pair params _))) entry]
-                                     (vec.builder-push-all params out)))
-                                 vec.builder-empty
-                                 entries)
-                        binders (vec-fold
-                                  (fn [out entry]
-                                    (let [(Pair _ (Pair _ (Pair _ binders))) entry]
-                                      (vec.builder-push-all binders out)))
-                                  vec.builder-empty
-                                  entries)]
-                    (sexp.tag
-                      "ok"
-                      [(sexp.tag
-                         "entry"
-                         [(sexp.string
-                            (resolve.resolved-program-entry resolved))])
-                        (sexp.tag
-                          "core"
-                          [(sexp.Atom (sexp.format-core program))])
-                        (sexp.tag
-                          "sources"
-                          [(group
-                             (vec.map
-                               (fn [entry]
-                                 (let [(Pair
-                                         file
-                                         (span.SourceFile _ path text _)) entry]
-                                   (group
-                                     [(sexp.number file)
-                                       (sexp.string path)
-                                       (sexp.number (str-byte-len text))])))
-                               (int-map-entries
-                                 (resolve.resolved-program-sources resolved))))])
-                        (sexp.tag "modules" [(group modules)])
-                        (sexp.tag
-                          "type-metadata"
-                          [(group (vec.builder-finish types))])
-                        (sexp.tag
-                          "param-spans"
-                          [(group (vec.builder-finish params))])
-                        (sexp.tag
-                          "pattern-binders"
-                          [(group (vec.builder-finish binders))])])))
-                (result.map-err diag.from-diagnostic (metadata resolved))))
+              (let [base [(sexp.tag "entry" [(sexp.string entry)])
+                           (sexp.tag
+                             "core"
+                             [(sexp.Atom (sexp.format-core program))])
+                           (sexp.tag
+                             "sources"
+                             [(group
+                                (vec.map
+                                  (fn [item]
+                                    (let [(Pair
+                                            file
+                                            (span.SourceFile _ path text _)) item]
+                                      (group
+                                        [(sexp.number file)
+                                          (sexp.string path)
+                                          (sexp.number (str-byte-len text))])))
+                                  (int-map-entries files)))])]]
+                (if include-metadata
+                  (result.map
+                    (fn [extra] (sexp.tag "ok" (vec-concat base extra)))
+                    (project-metadata-fields resolved))
+                  (Ok (sexp.tag "ok" base)))))
             (result.map-err
               (fn [error]
                 (diag.with-origins
@@ -635,7 +625,9 @@
                     (diag.rich-diagnostic-span error))
                   error))
               (infer.infer resolved)))))
-      (result.map-err (resolve.enrich-error source-files) loaded))))
+      (result.map-err (resolve.enrich-error files) loaded))))
+(decl compile-project : StrMap String -> Result diag.RichDiagnostic sexp.Doc)
+(define (compile-project sources) (compile-project-entry true "" sources))
 
 (define-record EvalContext
   [macros : expand.MacroEnv]
@@ -864,34 +856,32 @@
                                                     selected)
                                                   recovery))]
                                             [(Ok program)
-                                              (let [globals (vec-fold
-                                                              (fn [known def]
-                                                                (str-map-insert
-                                                                  (core.core-def-id
-                                                                    def)
-                                                                  (core.core-def-scheme
-                                                                    def)
-                                                                  known))
-                                                              globals
-                                                              (core.core-program-defs
-                                                                program))
-                                                    schemes (vec-fold
-                                                              (fn [known def]
-                                                                (str-map-insert
-                                                                  (core.core-def-id
-                                                                    def)
-                                                                  (core.core-def-scheme
-                                                                    def)
-                                                                  known))
-                                                              (recovery-schemes
-                                                                recovery)
-                                                              (core.core-program-defs
-                                                                program))]
-                                                (Pair
-                                                  globals
-                                                  (recovery-with-schemes
-                                                    schemes
-                                                    recovery)))])))
+                                              (vec-fold
+                                                (fn [state def]
+                                                  (let [(Pair known acc) state
+                                                        id (core.core-def-id
+                                                             def)
+                                                        scheme (core.core-def-scheme
+                                                                 def)]
+                                                    (Pair
+                                                      (str-map-insert
+                                                        id
+                                                        scheme
+                                                        known)
+                                                      (recovery-with-defs
+                                                        (str-map-insert
+                                                          id
+                                                          def
+                                                          (recovery-defs acc))
+                                                        (recovery-with-schemes
+                                                          (str-map-insert
+                                                            id
+                                                            scheme
+                                                            (recovery-schemes
+                                                              acc))
+                                                          acc)))))
+                                                (Pair globals recovery)
+                                                (core.core-program-defs program))])))
                                       state
                                       groups)])))
                             (Pair str-map-empty recovery)
@@ -1072,6 +1062,7 @@
                                (Pair
                                  str-map-empty
                                  (Recovery
+                                   str-map-empty
                                    (subset-fallback parsed fallback)
                                    str-map-empty
                                    str-map-empty
@@ -1118,6 +1109,7 @@
           (infer-recovery
             resolved
             (Recovery
+              str-map-empty
               (retain-schemes present fallback)
               str-map-empty
               str-map-empty
@@ -1286,27 +1278,25 @@
             (field request fields "file-id" sexp.decode-int)))
         (field request fields "expr" sexp.decode-string)))
     (field request fields "module" sexp.decode-string)))
+(define (project-request include-metadata request fields)
+  (result.and-then
+    (fn [entry]
+      (result.and-then
+        (compile-project-entry include-metadata entry)
+        (result.map-err
+          diag.from-diagnostic
+          (field request fields "sources" (decode-map sexp.decode-string)))))
+    (result.map-err
+      diag.from-diagnostic
+      (match (str-map-get "entry" fields)
+        [None (Ok "")]
+        [(Some node) (sexp.decode-string node)]))))
 (define (dispatch request)
   (result.and-then
     (fn [fields]
       (match (form-kind request)
-        ["compile-project"
-          (result.and-then
-            (fn [entry]
-              (result.and-then
-                (compile-project-entry entry)
-                (result.map-err
-                  diag.from-diagnostic
-                  (field
-                    request
-                    fields
-                    "sources"
-                    (decode-map sexp.decode-string)))))
-            (result.map-err
-              diag.from-diagnostic
-              (match (str-map-get "entry" fields)
-                [None (Ok "")]
-                [(Some node) (sexp.decode-string node)])))]
+        ["compile-project" (project-request true request fields)]
+        ["compile-image" (project-request false request fields)]
         ["compile-eval"
           (result.and-then
             (fn [request]

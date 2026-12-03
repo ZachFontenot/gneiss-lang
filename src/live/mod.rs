@@ -1,25 +1,21 @@
 //! Verified, transactional live evaluation and compatible publication.
-mod analysis;
 mod formatter;
 pub mod frontend;
 pub mod kernel;
+mod kernel_wire;
+pub(crate) use crate::types::fmt::format_type;
 pub use frontend::*;
-pub mod protocol;
-mod protocol_encode;
 pub mod server;
 pub use server::LiveServer;
 pub mod gc;
-pub mod info;
 pub mod inspect;
 pub mod manifest;
 pub use gc::*;
-pub use info::*;
 pub use inspect::*;
 pub use manifest::*;
 mod obstacles;
-pub mod repair;
-pub use repair::*;
-pub mod splice;
+pub use obstacles::{CandidateId, Condition, ObstacleTarget, PathStep, RetainingPath};
+mod source_edit;
 pub mod store;
 use crate::{
     core::{ir::*, verify},
@@ -74,8 +70,8 @@ pub struct LiveSession {
     pub snapshots: BTreeMap<SnapshotId, SourceSnapshot>,
     pub vm: Vm,
     frontend: Rc<dyn Frontend>,
-    candidates: BTreeMap<CandidateId, Candidate>,
     next_candidate: u64,
+    candidate_pins: BTreeMap<CandidateId, BTreeSet<RevisionId>>,
     core: CoreProgram,
     sources: BTreeMap<String, String>,
     search_roots: Vec<PathBuf>,
@@ -117,24 +113,15 @@ impl LiveSession {
         sources: BTreeMap<String, String>,
         frontend: Rc<dyn Frontend>,
     ) -> Result<Self> {
+        let compiled = frontend.compile_project(&sources)?;
+        validate_compiled_project(&compiled)?;
+        check_purity(&compiled.core)?;
         let mut session = Self::empty(frontend);
-        match session.publish(sources) {
-            PublishOutcome::Published { .. } => Ok(session),
-            PublishOutcome::Rejected { diagnostic } => Err(diagnostic),
-            PublishOutcome::NeedsRepair { conditions, .. } => {
-                let diagnostic = conditions
-                    .into_iter()
-                    .find_map(|c| match c {
-                        Condition::CompileError { diagnostic } => Some(diagnostic),
-                        _ => None,
-                    })
-                    .expect("initial load has no retained obstacles");
-                Err(diagnostic)
-            }
-        }
+        session.stage_publication(sources, compiled)?;
+        Ok(session)
     }
 
-    fn empty(frontend: Rc<dyn Frontend>) -> Self {
+    pub fn empty(frontend: Rc<dyn Frontend>) -> Self {
         let table = Rc::new(GenTable::default());
         Self {
             active_gen: Rc::new(Generation {
@@ -154,8 +141,8 @@ impl LiveSession {
             snapshots: BTreeMap::new(),
             vm: Vm::new_live(CodeStore::default(), table),
             frontend,
-            candidates: BTreeMap::new(),
             next_candidate: 1,
+            candidate_pins: BTreeMap::new(),
             core: CoreProgram::default(),
             sources: BTreeMap::new(),
             search_roots: Vec::new(),
@@ -273,30 +260,14 @@ impl LiveSession {
         self.apply_edits(edits)
     }
     pub fn define_form(&mut self, module: &str, source: &str) -> PublishOutcome {
-        let outcome = self.splice_update(module, |m| {
-            splice::define_form(m.file_id, &m.source, source)
-        });
-        if let PublishOutcome::NeedsRepair { candidate, .. } = &outcome {
-            let m = &self.active_gen.modules[module];
-            self.candidates.get_mut(candidate).unwrap().edits = vec![repair::SourceEdit::Form {
-                key: m.path.clone().unwrap_or_else(|| module.to_owned()),
-                file: m.file_id,
-                source: source.to_owned(),
-            }];
-        }
-        outcome
+        self.splice_update(module, |m| {
+            source_edit::edit("splice-forms", m.file_id, &m.source, source)
+        })
     }
     pub fn undefine(&mut self, module: &str, name: &str) -> PublishOutcome {
-        let outcome = self.splice_update(module, |m| splice::undefine(m.file_id, &m.source, name));
-        if let PublishOutcome::NeedsRepair { candidate, .. } = &outcome {
-            let m = &self.active_gen.modules[module];
-            self.candidates.get_mut(candidate).unwrap().edits = vec![repair::SourceEdit::Remove {
-                key: m.path.clone().unwrap_or_else(|| module.to_owned()),
-                file: m.file_id,
-                name: name.to_owned(),
-            }];
-        }
-        outcome
+        self.splice_update(module, |m| {
+            source_edit::edit("undefine-form", m.file_id, &m.source, name)
+        })
     }
     fn splice_update(
         &mut self,
@@ -315,20 +286,94 @@ impl LiveSession {
         self.apply_edits(BTreeMap::from([(module.to_owned(), source)]))
     }
     fn publish(&mut self, sources: BTreeMap<String, String>) -> PublishOutcome {
-        let (prepared, conditions, recovered_types) =
-            analysis::analyze(self, &sources, &BTreeSet::new());
+        // Direct seed clients use the same independent verifier, purity gate,
+        // and heap compatibility check as the kernel's Core publication RPC.
+        // The interactive candidate/repair lifecycle is owned by the harness.
+        let compiled = self
+            .frontend
+            .compile_project(&sources)
+            .and_then(|compiled| {
+                validate_compiled_project(&compiled)?;
+                check_purity(&compiled.core)?;
+                Ok(compiled)
+            });
+        let compiled = match compiled {
+            Ok(compiled) => compiled,
+            Err(diagnostic) => {
+                let fallback = self
+                    .core
+                    .defs
+                    .iter()
+                    .map(|d| (d.id.clone(), d.scheme.clone()))
+                    .collect();
+                let recovery = self.frontend.recover_project(&sources, &fallback);
+                let mut conditions = vec![Condition::CompileError { diagnostic }];
+                for (caller, error) in recovery.failed_defs {
+                    let Some(revision) = self.active_gen.revisions.get(&caller) else {
+                        continue;
+                    };
+                    for dep in &self.revisions[revision].deps {
+                        if let DepRef::Def {
+                            id,
+                            expected_scheme,
+                        } = dep
+                        {
+                            let actual = recovery.schemes.get(id);
+                            if actual.is_none_or(|s| !compatible_schemes(expected_scheme, s)) {
+                                conditions.push(Condition::IncompatibleCaller {
+                                    def_id: caller.clone(),
+                                    changed_target: id.clone(),
+                                    expected_scheme: expected_scheme.clone(),
+                                    actual_scheme: actual.cloned(),
+                                    span: error.span,
+                                });
+                            }
+                        }
+                    }
+                }
+                conditions.extend(obstacles::scan(
+                    self,
+                    &recovery.schemes,
+                    &recovery.types.keys().copied().collect(),
+                    &BTreeSet::new(),
+                ));
+                return self.interrupted_publication(conditions);
+            }
+        };
+        let schemes = compiled
+            .core
+            .defs
+            .iter()
+            .map(|d| (d.id.clone(), d.scheme.clone()))
+            .collect();
+        let types = compiled.core.types.iter().map(|t| t.id).collect();
+        let conditions = obstacles::scan(self, &schemes, &types, &BTreeSet::new());
         if !conditions.is_empty() {
-            return self.open_candidate(sources, conditions, recovered_types);
+            return self.interrupted_publication(conditions);
         }
-        let compiled = prepared.expect("condition-free analysis has verified Core");
-        match self.stage_publication(sources.clone(), compiled) {
-            Ok(outcome) => outcome,
-            Err(diagnostic) => self.open_candidate(
-                sources,
-                vec![Condition::CompileError { diagnostic }],
-                recovered_types,
-            ),
+        self.stage_publication(sources, compiled)
+            .unwrap_or_else(|diagnostic| PublishOutcome::Rejected { diagnostic })
+    }
+    fn interrupted_publication(&mut self, conditions: Vec<Condition>) -> PublishOutcome {
+        let candidate = CandidateId(self.next_candidate);
+        self.next_candidate += 1;
+        let revisions = conditions
+            .iter()
+            .filter_map(|c| match c {
+                Condition::LiveClosureObstacle { revision, .. } => Some(*revision),
+                _ => None,
+            })
+            .collect();
+        self.set_candidate_pins(candidate, revisions);
+        PublishOutcome::NeedsRepair {
+            candidate,
+            base_gen: self.active_gen.id,
+            conditions,
         }
+    }
+    /// Outstanding candidate pins in the User VM's revision store.
+    pub fn candidates(&self) -> &BTreeMap<CandidateId, BTreeSet<RevisionId>> {
+        &self.candidate_pins
     }
     fn stage_publication(
         &mut self,
@@ -373,12 +418,26 @@ impl LiveSession {
                 updated_defs.push(d.id.clone());
             }
             if let std::collections::btree_map::Entry::Vacant(entry) = revisions.entry(id) {
+                // The bytecode compiler needs only this definition's verified
+                // global references. Avoid copying the entire live symbol table
+                // for each definition in the installed compiler and harness.
+                let operands = GenTable {
+                    definitions: d
+                        .deps
+                        .iter()
+                        .filter_map(|dep| match dep {
+                            DepRef::Def { id, .. } => Some((id.clone(), table.definitions[id])),
+                            DepRef::Type { .. } => None,
+                        })
+                        .collect(),
+                    ..Default::default()
+                };
                 let (entry_code, code_ids) = compile::compile_live_verified(
                     &core,
                     d,
                     id,
                     Some(d.id.clone()),
-                    &table,
+                    &operands,
                     &mut store,
                 )?;
 
@@ -866,6 +925,7 @@ pub(crate) struct SourceHeader {
     pub imports: Vec<SourceImport>,
 }
 pub(crate) struct SourceImport {
+    pub span: Span,
     pub module: String,
 }
 pub(crate) fn source_header(file: u32, source: &str) -> Result<SourceHeader> {
@@ -881,6 +941,7 @@ pub(crate) fn source_header(file: u32, source: &str) -> Result<SourceHeader> {
                 Some("import") => {
                     if let Some(module) = parts.get(1).and_then(|part| part.atom()) {
                         imports.push(SourceImport {
+                            span: form.span,
                             module: module.to_owned(),
                         });
                     }

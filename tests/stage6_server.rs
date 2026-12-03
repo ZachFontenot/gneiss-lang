@@ -1000,30 +1000,32 @@ fn frontend_workflow(mut request: impl FnMut(&str) -> Response) {
 #[test]
 fn p2_8_self_hosted_in_process_and_stdio_workflow() {
     use gneiss::{
-        live::{frontend::SelfHostedFrontend, protocol, LiveSession},
-        project::Sysroot,
+        live::{
+            frontend::SelfHostedFrontend,
+            kernel::{HarnessKernel, KernelConfig},
+            LiveSession,
+        },
+        project::discover_sysroot,
     };
     use std::{collections::BTreeMap, rc::Rc};
     let _timing = Timing::new("P2-8 direct and stdio");
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let frontend = SelfHostedFrontend::new(
-        &Sysroot {
-            stdlib: root.join("stdlib"),
-            tools: Some(root.join("tools")),
-            compiler: Some(root.join("compiler")),
-        },
-        true,
-    )
-    .unwrap();
-    let mut session = LiveSession::from_sources_with_frontend(
+    let sysroot = discover_sysroot(Some(&root)).unwrap();
+    let frontend = SelfHostedFrontend::new(&sysroot, false).unwrap();
+    let session = LiveSession::from_sources_with_frontend(
         BTreeMap::from([("user".into(), "(module user)".into())]),
         Rc::new(frontend),
     )
     .unwrap();
+    let mut kernel = HarnessKernel::boot(session, &sysroot, KernelConfig::default()).unwrap();
     let mut id = 0;
     frontend_workflow(|body| {
         id += 1;
-        Response::parse(protocol::handle(&mut session, &format!("(req {id} {body})")).0)
+        let [reply]: [String; 1] = kernel
+            .handle_wire_request(&format!("(req {id} {body})"))
+            .try_into()
+            .unwrap();
+        Response::parse(format!("{}\n", reply.trim_end_matches('\n')))
     });
     // Explicit seed also exercises the same public service boundary.
     for args in [&["--stdio"][..], &["--stdio", "--frontend", "seed"][..]] {

@@ -1,6 +1,6 @@
 //! Bounded value previews and original-revision closure provenance.
 use super::{
-    info::format_type, obstacles::retaining_values, LiveRoot, LiveSession, PathStep, RetainingPath,
+    format_type, obstacles::retaining_values, LiveRoot, LiveSession, PathStep, RetainingPath,
 };
 use crate::{
     core::ir::{CoreType, CtorId, DefId, TypeId},

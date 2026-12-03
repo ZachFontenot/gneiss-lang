@@ -1,558 +1,417 @@
+//! Stage 6 repair transactions through the same Gneiss handler as the server.
+#[path = "support/harness.rs"]
+mod wire;
 use gneiss::{
-    core::ir::{CoreType, DefId, PrimType, TypeScheme},
-    diag::Diagnostic,
-    live::{
-        CandidateId, CandidateStatus, Condition, GenId, LiveSession, ObstacleTarget, PathStep,
-        PublishOutcome, RepairAction, RepairError, RepairOutcome, RetainingPath,
-    },
+    core::ir::DefId,
+    live::{kernel::HarnessKernel, Generation},
     span::Span,
     vm::heap::{Object, Value},
 };
 use std::{collections::BTreeMap, rc::Rc};
+use wire::{boot, error, ok, parse, Node};
 
-fn session(body: &str) -> LiveSession {
-    LiveSession::from_sources(BTreeMap::from([(
-        "app".into(),
-        format!("(module app)\n{body}\n"),
-    )]))
-    .unwrap()
+fn session(body: &str) -> HarnessKernel {
+    boot(&[("app", &format!("(module app)\n{body}\n"))])
 }
-fn needs(outcome: PublishOutcome) -> (CandidateId, Vec<Condition>) {
-    match outcome {
-        PublishOutcome::NeedsRepair {
-            candidate,
-            base_gen,
-            conditions,
-        } => {
-            assert_eq!(base_gen, GenId(1));
-            assert!(!conditions.is_empty());
-            (candidate, conditions)
-        }
-        other => panic!("expected candidate: {other:?}"),
-    }
+fn generation(k: &HarnessKernel) -> u64 {
+    k.with_user(|s| s.active_gen.id.0)
 }
-fn edit(live: &mut LiveSession, candidate: CandidateId, source: &str) {
-    let result = live
-        .repair(RepairAction::DefineForm {
-            candidate,
-            expected_gen: live.active_gen.id,
-            module: "app".into(),
-            source: source.into(),
-        })
-        .unwrap();
-    assert!(matches!(result, RepairOutcome::Updated { candidate: id, .. } if id == candidate));
+fn root(k: &HarnessKernel, name: &str) -> Value {
+    k.with_user(|s| s.roots[name].value)
 }
-fn commit(live: &mut LiveSession, candidate: CandidateId, generation: u64) {
-    match live
-        .repair(RepairAction::RetryCommit {
-            candidate,
-            expected_gen: live.active_gen.id,
-        })
-        .unwrap()
-    {
-        RepairOutcome::Committed { new_gen, .. } => assert_eq!(new_gen, GenId(generation)),
-        other => panic!("expected commit: {other:?}"),
-    }
-    assert_eq!(
-        live.candidate(candidate).unwrap().status,
-        CandidateStatus::Committed
-    );
-    let terminal = live.candidate(candidate).unwrap();
-    assert!(terminal.sources.is_empty());
-    assert!(terminal.root_plan.is_empty());
-    assert!(terminal.conditions.is_empty());
+fn bind(k: &mut HarnessKernel, root: &str, expr: &str) -> Node {
+    ok(
+        k,
+        &format!("eval (module \"app\") (expr {expr:?}) (bind-root {root:?})"),
+    )
 }
-fn value(live: &mut LiveSession, expr: &str) -> Value {
-    live.eval(Some("app"), expr, None).unwrap().value
+fn value(k: &mut HarnessKernel, expr: &str) -> String {
+    ok(k, &format!("eval (module \"app\") (expr {expr:?})"))
+        .field("value")
+        .text()
+        .into()
 }
-fn assert_diag(diag: &Diagnostic, reason: &str, file: u32, source: &str, offending: &str) {
-    assert!(diag.message.contains(reason), "{diag}");
-    let start = if offending == ")" {
-        source.rfind(offending)
-    } else {
-        source.find(offending)
-    }
-    .unwrap();
-    assert_eq!(diag.span, Span::new(file, start, start + offending.len()));
+fn define(k: &mut HarnessKernel, source: &str) -> Node {
+    ok(
+        k,
+        &format!("define-form (module \"app\") (source {source:?})"),
+    )
 }
-fn caller(
-    conditions: &[Condition],
-    target: &str,
-    dependent: &str,
-    actual: Option<TypeScheme>,
-    source: &str,
-    offending: &str,
-) {
-    let found = conditions
+fn needs(reply: Node) -> (u64, Vec<Node>) {
+    assert_eq!(reply.list()[0].text(), "needs-repair");
+    assert_eq!(reply.field("base-gen").number(), 1);
+    let conditions = reply.field("conditions").list();
+    assert!(!conditions.is_empty());
+    (reply.field("candidate").number(), conditions.to_vec())
+}
+fn tagged<'a>(nodes: &'a [Node], tag: &str) -> &'a Node {
+    nodes
         .iter()
-        .find_map(|condition| match condition {
-            Condition::IncompatibleCaller {
-                def_id,
-                changed_target,
-                expected_scheme,
-                actual_scheme,
-                span,
-            } if def_id.0 == dependent && changed_target.0 == target => {
-                Some((expected_scheme, actual_scheme, span))
-            }
-            _ => None,
-        })
-        .unwrap_or_else(|| panic!("missing caller {dependent} -> {target}: {conditions:?}"));
-    assert_eq!(
-        found.0,
-        &TypeScheme::mono(CoreType::fun(
-            CoreType::Prim(PrimType::Int),
-            CoreType::Prim(PrimType::Int)
-        ))
+        .find(|node| node.list()[0].text() == tag)
+        .unwrap_or_else(|| panic!("missing {tag}: {nodes:?}"))
+}
+fn repair(k: &mut HarnessKernel, id: u64, operation: &str, args: &str) -> Node {
+    let expected = generation(k);
+    ok(
+        k,
+        &format!("repair-{operation} (candidate {id}) (expected-gen {expected}) {args}"),
+    )
+}
+fn status(k: &mut HarnessKernel, id: u64) -> Node {
+    ok(k, &format!("candidate-status (candidate {id})"))
+}
+fn retry_conditions(k: &mut HarnessKernel, id: u64) -> Vec<Node> {
+    let expected = generation(k);
+    let reply = Node::List(error(
+        k,
+        &format!("repair-retry (candidate {id}) (expected-gen {expected})"),
+        "conditions-remain",
+    ));
+    assert_eq!(reply.field("candidate").number(), id);
+    reply.field("conditions").list().to_vec()
+}
+fn edit(k: &mut HarnessKernel, id: u64, source: &str) {
+    let reply = repair(
+        k,
+        id,
+        "define-form",
+        &format!("(module \"app\") (source {source:?})"),
     );
-    assert_eq!(found.1, &actual);
+    assert_eq!(reply.list()[0].text(), "updated");
+    assert_eq!(reply.field("candidate").number(), id);
+}
+fn commit(k: &mut HarnessKernel, id: u64, next: u64) {
+    let reply = repair(k, id, "retry", "");
+    assert_eq!(reply.list()[0].text(), "committed");
+    assert_eq!(reply.field("gen").number(), next);
+    let c = status(k, id);
+    assert_eq!(c.field("status").text(), "committed");
+    assert!(c.field("conditions").list().is_empty());
+}
+// Pointer identity distinguishes an unmodified VM from a rollback that
+// accidentally installed a fresh generation under the old number.
+struct Before {
+    generation: Rc<Generation>,
+    codes: usize,
+    revisions: usize,
+    snapshots: usize,
+    roots: BTreeMap<String, Value>,
+}
+impl Before {
+    fn take(k: &HarnessKernel) -> Self {
+        k.with_user(|s| Self {
+            generation: s.active_gen.clone(),
+            codes: s.vm.code_store.live(),
+            revisions: s.revisions.len(),
+            snapshots: s.snapshots.len(),
+            roots: s.roots.iter().map(|(n, r)| (n.clone(), r.value)).collect(),
+        })
+    }
+    fn unchanged(&self, k: &HarnessKernel) {
+        let now = Self::take(k);
+        assert!(Rc::ptr_eq(&self.generation, &now.generation));
+        assert_eq!(now.codes, self.codes);
+        assert_eq!(now.revisions, self.revisions);
+        assert_eq!(now.snapshots, self.snapshots);
+        assert_eq!(now.roots, self.roots);
+    }
+}
+fn exact_span(file: u32, source: &str, offending: &str) -> Span {
     let start = source.rfind(offending).unwrap();
-    assert_eq!(*found.2, Span::new(0, start, start + offending.len()));
+    Span::new(file, start, start + offending.len())
 }
-fn string_function() -> TypeScheme {
-    TypeScheme::mono(CoreType::fun(
-        CoreType::Prim(PrimType::Int),
-        CoreType::Prim(PrimType::String),
-    ))
+fn caller(conditions: &[Node], target: &str, replacement: &str, source: &str, offending: &str) {
+    let c = tagged(conditions, "incompatible-caller");
+    assert_eq!(c.field("def").text(), "app.g");
+    assert_eq!(c.field("changed-target").text(), target);
+    assert_eq!(
+        *c.field("expected-scheme"),
+        parse("((vars ()) (body (fun Int Int)))")
+    );
+    assert_eq!(*c.field("actual-scheme"), parse(replacement));
+    assert_eq!(c.field("span").span(), exact_span(0, source, offending));
 }
+const STRING_FN: &str = "((vars ()) (body (fun Int String)))";
 
 #[test]
 fn l4_signature_and_caller_repair_publish_atomically() {
-    let mut live = session("(define (f x) (+ x 1))\n(define (g x) (+ (f x) 1))");
-    let before = live.active_gen.clone();
-    let codes = live.vm.code_store.live();
-    let (candidate, conditions) =
-        needs(live.define_form("app", "(define (f x) (if (int= x 0) \"zero\" \"other\"))"));
+    let mut k = session("(define (f x) (+ x 1))\n(define (g x) (+ (f x) 1))");
+    let before = Before::take(&k);
+    let changed = "(define (f x) (if (int= x 0) \"zero\" \"other\"))";
+    let (id, c) = needs(define(&mut k, changed));
     caller(
-        &conditions,
+        &c,
         "app.f",
-        "app.g",
-        Some(string_function()),
-        &live.candidate(candidate).unwrap().sources["app"],
+        STRING_FN,
+        &format!("(module app)\n{changed}\n(define (g x) (+ (f x) 1))\n"),
         "(f x)",
     );
-    assert!(Rc::ptr_eq(&before, &live.active_gen));
-    assert_eq!(live.vm.code_store.live(), codes);
-    assert_eq!(value(&mut live, "(g 1)"), Value::Int(3));
-    edit(&mut live, candidate, "(define (g x) (str-byte-len (f x)))");
-    assert_eq!(live.active_gen.id, GenId(1));
-    commit(&mut live, candidate, 2);
-    assert_eq!(value(&mut live, "(g 1)"), Value::Int(5));
+    before.unchanged(&k);
+    assert_eq!(value(&mut k, "(g 1)"), "3");
+    edit(&mut k, id, "(define (g x) (str-byte-len (f x)))");
+    assert_eq!(generation(&k), 1);
+    commit(&mut k, id, 2);
+    assert_eq!(value(&mut k, "(g 1)"), "5");
 }
 
 #[test]
 fn l3b_static_caller_and_captured_closure_are_reported_together() {
-    let mut live = session("(define (helper x) (+ x 1))\n(define (g x) (+ (helper x) 1))");
-    let closure = live
-        .eval(None, "(let [k 10] (fn [y] (helper (+ k y))))", Some("c"))
-        .unwrap();
-    let (candidate, conditions) = needs(live.define_form(
-        "app",
-        "(define (helper x) (if (int= x 0) \"zero\" \"other\"))",
-    ));
+    let dependent = "(define (g x) (+ (helper x) 1))";
+    let mut k = session(&format!("(define (helper x) (+ x 1))\n{dependent}"));
+    let eval = bind(&mut k, "c", "(let [k 10] (fn [y] (helper (+ k y))))");
+    let closure = root(&k, "c");
+    let Value::Heap(gc) = closure else {
+        panic!("expected closure")
+    };
+    let changed = "(define (helper x) (if (int= x 0) \"zero\" \"other\"))";
+    let (id, c) = needs(define(&mut k, changed));
     caller(
-        &conditions,
+        &c,
         "app.helper",
-        "app.g",
-        Some(string_function()),
-        &live.candidate(candidate).unwrap().sources["app"],
+        STRING_FN,
+        &format!("(module app)\n{changed}\n{dependent}\n"),
         "(helper x)",
     );
-    let Value::Heap(gc) = closure.value else {
-        panic!("closure")
-    };
-    assert!(conditions.iter().any(|condition| matches!(condition,
-        Condition::LiveClosureObstacle { root, path, gc_id, revision, def_id: None, changed_target: ObstacleTarget::Def(target), reason }
-        if root == "c" && path == &RetainingPath(vec![PathStep::Root("c".into())]) && *gc_id == Some(gc)
-            && *revision == closure.revision && target.0 == "app.helper" && !reason.is_empty())));
-    assert_eq!(value(&mut live, "(c 1)"), Value::Int(12));
-    let before = live.active_gen.clone();
-    let codes = live.vm.code_store.live();
-    match live
-        .repair(RepairAction::RetryCommit {
-            candidate,
-            expected_gen: GenId(1),
-        })
-        .unwrap_err()
-    {
-        RepairError::ConditionsRemain {
-            candidate: id,
-            conditions,
-        } => {
-            assert_eq!(id, candidate);
-            assert!(conditions
-                .iter()
-                .any(|c| matches!(c, Condition::LiveClosureObstacle { .. })));
-            assert!(conditions
-                .iter()
-                .any(|c| matches!(c, Condition::IncompatibleCaller { .. })));
-        }
-        other => panic!("{other:?}"),
-    }
-    assert!(Rc::ptr_eq(&before, &live.active_gen));
-    assert_eq!(live.vm.code_store.live(), codes);
-    live.repair(RepairAction::ReleaseRoot {
-        candidate,
-        expected_gen: GenId(1),
-        root: "c".into(),
-    })
-    .unwrap();
-    assert_eq!(live.roots["c"].value, closure.value);
-    edit(
-        &mut live,
-        candidate,
-        "(define (g x) (str-byte-len (helper x)))",
+    let obstacle = tagged(&c, "live-closure-obstacle");
+    assert_eq!(obstacle.field("root").text(), "c");
+    assert_eq!(*obstacle.field("path"), parse(r#"((root "c"))"#));
+    assert_eq!(obstacle.field("gc-id").number(), u64::from(gc.0));
+    assert_eq!(
+        obstacle.field("revision").number(),
+        eval.field("revision").number()
     );
-    commit(&mut live, candidate, 2);
-    assert!(!live.roots.contains_key("c"));
-    assert_eq!(value(&mut live, "(g 1)"), Value::Int(5));
+    assert_eq!(obstacle.field("def").text(), "nil");
+    assert_eq!(
+        *obstacle.field("changed-target"),
+        parse(r#"(def "app.helper")"#)
+    );
+    assert!(!obstacle.field("reason").text().is_empty());
+    assert_eq!(value(&mut k, "(c 1)"), "12");
+    let before = Before::take(&k);
+    let c = retry_conditions(&mut k, id);
+    tagged(&c, "live-closure-obstacle");
+    tagged(&c, "incompatible-caller");
+    before.unchanged(&k);
+    repair(&mut k, id, "release-root", r#"(root "c")"#);
+    assert_eq!(root(&k, "c"), closure);
+    edit(&mut k, id, "(define (g x) (str-byte-len (helper x)))");
+    commit(&mut k, id, 2);
+    assert!(k.with_user(|s| !s.roots.contains_key("c")));
+    assert_eq!(value(&mut k, "(g 1)"), "5");
 }
 
 #[test]
 fn l5_nominal_edit_reports_nested_value_and_stages_replacement_and_release() {
-    let mut live = session("(define-type Box (Box Int))\n(define (read b) (match b [(Box n) n]))");
-    let old_type = live.active_gen.modules["app"].types["Box"].0;
-    let b = live.eval(None, "(Box 42)", Some("b")).unwrap().value;
-    let nested = live.eval(None, "[(Box 7)]", Some("nested")).unwrap().value;
-    let Value::Heap(vector) = nested else {
-        panic!("vector")
-    };
-    let Object::Vector(items) = live.vm.heap.get(vector) else {
-        panic!("vector")
-    };
-    let Value::Heap(inner) = items[0] else {
-        panic!("box")
-    };
-    let (candidate, conditions) =
-        needs(live.define_form("app", "(define-type Box (Box Int String))"));
-    let diagnostic = conditions
+    let read = "(define (read b) (match b [(Box n) n]))";
+    let mut k = session(&format!("(define-type Box (Box Int))\n{read}"));
+    let ty = k.with_user(|s| s.active_gen.modules["app"].types["Box"].0);
+    bind(&mut k, "b", "(Box 42)");
+    bind(&mut k, "nested", "[(Box 7)]");
+    let inner = k.with_user(|s| {
+        let Value::Heap(id) = s.roots["nested"].value else {
+            panic!("expected vector")
+        };
+        let Object::Vector(items) = s.vm.heap.get(id) else {
+            panic!("expected vector")
+        };
+        let Value::Heap(inner) = items[0] else {
+            panic!("expected Box")
+        };
+        inner
+    });
+    let changed = "(define-type Box (Box Int String))";
+    let before = Before::take(&k);
+    let (id, c) = needs(define(&mut k, changed));
+    let diag = tagged(&c, "compile-error");
+    assert!(diag
+        .field("message")
+        .text()
+        .contains("constructor pattern arity mismatch"));
+    assert_eq!(
+        diag.field("span").span(),
+        exact_span(0, &format!("(module app)\n{changed}\n{read}\n"), "(Box n)")
+    );
+    tagged(&retry_conditions(&mut k, id), "live-value-obstacle");
+    before.unchanged(&k);
+    let nested = c
         .iter()
-        .find_map(|c| match c {
-            Condition::CompileError { diagnostic } => Some(diagnostic),
-            _ => None,
-        })
-        .expect("broken constructor caller");
-    assert_diag(
-        diagnostic,
-        "constructor pattern arity mismatch",
-        0,
-        &live.candidate(candidate).unwrap().sources["app"],
-        "(Box n)",
+        .find(|c| c.list()[0].text() == "live-value-obstacle" && c.field("root").text() == "nested")
+        .unwrap();
+    assert_eq!(
+        *nested.field("path"),
+        parse(r#"((root "nested") (vec-index 0))"#)
     );
-    match live
-        .repair(RepairAction::RetryCommit {
-            candidate,
-            expected_gen: GenId(1),
-        })
-        .unwrap_err()
-    {
-        RepairError::ConditionsRemain { conditions, .. } => assert!(conditions
-            .iter()
-            .any(|c| matches!(c, Condition::LiveValueObstacle { .. }))),
-        other => panic!("{other:?}"),
-    }
-    assert_eq!(live.active_gen.id, GenId(1));
-    assert_eq!(live.roots["b"].value, b);
-
-    assert!(conditions.iter().any(|c| matches!(c, Condition::LiveValueObstacle { root, path, gc_id, old_type_id, type_name }
-        if root == "nested" && path == &RetainingPath(vec![PathStep::Root("nested".into()), PathStep::VecIndex(0)])
-        && *gc_id == Some(inner) && *old_type_id == old_type && type_name.ends_with("Box"))));
-    live.repair(RepairAction::ReplaceRoot {
-        candidate,
-        expected_gen: GenId(1),
-        root: "b".into(),
-        module: Some("app".into()),
-        expr: "(Box 42 \"ok\")".into(),
-    })
-    .unwrap();
-    live.repair(RepairAction::ReleaseRoot {
-        candidate,
-        expected_gen: GenId(1),
-        root: "nested".into(),
-    })
-    .unwrap();
-    let before = live.active_gen.clone();
-    let codes = live.vm.code_store.live();
-    match live
-        .repair(RepairAction::RetryCommit {
-            candidate,
-            expected_gen: GenId(1),
-        })
-        .unwrap_err()
-    {
-        RepairError::ConditionsRemain {
-            candidate: id,
-            conditions,
-        } => {
-            assert_eq!(id, candidate);
-            assert!(!conditions.is_empty());
-        }
-        other => panic!("{other:?}"),
-    }
-    assert!(Rc::ptr_eq(&before, &live.active_gen));
-    assert_eq!(live.vm.code_store.live(), codes);
-    assert_eq!(live.roots["b"].value, b);
-    assert_eq!(live.roots["nested"].value, nested);
-    edit(
-        &mut live,
-        candidate,
-        "(define (read b) (match b [(Box n text) n]))",
+    assert_eq!(nested.field("gc-id").number(), u64::from(inner.0));
+    assert_eq!(nested.field("old-type-id").number(), ty.0);
+    assert!(nested.field("type-name").text().ends_with("Box"));
+    repair(
+        &mut k,
+        id,
+        "replace-root",
+        r#"(root "b") (module "app") (expr "(Box 42 \"ok\")")"#,
     );
-    commit(&mut live, candidate, 2);
-    assert_ne!(live.active_gen.modules["app"].types["Box"].0, old_type);
-    assert!(!live.roots.contains_key("nested"));
-    assert_eq!(value(&mut live, "(read b)"), Value::Int(42));
+    repair(&mut k, id, "release-root", r#"(root "nested")"#);
+    assert!(!retry_conditions(&mut k, id).is_empty());
+    before.unchanged(&k);
+    edit(&mut k, id, "(define (read b) (match b [(Box n text) n]))");
+    commit(&mut k, id, 2);
+    k.with_user(|s| {
+        assert_ne!(s.active_gen.modules["app"].types["Box"].0, ty);
+        assert!(!s.roots.contains_key("nested"));
+    });
+    assert_eq!(value(&mut k, "(read b)"), "42");
 }
 
 #[test]
 fn l6_all_mutations_check_generation_first_and_rebase_preserves_sibling_edit() {
-    let mut live = session("(define (f x) (+ x 1))\n(define (sibling x) (+ x 2))");
-    live.eval(None, "f", Some("cb")).unwrap();
-    let (candidate, _) = needs(live.define_form("app", "(define (f x) (not x))"));
-    live.repair(RepairAction::ReleaseRoot {
-        candidate,
-        expected_gen: GenId(1),
-        root: "cb".into(),
-    })
-    .unwrap();
-    assert!(matches!(
-        live.define_form("app", "(define (sibling x) (+ x 100))"),
-        PublishOutcome::Published {
-            new_gen: GenId(2),
-            ..
-        }
-    ));
-    let before = live.active_gen.clone();
-    let codes = live.vm.code_store.live();
-    let candidate_before = format!("{:?}", live.candidate(candidate).unwrap());
-    let actions = vec![
-        RepairAction::DefineForm {
-            candidate,
-            expected_gen: GenId(1),
-            module: "missing".into(),
-            source: ")".into(),
-        },
-        RepairAction::EditSources {
-            candidate,
-            expected_gen: GenId(1),
-            edits: BTreeMap::new(),
-        },
-        RepairAction::ReplaceRoot {
-            candidate,
-            expected_gen: GenId(1),
-            root: "missing".into(),
-            module: None,
-            expr: ")".into(),
-        },
-        RepairAction::ReleaseRoot {
-            candidate,
-            expected_gen: GenId(1),
-            root: "missing".into(),
-        },
-        RepairAction::RetryCommit {
-            candidate,
-            expected_gen: GenId(1),
-        },
-        RepairAction::Shelve {
-            candidate,
-            expected_gen: GenId(1),
-        },
-        RepairAction::Discard {
-            candidate,
-            expected_gen: GenId(1),
-        },
-    ];
-    for action in actions {
-        assert!(matches!(
-            live.repair(action).unwrap_err(),
-            RepairError::StaleGeneration {
-                expected: GenId(1),
-                active: GenId(2)
-            }
+    let mut k = session("(define (f x) (+ x 1))\n(define (sibling x) (+ x 2))");
+    bind(&mut k, "cb", "f");
+    let (id, _) = needs(define(&mut k, "(define (f x) (not x))"));
+    repair(&mut k, id, "release-root", r#"(root "cb")"#);
+    assert_eq!(
+        define(&mut k, "(define (sibling x) (+ x 100))")
+            .field("gen")
+            .number(),
+        2
+    );
+    let before = Before::take(&k);
+    let candidate = status(&mut k, id);
+    for (op, args) in [
+        ("define-form", r#"(module "missing") (source ")")"#),
+        ("edit", "(edits ())"),
+        ("replace-root", r#"(root "missing") (expr ")")"#),
+        ("release-root", r#"(root "missing")"#),
+        ("retry", ""),
+        ("shelve", ""),
+        ("discard", ""),
+    ] {
+        let r = Node::List(error(
+            &mut k,
+            &format!("repair-{op} (candidate {id}) (expected-gen 1) {args}"),
+            "stale-generation",
         ));
-        assert!(Rc::ptr_eq(&before, &live.active_gen));
-        assert_eq!(live.vm.code_store.live(), codes);
-        assert_eq!(
-            format!("{:?}", live.candidate(candidate).unwrap()),
-            candidate_before
-        );
-        assert!(live.roots.contains_key("cb"));
+        assert_eq!(r.field("expected-gen").number(), 1);
+        assert_eq!(r.field("gen").number(), 2);
+        before.unchanged(&k);
+        assert_eq!(status(&mut k, id), candidate);
     }
-    assert!(matches!(
-        live.repair(RepairAction::Rebase { candidate }).unwrap(),
-        RepairOutcome::Rebased {
-            base_gen: GenId(2),
-            ..
-        }
-    ));
-    commit(&mut live, candidate, 3);
-    assert_eq!(value(&mut live, "(sibling 1)"), Value::Int(101));
-    assert_eq!(value(&mut live, "(f false)"), Value::Bool(true));
-    assert!(!live.roots.contains_key("cb"));
+    let rebased = ok(&mut k, &format!("repair-rebase (candidate {id})"));
+    assert_eq!(rebased.list()[0].text(), "rebased");
+    assert_eq!(rebased.field("base-gen").number(), 2);
+    commit(&mut k, id, 3);
+    assert_eq!(value(&mut k, "(sibling 1)"), "101");
+    assert_eq!(value(&mut k, "(f false)"), "true");
+    assert!(k.with_user(|s| !s.roots.contains_key("cb")));
 }
 
 #[test]
 fn candidate_shelve_rebase_and_discard_are_explicit_states() {
-    let mut live = session("(define (f x) (+ x 1))");
-    live.eval(None, "f", Some("cb")).unwrap();
-    let (candidate, _) = needs(live.define_form("app", "(define (f x) (not x))"));
-    assert!(
-        matches!(live.repair(RepairAction::Shelve { candidate, expected_gen: GenId(1) }).unwrap(), RepairOutcome::Shelved(id) if id == candidate)
-    );
+    let mut k = session("(define (f x) (+ x 1))");
+    bind(&mut k, "cb", "f");
+    let (id, _) = needs(define(&mut k, "(define (f x) (not x))"));
     assert_eq!(
-        live.candidates()[&candidate].status,
-        CandidateStatus::Shelved
+        repair(&mut k, id, "shelve", ""),
+        parse(&format!("(shelved (candidate {id}))"))
     );
-    assert!(matches!(
-        live.repair(RepairAction::RetryCommit {
-            candidate,
-            expected_gen: GenId(1)
-        })
-        .unwrap_err(),
-        RepairError::CandidateNotOpen {
-            status: CandidateStatus::Shelved,
-            ..
-        }
-    ));
-    live.repair(RepairAction::Rebase { candidate }).unwrap();
-    assert_eq!(live.candidates()[&candidate].status, CandidateStatus::Open);
-    assert!(
-        matches!(live.repair(RepairAction::Discard { candidate, expected_gen: GenId(1) }).unwrap(), RepairOutcome::Discarded(id) if id == candidate)
+    assert_eq!(status(&mut k, id).field("status").text(), "shelved");
+    let refused = error(
+        &mut k,
+        &format!("repair-retry (candidate {id}) (expected-gen 1)"),
+        "invalid-request",
     );
+    assert!(refused[2].text().contains("shelved"));
+    ok(&mut k, &format!("repair-rebase (candidate {id})"));
+    assert_eq!(status(&mut k, id).field("status").text(), "open");
     assert_eq!(
-        live.candidates()[&candidate].status,
-        CandidateStatus::Discarded
+        repair(&mut k, id, "discard", ""),
+        parse(&format!("(discarded (candidate {id}))"))
     );
-    let terminal = live.candidate(candidate).unwrap();
-    assert!(terminal.sources.is_empty());
-    assert!(terminal.root_plan.is_empty());
-    assert!(terminal.conditions.is_empty());
-    assert_eq!(value(&mut live, "(cb 1)"), Value::Int(2));
+    let terminal = status(&mut k, id);
+    assert_eq!(terminal.field("status").text(), "discarded");
+    assert!(terminal.field("conditions").list().is_empty());
+    assert_eq!(value(&mut k, "(cb 1)"), "2");
 }
 
 #[test]
 fn ln5_invalid_replacement_and_runtime_trap_roll_back_everything() {
-    let mut live = session("(define (f x) (+ x 1))");
-    live.eval(None, "f", Some("cb")).unwrap();
-    live.eval(None, "42", Some("saved")).unwrap();
-    let (candidate, _) = needs(live.define_form("app", "(define (f x) (not x))"));
-    live.repair(RepairAction::ReleaseRoot {
-        candidate,
-        expected_gen: GenId(1),
-        root: "cb".into(),
-    })
-    .unwrap();
-    let before = live.active_gen.clone();
-    let codes = live.vm.code_store.live();
-    let snapshots = live.snapshots.len();
-    let revisions = live.revisions.len();
-    for (expression, reason) in [
-        (" )", "mismatched closing delimiter"),
-        ("cb", "unknown value `cb`"),
+    let mut k = session("(define (f x) (+ x 1))");
+    bind(&mut k, "cb", "f");
+    bind(&mut k, "saved", "42");
+    let (id, _) = needs(define(&mut k, "(define (f x) (not x))"));
+    repair(&mut k, id, "release-root", r#"(root "cb")"#);
+    let before = Before::take(&k);
+    let candidate = status(&mut k, id);
+    for (expr, reason, token) in [
+        (" )", "mismatched closing delimiter", ")"),
+        ("cb", "unknown value `cb`", "cb"),
+        (
+            "(+ true 1)",
+            "1st argument to `+` has the wrong type",
+            "true",
+        ),
     ] {
-        let previous = format!("{:?}", live.candidate(candidate).unwrap());
-        match live
-            .repair(RepairAction::ReplaceRoot {
-                candidate,
-                expected_gen: GenId(1),
-                root: "saved".into(),
-                module: None,
-                expr: expression.into(),
-            })
-            .unwrap_err()
-        {
-            RepairError::InvalidReplacement { root, diagnostic } => {
-                assert_eq!(root, "saved");
-                assert_diag(&diagnostic, reason, 1, expression, expression.trim());
-            }
-            other => panic!("{other:?}"),
-        }
-        assert_eq!(
-            format!("{:?}", live.candidate(candidate).unwrap()),
-            previous
+        let r=error(&mut k,&format!("repair-replace-root (candidate {id}) (expected-gen 1) (root \"saved\") (expr {expr:?})"),"invalid-replacement");
+        assert!(
+            r[2].text().contains("saved") && r[2].text().contains(reason),
+            "{r:?}"
         );
-    }
-    let bad = "(+ true 1)";
-    match live
-        .repair(RepairAction::ReplaceRoot {
-            candidate,
-            expected_gen: GenId(1),
-            root: "saved".into(),
-            module: None,
-            expr: bad.into(),
-        })
-        .unwrap_err()
-    {
-        RepairError::InvalidReplacement { root, diagnostic } => {
-            assert_eq!(root, "saved");
-            assert_diag(
-                &diagnostic,
-                "1st argument to `+` has the wrong type",
-                1,
-                bad,
-                "true",
-            );
-        }
-        other => panic!("{other:?}"),
+        assert_eq!(
+            Node::List(r).field("span").span(),
+            exact_span(1, expr, token)
+        );
+        assert_eq!(status(&mut k, id), candidate);
     }
     let trap = "(/ 1 0)";
-    live.repair(RepairAction::ReplaceRoot {
-        candidate,
-        expected_gen: GenId(1),
-        root: "saved".into(),
-        module: None,
-        expr: trap.into(),
-    })
-    .unwrap();
-    match live
-        .repair(RepairAction::RetryCommit {
-            candidate,
-            expected_gen: GenId(1),
-        })
-        .unwrap_err()
-    {
-        RepairError::RuntimeTrap(diagnostic) => {
-            assert_diag(&diagnostic, "division by zero", 1, trap, trap)
-        }
-        other => panic!("{other:?}"),
-    }
-    assert!(Rc::ptr_eq(&before, &live.active_gen));
-    assert_eq!(live.vm.code_store.live(), codes);
-    assert_eq!(live.snapshots.len(), snapshots);
-    assert_eq!(live.revisions.len(), revisions);
-    assert_eq!(live.roots["saved"].value, Value::Int(42));
-    assert!(live.roots.contains_key("cb"));
-    assert_eq!(
-        live.candidate(candidate).unwrap().status,
-        CandidateStatus::Open
+    repair(
+        &mut k,
+        id,
+        "replace-root",
+        &format!("(root \"saved\") (expr {trap:?})"),
     );
-    assert_eq!(value(&mut live, "(cb 1)"), Value::Int(2));
+    let r = error(
+        &mut k,
+        &format!("repair-retry (candidate {id}) (expected-gen 1)"),
+        "runtime-trap",
+    );
+    assert!(r[2].text().contains("division by zero"));
+    assert_eq!(
+        Node::List(r).field("span").span(),
+        exact_span(1, trap, trap)
+    );
+    before.unchanged(&k);
+    assert_eq!(status(&mut k, id).field("status").text(), "open");
+    assert_eq!(value(&mut k, "(cb 1)"), "2");
 }
 
 #[test]
 fn removed_definition_reports_absent_scheme_and_global_obstacle() {
-    let mut live = session("(define (f x) (+ x 1))\n(define (g x) (+ (f x) 1))");
-    let callback = live.eval(None, "f", Some("cb")).unwrap();
-    let revision = live.active_gen.revisions[&DefId("app.f".into())];
-    let (candidate, conditions) = needs(live.undefine("app", "f"));
+    let mut k = session("(define (f x) (+ x 1))\n(define (g x) (+ (f x) 1))");
+    bind(&mut k, "cb", "f");
+    let callback = root(&k, "cb");
+    let rev = k.with_user(|s| s.active_gen.revisions[&DefId("app.f".into())]);
+    let (_, c) = needs(ok(&mut k, r#"undefine (module "app") (name "f")"#));
     caller(
-        &conditions,
+        &c,
         "app.f",
-        "app.g",
-        None,
-        &live.candidate(candidate).unwrap().sources["app"],
+        "nil",
+        "(module app)\n\n(define (g x) (+ (f x) 1))\n",
         "f",
     );
-    assert!(conditions.iter().any(|c| matches!(c, Condition::LiveClosureObstacle { root, path, gc_id: None, revision: found, def_id: Some(def), changed_target: ObstacleTarget::Def(target), .. }
-        if root == "cb" && path == &RetainingPath(vec![PathStep::Root("cb".into())]) && *found == revision && def.0 == "app.f" && target == def)));
-    assert_eq!(live.roots["cb"].value, callback.value);
-    assert_eq!(value(&mut live, "(g 1)"), Value::Int(3));
+    let obstacle = tagged(&c, "live-closure-obstacle");
+    assert_eq!(obstacle.field("root").text(), "cb");
+    assert_eq!(*obstacle.field("path"), parse(r#"((root "cb"))"#));
+    assert_eq!(obstacle.field("gc-id").text(), "nil");
+    assert_eq!(obstacle.field("revision").number(), rev.0);
+    assert_eq!(obstacle.field("def").text(), "app.f");
+    assert_eq!(*obstacle.field("changed-target"), parse(r#"(def "app.f")"#));
+    assert_eq!(root(&k, "cb"), callback);
+    assert_eq!(value(&mut k, "(g 1)"), "3");
 }
 
 #[test]
 fn heap_paths_cover_maps_empty_typed_roots_and_shortest_shared_nodes() {
-    let mut live = session("(define-type Box (Box Int))");
-    for (name, expression) in [
+    let mut k = session("(define-type Box (Box Int))");
+    for (name, expr) in [
         ("empty", "(let [[xs : [Box]] []] xs)"),
         (
             "ints",
@@ -564,66 +423,32 @@ fn heap_paths_cover_maps_empty_typed_roots_and_shortest_shared_nodes() {
         ),
         ("shared", "(let [b (Box 1)] (Pair [b] b))"),
     ] {
-        live.eval(None, expression, Some(name)).unwrap();
+        bind(&mut k, name, expr);
     }
-    let old_type = live.active_gen.modules["app"].types["Box"].0;
-    let (_, conditions) = needs(live.define_form("app", "(define-type Box (Box Int String))"));
-    let paths: Vec<_> = conditions
+    let ty = k.with_user(|s| s.active_gen.modules["app"].types["Box"].0);
+    let (_, conditions) = needs(define(&mut k, "(define-type Box (Box Int String))"));
+    let actual = conditions
         .iter()
-        .filter_map(|condition| match condition {
-            Condition::LiveValueObstacle {
-                root,
-                path,
-                old_type_id,
-                ..
-            } => {
-                assert_eq!(*old_type_id, old_type);
-                Some((root.as_str(), path.clone()))
-            }
-            _ => None,
+        .filter(|c| c.list()[0].text() == "live-value-obstacle")
+        .map(|c| {
+            assert_eq!(c.field("old-type-id").number(), ty.0);
+            (c.field("root").text(), c.field("path").clone())
         })
-        .collect();
+        .collect::<Vec<_>>();
     assert_eq!(
-        paths,
-        vec![
-            ("empty", RetainingPath(vec![PathStep::Root("empty".into())])),
+        actual,
+        [
+            ("empty", parse(r#"((root "empty"))"#)),
+            ("ints", parse(r#"((root "ints") (int-map-value -2))"#)),
+            ("ints", parse(r#"((root "ints") (int-map-value 9))"#)),
+            ("shared", parse(r#"((root "shared") (adt-field "Pair" 1))"#)),
             (
-                "ints",
-                RetainingPath(vec![
-                    PathStep::Root("ints".into()),
-                    PathStep::IntMapValue(-2)
-                ])
-            ),
-            (
-                "ints",
-                RetainingPath(vec![
-                    PathStep::Root("ints".into()),
-                    PathStep::IntMapValue(9)
-                ])
-            ),
-            (
-                "shared",
-                RetainingPath(vec![
-                    PathStep::Root("shared".into()),
-                    PathStep::AdtField {
-                        ctor: "Pair".into(),
-                        field: 1
-                    }
-                ])
+                "strings",
+                parse(r#"((root "strings") (str-map-value "a"))"#)
             ),
             (
                 "strings",
-                RetainingPath(vec![
-                    PathStep::Root("strings".into()),
-                    PathStep::StrMapValue("a".into())
-                ])
-            ),
-            (
-                "strings",
-                RetainingPath(vec![
-                    PathStep::Root("strings".into()),
-                    PathStep::StrMapValue("z".into())
-                ])
+                parse(r#"((root "strings") (str-map-value "z"))"#)
             ),
         ]
     );
@@ -631,9 +456,9 @@ fn heap_paths_cover_maps_empty_typed_roots_and_shortest_shared_nodes() {
 
 #[test]
 fn ln3_compile_conditions_remain_retryable_without_runtime_mutation() {
-    // stage5_live owns initial parse/resolution/purity and untrusted verifier rollback;
-    // this case owns candidate creation and repeated commit rejection for those errors.
-    for (source, reason, offending) in [
+    let mut k = session("(define (f x) (+ x 1))");
+    bind(&mut k, "cb", "f");
+    for (source, reason, token) in [
         ("(module app)\n)", "mismatched closing delimiter", ")"),
         (
             "(module app)\n(define (f x) missing)",
@@ -651,137 +476,109 @@ fn ln3_compile_conditions_remain_retryable_without_runtime_mutation() {
             "io-println",
         ),
     ] {
-        let mut live = session("(define (f x) (+ x 1))");
-        live.eval(None, "f", Some("cb")).unwrap();
-        let before = live.active_gen.clone();
-        let root = live.roots["cb"].value;
-        let codes = live.vm.code_store.live();
-        let (candidate, conditions) =
-            needs(live.apply_edits(BTreeMap::from([("app".into(), source.into())])));
-        let diagnostic = conditions
-            .iter()
-            .find_map(|c| match c {
-                Condition::CompileError { diagnostic } => Some(diagnostic),
-                _ => None,
-            })
-            .expect("compile condition");
-        assert_diag(diagnostic, reason, 0, source, offending);
-        match live
-            .repair(RepairAction::RetryCommit {
-                candidate,
-                expected_gen: GenId(1),
-            })
-            .unwrap_err()
-        {
-            RepairError::ConditionsRemain {
-                candidate: id,
-                conditions,
-            } => {
-                assert_eq!(id, candidate);
-                let diagnostic = conditions
-                    .iter()
-                    .find_map(|c| match c {
-                        Condition::CompileError { diagnostic } => Some(diagnostic),
-                        _ => None,
-                    })
-                    .expect("compile condition");
-                assert_diag(diagnostic, reason, 0, source, offending);
-            }
-            other => panic!("{other:?}"),
+        let before = Before::take(&k);
+        let (id, c) = needs(ok(
+            &mut k,
+            &format!("apply-edits (edits ((\"app\" {source:?})))"),
+        ));
+        for cs in [c, retry_conditions(&mut k, id)] {
+            let d = tagged(&cs, "compile-error");
+            assert!(d.field("message").text().contains(reason), "{d:?}");
+            assert_eq!(d.field("span").span(), exact_span(0, source, token));
         }
-        assert!(Rc::ptr_eq(&before, &live.active_gen));
-        assert_eq!(live.roots["cb"].value, root);
-        assert_eq!(live.vm.code_store.live(), codes);
-        assert!(live.vm.stdout.is_empty());
-        assert_eq!(value(&mut live, "(cb 1)"), Value::Int(2));
+        before.unchanged(&k);
+        assert!(k.with_user(|s| s.vm.stdout.is_empty()));
+        assert_eq!(value(&mut k, "(cb 1)"), "2");
     }
 }
 
 #[test]
 fn malformed_module_load_and_candidate_added_module_remain_repairable() {
-    let mut live = session("(define (f x) (+ x 1))");
-    let before = live.active_gen.clone();
-    let (_, conditions) = needs(live.load_module(None, ")"));
-    assert!(conditions.iter().any(|c| matches!(c, Condition::CompileError { diagnostic }
-        if diagnostic.message.contains("mismatched closing delimiter") && diagnostic.span == Span::new(0,0,1))));
-    assert!(Rc::ptr_eq(&before, &live.active_gen));
+    let mut k = session("(define (f x) (+ x 1))");
+    let before = Before::take(&k);
+    let (_, c) = needs(ok(&mut k, r#"load-module (source ")")"#));
+    let d = tagged(&c, "compile-error");
+    assert!(d
+        .field("message")
+        .text()
+        .contains("mismatched closing delimiter"));
+    assert_eq!(d.field("span").span(), Span::new(0, 0, 1));
+    before.unchanged(&k);
     let source = "(module fresh) (define answer missing)";
-    let (candidate, conditions) =
-        needs(live.apply_edits(BTreeMap::from([("fresh.gneiss".into(), source.into())])));
-    let start = source.find("missing").unwrap();
-    assert!(conditions.iter().any(|c| matches!(c, Condition::CompileError { diagnostic }
-        if diagnostic.message.contains("unknown value `missing`") && diagnostic.span == Span::new(1,start,start+7))));
-    live.repair(RepairAction::DefineForm {
-        candidate,
-        expected_gen: GenId(1),
-        module: "fresh".into(),
-        source: "(define answer 42)".into(),
-    })
-    .unwrap();
-    commit(&mut live, candidate, 2);
+    let (id, c) = needs(ok(
+        &mut k,
+        &format!("apply-edits (edits ((\"fresh.gneiss\" {source:?})))"),
+    ));
+    let d = tagged(&c, "compile-error");
+    assert!(d
+        .field("message")
+        .text()
+        .contains("unknown value `missing`"));
+    assert_eq!(d.field("span").span(), exact_span(1, source, "missing"));
+    repair(
+        &mut k,
+        id,
+        "define-form",
+        r#"(module "fresh") (source "(define answer 42)")"#,
+    );
+    commit(&mut k, id, 2);
     assert_eq!(
-        live.eval(Some("fresh"), "answer", None).unwrap().value,
-        Value::Int(42)
+        ok(&mut k, r#"eval (module "fresh") (expr "answer")"#)
+            .field("value")
+            .text(),
+        "42"
     );
 }
 
 #[test]
 fn cyclic_closure_scan_terminates_with_one_shortest_retaining_path() {
-    let mut live = session("(define (helper x) (+ x 1))");
-    let output = live
-        .eval(
-            None,
-            "(let [] (define (loop n) (if (int= n 0) (helper 1) (loop (- n 1)))) [loop])",
-            Some("cyclic"),
-        )
-        .unwrap();
-    let Value::Heap(vector) = output.value else {
-        panic!("expected vector root")
-    };
-    let Object::Vector(items) = live.vm.heap.get(vector) else {
-        panic!("expected vector root")
-    };
-    let Value::Heap(closure) = items[0] else {
-        panic!("expected recursive closure")
-    };
-    let Object::Closure { env, .. } = live.vm.heap.get(closure) else {
-        panic!("expected recursive closure")
-    };
-    // Establish that this is a real heap cycle, not merely recursive globals.
-    assert!(env.contains(&Value::Heap(closure)));
-    let before = live.active_gen.clone();
-    let (_, conditions) = needs(live.define_form(
-        "app",
+    let mut k = session("(define (helper x) (+ x 1))");
+    let eval = bind(
+        &mut k,
+        "cyclic",
+        "(let [] (define (loop n) (if (int= n 0) (helper 1) (loop (- n 1)))) [loop])",
+    );
+    let closure = k.with_user(|s| {
+        let Value::Heap(id) = s.roots["cyclic"].value else {
+            panic!("expected vector")
+        };
+        let Object::Vector(values) = s.vm.heap.get(id) else {
+            panic!("expected vector")
+        };
+        let Value::Heap(inner) = values[0] else {
+            panic!("expected closure")
+        };
+        let Object::Closure { env, .. } = s.vm.heap.get(inner) else {
+            panic!("expected closure")
+        };
+        assert!(env.contains(&Value::Heap(inner)));
+        inner
+    });
+    let before = Before::take(&k);
+    let (_, c) = needs(define(
+        &mut k,
         "(define (helper x) (if (int= x 0) \"zero\" \"other\"))",
     ));
-    assert_eq!(conditions.len(), 1, "{conditions:?}");
-    match &conditions[0] {
-        Condition::LiveClosureObstacle {
-            root,
-            path,
-            gc_id,
-            revision,
-            def_id,
-            changed_target,
-            reason,
-        } => {
-            assert_eq!(root, "cyclic");
-            assert_eq!(
-                path,
-                &RetainingPath(vec![PathStep::Root("cyclic".into()), PathStep::VecIndex(0)])
-            );
-            assert_eq!(*gc_id, Some(closure));
-            assert_eq!(*revision, output.revision);
-            assert_eq!(*def_id, None);
-            assert_eq!(
-                changed_target,
-                &ObstacleTarget::Def(DefId("app.helper".into()))
-            );
-            assert!(reason.contains("removed or incompatible definition app.helper"));
-        }
-        other => panic!("expected cyclic closure obstacle: {other:?}"),
-    }
-    assert!(Rc::ptr_eq(&before, &live.active_gen));
-    assert_eq!(live.roots["cyclic"].value, output.value);
-    assert_eq!(value(&mut live, "((vec-get 0 cyclic) 3)"), Value::Int(2));
+    let [o] = c.as_slice() else {
+        panic!("expected a single obstacle, got {c:?}")
+    };
+    assert_eq!(o.list()[0].text(), "live-closure-obstacle");
+    assert_eq!(o.field("root").text(), "cyclic");
+    assert_eq!(
+        *o.field("path"),
+        parse(r#"((root "cyclic") (vec-index 0))"#)
+    );
+    assert_eq!(o.field("gc-id").number(), u64::from(closure.0));
+    assert_eq!(
+        o.field("revision").number(),
+        eval.field("revision").number()
+    );
+    assert_eq!(o.field("def").text(), "nil");
+    assert_eq!(*o.field("changed-target"), parse(r#"(def "app.helper")"#));
+    assert!(o
+        .field("reason")
+        .text()
+        .contains("removed or incompatible definition app.helper"));
+    before.unchanged(&k);
+    assert_eq!(value(&mut k, "((vec-get 0 cyclic) 3)"), "2");
 }

@@ -2,8 +2,6 @@
 //! by the seed. The fixture and both harness modules go through Box 1 expansion.
 use gneiss::{
     core::{ir::DefId, sexp, verify},
-    live::{protocol, LiveSession, SelfHostedFrontend},
-    project::discover_sysroot,
     resolve,
     types::infer,
     vm::{
@@ -14,7 +12,6 @@ use gneiss::{
     },
 };
 use std::{
-    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
     sync::{
@@ -91,6 +88,15 @@ const DRIVER: &str = r#"
 (define (new-context _) (context 1 old sibling))
 (define (opened ctx text) (unpack (repair.open-candidate 1 (sources text) ctx repair.empty-store)))
 (define (snapshot store) (unpack (repair.lookup-candidate 1 store)))
+; Retired candidates expose their terminal status without retaining old
+; sources, pending replacement roots, or diagnostics in the harness heap.
+(define (terminal-status store)
+  (let [c (snapshot store)]
+    (if (and* (int= 0 (str-map-len (repair.candidate-sources c)))
+              (int= 0 (str-map-len (repair.root-plan-actions (repair.candidate-root-plan c))))
+              (int= 0 (vec-len (repair.candidate-conditions c))))
+      (wire.encode-candidate-status c)
+      (panic "terminal candidate retained staged data"))))
 (define (check-source text)
   (wire.encode-needs-repair (snapshot (opened (new-context ()) text))))
 (define (without-roots text)
@@ -108,7 +114,7 @@ const DRIVER: &str = r#"
         edits (str-map-insert "app" fixed str-map-empty)
         edited (unpack (repair.repair-edit 1 1 edits ctx (opened ctx text)))
         (Pair retired _) (unpack (repair.repair-commit 1 1 ctx (fn [expected _] (Ok (+ expected 1))) edited))]
-    (wire.encode-candidate-status (snapshot retired))))
+    (terminal-status retired)))
 (define (stage-root mode)
   (let [ctx (new-context ())
         opened (opened ctx "(module app) (define (f x) (str-byte-len x))")
@@ -146,7 +152,7 @@ const DRIVER: &str = r#"
              (match (Pair (str-map-get "other.gneiss" table) (str-map-get "z.gneiss" table))
                [(Pair (Some other) (Some app)) (str.join "|" [other app (int->str (repair.candidate-base-gen candidate))])]
                [_ "lost sources"])
-             (wire.encode-candidate-status (snapshot (unpack (repair.repair-discard 2 1 new rebased))))))])))
+             (terminal-status (unpack (repair.repair-discard 2 1 new rebased)))))])))
 
 (define (payload operation)
   (let [at (span.Span 7 91 100)
@@ -316,103 +322,96 @@ fn every_wire_operation_decodes_and_preserves_arguments() {
 }
 
 #[test]
-fn malformed_frames_match_rust_errors_and_locations_byte_for_byte() {
+fn malformed_frames_report_canonical_errors_and_locations() {
     let mut vm = vm();
-    let mut session =
-        LiveSession::from_sources(BTreeMap::from([("app".into(), OLD.into())])).unwrap();
     let cases = [
         (
-            "(req 3 status (extra :x))",
-            "parse-error",
-            "invalid identifier",
+            r#"(req 3 status (extra :x))"#,
+            r#"(res 0 (err parse-error "invalid identifier" (span ((file-id 0) (start 21) (end 23))) (location ((path nil) (file-id 0) (span ((file-id 0) (start 21) (end 23))) (line 1) (col 22)))))"#,
         ),
         (
-            "(req 1 repair-unknown)",
-            "invalid-request",
-            "missing field candidate",
+            r#"(req 1 repair-unknown)"#,
+            r#"(res 1 (err invalid-request "missing field candidate"))"#,
         ),
         (
-            "(req 1 repair-unknown (candidate 1))",
-            "invalid-request",
-            "missing field expected-gen",
-        ),
-        ("", "invalid-request", "expected one request"),
-        (
-            "(req 8 status) ()",
-            "invalid-request",
-            "expected one request",
+            r#"(req 1 repair-unknown (candidate 1))"#,
+            r#"(res 1 (err invalid-request "missing field expected-gen"))"#,
         ),
         (
-            "[req 9 status]",
-            "invalid-request",
-            "expected parenthesized list",
+            r#""#,
+            r#"(res 0 (err invalid-request "expected one request"))"#,
         ),
         (
-            "(req x status)",
-            "invalid-request",
-            "request id must be Int",
+            r#"(req 8 status) ()"#,
+            r#"(res 8 (err invalid-request "expected one request"))"#,
         ),
-        ("(req 9 1)", "invalid-request", "operation must be atom"),
         (
-            "(req 8 eval (expr))",
-            "invalid-request",
-            "field must contain key and value",
+            r#"[req 9 status]"#,
+            r#"(res 0 (err invalid-request "expected parenthesized list"))"#,
+        ),
+        (
+            r#"(req x status)"#,
+            r#"(res 0 (err invalid-request "request id must be Int"))"#,
+        ),
+        (
+            r#"(req 9 1)"#,
+            r#"(res 9 (err invalid-request "operation must be atom"))"#,
+        ),
+        (
+            r#"(req 8 eval (expr))"#,
+            r#"(res 8 (err invalid-request "field must contain key and value"))"#,
         ),
         (
             r#"(req 8 eval ("expr" "42"))"#,
-            "invalid-request",
-            "field key must be atom",
+            r#"(res 8 (err invalid-request "field key must be atom"))"#,
         ),
         (
             r#"(req 8 eval (expr "1") (expr "2"))"#,
-            "invalid-request",
-            "duplicate field expr",
-        ),
-        ("(req -2 eval)", "invalid-request", "missing field expr"),
-        (
-            "(req -2 eval (expr 1))",
-            "invalid-request",
-            "expected string",
+            r#"(res 8 (err invalid-request "duplicate field expr"))"#,
         ),
         (
-            "(req 1 unknown)",
-            "invalid-request",
-            "unknown operation unknown",
+            r#"(req -2 eval)"#,
+            r#"(res -2 (err invalid-request "missing field expr"))"#,
         ),
         (
-            "(req 1 find-references)",
-            "invalid-request",
-            "supply exactly one of def or type-id",
+            r#"(req -2 eval (expr 1))"#,
+            r#"(res -2 (err invalid-request "expected string"))"#,
+        ),
+        (
+            r#"(req 1 unknown)"#,
+            r#"(res 1 (err invalid-request "unknown operation unknown"))"#,
+        ),
+        (
+            r#"(req 1 find-references)"#,
+            r#"(res 1 (err invalid-request "supply exactly one of def or type-id"))"#,
         ),
         (
             r#"(req 8 apply-edits (edits (("a" "a") ("a" "b"))))"#,
-            "invalid-request",
-            "duplicate source key",
+            r#"(res 8 (err invalid-request "duplicate source key"))"#,
         ),
         (
-            "(req 4 why-live (revision -1))",
-            "invalid-request",
-            "expected non-negative integer or decimal string",
+            r#"(req 4 why-live (revision -1))"#,
+            r#"(res 4 (err invalid-request "expected non-negative integer or decimal string"))"#,
         ),
         (
             r#"(req 4 why-live (revision "18446744073709551616"))"#,
-            "invalid-request",
-            "expected unsigned decimal integer",
+            r#"(res 4 (err invalid-request "expected unsigned decimal integer"))"#,
         ),
         (
-            "(req 8 status]",
-            "parse-error",
-            "mismatched closing delimiter",
+            r#"(req 8 status]"#,
+            r#"(res 0 (err parse-error "mismatched closing delimiter" (span ((file-id 0) (start 13) (end 14))) (location ((path nil) (file-id 0) (span ((file-id 0) (start 13) (end 14))) (line 1) (col 14))) (title "SYNTAX ERROR") (notes ((note (location ((path nil) (file-id 0) (span ((file-id 0) (start 0) (end 1))) (line 1) (col 1))) (label "opened here"))))))"#,
         ),
-        ("(req 8 status", "parse-error", "unclosed delimiter"),
+        (
+            r#"(req 8 status"#,
+            r#"(res 0 (err parse-error "unclosed delimiter" (span ((file-id 0) (start 13) (end 13))) (location ((path nil) (file-id 0) (span ((file-id 0) (start 13) (end 13))) (line 1) (col 14))) (title "SYNTAX ERROR") (notes ((note (location ((path nil) (file-id 0) (span ((file-id 0) (start 0) (end 1))) (line 1) (col 1))) (label "opened here"))))))"#,
+        ),
     ];
-    for (input, code, message) in cases {
-        let (expected, _) = protocol::handle(&mut session, input);
-        assert!(
-            expected.contains(&format!("(err {code} \"{message}\"")),
-            "{input}: {expected}"
+    for (input, expected) in cases {
+        assert_eq!(
+            invoke(&mut vm, "decode", input),
+            format!("{expected}\n"),
+            "{input}"
         );
-        assert_eq!(invoke(&mut vm, "decode", input), expected, "{input}");
     }
     let deep = "(".repeat(129);
     assert_eq!(
@@ -591,37 +590,31 @@ fn candidate_analysis_checks_nominal_identity_and_effectful_dependencies() {
 #[test]
 fn inserted_module_shifts_source_ids_in_byte_exact_repair_responses() {
     let mut vm = vm();
-    let sysroot = discover_sysroot(Some(Path::new(env!("CARGO_MANIFEST_DIR")))).unwrap();
-    let frontend = SelfHostedFrontend::new(&sysroot, true).unwrap();
-    for (text, offending) in [
+    let cases = [
         (
             "(module app)\n(define x (let [s \"λ\"] missing))",
             "missing",
+            r#"(compile-error (message "unknown value `missing`") (span SPAN) (location LOCATION) (title "UNKNOWN VALUE"))"#,
         ),
         (
             "(module app)\n(define (f x) (if (int= x 0) \"a\" \"b\"))\n(define (g x) (+ (f x) 1))",
             "(f x)",
+            r#"(incompatible-caller (def "app.g") (changed-target "app.f") (expected-scheme ((vars ()) (body (fun Int Int)))) (actual-scheme ((vars ()) (body (fun Int String)))) (span SPAN) (location LOCATION) (expected-ty "Int -> Int") (actual-ty "Int -> String"))"#,
         ),
-        ("(module app)\n(define (g x) (+ (f x) 1))", "f"),
-    ] {
-        let mut live = LiveSession::with_frontend(
-            BTreeMap::from([
-                ("other.gneiss".into(), SIBLING.into()),
-                ("z.gneiss".into(), OLD.into()),
-            ]),
-            Box::new(frontend.clone()),
-        )
-        .unwrap();
-        let request = format!(
-            r#"(req 5 apply-edits (edits (("a.gneiss" "(module alpha)") ("z.gneiss" {text:?}))))"#
+        (
+            "(module app)\n(define (g x) (+ (f x) 1))",
+            "f",
+            r#"(incompatible-caller (def "app.g") (changed-target "app.f") (expected-scheme ((vars ()) (body (fun Int Int)))) (actual-scheme nil) (span SPAN) (location LOCATION) (expected-ty "Int -> Int") (actual-ty nil))"#,
+        ),
+    ];
+    for (text, offending, template) in cases {
+        let (span, location) = location_in(2, text, offending);
+        let condition = template
+            .replace("SPAN", &span)
+            .replace("LOCATION", &location);
+        let expected = format!(
+            "(res 5 (ok (needs-repair (candidate 1) (base-gen 1) (conditions ({condition})))))\n"
         );
-        let (expected, _) = protocol::handle(&mut live, &request);
-        let actual = invoke(&mut vm, "without-roots", text);
-        let (_, located) = location_in(2, text, offending);
-        assert!(
-            expected.contains(&format!("(location {located})")),
-            "{expected}"
-        );
-        assert_eq!(actual, expected);
+        assert_eq!(invoke(&mut vm, "without-roots", text), expected);
     }
 }
