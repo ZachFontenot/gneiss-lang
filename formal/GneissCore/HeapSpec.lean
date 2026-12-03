@@ -139,10 +139,10 @@ private theorem pop_spec (fuel : Nat) (s : Slots) (g : Array Nat) (sz : s.size =
           rw [Array.getElem?_push] at alive
           split at alive <;> grind
         have sameSlot : (xs.push none)[i]? = xs[i]? := by
-          rw [Array.getElem?_push, if_neg (by omega)]
+          rw [Array.getElem?_push, ite_eq_right (by omega)]
         rw [sameSlot] at alive ⊢
         have eq := preserved i o alive
-        rwa [Array.getElem?_pop, if_pos (by omega)] at eq
+        rwa [Array.getElem?_pop, ite_eq_left (by omega)] at eq
     next => simp [sz]
 
 theorem trimTrailing_wf (wf : HeapWF h) : HeapWF (trimTrailing h) :=

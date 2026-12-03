@@ -16,6 +16,7 @@ def groupLocals (bindings : List CoreRecBinding) (outer : Locals) : Locals :=
 inductive HasTypeVal (T : TypeEnv) (G : GlobalEnv) :
     List Nat → RuntimeValue → CoreType → Prop where
   | lit : HasTypeVal T G vs (.lit literal) literal.ty
+  | bytes : HasTypeVal T G vs (.bytes contents) (.prim .bytes)
   | globalVal {id : DefId} : lookup id G = some scheme →
       semInstantiate T vs scheme args = .ok (.fun a b) →
       HasTypeVal T G vs (.globalVal id) (.fun a b)
@@ -106,6 +107,7 @@ theorem HasTypeVal_global_transport {T : TypeEnv} {G₁ G₂ : GlobalEnv}
     (typed : HasTypeVal T G₁ vs value ty) : HasTypeVal T G₂ vs value ty := by
   induction typed with
   | lit => exact .lit
+  | bytes => exact .bytes
   | globalVal found inst => exact .globalVal ((compatible _).symm.trans found) inst
   | closure localsClosed code total captures ih =>
     exact .closure localsClosed (HasType_global_transport compatible code) total ih

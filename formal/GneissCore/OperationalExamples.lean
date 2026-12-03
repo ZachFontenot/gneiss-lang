@@ -1,3 +1,4 @@
+import GneissCore.BytesView
 import GneissCore.Semantics
 
 namespace GneissCore
@@ -22,6 +23,46 @@ theorem shift_invalid :
 theorem empty_utf8_interior_slice_traps :
     evalPurePrim "str-slice-bytes" [.lit (.int 1), .lit (.int 1), .lit (.string "λ")] =
       some (.trap .invalidUtf8Boundary) := by rfl
+
+/-- A valid slice in the storage model implements the primitive on observable bytes. -/
+theorem bytes_slice_refinement (b : BytesView) (s e : Nat) (ordered : s ≤ e) (bounded : e ≤ b.len) :
+    evalPurePrim "bytes-slice" [.lit (.int s), .lit (.int e), .bytes ⟨b.viewBytes⟩] =
+      some (.val (.bytes ⟨(b.slice s e).viewBytes⟩)) := by
+  have size : (ByteArray.mk b.viewBytes).size = b.len := by
+    simp [ByteArray.size, BytesView.viewBytes, Array.size_extract_of_le b.wf]
+  have valid : sliceInBounds s e (ByteArray.mk b.viewBytes).size = true := by
+    simp [sliceInBounds, size, ordered, bounded]
+  change some (if sliceInBounds s e (ByteArray.mk b.viewBytes).size then _ else _) = _
+  simp only [valid, ↓reduceIte, Int.toNat_natCast, BytesView.slice_viewBytes b s e ordered bounded]
+  congr 3
+  exact ByteArray.ext_iff.mpr ByteArray.data_extract
+
+theorem bytes_compact_refinement (b : BytesView) :
+    evalPurePrim "bytes-compact" [.bytes ⟨b.viewBytes⟩] =
+      some (.val (.bytes ⟨b.compact.viewBytes⟩)) := by
+  rw [BytesView.compact_viewBytes]
+  rfl
+
+-- The executable scanners return absolute offsets, including a continuation byte
+-- inside a character and an empty needle at the end of the haystack.
+#eval do
+  let cases : List (String × List RuntimeValue × Int) := [
+      ("str-index-of-byte", [.lit (.int 187), .lit (.int 1), .lit (.string "λ")], 1),
+      ("bytes-index-of", [.bytes ⟨#[]⟩, .lit (.int 2), .bytes ⟨#[0, 255]⟩], 2)]
+  for (name, args, expected) in cases do
+    let some (.val (.adt tag [.lit (.int offset)])) := evalPurePrim name args
+      | throw (IO.userError (name ++ " failed to return Some"))
+    unless tag == CtorId.mk OPTION 1 && offset == expected do
+      throw (IO.userError (name ++ " returned the wrong byte offset"))
+
+example : evalPurePrim "bytes-to-str" [.bytes ⟨#[0xff]⟩] =
+    some (.val (resultValue (.error "invalid UTF-8"))) := by rfl
+
+example : evalPurePrim "bytes-index-of-byte" [.lit (.int 256), .lit (.int 0), .bytes ⟨#[]⟩] =
+    some (.trap .invalidByte) := by rfl
+
+example : evalPurePrim "bytes-slice" [.lit (.int 1), .lit (.int 0), .bytes ⟨#[0]⟩] =
+    some (.trap .bytesOutOfBounds) := by rfl
 
 -- Parsing uses executable String conversion; exercise it separately from proofs.
 #eval do

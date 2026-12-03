@@ -23,6 +23,41 @@ def parseInt64 (s : String) : Option Int :=
 private def charsOfValues (values : List RuntimeValue) : Option (List Char) :=
   values.mapM (fun | .lit (.char c) => some c | _ => none)
 
+/-- Allocate the complete destination before copying the chunks in order. -/
+def concatBytes (chunks : List ByteArray) : ByteArray :=
+  let capacity := chunks.foldl (fun size chunk => size + chunk.size) 0
+  chunks.foldl (fun dest chunk => chunk.copySlice 0 dest dest.size chunk.size)
+    (ByteArray.emptyWithCapacity capacity)
+
+def optionIndex (found : Option Nat) : RuntimeValue :=
+  optionValue (found.map (fun index => .lit (.int index)))
+
+def indexOfByte (byte start : Int) (contents : ByteArray) : PrimOutcome :=
+  if byte < 0 || 255 < byte then .trap .invalidByte
+  else if sliceInBounds 0 start contents.size then
+    .val (optionIndex (contents.findIdx? (· == byte.toNat.toUInt8) start.toNat))
+  else .trap .bytesOutOfBounds
+
+/-- Try each candidate offset, comparing in place. The final offset is a
+    candidate too, so an empty needle matches at the end of the haystack. -/
+private def findBytes (needle haystack : ByteArray) (start : Nat) : Option Nat := Id.run do
+  if fits : needle.size ≤ haystack.size then
+    for candidate : pos in [start:haystack.size - needle.size + 1] do
+      let mut matched := true
+      for offset : i in [:needle.size] do
+        have : pos < haystack.size - needle.size + 1 := candidate.upper
+        have : i < needle.size := offset.upper
+        if haystack[pos + i]'(by omega) != needle[i] then
+          matched := false
+          break
+      if matched then return some pos
+  return none
+
+def indexOfBytes (needle : ByteArray) (start : Int) (haystack : ByteArray) : PrimOutcome :=
+  if sliceInBounds 0 start haystack.size then
+    .val (optionIndex (findBytes needle haystack start.toNat))
+  else .trap .bytesOutOfBounds
+
 /-- Pure primitives execute concretely. A missing result denotes an arity or
     runtime-tag mismatch, never a language trap. Higher-order primitives are
     handled by machine continuations rather than this leaf evaluator. -/
@@ -90,6 +125,29 @@ def evalPurePrim (op : String) (args : List RuntimeValue) : Option PrimOutcome :
     some (.val (.vec (s.toList.map (fun c => .lit (.char c)))))
   | "chars->str", [.vec values] =>
     (charsOfValues values).map (fun cs => .val (.lit (.string (String.ofList cs))))
+  | "bytes-from-str", [.lit (.string s)] => some (.val (.bytes s.toUTF8))
+  | "bytes-to-str", [.bytes b] => some (match String.fromUTF8? b with
+    | some s => .val (resultValue (.ok (.lit (.string s))))
+    | none => .val (resultValue (.error "invalid UTF-8")))
+  | "bytes-len", [.bytes b] => some (.val (.lit (.int b.size)))
+  | "bytes-get", [.lit (.int i), .bytes b] =>
+    some (if valid : 0 ≤ i ∧ i.toNat < b.size then
+      .val (.lit (.int (b[i.toNat]'valid.2).toNat)) else .trap .bytesOutOfBounds)
+  | "bytes-slice", [.lit (.int start), .lit (.int stop), .bytes b] =>
+    some (if sliceInBounds start stop b.size then
+      .val (.bytes (b.extract start.toNat stop.toNat)) else .trap .bytesOutOfBounds)
+  | "bytes-concat", [.bytes a, .bytes b] => some (.val (.bytes (a ++ b)))
+  | "bytes-concat-many", [.vec values] =>
+    (values.mapM (fun | RuntimeValue.bytes b => some b | _ => none)).map
+      (fun chunks => .val (.bytes (concatBytes chunks)))
+  | "bytes-eq", [.bytes a, .bytes b] => some (.val (.lit (.bool (a == b))))
+  | "bytes-index-of-byte", [.lit (.int byte), .lit (.int start), .bytes b] =>
+    some (indexOfByte byte start b)
+  | "bytes-index-of", [.bytes needle, .lit (.int start), .bytes b] =>
+    some (indexOfBytes needle start b)
+  | "bytes-compact", [.bytes b] => some (.val (.bytes b))
+  | "str-index-of-byte", [.lit (.int byte), .lit (.int start), .lit (.string s)] =>
+    some (indexOfByte byte start s.toUTF8)
   | "vec-len", [.vec values] => some (.val (.lit (.int values.length)))
   | "vec-get", [.lit (.int i), .vec values] =>
     some (match if 0 ≤ i then values[i.toNat]? else none with
@@ -131,6 +189,8 @@ def evalPurePrim (op : String) (args : List RuntimeValue) : Option PrimOutcome :
 inductive HostIoArgs : String → List RuntimeValue → Prop where
   | readFile : HostIoArgs "io-read-file" [.lit (.string path)]
   | writeFile : HostIoArgs "io-write-file" [.lit (.string path), .lit (.string contents)]
+  | readBytes : HostIoArgs "io-read-bytes" [.lit (.string path)]
+  | writeBytes : HostIoArgs "io-write-bytes" [.lit (.string path), .bytes contents]
   | isFile : HostIoArgs "io-is-file?" [.lit (.string path)]
   | print : op ∈ ["io-print", "io-println", "io-eprintln"] →
       HostIoArgs op [.lit (.string text)]
@@ -148,6 +208,14 @@ inductive PrimStep : String → List RuntimeValue → PrimOutcome → Prop where
   | writeFile : PrimStep "io-write-file" [.lit (.string path), .lit (.string contents)]
       (.val (resultValue (.ok (.lit .unit))))
   | writeFileError : PrimStep "io-write-file" [.lit (.string path), .lit (.string contents)]
+      (.val (resultValue (.error message)))
+  | readBytes : PrimStep "io-read-bytes" [.lit (.string path)]
+      (.val (resultValue (.ok (.bytes contents))))
+  | readBytesError : PrimStep "io-read-bytes" [.lit (.string path)]
+      (.val (resultValue (.error message)))
+  | writeBytes : PrimStep "io-write-bytes" [.lit (.string path), .bytes contents]
+      (.val (resultValue (.ok (.lit .unit))))
+  | writeBytesError : PrimStep "io-write-bytes" [.lit (.string path), .bytes contents]
       (.val (resultValue (.error message)))
   | isFile : PrimStep "io-is-file?" [.lit (.string path)] (.val (.lit (.bool answer)))
   | print : op ∈ ["io-print", "io-println", "io-eprintln"] →

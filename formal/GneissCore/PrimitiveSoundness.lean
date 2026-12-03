@@ -1223,6 +1223,71 @@ private theorem io_read_line_ready {T : TypeEnv} {G : GlobalEnv} {vs : List Nat}
     refine ⟨rfl, ?_⟩
     exact ⟨_, .primitiveTrap (.hostTrap (message := "") .readLine)⟩
 
+-- Invert a monomorphic ABI at a known arity. The signature determines all
+-- argument and result types, so each operation only needs its canonical forms.
+private theorem mono_call_one (call : TypedPrimitiveCall T G vs op values result)
+    (sig : primSignature op = some ⟨[], arrows [a] output⟩)
+    (arity : primitiveArity op = some 1) :
+    result = output ∧ checkTy T vs result = .ok () ∧
+    ∃ x, values = [x] ∧ HasTypeVal T G vs x a := by
+  obtain ⟨rfl, checked, typed⟩ := mono_call_signature sig arity call
+  cases typed with | cons hx typed =>
+    cases typed
+    exact ⟨rfl, checked, _, rfl, hx⟩
+
+private theorem mono_call_two (call : TypedPrimitiveCall T G vs op values result)
+    (sig : primSignature op = some ⟨[], arrows [a, b] output⟩)
+    (arity : primitiveArity op = some 2) :
+    result = output ∧ checkTy T vs result = .ok () ∧
+    ∃ x y, values = [x, y] ∧ HasTypeVal T G vs x a ∧ HasTypeVal T G vs y b := by
+  obtain ⟨rfl, checked, typed⟩ := mono_call_signature sig arity call
+  cases typed with | cons hx typed =>
+    cases typed with | cons hy typed =>
+      cases typed
+      exact ⟨rfl, checked, _, _, rfl, hx, hy⟩
+
+private theorem mono_call_three (call : TypedPrimitiveCall T G vs op values result)
+    (sig : primSignature op = some ⟨[], arrows [a, b, c] output⟩)
+    (arity : primitiveArity op = some 3) :
+    result = output ∧ checkTy T vs result = .ok () ∧
+    ∃ x y z, values = [x, y, z] ∧
+      HasTypeVal T G vs x a ∧ HasTypeVal T G vs y b ∧ HasTypeVal T G vs z c := by
+  obtain ⟨rfl, checked, typed⟩ := mono_call_signature sig arity call
+  cases typed with | cons hx typed =>
+    cases typed with | cons hy typed =>
+      cases typed with | cons hz typed =>
+        cases typed
+        exact ⟨rfl, checked, _, _, _, rfl, hx, hy, hz⟩
+
+private theorem byte_chunks_total (values : List RuntimeValue)
+    (typed : ∀ value ∈ values, HasTypeVal T G vs value (.prim .bytes)) :
+    ∃ chunks, values.mapM (fun | .bytes b => some b | _ => none) = some chunks := by
+  induction values with
+  | nil => exact ⟨[], rfl⟩
+  | cons value values ih =>
+    obtain ⟨b, rfl⟩ := HasTypeVal_bytes_canonical (typed value (by simp))
+    obtain ⟨chunks, found⟩ := ih (fun value member => typed value (by simp [member]))
+    exact ⟨b :: chunks, by simp [List.mapM_cons, found]⟩
+
+private theorem optionIndex_typed (wf : WellFormedTypes T)
+    (checked : checkTy T vs (.adt OPTION [.prim .int]) = .ok ()) (found : Option Nat) :
+    HasTypeVal T G vs (optionIndex found) (.adt OPTION [.prim .int]) := by
+  cases found with
+  | none => exact optionNone_typed wf checked
+  | some _ => exact optionSome_typed wf checked HasTypeVal.lit
+
+private theorem indexOfByte_typed (wf : WellFormedTypes T)
+    (checked : checkTy T vs (.adt OPTION [.prim .int]) = .ok ()) :
+    HasTypeOutcome T G vs (.adt OPTION [.prim .int]) (indexOfByte byte start contents) := by
+  unfold indexOfByte
+  repeat first | exact True.intro | exact optionIndex_typed wf checked _ | split
+
+private theorem indexOfBytes_typed (wf : WellFormedTypes T)
+    (checked : checkTy T vs (.adt OPTION [.prim .int]) = .ok ()) :
+    HasTypeOutcome T G vs (.adt OPTION [.prim .int]) (indexOfBytes needle start contents) := by
+  unfold indexOfBytes
+  repeat first | exact True.intro | exact optionIndex_typed wf checked _ | split
+
 private theorem primitive_ready {T : TypeEnv} {G : GlobalEnv} {vs : List Nat}
     {op : String} {values : List RuntimeValue} {result : CoreType}
     (wf : WellFormedTypes T) (call : TypedPrimitiveCall T G vs op values result)
@@ -1295,6 +1360,87 @@ private theorem primitive_ready {T : TypeEnv} {G : GlobalEnv} {vs : List Nat}
   · exact io_println_ready generation k call
   · exact io_eprintln_ready generation k call
   · exact io_read_line_ready generation k call
+  -- bytes-from-str
+  · obtain ⟨rfl, _, x, rfl, hx⟩ := mono_call_one call rfl rfl
+    obtain ⟨s, rfl⟩ := HasTypeVal_string_canonical hx
+    exact Or.inl ⟨_, rfl, HasTypeVal.bytes⟩
+  -- bytes-to-str
+  · obtain ⟨rfl, checked, x, rfl, hx⟩ := mono_call_one call rfl rfl
+    obtain ⟨bytes, rfl⟩ := HasTypeVal_bytes_canonical hx
+    apply Or.inl
+    refine ⟨_, rfl, ?_⟩
+    split
+    · exact resultOk_typed wf checked HasTypeVal.lit
+    · exact resultError_typed wf checked _
+  -- bytes-len
+  · obtain ⟨rfl, _, x, rfl, hx⟩ := mono_call_one call rfl rfl
+    obtain ⟨bytes, rfl⟩ := HasTypeVal_bytes_canonical hx
+    exact Or.inl ⟨_, rfl, HasTypeVal.lit⟩
+  -- bytes-get
+  · obtain ⟨rfl, _, x, y, rfl, hx, hy⟩ := mono_call_two call rfl rfl
+    obtain ⟨index, rfl⟩ := HasTypeVal_int_canonical hx
+    obtain ⟨bytes, rfl⟩ := HasTypeVal_bytes_canonical hy
+    apply Or.inl
+    refine ⟨_, rfl, ?_⟩
+    split <;> first | exact HasTypeVal.lit | trivial
+  -- bytes-slice
+  · obtain ⟨rfl, _, x, y, z, rfl, hx, hy, hz⟩ := mono_call_three call rfl rfl
+    obtain ⟨start, rfl⟩ := HasTypeVal_int_canonical hx
+    obtain ⟨stop, rfl⟩ := HasTypeVal_int_canonical hy
+    obtain ⟨bytes, rfl⟩ := HasTypeVal_bytes_canonical hz
+    apply Or.inl
+    refine ⟨_, rfl, ?_⟩
+    split <;> first | exact HasTypeVal.bytes | trivial
+  -- bytes-concat
+  · obtain ⟨rfl, _, x, y, rfl, hx, hy⟩ := mono_call_two call rfl rfl
+    obtain ⟨left, rfl⟩ := HasTypeVal_bytes_canonical hx
+    obtain ⟨right, rfl⟩ := HasTypeVal_bytes_canonical hy
+    exact Or.inl ⟨_, rfl, HasTypeVal.bytes⟩
+  -- bytes-concat-many
+  · obtain ⟨rfl, _, x, rfl, hx⟩ := mono_call_one call rfl rfl
+    obtain ⟨items, rfl, typed⟩ := HasTypeVal_vec_canonical hx
+    obtain ⟨chunks, found⟩ := byte_chunks_total items typed
+    apply Or.inl
+    refine ⟨.val (.bytes (concatBytes chunks)), ?_, HasTypeVal.bytes⟩
+    change (items.mapM (fun | RuntimeValue.bytes b => some b | _ => none)).map _ = _
+    rw [found]
+    rfl
+  -- bytes-eq
+  · obtain ⟨rfl, _, x, y, rfl, hx, hy⟩ := mono_call_two call rfl rfl
+    obtain ⟨left, rfl⟩ := HasTypeVal_bytes_canonical hx
+    obtain ⟨right, rfl⟩ := HasTypeVal_bytes_canonical hy
+    exact Or.inl ⟨_, rfl, HasTypeVal.lit⟩
+  -- bytes-index-of-byte
+  · obtain ⟨rfl, checked, x, y, z, rfl, hx, hy, hz⟩ := mono_call_three call rfl rfl
+    obtain ⟨byte, rfl⟩ := HasTypeVal_int_canonical hx
+    obtain ⟨start, rfl⟩ := HasTypeVal_int_canonical hy
+    obtain ⟨bytes, rfl⟩ := HasTypeVal_bytes_canonical hz
+    exact Or.inl ⟨_, rfl, indexOfByte_typed wf checked⟩
+  -- bytes-index-of
+  · obtain ⟨rfl, checked, x, y, z, rfl, hx, hy, hz⟩ := mono_call_three call rfl rfl
+    obtain ⟨needle, rfl⟩ := HasTypeVal_bytes_canonical hx
+    obtain ⟨start, rfl⟩ := HasTypeVal_int_canonical hy
+    obtain ⟨bytes, rfl⟩ := HasTypeVal_bytes_canonical hz
+    exact Or.inl ⟨_, rfl, indexOfBytes_typed wf checked⟩
+  -- bytes-compact
+  · obtain ⟨rfl, _, x, rfl, hx⟩ := mono_call_one call rfl rfl
+    obtain ⟨bytes, rfl⟩ := HasTypeVal_bytes_canonical hx
+    exact Or.inl ⟨_, rfl, HasTypeVal.bytes⟩
+  -- str-index-of-byte
+  · obtain ⟨rfl, checked, x, y, z, rfl, hx, hy, hz⟩ := mono_call_three call rfl rfl
+    obtain ⟨byte, rfl⟩ := HasTypeVal_int_canonical hx
+    obtain ⟨start, rfl⟩ := HasTypeVal_int_canonical hy
+    obtain ⟨s, rfl⟩ := HasTypeVal_string_canonical hz
+    exact Or.inl ⟨_, rfl, indexOfByte_typed wf checked⟩
+  -- io-read-bytes
+  · obtain ⟨rfl, _, x, rfl, hx⟩ := mono_call_one call rfl rfl
+    obtain ⟨path, rfl⟩ := HasTypeVal_string_canonical hx
+    exact Or.inr ⟨rfl, _, .primitiveTrap (.hostTrap (message := "") .readBytes)⟩
+  -- io-write-bytes
+  · obtain ⟨rfl, _, x, y, rfl, hx, hy⟩ := mono_call_two call rfl rfl
+    obtain ⟨path, rfl⟩ := HasTypeVal_string_canonical hx
+    obtain ⟨bytes, rfl⟩ := HasTypeVal_bytes_canonical hy
+    exact Or.inr ⟨rfl, _, .primitiveTrap (.hostTrap (message := "") .writeBytes)⟩
   · cases signature
 
 private theorem mono_call_result {T : TypeEnv} {G : GlobalEnv} {vs : List Nat}
@@ -1335,6 +1481,12 @@ theorem primStep_preservation {T : TypeEnv} {G : GlobalEnv} {vs : List Nat}
     obtain ⟨rfl, checked⟩ := mono_call_result
       (inputs := [.prim .string, .prim .string]) (output := .adt RESULT [.prim .string, .prim .unit]) (by rfl) (by rfl) call
     exact resultError_typed wf checked _
+  | readBytes | readBytesError =>
+    obtain ⟨rfl, checked, _⟩ := mono_call_one call rfl rfl
+    first | exact resultOk_typed wf checked HasTypeVal.bytes | exact resultError_typed wf checked _
+  | writeBytes | writeBytesError =>
+    obtain ⟨rfl, checked, _⟩ := mono_call_two call rfl rfl
+    first | exact resultOk_typed wf checked HasTypeVal.lit | exact resultError_typed wf checked _
   | isFile =>
     obtain ⟨rfl, checked⟩ := mono_call_result
       (inputs := [.prim .string]) (output := .prim .bool) (by rfl) (by rfl) call

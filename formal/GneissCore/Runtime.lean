@@ -15,10 +15,14 @@ structure GenTable where
 def GenTable.schemes (generation : GenTable) : GlobalEnv :=
   generation.entries.map (fun (id, entry) => (id, entry.scheme))
 
+local instance : Repr ByteArray where
+  reprPrec value := reprPrec value.data
+
 /-- Recursive closures retain a finite group of code and its outer captures;
     applying one reconstructs sibling closures, without a cyclic inductive value. -/
 inductive RuntimeValue where
   | lit (literal : Literal)
+  | bytes (contents : ByteArray)
   | globalVal (id : DefId)
   | closure (param : LocalId) (body : ErasedExpr) (captures : List (LocalId × RuntimeValue))
   | recClosure (selected : LocalId) (group : List ErasedRecBinding)
@@ -36,6 +40,9 @@ inductive RuntimeTrap where
   | integerOverflow
   | divisionByZero
   | outOfBounds
+  /-- The byte operation's "bytes index out of bounds" trap. -/
+  | bytesOutOfBounds
+  | invalidByte
   | invalidShift
   | invalidUtf8Boundary
   | hostIo (message : String)

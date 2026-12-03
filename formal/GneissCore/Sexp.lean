@@ -171,6 +171,7 @@ private def parseTy (fuel : Nat) (node : Node) : Except String CoreType := do
       | "Unit" => return .prim .unit
       | "Char" => return .prim .char
       | "String" => return .prim .string
+      | "Bytes" => return .prim .bytes
       | _ => throw "unknown primitive type"
     | .list false [.atom "fun", a, b] => return .fun (← parseTy fuel a) (← parseTy fuel b)
     | .list false [.atom "vec", a] => return .vec (← parseTy fuel a)

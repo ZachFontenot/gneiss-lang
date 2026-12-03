@@ -13,7 +13,7 @@ def RESULT : TypeId := 2
 def PAIR : TypeId := 3
 
 inductive PrimType where
-  | int | bool | unit | char | string
+  | int | bool | unit | char | string | bytes
   deriving DecidableEq, BEq, Repr, Inhabited
 
 inductive CoreType where
@@ -286,6 +286,7 @@ def primSignature (op : String) : Option TypeScheme :=
   let b := CoreType.prim .bool
   let c := CoreType.prim .char
   let s := CoreType.prim .string
+  let bytes := CoreType.prim .bytes
   let u := CoreType.prim .unit
   let a := CoreType.var 0
   let z := CoreType.var 1
@@ -340,6 +341,20 @@ def primSignature (op : String) : Option TypeScheme :=
   | "io-is-file?" => signature 0 [s] b
   | "io-print" | "io-println" | "io-eprintln" => signature 0 [s] u
   | "io-read-line" => signature 0 [u] (opt s)
+  | "bytes-from-str" => signature 0 [s] bytes
+  | "bytes-to-str" => signature 0 [bytes] (res s)
+  | "bytes-len" => signature 0 [bytes] i
+  | "bytes-get" => signature 0 [i, bytes] i
+  | "bytes-slice" => signature 0 [i, i, bytes] bytes
+  | "bytes-concat" => signature 0 [bytes, bytes] bytes
+  | "bytes-concat-many" => signature 0 [.vec bytes] bytes
+  | "bytes-eq" => signature 0 [bytes, bytes] b
+  | "bytes-index-of-byte" => signature 0 [i, i, bytes] (opt i)
+  | "bytes-index-of" => signature 0 [bytes, i, bytes] (opt i)
+  | "bytes-compact" => signature 0 [bytes] bytes
+  | "str-index-of-byte" => signature 0 [i, i, s] (opt i)
+  | "io-read-bytes" => signature 0 [s] (res bytes)
+  | "io-write-bytes" => signature 0 [s, bytes] (res u)
   | _ => none
 
 def preludeTypes : List CoreTypeDecl :=

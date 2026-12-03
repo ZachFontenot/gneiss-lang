@@ -30,6 +30,7 @@ theorem HasType_result_checked (h : HasType T G L vs expr ty) : checkTy T vs ty 
 theorem HasTypeVal_result_checked (h : HasTypeVal T G vs value ty) : checkTy T vs ty = .ok () := by
   induction h with
   | lit => cases ‹Literal› <;> simp [checkTy, Literal.ty]
+  | bytes => simp [checkTy]
   | globalVal _ inst => exact (semInstantiate_spec.mp inst).2.2.1
   | closure _ code _ _ _ => exact HasType_result_checked code
   | recClosure _ code _ _ _ _ _ member _ eq _ =>
@@ -67,6 +68,13 @@ theorem HasTypeVal_string_canonical (h : HasTypeVal T G vs v (.prim .string)) :
     ∃ value : String, v = .lit (.string value) := by
   cases v with
   | lit l => cases l <;> cases h; exact ⟨_, rfl⟩
+  | _ => cases h
+
+theorem HasTypeVal_bytes_canonical (h : HasTypeVal T G vs v (.prim .bytes)) :
+    ∃ contents : ByteArray, v = .bytes contents := by
+  cases v with
+  | lit l => cases l <;> cases h
+  | bytes contents => exact ⟨contents, rfl⟩
   | _ => cases h
 
 theorem HasTypeVal_vec_canonical (h : HasTypeVal T G vs v (.vec a)) :

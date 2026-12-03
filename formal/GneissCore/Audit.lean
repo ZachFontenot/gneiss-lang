@@ -1,3 +1,4 @@
+import GneissCore.BytesView
 import GneissCore.HeapSpec
 import GneissCore.SoundnessExamples
 import GneissCore.SubstitutionExamples
@@ -121,6 +122,7 @@ import GneissCore.OperationalExamples
 #print axioms GneissCore.HasTypeVal_unit_canonical
 #print axioms GneissCore.HasTypeVal_char_canonical
 #print axioms GneissCore.HasTypeVal_string_canonical
+#print axioms GneissCore.HasTypeVal_bytes_canonical
 #print axioms GneissCore.HasTypeVal_vec_canonical
 #print axioms GneissCore.HasTypeVal_intMap_canonical
 #print axioms GneissCore.HasTypeVal_strMap_canonical
@@ -405,3 +407,14 @@ import GneissCore.OperationalExamples
 #print axioms GneissCore.HeapSpec.collect_wf
 #print axioms GneissCore.HeapSpec.collect_accounted
 #print axioms GneissCore.HeapSpec.collect_preserves_reachable
+
+-- Byte views preserve their contents and release oversized backing buffers.
+#print axioms GneissCore.bytes_slice_refinement
+#print axioms GneissCore.bytes_compact_refinement
+#print axioms GneissCore.BytesView.compact_wf
+#print axioms GneissCore.BytesView.compact_viewBytes
+#print axioms GneissCore.BytesView.compact_tight
+#print axioms GneissCore.BytesView.slice_wf
+#print axioms GneissCore.BytesView.slice_viewBytes
+#print axioms GneissCore.BytesView.slice_small_tight
+#print axioms GneissCore.BytesView.slice_shared

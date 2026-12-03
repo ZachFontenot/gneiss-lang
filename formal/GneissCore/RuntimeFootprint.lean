@@ -99,7 +99,7 @@ decreasing_by
     | (have h := List.sizeOf_lt_of_mem ha; (try simp at h); omega)
 
 def RuntimeValue.UsesDef (id : DefId) : RuntimeValue → Prop
-  | .lit _ => False
+  | .lit _ | .bytes _ => False
   | .globalVal target => id = target
   | .closure _ body captures => body.UsesDef id ∨
       ∃ entry : {entry // entry ∈ captures}, entry.val.2.UsesDef id
@@ -133,6 +133,7 @@ theorem HasTypeVal_def_footprint_transport {T : TypeEnv} {G₁ G₂ : GlobalEnv}
     HasTypeVal T G₂ vs value ty := by
   induction typed <;> simp only [RuntimeValue.UsesDef] at same
   case lit => exact .lit
+  case bytes => exact .bytes
   case globalVal found inst => exact .globalVal ((same _ rfl).symm.trans found) inst
   case closure scopeValid code total captures ih =>
     refine .closure scopeValid (HasType_def_footprint_transport code ?_) total ?_
@@ -257,6 +258,7 @@ end FootprintExample
 inductive FootprintedValue (T : TypeEnv) (G : GlobalEnv) (P : TypeId → Prop) :
     List Nat → RuntimeValue → CoreType → Prop where
   | lit : FootprintedValue T G P vs (.lit literal) literal.ty
+  | bytes : FootprintedValue T G P vs (.bytes contents) (.prim .bytes)
   | globalVal {id : DefId} : lookup id G = some scheme →
       semInstantiate T vs scheme args = .ok (.fun a b) →
       TypesWithin P scheme.body → (∀ a ∈ args, TypesWithin P a) →
@@ -334,6 +336,7 @@ theorem FootprintedValue.transport {T₁ T₂ : TypeEnv} {G₁ G₂ : GlobalEnv}
       · exact argsWithin a ha id h))
   induction certificate <;> simp only [RuntimeValue.UsesDef] at defs
   case lit => exact .lit
+  case bytes => exact .bytes
   case globalVal found inst schemeWithin argsWithin =>
     exact .globalVal ((defs _ rfl).symm.trans found)
       ((moveInst _ _ _ schemeWithin argsWithin).symm.trans inst)
@@ -412,7 +415,7 @@ decreasing_by
 
 /-- Physical reachability includes even extra, lexically unused captures. -/
 def RuntimeValue.UsesNominal (id : TypeId) : RuntimeValue → Prop
-  | .lit _ | .globalVal _ => False
+  | .lit _ | .bytes _ | .globalVal _ => False
   | .closure _ body captures => body.UsesNominal id ∨
       ∃ entry : {entry // entry ∈ captures}, entry.val.2.UsesNominal id
   | .recClosure _ bindings captures =>
@@ -609,6 +612,7 @@ theorem HasTypeVal.footprinted_all
     FootprintedValue T G (fun _ => True) vs value ty := by
   induction typed with
   | lit => exact .lit
+  | bytes => exact .bytes
   | globalVal found inst => exact .globalVal found inst (fun _ _ => True.intro) (fun _ _ _ _ => True.intro)
   | closure scopeValid code total captures ih =>
     exact .closure scopeValid code (fun _ _ _ _ => True.intro)
