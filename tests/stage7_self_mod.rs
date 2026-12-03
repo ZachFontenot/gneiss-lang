@@ -53,6 +53,9 @@ impl Server {
             .arg(project.0.join(".gneiss"))
             .arg(project.0.join("app.gneiss"))
             .current_dir(&project.0)
+            // The allowance covers the graph module's import closure. Compiling
+            // the full self-hosted compiler and harness cannot finish within it.
+            .env("GNEISS_HARNESS_FUEL", "1000000000")
             .env("GNEISS_PROBATION_FUEL", probation.to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -142,13 +145,23 @@ fn edit(gen: u64, source: &str) -> String {
 }
 fn custom() -> String {
     HOOKS
+        .replace("(export", "(import gneiss.str as str)\n(export")
         .replace(
             "(tool-descriptions unit) []",
-            r#"(tool-descriptions unit) [(Pair "label" "Label the input.")]"#,
+            r#"(tool-descriptions unit)
+                [(ToolMeta "label" "Label the input." [(ToolParam "text" "String" "Text to label.")])]"#,
         )
         .replace(
-            r#"(panic (str-concat "unknown tool: " name))"#,
-            r#"(str-concat "edited: " (vec-get 0 args))"#,
+            "(decl invoke",
+            r#"(decl label-text : String -> String)
+               (define (label-text text) (str.join "" ["edited: " text]))
+               (decl invoke"#,
+        )
+        .replace(
+            r#"(Err (str-concat "unknown tool: " name))"#,
+            r#"(if (int= (vec-len args) 1)
+                 (Ok (label-text (vec-get 0 args)))
+                 (Err "label expects one argument"))"#,
         )
 }
 fn loop_source(signal: Option<&Path>) -> String {
@@ -179,7 +192,12 @@ fn live_tools_and_expansion_preserve_user_roots_on_accepted_and_rejected_edits()
         s.ok(r#"invoke-tool (name "label") (args ("next request"))"#),
         r#"(ok "edited: next request")"#
     );
-    assert!(s.ok("list-tools").contains(r#"(doc "Label the input.")"#));
+    let tools = s.ok("list-tools");
+    assert!(tools.contains(r#"(tool (name "label") (doc "Label the input.") (params ((param (name "text") (ty "String") (doc "Text to label.")))))"#), "{tools}");
+    assert_eq!(
+        s.request(r#"invoke-tool (name "label") (args ())"#),
+        r#"(err tool-error "label expects one argument")"#
+    );
     s.call();
     for (form, expanded, name) in [
         (
@@ -199,7 +217,7 @@ fn live_tools_and_expansion_preserve_user_roots_on_accepted_and_rejected_edits()
             assert!(frame.contains(&field), "{frame}");
         }
     }
-    let bad = custom().replace(r#"(str-concat "edited: " (vec-get 0 args))"#, "(+ true 9)");
+    let bad = custom().replace(r#"(str.join "" ["edited: " text])"#, "(+ true 9)");
     let frame = s.request(&edit(2, &bad));
     assert!(
         frame.contains("(err compile-error ")
@@ -209,7 +227,7 @@ fn live_tools_and_expansion_preserve_user_roots_on_accepted_and_rejected_edits()
     );
     let start = bad.find("true").unwrap();
     assert!(
-        frame.contains(&format!("(span 0 {start} {})", start + 4)),
+        frame.contains(&format!("(span 1 {start} {})", start + 4)),
         "{frame}"
     );
     s.call();

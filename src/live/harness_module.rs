@@ -108,9 +108,9 @@ impl Control {
     }
 
     pub(super) fn stage_harness_module(&mut self, args: &[Sexp]) -> KResult<String> {
-        let [generation, fragment, module, path, source, file_paths] = args else {
+        let [generation, fragment, module, path, source, file_paths, public_names] = args else {
             return Err(invalid(
-                "expected generation, Core, module, path, source and fragment file paths",
+                "expected generation, Core, module, path, source, fragment file paths and exported values",
             ));
         };
         let module = string(module)?;
@@ -166,6 +166,32 @@ impl Control {
                 return Err(invalid(
                     "edited definitions must belong to the requested module",
                 ));
+            }
+            // A body edit can change an inferred export or a nominal type
+            // whose field refers through a retargeted import. Recompile the
+            // callers when linking would change their visible interface.
+            let public = list(public_names)?
+                .iter()
+                .map(string)
+                .collect::<KResult<BTreeSet<_>>>()?;
+            let changed_signature = fragment.defs.iter().any(|d| {
+                let Some((_, name)) = d.id.0.rsplit_once('.') else {
+                    return false;
+                };
+                public.contains(name)
+                    && s.active_gen.revisions.get(&d.id).is_none_or(|rev| {
+                        !store::compatible_schemes(&d.scheme, &s.revisions[rev].scheme)
+                    })
+            });
+            let local_types = |core: &CoreProgram| {
+                core.types
+                    .iter()
+                    .filter(|t| local(&t.name))
+                    .map(|t| t.id)
+                    .collect::<BTreeSet<_>>()
+            };
+            if changed_signature || local_types(&fragment) != local_types(&s.core) {
+                return Err(("interface-changed", "module interface changed".into()));
             }
             file.text = source.into();
             let mut sources = s.sources.clone();

@@ -22,7 +22,18 @@
 (import gneiss.str-map as map)
 (import gneiss.result as result)
 (import gneiss.option as opt)
-(export Session empty refresh dispatch rpc-body rpc map-node fields field token)
+(export
+  Session
+  empty
+  refresh
+  dispatch
+  rpc-body
+  rpc
+  map-node
+  fields
+  field
+  token
+  harness-module)
 
 (define-record Session
   [gen : Int]
@@ -98,6 +109,10 @@
           (token (vec-get 1 children))
           (token (vec-get 2 children))
           [])))))
+(define (harness-module owner)
+  (result.map
+    (fn [(Pair _ items)] (fields items))
+    (rpc "harness-module" [(wire.encode-string owner)])))
 (define (rpc-body op args)
   (let-ok [(Pair line children) (rpc op args)]
     (Ok (str.join " " (vec.map (raw line) children)))))

@@ -6,12 +6,14 @@
 (import gneiss.compiler.resolve as resolve)
 (import gneiss.compiler.sexp as sexp)
 (import gneiss.harness.channel as channel)
+(import gneiss.harness.edit-interface as edit)
 (import gneiss.harness.graph as graph)
 (import gneiss.harness.knowledge as knowledge)
 (import gneiss.harness.protocol as wire)
 (import gneiss.harness.registry as registry)
 (import gneiss.harness.repair as repair)
 (import gneiss.harness.session as session)
+(import gneiss.harness.tool-schema [ToolMeta])
 (import gneiss.harness.tools as tools)
 (import gneiss.option as opt)
 (import gneiss.result as result)
@@ -63,14 +65,14 @@
 (define (register-tools state)
   (if (harness-state-load-tools state)
     (let [registered (vec-fold
-                       (fn [tools-table (Pair name description)]
+                       (fn [tools-table (ToolMeta name description params)]
                          (registry.register-tool
                            (registry.ToolDef
                              name
                              description
-                             []
+                             params
                              (fn [ctx args]
-                               (Ok (Pair ctx (tools.invoke name args)))))
+                               (result.map (Pair ctx) (tools.invoke name args))))
                            tools-table))
                        (registry.register-tool
                          registry.expand-form-tool
@@ -98,85 +100,79 @@
     "compile-error"
     (diag.rich-diagnostic-message d)
     [(diag.encode-diagnostic d)]))
-(define (module-view owner)
-  (result.map
-    (fn [(Pair _ fields)] (session.fields fields))
-    (session.rpc "harness-module" [(wire.encode-string owner)])))
 (define (elements node)
   (match (reader.sexp-kind node)
     [(reader.SexpList _ xs) xs]
     [_ []]))
-(define (atom node)
-  (match (reader.sexp-kind node)
-    [(reader.SexpAtom s) s]
-    [_ ""]))
-; A changed macro, import, export, type, or top-level name can alter other
-; modules at compile time. For those edits compile the complete project.
 (define (interface source)
-  (result.map
-    (vec.map
-      (fn [form]
-        (let [xs (elements form)]
-          (match (vec.first xs)
-            [(Some head) :when (and*
-                                 (int>= (vec-len xs) 2)
-                                 (match (atom head)
-                                   [(or "define" "define-fn") true]
-                                   [_ false]))
-              (let [binder (vec-get 1 xs)]
-                (match (vec.first (elements binder))
-                  [(Some name) (atom name)]
-                  [None (atom binder)]))]
-            [_
-              (let [(span.Span _ start end) (reader.sexp-span form)]
-                (str-slice-bytes start end source))]))))
-    (result.map-err
-      (fn [d] (compiler-error (diag.from-diagnostic d)))
-      (reader.read 0 source))))
-(define (same-interface? a b)
-  (and*
-    (int= (vec-len a) (vec-len b))
-    (vec.all? (fn [(Pair x y)] (str= x y)) (vec.zip a b))))
-(define (module-compile gen owner source path inputs globals)
+  (result.map-err
+    (fn [d] (compiler-error (diag.from-diagnostic d)))
+    (edit.read source)))
+(define (same-bindings? owner old inputs path references current)
+  (if (not (edit.needs-bindings? references))
+    true
+    (let [(Pair _ old-program) (resolve.resolve-sources
+                                 (map.insert path old inputs))]
+      (match old-program
+        [(Ok previous)
+          (edit.same?
+            (edit.bindings owner references previous)
+            (edit.bindings owner references current))]
+        [_ false]))))
+(define (module-compile
+          gen
+          owner
+          source
+          path
+          inputs
+          globals
+          public
+          old
+          references)
   (let [(Pair files loaded) (resolve.resolve-sources inputs)]
     (let-ok [resolved (result.map-err
                         (fn [e] (compiler-error (resolve.enrich-error files e)))
                         loaded)]
-      (let [edited (vec.filter
-                     (fn [m] (str= owner (resolve.resolved-module-name m)))
-                     (resolve.resolved-program-modules resolved))]
-        (let-ok [(core.CoreProgram types defs) (result.map-err
-                                                 compiler-error
-                                                 (infer.infer-with-globals
-                                                   (resolve.resolved-program-with-modules
-                                                     edited
-                                                     resolved)
-                                                   globals))]
-          (let [keys (map.keys inputs)
-                file (opt.unwrap-or -1 (vec.find-index (str= path) keys))
-                program (core.CoreProgram
-                          (vec.filter
-                            (fn [ty]
-                              (int=
-                                file
-                                (span.span-file-id
-                                  (core.core-type-decl-span ty))))
-                            types)
-                          defs)
-                paths (str.join
-                        ""
-                        ["("
-                          (str.join " " (vec.map wire.encode-string keys))
-                          ")"])]
-            (session.rpc-body
-              "stage-harness-module"
-              [(number gen)
-                (wire.encode-string (sexp.format-core program))
-                (wire.encode-string owner)
-                (wire.encode-string path)
-                (wire.encode-string source)
-                paths])))))))
-(define (stage-module gen owner source view)
+      (if (not (same-bindings? owner old inputs path references resolved))
+        (stage-project gen owner source)
+        (let [edited (vec.filter
+                       (fn [m] (str= owner (resolve.resolved-module-name m)))
+                       (resolve.resolved-program-modules resolved))]
+          (let-ok [(core.CoreProgram types defs) (result.map-err
+                                                   compiler-error
+                                                   (infer.infer-with-globals
+                                                     (resolve.resolved-program-with-modules
+                                                       edited
+                                                       resolved)
+                                                     globals))]
+            (let [keys (map.keys inputs)
+                  file (opt.unwrap-or -1 (vec.find-index (str= path) keys))
+                  program (core.CoreProgram
+                            (vec.filter
+                              (fn [ty]
+                                (int=
+                                  file
+                                  (span.span-file-id
+                                    (core.core-type-decl-span ty))))
+                              types)
+                            defs)
+                  paths (str.join
+                          ""
+                          ["("
+                            (str.join " " (vec.map wire.encode-string keys))
+                            ")"])]
+              (session.rpc-body
+                "stage-harness-module"
+                [(number gen)
+                  (wire.encode-string (sexp.format-core program))
+                  (wire.encode-string owner)
+                  (wire.encode-string path)
+                  (wire.encode-string source)
+                  paths
+                  (sexp.format-doc
+                    (sexp.Group false (vec.map sexp.string public)))]))))))))
+(define (stage-module gen owner source view was now old)
+  (define references (edit.interface-references now))
   (define (schedule imports pending)
     (vec-fold
       (fn [tasks node] (list.Cons (session.token node) tasks))
@@ -185,11 +181,21 @@
   (define path (session.token (session.field "path" view)))
   (define (walk pending seen inputs globals)
     (match pending
-      [list.Nil (module-compile gen owner source path inputs globals)]
+      [list.Nil
+        (module-compile
+          gen
+          owner
+          source
+          path
+          inputs
+          globals
+          (edit.interface-values now)
+          old
+          references)]
       [(list.Cons next rest) :when (map.contains? next seen)
         (walk rest seen inputs globals)]
       [(list.Cons next rest)
-        (let-ok [dependency (module-view next)]
+        (let-ok [dependency (session.harness-module next)]
           (let [path (session.token (session.field "path" dependency))
                 text (session.token (session.field "source" dependency))
                 schemes (session.map-node
@@ -207,17 +213,32 @@
                 globals
                 schemes))))]))
   (walk
-    (schedule (session.field "imports" view) list.Nil)
+    (vec-fold
+      (fn [tasks name] (list.Cons name tasks))
+      (if (not (edit.needs-bindings? references))
+        list.Nil
+        (vec.to-list (edit.interface-imports was)))
+      (edit.interface-imports now))
     (map.singleton owner true)
     (map.singleton path source)
     map.empty))
 (define (stage-source gen owner source)
-  (let-ok [view (module-view owner)
-           was (interface (session.token (session.field "source" view)))
-           now (interface source)]
-    (if (same-interface? was now)
-      (stage-module gen owner source view)
-      (stage-project gen owner source))))
+  (let-ok [view (session.harness-module owner)]
+    (let [old (session.token (session.field "source" view))]
+      (let-ok [was (interface old)
+               now (interface source)]
+        (if (edit.same?
+              (edit.interface-surface was)
+              (edit.interface-surface now))
+          (match (stage-module gen owner source view was now old)
+            [(Err
+               (repair.KernelRejected
+                 (or "unknown-module" "interface-changed")
+                 _
+                 _))
+              (stage-project gen owner source)]
+            [reply reply])
+          (stage-project gen owner source))))))
 (define (stage-project gen owner source)
   (let-ok [(Pair _ values) (session.rpc
                              "harness-sources"

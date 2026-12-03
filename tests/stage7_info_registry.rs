@@ -135,6 +135,7 @@ fn rows(vm: &mut Vm, function: &str, args: &[Value]) -> Vec<String> {
 const FIXTURE: &str = r#"(module fixture)
 (import gneiss.harness.channel as ch)
 (import gneiss.harness.registry as reg)
+(import gneiss.harness.edit-interface as edit)
 (import gneiss.harness.info as info)
 (import gneiss.compiler.expand as expand)
 (import gneiss.compiler.syntax as syntax)
@@ -147,6 +148,18 @@ const FIXTURE: &str = r#"(module fixture)
 (import gneiss.str as str)
 (import gneiss.vec as vec)
 
+(define (public-surface source)
+  (let [inputs (str-map-insert "api.gneiss" source
+                 (str-map-insert "one.gneiss" "(module one) (define-type T (MakeT Int)) (define (f x) x)"
+                   (str-map-insert "two.gneiss" "(module two) (define-type T (MakeT Int)) (define x 0) (define (f x) 0)" str-map-empty)))
+        (Pair _ resolved) (resolve.resolve-sources inputs)]
+    (match (edit.read source)
+      [(Ok header)
+        (match resolved
+          [(Ok program) (vec-concat (edit.interface-surface header)
+                          (edit.bindings "api" (edit.interface-references header) program))]
+          [(Err e) (panic (span.diagnostic-message e))])]
+      [(Err e) (panic (span.diagnostic-message e))])))
 (define (text optional) (match optional [None "-"] [(Some s) s]))
 (define (position (span.Span file start end))
   (str.join ":" [(int->str file) (int->str start) (int->str end)]))
@@ -534,4 +547,32 @@ fn indexes_compiler_metadata_and_resolves_all_six_editor_queries() {
         "project compilation and all editor queries: {:?}",
         start.elapsed()
     );
+}
+
+#[test]
+fn macro_interface_tracks_definition_site_bindings() {
+    let (mut vm, _) = vm();
+    let definition =
+        "(export call-f) (define-syntax call-f (syntax-rules [] [(call-f x) (a.f x)]))";
+    let mut surface = |imports: &str| {
+        let source = vm.string(format!("(module api) {imports} {definition}"));
+        rows(&mut vm, "public-surface", &[source])
+    };
+    let old = surface("(import one as a)");
+    assert_eq!(old, surface("(import one as a) (import two as unused)"));
+    // x in the template is the rule's use-site argument. Giving x an
+    // import binding at the definition site cannot redirect that argument.
+    assert_eq!(old, surface("(import one as a) (import two [x])"));
+    let retargeted = surface("(import two as a)");
+    assert!(old.iter().any(|s| s.contains("global one.f")));
+    assert!(retargeted.iter().any(|s| s.contains("global two.f")));
+    assert_ne!(old, retargeted);
+
+    // Selecting a type imports its constructor bundle. A plain re-export
+    // of that constructor must retain the resolved nominal identity.
+    let mut ctor = |module: &str| {
+        let source = vm.string(format!("(module api) (import {module} [T]) (export MakeT)"));
+        rows(&mut vm, "public-surface", &[source])
+    };
+    assert_ne!(ctor("one"), ctor("two"));
 }

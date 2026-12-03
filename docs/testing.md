@@ -224,8 +224,9 @@ rejects an ill-typed edit. The 5.13 s graph case publishes gen 2, rewinds
 harness snapshots around a live candidate, writes the durable journal and
 compares query results across restart. Recompiling only the owner of a changed
 function body reduced a standalone graph-handler edit from 130.62 s to 5.55 s.
-Changes to macros, imports, declarations or top-level names compile the full
-harness so their dependents see the change.
+Changes to macros, nominal types and exported interfaces compile the full
+harness. Private helpers and new imports from the active image compile in
+the edited module.
 
 The cutover passed all 499 Cargo tests with formal parity required and all 50
 Emacs tests with warning-free byte compilation. The full Cargo run took
@@ -240,6 +241,42 @@ parser spans, module resolution, process-level CLI and project discovery, warm
 service reuse, and real live sessions. Their maxima ranged from 2.20 s for
 parser parity to 9.31 s for Box 1. The release latency measurements above ran
 separately after the full suite.
+
+## Phase A1 heap and harness checks
+
+`HeapSpec.lean` models one occupied slot per allocation, including shared AVL
+backing nodes. The audit covers free-list completeness, exact additive charges,
+and preservation of a marked object's handle, value and generation. Heap unit
+tests cover slot reuse, interior holes, shared map nodes and contraction after
+a 150,000-object burst. The map test retains only one of two path-copied trees
+and checks a Gneiss value reached through their shared leaf.
+
+The `gc` suite runs the real VM on a 120 MiB string-allocation loop and on a
+20,000-line streaming program. On arm64 the string loop triggered 60 automatic
+collections and peaked at 3,670,848 charged bytes with 12 live objects. The
+streaming test checks both process streams as well as the empty VM buffers.
+
+A profile of self-hosted harness resolution found that charging full persistent
+trees to each snapshot triggered 5,589 byte-only collections and took 167.53 s.
+Interning physical AVL nodes reduced that to 33 byte-only collections and
+21.38 s. The object-threshold-only comparison took 15.35 s. These measurements
+cover resolution, excluding inference and native compilation.
+
+In a release server, adding a loaded stdlib import, a private helper and typed
+tool metadata took 0.91 s from the edit request through publication. The server
+used the wire regression's one-billion-instruction allowance. The wire suite
+also verifies the listing, both invocation results and a subsequent rejected
+edit while preserving a user closure.
+
+The formal-required Cargo run passed all 504 tests in 227.17 s summed across test
+binaries. Of the 76 debug cases over two seconds, the largest was the shared
+bootstrap and self-check (69.64 s). The Stage 7 protocol and registry tests wait
+on one self-hosted fixture compilation per binary. The new macro-interface case
+took 34.61 s including that wait and under 0.1 s after fixture initialization
+in a focused run. The wire workflow took 9.45 s including startup, multiple
+publications, root calls, expansion and rollback. Other flagged cases retain
+the compiler, formatter, project and process-level coverage described above.
+The new heap and streaming tests each finished in under 0.03 s.
 
 ## Stage 3 audit checkpoint
 

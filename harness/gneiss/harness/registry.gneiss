@@ -1,4 +1,5 @@
 (module gneiss.harness.registry)
+(import gneiss.harness.tool-schema [ToolParam])
 (import gneiss.compiler.expand as expand)
 (import gneiss.compiler.syntax as syntax)
 (import gneiss.reader as reader)
@@ -27,13 +28,10 @@
   find-meta
   list-meta
   ExpansionResult
+  canonical-text
   expand-form
   expand-form-tool)
 
-(define-record ToolParam
-  [name : String]
-  [ty : String]
-  [doc : String])
 (define-record (ToolDef ctx)
   [name : String]
   [doc : String]

@@ -1,0 +1,10 @@
+(module gneiss.harness.tool-schema)
+(export ToolParam ToolMeta)
+(define-record ToolParam
+  [name : String]
+  [ty : String]
+  [doc : String])
+(define-record ToolMeta
+  [name : String]
+  [doc : String]
+  [params : [ToolParam]])

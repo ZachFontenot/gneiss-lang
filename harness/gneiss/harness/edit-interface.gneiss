@@ -1,0 +1,183 @@
+(module gneiss.harness.edit-interface)
+(import gneiss.compiler.core as core)
+(import gneiss.compiler.expand as expand)
+(import gneiss.compiler.resolve as resolve)
+(import gneiss.harness.registry as registry)
+(import gneiss.reader as reader)
+(import gneiss.list as list)
+(import gneiss.option as opt)
+(import gneiss.str as str)
+(import gneiss.str-map as map)
+(import gneiss.vec as vec)
+(export Interface read same? needs-bindings? bindings)
+
+(define-record References
+  [reexports : [String]]
+  [macros : [reader.Sexp]])
+(define (needs-bindings? (References reexports macros))
+  (or (int> (vec-len reexports) 0) (int> (vec-len macros) 0)))
+
+(define-record Interface
+  [surface : [String]]
+  [imports : [String]]
+  [values : [String]]
+  [references : References])
+
+(define (same? a b)
+  (and*
+    (int= (vec-len a) (vec-len b))
+    (vec.all? (fn [(Pair x y)] (str= x y)) (vec.zip a b))))
+
+(define (items node)
+  (match (reader.sexp-kind node)
+    [(reader.SexpList _ xs) xs]
+    [_ vec.empty]))
+(define (name node)
+  (match (reader.sexp-kind node)
+    [(reader.SexpAtom s) s]
+    [_ ""]))
+
+; The resolver has already validated each syntax-rules form. Pair each raw
+; template with its compiled rule to exclude use-site pattern variables.
+(define (template-names variables template initial)
+  (define (walk pending names)
+    (match pending
+      [list.Nil names]
+      [(list.Cons node rest)
+        (match (reader.sexp-kind node)
+          [(reader.SexpAtom n) :when (not (map.contains? n variables))
+            (walk rest (map.insert n true names))]
+          [(reader.SexpList _ xs)
+            (walk (vec-fold (fn [todo x] (list.Cons x todo)) rest xs) names)]
+          [_ (walk rest names)])]))
+  (walk (list.Cons template list.Nil) initial))
+
+(define (macro-names macros forms)
+  (define (collect names form)
+    (let [parts (items form)
+          n (name (vec-get 1 parts))]
+      (match (map.get n macros)
+        [None names]
+        [(Some macro)
+          (let [rules (items (vec-get 2 parts))]
+            (vec.fold-indexed
+              (fn [names i rule]
+                (let [clause (items (vec-get (+ 2 i) rules))]
+                  (template-names
+                    (expand.macro-rule-variables rule)
+                    (vec-get 1 clause)
+                    names)))
+              names
+              (expand.macro-def-rules macro)))])))
+  (map.keys (vec-fold collect map.empty forms)))
+
+(define (bindings owner (References reexports forms) program)
+  (let [scope (match (vec.find
+                       (fn [m] (str= owner (resolve.resolved-module-name m)))
+                       (resolve.resolved-program-modules program))
+                [(Some m) m]
+                [None (panic "missing resolved module for interface bindings")])
+        macros (expand.macro-env-bindings
+                 (map.get-or
+                   expand.empty-env
+                   owner
+                   (resolve.resolved-program-macros program)))]
+    (vec.map
+      (fn [name]
+        (let [value (match (map.get name (resolve.resolved-module-values scope))
+                      [None ""]
+                      [(Some (resolve.ValPrim op)) (str-concat "prim " op)]
+                      [(Some (resolve.ValGlobal id)) (str-concat "global " id)]
+                      [(Some (resolve.ValCtor (core.CtorId id tag)))
+                        (str.join " " ["ctor" id (int->str tag)])])
+              ty (match (map.get name (resolve.resolved-module-types scope))
+                   [None ""]
+                   [(Some t) (resolve.type-entry-id t)])
+              macro (match (map.get name macros)
+                      [None ""]
+                      [(Some m)
+                        (str.join
+                          "."
+                          [(expand.macro-def-def-module m)
+                            (expand.macro-def-name m)])])]
+          (str.join " " [value ty macro])))
+      (vec-concat reexports (macro-names macros forms)))))
+
+; Compare normalized forms at the module boundary. Only the owner needs to
+; re-resolve its private values and imports. Re-exports include the identity
+; of the source module so retargeting an alias also recompiles callers.
+(define (read source)
+  (define (at i xs) (opt.unwrap-or "" (opt.map name (vec-get-opt i xs))))
+  (define (head node) (at 0 (items node)))
+  (define (target node)
+    (match (vec-get-opt 1 (items node))
+      [(Some x)
+        (match (reader.sexp-kind x)
+          [(reader.SexpList _ xs) (at 0 xs)]
+          [_ (name x)])]
+      [None ""]))
+  (let-ok [forms (reader.read 0 source)]
+    (let [imports (vec.filter (fn [f] (str= "import" (head f))) forms)
+          aliases (vec-fold
+                    (fn [table form]
+                      (let [xs (items form)
+                            owner (at 1 xs)]
+                        (if (str= (at 2 xs) "as")
+                          (map.insert (at 3 xs) owner table)
+                          table)))
+                    map.empty
+                    imports)
+          locals (vec-fold
+                   (fn [table form]
+                     (match (head form)
+                       [(or
+                          "define"
+                          "define-fn"
+                          "define-syntax"
+                          "define-type"
+                          "define-record")
+                         (map.insert (target form) true table)]
+                       [_ table]))
+                   map.empty
+                   forms)
+          export-form (vec.find (fn [f] (str= "export" (head f))) forms)
+          public (match export-form
+                   [None
+                     (vec.filter-map
+                       (fn [f]
+                         (match (head f)
+                           [(or "define" "define-fn") (Some (target f))]
+                           [_ None]))
+                       forms)]
+                   [(Some f) (vec.map name (vec.drop 1 (items f)))])
+          names (vec-fold (fn [m n] (map.insert n true m)) map.empty public)]
+      (define (export-origin item)
+        (let [owner (at 1 (items item))]
+          (str.escape-string (map.get-or owner owner aliases))))
+      (define (surface form)
+        (match (head form)
+          ["import" None]
+          ["export"
+            (Some
+              (str.join
+                " "
+                [(registry.canonical-text form)
+                  (str.join
+                    " "
+                    (vec.map export-origin (vec.drop 1 (items form))))]))]
+          [(or "define" "define-fn")
+            (if (map.contains? (target form) names)
+              (Some (target form))
+              None)]
+          ["decl" :when (not (map.contains? (target form) names)) None]
+          [_ (Some (registry.canonical-text form))]))
+      (Ok
+        (Interface
+          (vec.sort-strs (vec.filter-map surface forms))
+          (vec.map target imports)
+          public
+          (References
+            (vec.filter
+              (fn [n] (and* (not (str= n "")) (not (map.contains? n locals))))
+              public)
+            (vec.filter (fn [form] (str= "define-syntax" (head form))) forms)))))))

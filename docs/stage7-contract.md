@@ -224,19 +224,23 @@ Harness generation. For example, `(req 8 harness-edit (expected-gen 1)
 (module "gneiss.harness.tools") (source "..."))` compiles the new source inside
 the running Harness. The Core form accepts `core`, `metadata`, and `root-plan`
 string fields in place of `module` and `source`. Both forms cross the same
-verified publication boundary and enter probation. For ordinary value-body
-edits the Harness resolves the module's import closure and infers its definitions
-against the active schemes of its imports. The kernel maps fragment spans into
+verified publication boundary and enter probation. For edits that preserve a
+module's exported interface, the Harness resolves the edited module's import
+closure and infers its definitions against the active schemes of its imports. The kernel maps fragment spans into
 the source snapshot and verifies the linked program, including every existing
-caller. Changes to compile-time forms or top-level names rebuild the whole
-project so dependent macro expansions and module scopes remain coherent.
+caller. Private helpers and imports of already-loaded modules use this path.
+Changes to exports, public signatures, macros, or nominal types require
+recompiling the project, as do dependencies outside the active image.
 When a raw Core edit supplies source metadata, the kernel compares its Core
 with a compilation of those sources before installing the new generation.
 
 The independently compilable `gneiss.harness.tools` module exports three hooks.
 `before-request : String -> Unit` receives the decoded operation name.
-`tool-descriptions : Unit -> [Pair String String]` returns tool names and
-documentation. `invoke : String -> [String] -> String` handles their arguments.
+`tool-descriptions : Unit -> [ToolMeta]` returns each tool's name, documentation,
+and ordered `ToolParam` records (name, type, documentation). Both records live
+in `gneiss.harness.tool-schema`. The hook
+`invoke : String -> [String] -> Result String String` returns a value or a
+message encoded as `(err tool-error "message")`.
 After a successful edit, the next request registers these functions in the live
 registry. A snapshot retains the registry and the generation that implements
 its tools. An ill-typed source edit returns a `compile-error` with the

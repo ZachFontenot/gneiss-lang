@@ -1,11 +1,12 @@
 (module gneiss.harness.tools)
+(import gneiss.harness.tool-schema [ToolMeta ToolParam])
 (export before-request tool-descriptions invoke)
 
 ; These hooks have a small, independently compilable interface. An edited
 ; generation can export additional tools without changing pinned state types.
 (decl before-request : String -> Unit)
 (define (before-request operation) ())
-(decl tool-descriptions : Unit -> [Pair String String])
+(decl tool-descriptions : Unit -> [ToolMeta])
 (define (tool-descriptions unit) [])
-(decl invoke : String -> [String] -> String)
-(define (invoke name args) (panic (str-concat "unknown tool: " name)))
+(decl invoke : String -> [String] -> Result String String)
+(define (invoke name args) (Err (str-concat "unknown tool: " name)))
