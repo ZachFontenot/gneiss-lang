@@ -1,0 +1,1843 @@
+(module gneiss.harness.protocol)
+(import gneiss.reader as reader)
+(import gneiss.span as span)
+(import gneiss.str as str)
+(import gneiss.vec as vec)
+(import gneiss.str-map as smap)
+(import gneiss.list as list)
+(import gneiss.result as result)
+(import gneiss.harness.repair as repair)
+(import gneiss.compiler.hash as hash)
+(import gneiss.compiler.core as core)
+(import gneiss.compiler.diag as diag)
+(import gneiss.compiler.syntax as syntax)
+(export
+  unsigned-decimal
+  encode-condition
+  encode-candidate-status
+  encode-needs-repair
+  encode-published
+  RepairReply
+  encode-repair-reply
+  WireSymbolKind
+  WireLocation
+  WireCtor
+  WireTypeDecl
+  WireSymbol
+  encode-describe-symbol
+  encode-type-at
+  WireCompletion
+  encode-completions
+  encode-find-references
+  WireModule
+  encode-list-modules
+  encode-list-module
+  WireValueKind
+  EvalResult
+  encode-eval-result
+  WireRoot
+  encode-list-roots
+  encode-status
+  WirePreview
+  WireCapture
+  WireValueDetails
+  InspectedValue
+  encode-inspect
+  WireRetention
+  encode-why-live
+  ReclaimReport
+  encode-reclaim-report
+  encode-repair-error
+  WireFactValue
+  FactChange
+  encode-graph-change
+  encode-graph-query
+  encode-graph-reachable
+  WireCheckpointStatus
+  WireSnapshot
+  encode-snapshot-list
+  encode-snapshot-selected
+  encode-confirmed
+  encode-rolled-back
+  WireParam
+  WireTool
+  encode-list-tools
+  encode-invoke-tool
+  encode-expand-form
+  encode-formatted
+  encode-released
+  WireUnsigned
+  WireReference
+  WireLayer
+  WireTerm
+  WireClause
+  WireRequest
+  WireError
+  decode-request
+  request-op
+  encode-ok
+  encode-err
+  encode-string)
+
+; Decimal strings retain unsigned revision and nominal identities above i64::MAX.
+(define-type WireUnsigned
+  (SmallUnsigned Int)
+  (LargeUnsigned String))
+(define-type WireReference
+  (ReferenceDef String)
+  (ReferenceType WireUnsigned))
+(define-type WireLayer
+  ScratchLayer
+  DurableLayer)
+(define-type WireTerm
+  (QueryVar String)
+  (QueryConst WireFactValue))
+(define-record WireClause
+  [entity : WireTerm]
+  [pred : WireTerm]
+  [value : WireTerm])
+(define-record WireError
+  [id : Int]
+  [code : String]
+  [message : String]
+  [details : [String]])
+(define-type WireRequest
+  ReqStatus
+  (ReqEval String (Option String) (Option String))
+  (ReqCallRoot String [String] (Option String) (Option String))
+  ReqListRoots
+  (ReqReleaseRoot String)
+  ReqShutdown
+  (ReqFormatSource String)
+  (ReqDefineForm String String)
+  (ReqUndefine String String)
+  (ReqLoadModule (Option String) String)
+  (ReqLoadProject (StrMap String))
+  (ReqApplyEdits (StrMap String))
+  (ReqCandidateStatus WireUnsigned)
+  (ReqRepairDefineForm WireUnsigned WireUnsigned String String)
+  (ReqRepairEdit WireUnsigned WireUnsigned (StrMap String))
+  (ReqRepairReplaceRoot WireUnsigned WireUnsigned String (Option String) String)
+  (ReqRepairReleaseRoot WireUnsigned WireUnsigned String)
+  (ReqRepairRetry WireUnsigned WireUnsigned)
+  (ReqRepairRebase WireUnsigned)
+  (ReqRepairShelve WireUnsigned WireUnsigned)
+  (ReqRepairDiscard WireUnsigned WireUnsigned)
+  (ReqDescribeSymbol String String)
+  (ReqTypeAt WireUnsigned String)
+  (ReqFindReferences WireReference)
+  ReqListModules
+  (ReqListModule String)
+  (ReqCompletions String String)
+  (ReqInspectRoot String)
+  (ReqInspectGc Int)
+  (ReqWhyLive WireUnsigned)
+  ReqGcRevisions
+  (ReqExpandForm String (Option String))
+  (ReqGraphAssert String String WireFactValue WireLayer)
+  (ReqGraphRetract String String WireFactValue WireLayer)
+  (ReqGraphPromote String String WireFactValue)
+  (ReqGraphQuery [WireClause])
+  (ReqGraphReachable String String WireUnsigned)
+  (ReqSnapshotPush String)
+  ReqSnapshotList
+  (ReqSnapshotSwitch WireUnsigned)
+  ReqSnapshotPop
+  ReqHarnessConfirm
+  ReqListTools
+  (ReqInvokeTool String [String])
+  (ReqHarnessEdit WireUnsigned String String String)
+  ReqHostRollback)
+
+(define (request-op request)
+  (match request
+    [ReqStatus "status"]
+    [(ReqEval _ _ _) "eval"]
+    [(ReqCallRoot _ _ _ _) "call-root"]
+    [ReqListRoots "list-roots"]
+    [(ReqReleaseRoot _) "release-root"]
+    [ReqShutdown "shutdown"]
+    [(ReqFormatSource _) "format-source"]
+    [(ReqDefineForm _ _) "define-form"]
+    [(ReqUndefine _ _) "undefine"]
+    [(ReqLoadModule _ _) "load-module"]
+    [(ReqLoadProject _) "load-project"]
+    [(ReqApplyEdits _) "apply-edits"]
+    [(ReqCandidateStatus _) "candidate-status"]
+    [(ReqRepairDefineForm _ _ _ _) "repair-define-form"]
+    [(ReqRepairEdit _ _ _) "repair-edit"]
+    [(ReqRepairReplaceRoot _ _ _ _ _) "repair-replace-root"]
+    [(ReqRepairReleaseRoot _ _ _) "repair-release-root"]
+    [(ReqRepairRetry _ _) "repair-retry"]
+    [(ReqRepairRebase _) "repair-rebase"]
+    [(ReqRepairShelve _ _) "repair-shelve"]
+    [(ReqRepairDiscard _ _) "repair-discard"]
+    [(ReqDescribeSymbol _ _) "describe-symbol"]
+    [(ReqTypeAt _ _) "type-at"]
+    [(ReqFindReferences _) "find-references"]
+    [ReqListModules "list-modules"]
+    [(ReqListModule _) "list-module"]
+    [(ReqCompletions _ _) "completions"]
+    [(ReqInspectRoot _) "inspect-root"]
+    [(ReqInspectGc _) "inspect-gc"]
+    [(ReqWhyLive _) "why-live"]
+    [ReqGcRevisions "gc-revisions"]
+    [(ReqExpandForm _ _) "expand-form"]
+    [(ReqGraphAssert _ _ _ _) "graph-assert"]
+    [(ReqGraphRetract _ _ _ _) "graph-retract"]
+    [(ReqGraphPromote _ _ _) "graph-promote"]
+    [(ReqGraphQuery _) "graph-query"]
+    [(ReqGraphReachable _ _ _) "graph-reachable"]
+    [(ReqSnapshotPush _) "snapshot-push"]
+    [ReqSnapshotList "snapshot-list"]
+    [(ReqSnapshotSwitch _) "snapshot-switch"]
+    [ReqSnapshotPop "snapshot-pop"]
+    [ReqHarnessConfirm "harness-confirm"]
+    [ReqListTools "list-tools"]
+    [(ReqInvokeTool _ _) "invoke-tool"]
+    [(ReqHarnessEdit _ _ _ _) "harness-edit"]
+    [ReqHostRollback "host-rollback"]))
+
+; The wire uses the six Rust quote escapes. Other Unicode scalars are literal.
+(decl encode-string : String -> String)
+(define (encode-string value)
+  (define (append out ch)
+    (match ch
+      [#\u{22} (str.builder-push "\\\"" out)]
+      [#\\ (str.builder-push "\\\\" out)]
+      [#\newline (str.builder-push "\\n" out)]
+      [#\return (str.builder-push "\\r" out)]
+      [#\tab (str.builder-push "\\t" out)]
+      [#\u{0} (str.builder-push "\\0" out)]
+      [_ (str.builder-push-char ch out)]))
+  (str.builder-finish
+    (str.builder-push
+      "\""
+      (vec-fold
+        append
+        (str.builder-push "\"" str.builder-empty)
+        (str->chars value)))))
+
+(define (encode-ok id payload)
+  (str.join "" ["(res " (int->str id) " (ok " payload "))\n"]))
+
+(define (encode-err id error)
+  (let [start (str.join
+                ""
+                ["(res "
+                  (int->str id)
+                  " (err "
+                  (wire-error-code error)
+                  " "
+                  (encode-string (wire-error-message error))])
+        output (vec-fold
+                 (fn [out detail]
+                   (str.builder-push detail (str.builder-push " " out)))
+                 (str.builder-push start str.builder-empty)
+                 (wire-error-details error))]
+    (str.builder-finish (str.builder-push "))\n" output))))
+
+(define (request-invalid message)
+  (Err (WireError 0 "invalid-request" message vec.empty)))
+(define (request-atom node)
+  (match (reader.sexp-kind node)
+    [(reader.SexpAtom name) name]
+    [_ ""]))
+(define (request-sequence node)
+  (match (reader.sexp-kind node)
+    [(reader.SexpList reader.Paren children) (Ok children)]
+    [_ (request-invalid "expected parenthesized list")]))
+(define (request-literal node)
+  (match (reader.sexp-kind node)
+    [(reader.SexpLit (reader.LitString value)) (Ok value)]
+    [_ (request-invalid "expected string")]))
+(define (request-get key fields)
+  (match (str-map-get key fields)
+    [(Some value) (Ok value)]
+    [None (request-invalid (str-concat "missing field " key))]))
+(define (request-text key fields)
+  (result.and-then request-literal (request-get key fields)))
+(define (request-list key fields)
+  (result.and-then request-sequence (request-get key fields)))
+(define (request-optional-text key fields)
+  (match (str-map-get key fields)
+    [None (Ok None)]
+    [(Some node) (result.map Some (request-literal node))]))
+
+; Validate decimal u64 without overflowing the signed VM. Only the canonical
+; significant digits survive parsing, including for leading zeros and +.
+(define (request-decimal text)
+  (let [end (str-byte-len text)
+        start (if (and (int> end 0) (int= (str-byte-at 0 text) 43))
+                1
+                0)]
+    (define (zero-end i)
+      (if (and (int< i end) (int= (str-byte-at i text) 48))
+        (zero-end (+ i 1))
+        i))
+    (define (digits? i)
+      (or
+        (int= i end)
+        (let [b (str-byte-at i text)]
+          (and* (int>= b 48) (int<= b 57) (digits? (+ i 1))))))
+    (let [first (zero-end start)]
+      (cond
+        [(int= start end) None]
+        [(int= first end) (Some (SmallUnsigned 0))]
+        [(or (int> (- end first) 20) (not (digits? first))) None]
+        [:else
+          (let [digits (str-slice-bytes first end text)]
+            (match (str->int digits)
+              [(Some n) (Some (SmallUnsigned n))]
+              [None
+                (if (and
+                      (int= (- end first) 20)
+                      (str< "18446744073709551615" digits))
+                  None
+                  (Some (LargeUnsigned digits)))]))]))))
+(define (request-unsigned node)
+  (match (reader.sexp-kind node)
+    [(reader.SexpLit (reader.LitInt n)) :when (int>= n 0)
+      (Ok (SmallUnsigned n))]
+    [(reader.SexpLit (reader.LitString text))
+      (match (request-decimal text)
+        [(Some parsed) (Ok parsed)]
+        [None (request-invalid "expected unsigned decimal integer")])]
+    [_ (request-invalid "expected non-negative integer or decimal string")]))
+(define (request-number key fields)
+  (result.and-then request-unsigned (request-get key fields)))
+(define (request-gc-id key fields)
+  (let-ok [id (request-number key fields)]
+    (match id
+      [(SmallUnsigned n) :when (int<= n 4294967295) (Ok n)]
+      [_ (Err (WireError 0 "unknown-gc-id" "gc-id exceeds u32" vec.empty))])))
+(define (request-reference fields)
+  (match (Pair (str-map-get "def" fields) (str-map-get "type-id" fields))
+    [(Pair (Some node) None) (result.map ReferenceDef (request-literal node))]
+    [(Pair None (Some node)) (result.map ReferenceType (request-unsigned node))]
+    [_ (request-invalid "supply exactly one of def or type-id")]))
+; The graph journal and wire share VStr/VInt/VBool/VRef/VSexp. Clauses
+; use (Clause (Var "entity") (Const (VStr "predicate")) (Var "value")).
+(define (request-tagged arity description node)
+  (let-ok [parts (request-sequence node)]
+    (if (int= (vec-len parts) arity)
+      (Ok parts)
+      (request-invalid description))))
+(define (request-fact-value node)
+  (let-ok [parts (request-tagged 2 "expected tagged graph value" node)]
+    (let [value (vec-get 1 parts)]
+      (match (request-atom (vec-get 0 parts))
+        ["VStr" (result.map FactString (request-literal value))]
+        ["VRef" (result.map FactReference (request-literal value))]
+        ["VSexp" (result.map FactSexp (request-literal value))]
+        ["VInt"
+          (match (reader.sexp-kind value)
+            [(reader.SexpLit (reader.LitInt n)) (Ok (FactInt n))]
+            [_ (request-invalid "expected integer graph value")])]
+        ["VBool"
+          (match (reader.sexp-kind value)
+            [(reader.SexpLit (reader.LitBool yes)) (Ok (FactBool yes))]
+            [_ (request-invalid "expected boolean graph value")])]
+        [_ (request-invalid "unknown graph value tag")]))))
+(define (request-term node)
+  (let-ok [parts (request-tagged 2 "expected graph term" node)]
+    (let [value (vec-get 1 parts)]
+      (match (request-atom (vec-get 0 parts))
+        ["Var" (result.map QueryVar (request-literal value))]
+        ["Const" (result.map QueryConst (request-fact-value value))]
+        [_ (request-invalid "expected Var or Const")]))))
+(define (request-clause node)
+  (let-ok [parts (request-tagged 4 "expected Clause with three terms" node)]
+    (if (str= (request-atom (vec-get 0 parts)) "Clause")
+      (let-ok [e (request-term (vec-get 1 parts))
+               p (request-term (vec-get 2 parts))
+               v (request-term (vec-get 3 parts))]
+        (Ok (WireClause e p v)))
+      (request-invalid "expected Clause with three terms"))))
+(define (request-layer fields)
+  (match (str-map-get "layer" fields)
+    [None (Ok ScratchLayer)]
+    [(Some node)
+      (match (reader.sexp-kind node)
+        [(or
+           (reader.SexpAtom "durable")
+           (reader.SexpKeyword "durable")
+           (reader.SexpLit (reader.LitString "durable")))
+          (Ok DurableLayer)]
+        [(or
+           (reader.SexpAtom "scratch")
+           (reader.SexpKeyword "scratch")
+           (reader.SexpLit (reader.LitString "scratch")))
+          (Ok ScratchLayer)]
+        [_ (request-invalid "expected scratch or durable layer")])]))
+
+; Match the transport guard before the reader allocates a tree. Keep opening
+; byte offsets as well, so delimiter diagnostics can name the opening token.
+(define-type FrameMode
+  FrameCode
+  FrameQuoted
+  FrameComment)
+(define (request-scan text limit)
+  (let [end (str-byte-len text)]
+    (define (byte i)
+      (if (int< i end) (str-byte-at i text) -1))
+    (define (advance i)
+      (let [b (byte i)]
+        (+
+          i
+          (cond
+            [(int< b 128) 1]
+            [(int< b 224) 2]
+            [(int< b 240) 3]
+            [:else 4]))))
+    ; Unicode White_Space outside ASCII, encoded as UTF-8. Only character
+    ; literal names need this check; the main scanner matches ASCII punctuation.
+    (define (char-stop? i b)
+      (or*
+        (and (int>= b 9) (int<= b 13))
+        (int= b 32)
+        (match b
+          [(or 40 41 91 93 59) true]
+          [_ false])
+        (match b
+          [194
+            (match (byte (+ i 1))
+              [(or 133 160) true]
+              [_ false])]
+          [225 (and (int= (byte (+ i 1)) 154) (int= (byte (+ i 2)) 128))]
+          [226
+            (let [second (byte (+ i 1))
+                  third (byte (+ i 2))]
+              (or
+                (and
+                  (int= second 128)
+                  (or
+                    (and (int>= third 128) (int<= third 138))
+                    (match third
+                      [(or 168 169 175) true]
+                      [_ false])))
+                (and (int= second 129) (int= third 159))))]
+          [227 (and (int= (byte (+ i 1)) 128) (int= (byte (+ i 2)) 128))]
+          [_ false])))
+    (define (skip-name i)
+      (if (or (int>= i end) (char-stop? i (byte i)))
+        i
+        (skip-name (advance i))))
+    (define (walk i mode depth opens at-limit)
+      (if (int>= i limit)
+        (Some (Pair opens at-limit))
+        (let [b (byte i)
+              next (+ i 1)]
+          (match mode
+            [FrameQuoted
+              (match b
+                [92 :when (int< next end)
+                  (walk (advance next) mode depth opens at-limit)]
+                [34 (walk next FrameCode depth opens at-limit)]
+                [_ (walk next mode depth opens at-limit)])]
+            [FrameComment
+              (walk next (if (int= b 10) FrameCode mode) depth opens at-limit)]
+            [FrameCode
+              (match b
+                [34 (walk next FrameQuoted depth opens at-limit)]
+                [59 (walk next FrameComment depth opens at-limit)]
+                [35 :when (and (int= (byte next) 92) (int< (+ next 1) end))
+                  (walk
+                    (skip-name (advance (+ next 1)))
+                    mode
+                    depth
+                    opens
+                    at-limit)]
+                [(or 40 91)
+                  (if (int= depth 128)
+                    None
+                    (walk
+                      next
+                      mode
+                      (+ depth 1)
+                      (list.Cons i opens)
+                      (or at-limit (int= depth 127))))]
+                [(or 41 93)
+                  (match opens
+                    [(list.Cons _ rest)
+                      (walk next mode (- depth 1) rest at-limit)]
+                    [list.Nil (walk next mode depth opens at-limit)])]
+                [_ (walk next mode depth opens at-limit)])]))))
+    (walk 0 FrameCode 0 list.Nil false)))
+(define (request-bounded text)
+  (match (request-scan text (str-byte-len text))
+    [None (request-invalid "source nesting exceeds 128")]
+    [(Some _) (Ok text)]))
+(define (request-source key fields)
+  (result.and-then request-bounded (request-text key fields)))
+
+(define (request-map key fields)
+  (define (entry table node)
+    (let-ok [pair (request-sequence node)]
+      (if (int= (vec-len pair) 2)
+        (let-ok [name (request-literal (vec-get 0 pair))
+                 value (request-literal (vec-get 1 pair))
+                 checked (request-bounded value)]
+          (match (str-map-get name table)
+            [None (Ok (str-map-insert name checked table))]
+            [(Some _) (request-invalid "duplicate source key")]))
+        (request-invalid "source entry must contain key and source"))))
+  (let-ok [entries (request-list key fields)]
+    (vec.fold-result entry smap.empty entries)))
+
+(define (request-span-text (span.Span file start end))
+  (str.join
+    ""
+    ["((file-id "
+      (int->str file)
+      ") (start "
+      (int->str start)
+      ") (end "
+      (int->str end)
+      "))"]))
+(define (request-location-text lines at)
+  (let [(span.Pos line col) (span.offset->pos lines (span.span-start at))]
+    (str.join
+      ""
+      ["((path nil) (file-id 0) (span "
+        (request-span-text at)
+        ") (line "
+        (int->str line)
+        ") (col "
+        (int->str col)
+        "))"])))
+(define (request-diagnostic code text diagnostic)
+  (let [at (span.diagnostic-span diagnostic)
+        message (match (span.diagnostic-message diagnostic)
+                  ["invalid keyword" "invalid identifier"]
+                  [original original])
+        lines (span.build-line-index text)
+        base (vec.builder-push
+               (str.join "" ["(location " (request-location-text lines at) ")"])
+               (vec.builder-push
+                 (str.join "" ["(span " (request-span-text at) ")"])
+                 vec.builder-empty))
+        titled (vec.builder-push "(title \"SYNTAX ERROR\")" base)]
+    (define (note out position length label)
+      (vec.builder-push
+        (str.join
+          ""
+          ["(notes ((note (location "
+            (request-location-text
+              lines
+              (span.Span 0 position (+ position length)))
+            ") (label "
+            (encode-string label)
+            "))))"])
+        out))
+    ; The reader already validated placement of the closing triple quote before
+    ; it diagnosed this line. Find its offset once, only on this error path.
+    (define (closing-indent i beginning)
+      (cond
+        [(int>= i (str-byte-len text)) None]
+        [(int= (str-byte-at i text) 10) (closing-indent (+ i 1) true)]
+        [(not beginning) (closing-indent (+ i 1) false)]
+        [(match (str-byte-at i text)
+           [(or 9 32) true]
+           [_ false])
+          (closing-indent (+ i 1) true)]
+        [(and*
+           (int< (+ i 2) (str-byte-len text))
+           (int= (str-byte-at i text) 34)
+           (int= (str-byte-at (+ i 1) text) 34)
+           (int= (str-byte-at (+ i 2) text) 34))
+          (Some i)]
+        [:else (closing-indent (+ i 1) false)]))
+    (let [details (match message
+                    [(or "mismatched closing delimiter" "unclosed delimiter")
+                      (match (request-scan text (span.span-start at))
+                        [(Some (Pair (list.Cons opening _) _))
+                          (note titled opening 1 "opened here")]
+                        [_ titled])]
+                    ["unterminated multiline string"
+                      (note titled (span.span-start at) 3 "opened here")]
+                    ["closing \"\"\" must appear on its own line"
+                      (vec.builder-push
+                        (str.join
+                          ""
+                          ["(hint "
+                            (encode-string
+                              "Put closing \"\"\" on a new line, or escape quotes with \\\".")
+                            ")"])
+                        titled)]
+                    ["multiline string opening delimiter must be followed by a newline"
+                      titled]
+                    ["multiline string line has insufficient indentation"
+                      (let [hint (vec.builder-push
+                                   (str.join
+                                     ""
+                                     ["(hint "
+                                       (encode-string
+                                         "Indent this line to at least match the closing \"\"\".")
+                                       ")"])
+                                   titled)]
+                        (match (closing-indent (span.span-end at) false)
+                          [(Some pos)
+                            (note
+                              hint
+                              pos
+                              3
+                              "closing delimiter sets indentation here")]
+                          [None hint]))]
+                    [(or
+                       "invalid string escape"
+                       "expected { in Unicode escape"
+                       "invalid Unicode escape"
+                       "invalid Unicode scalar") :when (and
+                                                         (int<
+                                                           (span.span-start at)
+                                                           (str-byte-len text))
+                                                         (int=
+                                                           (str-byte-at
+                                                             (span.span-start
+                                                               at)
+                                                             text)
+                                                           92))
+                      titled]
+                    [_ base])]
+      (WireError 0 code message (vec.builder-finish details)))))
+
+; Stage 5 uses the seed's wire alphabet, while Stage 7 adds keywords for
+; graph layers. The source reader recognizes both. Check the parsed nodes
+; once at the legacy frame boundary; embedded source strings stay opaque.
+(define (request-legacy-token forms index)
+  (if (int= index (vec-len forms))
+    None
+    (let [node (vec-get index forms)
+          issue (match (reader.sexp-kind node)
+                  [(or (reader.SexpKeyword _) (reader.SexpAtom "..."))
+                    (Some (reader.sexp-span node))]
+                  [(reader.SexpList _ children)
+                    (request-legacy-token children 0)]
+                  [_ None])]
+      (match issue
+        [None (request-legacy-token forms (+ index 1))]
+        [other other]))))
+(define (request-legacy-forms code text forms)
+  (match (request-legacy-token forms 0)
+    [(Some at)
+      (Err
+        (request-diagnostic code text (span.Diagnostic at "invalid identifier")))]
+    [None (Ok forms)]))
+(define (request-has-graph-layer? forms)
+  (match (vec.first forms)
+    [(Some node)
+      (match (reader.sexp-kind node)
+        [(reader.SexpList reader.Paren parts) :when (and
+                                                      (int>= (vec-len parts) 3)
+                                                      (str=
+                                                        (request-atom
+                                                          (vec-get 0 parts))
+                                                        "req"))
+          (match (request-atom (vec-get 2 parts))
+            [(or "graph-assert" "graph-retract") true]
+            [_ false])]
+        [_ false])]
+    [None false]))
+
+; A later syntax error can hide an earlier keyword accepted by the richer
+; reader. Close just the valid prefix on this error path so the original
+; Stage 5 diagnostic still identifies the first bad token.
+(define (request-read-error code text accepts-layer error)
+  (let [stop (span.span-start (span.diagnostic-span error))
+        prefix (str-slice-bytes 0 stop text)]
+    (define (prior opens)
+      (let [closed (str.builder-finish
+                     (list.foldl
+                       (fn [out offset]
+                         (str.builder-push
+                           (if (int= (str-byte-at offset text) 40) ")" "]")
+                           out))
+                       (str.builder-push
+                         "\n"
+                         (str.builder-push prefix str.builder-empty))
+                       opens))]
+        (match (reader.read 0 closed)
+          [(Ok forms) :when (not
+                              (and
+                                accepts-layer
+                                (request-has-graph-layer? forms)))
+            (request-legacy-token forms 0)]
+          [_ None])))
+    (let [token (if (or (str.contains? ":" prefix) (str.contains? "..." prefix))
+                  (match (request-scan text stop)
+                    [(Some (Pair opens _)) (prior opens)]
+                    [None None])
+                  None)]
+      (request-diagnostic
+        code
+        text
+        (match token
+          [(Some at) (span.Diagnostic at "invalid identifier")]
+          [None error])))))
+
+(define (request-call-root fields)
+  (define (argument full text)
+    (match (request-scan text (str-byte-len text))
+      [None (request-invalid "source nesting exceeds 128")]
+      [(Some (Pair _ at-limit))
+        (match (reader.read 0 text)
+          [(Err diagnostic)
+            (Err (request-read-error "invalid-request" text false diagnostic))]
+          [(Ok forms)
+            (let-ok [_ (request-legacy-forms "invalid-request" text forms)]
+              (if (int= (vec-len forms) 1)
+                (Ok (or full at-limit))
+                (request-invalid "each argument must be one expression")))])]))
+  (define (append-arg arg out)
+    (match arg
+      [None out]
+      [(Some text) (vec.builder-push text out)]))
+  (let-ok [root (request-text "root" fields)]
+    (match (reader.read 0 root)
+      [(Ok forms) :when (and*
+                          (int= (vec-len forms) 1)
+                          (not (or (str= root "") (str= root "...")))
+                          (str= (request-atom (vec-get 0 forms)) root))
+        (let-ok [args (match (str-map-get "args" fields)
+                        [None (Ok vec.empty)]
+                        [(Some node)
+                          (let-ok [nodes (request-sequence node)]
+                            (vec.traverse-result request-literal nodes))])
+                 arg (request-optional-text "arg" fields)
+                 expr (request-optional-text "expr" fields)
+                 checked (Ok
+                           (vec.builder-finish
+                             (append-arg
+                               expr
+                               (append-arg
+                                 arg
+                                 (vec.builder-push-all args vec.builder-empty)))))
+                 full (vec.fold-result argument false checked)
+                  ; Embedding the arguments in an application adds one level.
+                 _ (if full
+                     (request-invalid "source nesting exceeds 128")
+                     (Ok ()))]
+          (let-ok [module-name (request-optional-text "module" fields)
+                   bind-root (request-optional-text "bind-root" fields)]
+            (Ok (ReqCallRoot root checked module-name bind-root))))]
+      [_ (request-invalid "root name must be an identifier")])))
+
+(define (request-dispatch operation fields)
+  (match operation
+    ["status" (Ok ReqStatus)]
+    ["eval"
+      (let-ok [expr (request-source "expr" fields)
+               owner (request-optional-text "module" fields)
+               bind-root (request-optional-text "bind-root" fields)]
+        (Ok (ReqEval expr owner bind-root)))]
+    ["call-root" (request-call-root fields)]
+    ["list-roots" (Ok ReqListRoots)]
+    ["release-root"
+      (let-ok [root (request-text "root" fields)]
+        (Ok (ReqReleaseRoot root)))]
+    ["shutdown" (Ok ReqShutdown)]
+    ["format-source"
+      (let-ok [source (request-text "source" fields)]
+        (Ok (ReqFormatSource source)))]
+    ["define-form"
+      (let-ok [owner (request-text "module" fields)
+               source (request-source "source" fields)]
+        (Ok (ReqDefineForm owner source)))]
+    ["undefine"
+      (let-ok [owner (request-text "module" fields)
+               name (request-text "name" fields)]
+        (Ok (ReqUndefine owner name)))]
+    ["load-module"
+      (let-ok [path (request-optional-text "path" fields)
+               source (request-source "source" fields)]
+        (Ok (ReqLoadModule path source)))]
+    ["load-project"
+      (let-ok [sources (request-map "sources" fields)]
+        (Ok (ReqLoadProject sources)))]
+    ["apply-edits"
+      (let-ok [edits (request-map "edits" fields)]
+        (Ok (ReqApplyEdits edits)))]
+    ["candidate-status"
+      (let-ok [candidate (request-number "candidate" fields)]
+        (Ok (ReqCandidateStatus candidate)))]
+    ["repair-define-form"
+      (let-ok [candidate (request-number "candidate" fields)
+               expected-gen (request-number "expected-gen" fields)
+               owner (request-text "module" fields)
+               source (request-source "source" fields)]
+        (Ok (ReqRepairDefineForm candidate expected-gen owner source)))]
+    ["repair-edit"
+      (let-ok [candidate (request-number "candidate" fields)
+               expected-gen (request-number "expected-gen" fields)
+               edits (request-map "edits" fields)]
+        (Ok (ReqRepairEdit candidate expected-gen edits)))]
+    ["repair-replace-root"
+      (let-ok [candidate (request-number "candidate" fields)
+               expected-gen (request-number "expected-gen" fields)
+               root (request-text "root" fields)
+               owner (request-optional-text "module" fields)
+               expr (request-source "expr" fields)]
+        (Ok (ReqRepairReplaceRoot candidate expected-gen root owner expr)))]
+    ["repair-release-root"
+      (let-ok [candidate (request-number "candidate" fields)
+               expected-gen (request-number "expected-gen" fields)
+               root (request-text "root" fields)]
+        (Ok (ReqRepairReleaseRoot candidate expected-gen root)))]
+    ["repair-retry"
+      (let-ok [candidate (request-number "candidate" fields)
+               expected-gen (request-number "expected-gen" fields)]
+        (Ok (ReqRepairRetry candidate expected-gen)))]
+    ["repair-rebase"
+      (let-ok [candidate (request-number "candidate" fields)]
+        (Ok (ReqRepairRebase candidate)))]
+    ["repair-shelve"
+      (let-ok [candidate (request-number "candidate" fields)
+               expected-gen (request-number "expected-gen" fields)]
+        (Ok (ReqRepairShelve candidate expected-gen)))]
+    ["repair-discard"
+      (let-ok [candidate (request-number "candidate" fields)
+               expected-gen (request-number "expected-gen" fields)]
+        (Ok (ReqRepairDiscard candidate expected-gen)))]
+    ["describe-symbol"
+      (let-ok [owner (request-text "module" fields)
+               name (request-text "name" fields)]
+        (Ok (ReqDescribeSymbol owner name)))]
+    ["type-at"
+      (let-ok [offset (request-number "offset" fields)
+               owner (request-text "module" fields)]
+        (Ok (ReqTypeAt offset owner)))]
+    ["find-references"
+      (let-ok [target (request-reference fields)]
+        (Ok (ReqFindReferences target)))]
+    ["list-modules" (Ok ReqListModules)]
+    ["list-module"
+      (let-ok [owner (request-text "module" fields)]
+        (Ok (ReqListModule owner)))]
+    ["completions"
+      (let-ok [owner (request-text "module" fields)
+               prefix (request-text "prefix" fields)]
+        (Ok (ReqCompletions owner prefix)))]
+    ["inspect-root"
+      (let-ok [root (request-text "root" fields)]
+        (Ok (ReqInspectRoot root)))]
+    ["inspect-gc"
+      (let-ok [gc-id (request-gc-id "gc-id" fields)]
+        (Ok (ReqInspectGc gc-id)))]
+    ["why-live"
+      (let-ok [revision (request-number "revision" fields)]
+        (Ok (ReqWhyLive revision)))]
+    ["gc-revisions" (Ok ReqGcRevisions)]
+    ["expand-form"
+      (let-ok [source (request-source "source" fields)
+               owner (request-optional-text "module" fields)]
+        (Ok (ReqExpandForm source owner)))]
+    ["graph-assert"
+      (let-ok [entity (request-text "entity" fields)
+               pred (request-text "pred" fields)
+               val (result.and-then
+                     request-fact-value
+                     (request-get "val" fields))
+               layer (request-layer fields)]
+        (Ok (ReqGraphAssert entity pred val layer)))]
+    ["graph-retract"
+      (let-ok [entity (request-text "entity" fields)
+               pred (request-text "pred" fields)
+               val (result.and-then
+                     request-fact-value
+                     (request-get "val" fields))
+               layer (request-layer fields)]
+        (Ok (ReqGraphRetract entity pred val layer)))]
+    ["graph-promote"
+      (let-ok [entity (request-text "entity" fields)
+               pred (request-text "pred" fields)
+               val (result.and-then
+                     request-fact-value
+                     (request-get "val" fields))]
+        (Ok (ReqGraphPromote entity pred val)))]
+    ["graph-query"
+      (let-ok [clauses (result.and-then
+                         (vec.traverse-result request-clause)
+                         (request-list "clauses" fields))]
+        (Ok (ReqGraphQuery clauses)))]
+    ["graph-reachable"
+      (let-ok [entity (request-text "entity" fields)
+               pred (request-text "pred" fields)
+               depth (request-number "depth" fields)]
+        (Ok (ReqGraphReachable entity pred depth)))]
+    ["snapshot-push"
+      (let-ok [label (request-text "label" fields)]
+        (Ok (ReqSnapshotPush label)))]
+    ["snapshot-list" (Ok ReqSnapshotList)]
+    ["snapshot-switch"
+      (let-ok [snapshot (request-number "snapshot" fields)]
+        (Ok (ReqSnapshotSwitch snapshot)))]
+    ["snapshot-pop" (Ok ReqSnapshotPop)]
+    ["harness-confirm" (Ok ReqHarnessConfirm)]
+    ["list-tools" (Ok ReqListTools)]
+    ["invoke-tool"
+      (let-ok [name (request-text "name" fields)
+               args (result.and-then
+                      (vec.traverse-result request-literal)
+                      (request-list "args" fields))]
+        (Ok (ReqInvokeTool name args)))]
+    ["harness-edit"
+      (let-ok [expected-gen (request-number "expected-gen" fields)
+               core (request-text "core" fields)
+               metadata (request-text "metadata" fields)
+               root-plan (request-text "root-plan" fields)]
+        (Ok (ReqHarnessEdit expected-gen core metadata root-plan)))]
+    ["host-rollback" (Ok ReqHostRollback)]
+    [_ :when (str.starts-with? "repair-" operation)
+      (let-ok [_ (request-number "candidate" fields)
+               _ (request-number "expected-gen" fields)]
+        (request-invalid (str-concat "unknown operation " operation)))]
+    [_ (request-invalid (str-concat "unknown operation " operation))]))
+
+(define (request-fields children index fields)
+  (if (int= index (vec-len children))
+    (Ok fields)
+    (let-ok [pair (request-sequence (vec-get index children))]
+      (if (int= (vec-len pair) 2)
+        (let [key (request-atom (vec-get 0 pair))]
+          (if (str= key "")
+            (request-invalid "field key must be atom")
+            (match (str-map-get key fields)
+              [None
+                (request-fields
+                  children
+                  (+ index 1)
+                  (str-map-insert key (vec-get 1 pair) fields))]
+              [(Some _) (request-invalid (str-concat "duplicate field " key))])))
+        (request-invalid "field must contain key and value")))))
+
+; Wave 2A snapshots and self-edits also accept the existing positional kernel
+; operands. All Stage 5 operations keep their original named-field grammar.
+(define (request-operands op xs)
+  (let [count (vec-len xs)]
+    (if (and
+          (int> count 3)
+          (match (reader.sexp-kind (vec-get 3 xs))
+            [(reader.SexpList _ _) false]
+            [_ true]))
+      (match op
+        ["snapshot-push" :when (int= count 4)
+          (result.map ReqSnapshotPush (request-literal (vec-get 3 xs)))]
+        ["snapshot-switch" :when (int= count 4)
+          (result.map ReqSnapshotSwitch (request-unsigned (vec-get 3 xs)))]
+        ["harness-edit" :when (int= count 7)
+          (let-ok [gen (request-unsigned (vec-get 3 xs))
+                   program (request-literal (vec-get 4 xs))
+                   metadata (request-literal (vec-get 5 xs))
+                   plan (request-literal (vec-get 6 xs))]
+            (Ok (ReqHarnessEdit gen program metadata plan)))]
+        [_ (request-invalid "expected parenthesized list")])
+      (let-ok [fields (request-fields xs 3 smap.empty)]
+        (request-dispatch op fields)))))
+
+(define (request-id forms)
+  (match (vec.first forms)
+    [(Some form)
+      (match (reader.sexp-kind form)
+        [(reader.SexpList reader.Paren xs) :when (and
+                                                   (int>= (vec-len xs) 2)
+                                                   (str=
+                                                     (request-atom
+                                                       (vec-get 0 xs))
+                                                     "req"))
+          (match (reader.sexp-kind (vec-get 1 xs))
+            [(reader.SexpLit (reader.LitInt id)) id]
+            [_ 0])]
+        [_ 0])]
+    [None 0]))
+
+(define (request-frame forms)
+  (if (int= (vec-len forms) 1)
+    (let-ok [xs (request-sequence (vec-get 0 forms))]
+      (if (and
+            (int>= (vec-len xs) 3)
+            (str= (request-atom (vec-get 0 xs)) "req"))
+        (match (reader.sexp-kind (vec-get 1 xs))
+          [(reader.SexpLit (reader.LitInt id))
+            (let [op (request-atom (vec-get 2 xs))]
+              (if (str= op "")
+                (request-invalid "operation must be atom")
+                (result.map (Pair id) (request-operands op xs))))]
+          [_ (request-invalid "request id must be Int")])
+        (request-invalid "expected (req <id:Int> <op:Atom> ...)")))
+    (request-invalid "expected one request")))
+
+(decl decode-request : String -> Result WireError (Pair Int WireRequest))
+(define (decode-request line)
+  (match (request-scan line (str-byte-len line))
+    [None
+      (Err (WireError 0 "parse-error" "request nesting exceeds 128" vec.empty))]
+    [(Some _)
+      (match (reader.read 0 line)
+        [(Err diagnostic)
+          (Err (request-read-error "parse-error" line true diagnostic))]
+        [(Ok forms)
+          (let-ok [_ (if (request-has-graph-layer? forms)
+                       (Ok forms)
+                       (request-legacy-forms "parse-error" line forms))]
+            (result.map-err
+              (wire-error-with-id (request-id forms))
+              (request-frame forms)))])]))
+
+; Wire documents have one rendering pass. Groups hold their children directly,
+; so nested type or heap metadata never copies a rendered subtree into a parent.
+(define-type WireDoc
+  (WAtom String)
+  (WText String)
+  (WList [WireDoc])
+  (WTag String [WireDoc]))
+(define (render-wire doc)
+  (define (items children index needs-space out)
+    (if (int= index (vec-len children))
+      (str.builder-push ")" out)
+      (items
+        children
+        (+ index 1)
+        true
+        (write-doc
+          (vec-get index children)
+          (if needs-space (str.builder-push " " out) out)))))
+  (define (write-doc node out)
+    (match node
+      [(WAtom text) (str.builder-push text out)]
+      [(WText text) (str.builder-push (encode-string text) out)]
+      [(WList children) (items children 0 false (str.builder-push "(" out))]
+      [(WTag tag children)
+        (items
+          children
+          0
+          true
+          (str.builder-push tag (str.builder-push "(" out)))]))
+  (str.builder-finish (write-doc doc str.builder-empty)))
+
+(define (wire-field name value) (WTag name [value]))
+(define (wire-number n) (WAtom (int->str n)))
+(define (wire-optional encode value)
+  (match value
+    [None (WAtom "nil")]
+    [(Some x) (encode x)]))
+(define (wire-list-of encode xs) (WList (vec.map encode xs)))
+(define (text-field key value) (wire-field key (WText value)))
+(define (number-field key value) (wire-field key (wire-number value)))
+(define (optional-text-field key value)
+  (wire-field key (wire-optional WText value)))
+(define (texts-field key values) (wire-field key (wire-list-of WText values)))
+(define (type-id-doc id) (WText (hash.hex16->dec id)))
+(define (span-doc (span.Span file start end))
+  (WList
+    [(number-field "file-id" file)
+      (number-field "start" start)
+      (number-field "end" end)]))
+(define (source-location-doc path file at line column)
+  (WList
+    [(optional-text-field "path" path)
+      (number-field "file-id" file)
+      (wire-field "span" (span-doc at))
+      (number-field "line" line)
+      (number-field "col" column)]))
+(define (repair-location-doc (repair.Location path file at line column))
+  (source-location-doc (Some path) file at line column))
+(define (core-type-doc ty)
+  (match ty
+    [(core.TyVar n) (number-field "var" n)]
+    [(core.TyPrim prim)
+      (WAtom
+        (match prim
+          [core.PrimInt "Int"]
+          [core.PrimBool "Bool"]
+          [core.PrimUnit "Unit"]
+          [core.PrimChar "Char"]
+          [core.PrimString "String"]))]
+    [(core.TyVec t) (wire-field "vec" (core-type-doc t))]
+    [(core.TyIntMap t) (wire-field "int-map" (core-type-doc t))]
+    [(core.TyStrMap t) (wire-field "str-map" (core-type-doc t))]
+    [(core.TyFun a b) (WTag "fun" [(core-type-doc a) (core-type-doc b)])]
+    [(core.TyAdt id args)
+      (WTag "adt" [(type-id-doc id) (wire-list-of core-type-doc args)])]))
+(define (scheme-doc (core.TypeScheme vars body))
+  (WList
+    [(wire-field "vars" (wire-list-of wire-number vars))
+      (wire-field "body" (core-type-doc body))]))
+(define (path-step-doc step)
+  (match step
+    [(repair.RootStep root) (text-field "root" root)]
+    [(repair.VecIndex i) (number-field "vec-index" i)]
+    [(repair.AdtField ctor field)
+      (WTag "adt-field" [(WText ctor) (wire-number field)])]
+    [(repair.ClosureCapture i name)
+      (WTag "closure-capture" [(wire-number i) (WText name)])]
+    [(repair.CtorArg i) (number-field "ctor-arg" i)]
+    [(repair.PrimArg i) (number-field "prim-arg" i)]
+    [(repair.IntMapValue i) (number-field "int-map-value" i)]
+    [(repair.StrMapValue key) (text-field "str-map-value" key)]))
+(define (path-doc steps) (wire-list-of path-step-doc steps))
+(define (wire-location-field location)
+  (wire-field "location" (wire-optional repair-location-doc location)))
+(define (push-optional-field key value fields)
+  (match value
+    [None fields]
+    [(Some text) (vec.builder-push (text-field key text) fields)]))
+(define (diagnostic-docs
+          initial
+          location-doc
+          diagnostic
+          location
+          note-locations)
+  (let [(diag.RichDiagnostic at _ title label notes hint) diagnostic
+        fields (vec.builder-push-all
+                 [(wire-field "span" (span-doc at))
+                   (wire-field "location" (wire-optional location-doc location))]
+                 initial)
+        fields (push-optional-field
+                 "hint"
+                 hint
+                 (push-optional-field
+                   "label"
+                   label
+                   (push-optional-field "title" title fields)))]
+    (vec.builder-finish
+      (if (int= 0 (vec-len notes))
+        fields
+        (vec.builder-push
+          (wire-field
+            "notes"
+            (WList
+              (vec.map-indexed
+                (fn [index note]
+                  (WTag
+                    "note"
+                    [(wire-field
+                       "location"
+                       (match (vec.get-opt index note-locations)
+                         [(Some loc) (wire-optional location-doc loc)]
+                         [None (WAtom "nil")]))
+                      (text-field "label" (diag.secondary-span-label note))]))
+                notes)))
+          fields)))))
+(define (compile-error-doc diagnostic location note-locations)
+  (WTag
+    "compile-error"
+    (diagnostic-docs
+      (vec.builder-push
+        (text-field "message" (diag.rich-diagnostic-message diagnostic))
+        vec.builder-empty)
+      repair-location-doc
+      diagnostic
+      location
+      note-locations)))
+(define (condition-doc condition)
+  (match condition
+    [(repair.CompileErrorCondition d location note-locations)
+      (compile-error-doc d location note-locations)]
+    [(repair.IncompatibleCallerCondition
+       caller
+       target
+       expected
+       actual
+       at
+       location
+       expected-type
+       actual-type)
+      (WTag
+        "incompatible-caller"
+        [(text-field "def" caller)
+          (text-field "changed-target" target)
+          (wire-field "expected-scheme" (scheme-doc expected))
+          (wire-field "actual-scheme" (wire-optional scheme-doc actual))
+          (wire-field "span" (span-doc at))
+          (wire-location-field location)
+          (text-field "expected-ty" expected-type)
+          (optional-text-field "actual-ty" actual-type)])]
+    [(repair.RetainedObstacleCondition root gc path kind)
+      (let [root (text-field "root" root)
+            path (wire-field "path" (path-doc path))
+            gc (wire-field "gc-id" (wire-optional wire-number gc))]
+        (match kind
+          [(repair.RetainedValue old-id name)
+            (WTag
+              "live-value-obstacle"
+              [root
+                path
+                gc
+                (text-field "old-type-id" old-id)
+                (text-field "type-name" name)])]
+          [(repair.RetainedClosure revision def target reason)
+            (WTag
+              "live-closure-obstacle"
+              [root
+                path
+                gc
+                (text-field "revision" revision)
+                (optional-text-field "def" def)
+                (wire-field
+                  "changed-target"
+                  (match target
+                    [(repair.TargetDef id) (text-field "def" id)]
+                    [(repair.TargetType id) (text-field "type-id" id)]))
+                (text-field "reason" reason)])]))]))
+(define (encode-condition condition) (render-wire (condition-doc condition)))
+(define (candidate-state-doc status)
+  (WAtom
+    (match status
+      [repair.CandActive "open"]
+      [repair.CandShelved "shelved"]
+      [repair.CandCommitted "committed"]
+      [repair.CandDiscarded "discarded"])))
+(define (candidate-conditions-field c)
+  (wire-field
+    "conditions"
+    (wire-list-of condition-doc (repair.candidate-conditions c))))
+(define (encode-candidate-status c)
+  (render-wire
+    (WList
+      [(number-field "candidate" (repair.candidate-id c))
+        (number-field "base-gen" (repair.candidate-base-gen c))
+        (wire-field "status" (candidate-state-doc (repair.candidate-status c)))
+        (candidate-conditions-field c)])))
+(define (candidate-update-doc tag c)
+  (WTag
+    tag
+    [(number-field "candidate" (repair.candidate-id c))
+      (number-field "base-gen" (repair.candidate-base-gen c))
+      (candidate-conditions-field c)]))
+(define (encode-needs-repair c)
+  (render-wire (candidate-update-doc "needs-repair" c)))
+(define (encode-published gen updated unchanged)
+  (render-wire
+    (WTag
+      "published"
+      [(number-field "gen" gen)
+        (texts-field "updated-defs" updated)
+        (texts-field "unchanged-defs" unchanged)])))
+(define-type RepairReply
+  (UpdatedReply repair.Candidate)
+  (RebasedReply repair.Candidate)
+  (ShelvedReply Int)
+  (DiscardedReply Int)
+  (CommittedReply Int [String] [String] [String] [String]))
+(define (encode-repair-reply reply)
+  (render-wire
+    (match reply
+      [(UpdatedReply c) (candidate-update-doc "updated" c)]
+      [(RebasedReply c) (candidate-update-doc "rebased" c)]
+      [(ShelvedReply id) (wire-field "shelved" (number-field "candidate" id))]
+      [(DiscardedReply id)
+        (wire-field "discarded" (number-field "candidate" id))]
+      [(CommittedReply gen updated unchanged replaced released)
+        (WTag
+          "committed"
+          [(number-field "gen" gen)
+            (texts-field "updated-defs" updated)
+            (texts-field "unchanged-defs" unchanged)
+            (texts-field "replaced-roots" replaced)
+            (texts-field "released-roots" released)])])))
+
+; Compiler-originated CoreType, CoreCtorDecl, DepRef and WireTypeDecl IDs
+; are 16 hex digits. type-id-doc converts those to the protocol's decimal text.
+; Kernel-originated inspect/obstacle IDs and revision strings already contain
+; decimal payloads. Preserve them verbatim, including u64::MAX.
+;
+; Convert a signed VM word holding all 64 bits of a revision. If the high bit
+; is set, halving first gives a positive signed value. Dividing it by five
+; then gives the unsigned quotient by ten, leaving one final decimal digit.
+(decl unsigned-decimal : Int -> String)
+(define (unsigned-decimal word)
+  (if (int>= word 0)
+    (int->str word)
+    (let [half (bit-ushr 1 word)
+          units (+ (* 2 (mod half 5)) (bit-and word 1))]
+      (str-concat (int->str (/ half 5)) (int->str units)))))
+
+(define-type WireSymbolKind
+  SymbolDef
+  SymbolCtor
+  SymbolType
+  SymbolRecord
+  SymbolPrim
+  SymbolMacro
+  SymbolRoot)
+(define (symbol-kind-doc kind)
+  (WAtom
+    (match kind
+      [SymbolDef "def"]
+      [SymbolCtor "ctor"]
+      [SymbolType "type"]
+      [SymbolRecord "record"]
+      [SymbolPrim "prim"]
+      [SymbolMacro "macro"]
+      [SymbolRoot "root"])))
+(define-record WireLocation
+  [path : Option String]
+  [at : span.Span]
+  [line : Int]
+  [col : Int])
+(define (info-location-doc (WireLocation path at line col))
+  (source-location-doc path (span.span-file-id at) at line col))
+(define-record WireCtor
+  [ctor : core.CoreCtorDecl]
+  [formatted-fields : [String]])
+(define-record WireTypeDecl
+  [id : String]
+  [name : String]
+  [params : [Int]]
+  [ctors : [WireCtor]]
+  [record-fields : [String]])
+(define-record WireSymbol
+  [kind : WireSymbolKind]
+  [canonical-name : String]
+  [ty : Option String]
+  [scheme : Option core.TypeScheme]
+  [type-decl : Option WireTypeDecl]
+  [location : Option WireLocation]
+  [doc : Option String]
+  [revision : Option String]
+  [deps : [core.DepRef]]
+  [dependents : [String]])
+(define (symbol-ctor-doc
+          (WireCtor
+            (core.CoreCtorDecl (core.CtorId id tag) name fields)
+            formatted))
+  (WList
+    [(wire-field "type-id" (type-id-doc id))
+      (number-field "tag" tag)
+      (text-field "name" name)
+      (wire-field "fields" (wire-list-of core-type-doc fields))
+      (texts-field "formatted-fields" formatted)]))
+(define (type-decl-doc (WireTypeDecl id name params ctors fields))
+  (WList
+    [(wire-field "type-id" (type-id-doc id))
+      (text-field "name" name)
+      (wire-field "params" (wire-list-of wire-number params))
+      (wire-field "ctors" (wire-list-of symbol-ctor-doc ctors))
+      (texts-field "record-fields" fields)]))
+(define (dependency-doc dependency)
+  (match dependency
+    [(core.DepDef id expected)
+      (WTag
+        "def"
+        [(WText id) (wire-field "expected-scheme" (scheme-doc expected))])]
+    [(core.DepType id) (wire-field "type-id" (type-id-doc id))]))
+(define (symbol-doc
+          (WireSymbol
+            kind
+            name
+            ty
+            scheme
+            declaration
+            location
+            doc
+            revision
+            deps
+            dependents))
+  (WList
+    [(wire-field "kind" (symbol-kind-doc kind))
+      (text-field "canonical-name" name)
+      (optional-text-field "ty" ty)
+      (wire-field "scheme" (wire-optional scheme-doc scheme))
+      (wire-field "type-decl" (wire-optional type-decl-doc declaration))
+      (wire-field "location" (wire-optional info-location-doc location))
+      (optional-text-field "doc" doc)
+      (optional-text-field "revision" revision)
+      (wire-field "deps" (wire-list-of dependency-doc deps))
+      (texts-field "dependents" dependents)]))
+(define (encode-describe-symbol symbol) (render-wire (symbol-doc symbol)))
+(define (encode-type-at ty at symbol)
+  (render-wire
+    (WList
+      [(text-field "ty" ty)
+        (wire-field "span" (span-doc at))
+        (optional-text-field "symbol" symbol)])))
+(define-record WireCompletion
+  [kind : WireSymbolKind]
+  [label : String]
+  [detail : Option String]
+  [doc : Option String])
+(define (encode-completions entries)
+  (render-wire
+    (wire-list-of
+      (fn [(WireCompletion kind label detail doc)]
+        (WTag
+          "completion"
+          [(wire-field "kind" (symbol-kind-doc kind))
+            (text-field "label" label)
+            (optional-text-field "detail" detail)
+            (optional-text-field "doc" doc)]))
+      entries)))
+(define (encode-find-references entries)
+  (render-wire
+    (wire-list-of
+      (fn [(Pair def location)]
+        (WTag
+          "reference"
+          [(text-field "def" def)
+            (wire-field "location" (info-location-doc location))]))
+      entries)))
+(define-record WireModule
+  [name : String]
+  [path : Option String]
+  [exports : [String]]
+  [def-count : Int]
+  [type-count : Int])
+(define (encode-list-modules modules)
+  (render-wire
+    (wire-list-of
+      (fn [(WireModule name path exports def-count type-count)]
+        (WTag
+          "module"
+          [(text-field "name" name)
+            (optional-text-field "path" path)
+            (texts-field "exports" exports)
+            (number-field "def-count" def-count)
+            (number-field "type-count" type-count)]))
+      modules)))
+(define (encode-list-module name path symbols)
+  (render-wire
+    (WList
+      [(text-field "name" name)
+        (optional-text-field "path" path)
+        (wire-field "symbols" (wire-list-of symbol-doc symbols))])))
+
+(define-type WireValueKind
+  IntValue
+  BoolValue
+  UnitValue
+  CharValue
+  StringValue
+  VectorValue
+  AdtValue
+  ClosureValue
+  PartialCtorValue
+  PartialPrimValue
+  IntMapValueKind
+  StrMapValueKind
+  GlobalValue)
+(define (value-kind-doc kind)
+  (WAtom
+    (match kind
+      [IntValue "int"]
+      [BoolValue "bool"]
+      [UnitValue "unit"]
+      [CharValue "char"]
+      [StringValue "string"]
+      [VectorValue "vector"]
+      [AdtValue "adt"]
+      [ClosureValue "closure"]
+      [PartialCtorValue "partial-ctor"]
+      [PartialPrimValue "partial-prim"]
+      [IntMapValueKind "int-map"]
+      [StrMapValueKind "str-map"]
+      [GlobalValue "global"])))
+(define-record EvalResult
+  [value : String]
+  [kind : WireValueKind]
+  [ty : String]
+  [gc-id : Option Int]
+  [stdout : String]
+  [stderr : String]
+  [gen : Int]
+  [revision : String])
+(define (gc-field id) (wire-field "gc-id" (wire-optional wire-number id)))
+(define (encode-eval-result
+          (EvalResult value kind ty gc stdout stderr gen revision))
+  (render-wire
+    (WList
+      [(text-field "value" value)
+        (wire-field "kind" (value-kind-doc kind))
+        (text-field "ty" ty)
+        (gc-field gc)
+        (text-field "stdout" stdout)
+        (text-field "stderr" stderr)
+        (number-field "gen" gen)
+        (text-field "revision" revision)])))
+(define-record WireRoot
+  [name : String]
+  [ty : String]
+  [summary : String]
+  [created-gen : Int]
+  [revision : Option String])
+(define (encode-list-roots roots)
+  (render-wire
+    (wire-list-of
+      (fn [(WireRoot name ty summary gen revision)]
+        (WTag
+          "root"
+          [(text-field "name" name)
+            (text-field "ty" ty)
+            (text-field "summary" summary)
+            (number-field "created-gen" gen)
+            (optional-text-field "revision" revision)]))
+      roots)))
+(define (encode-status gen modules roots open-candidates)
+  (render-wire
+    (WList
+      [(number-field "gen" gen)
+        (number-field "modules" modules)
+        (number-field "roots" roots)
+        (number-field "candidates" (vec-len open-candidates))
+        (wire-field
+          "open-candidates"
+          (wire-list-of wire-number open-candidates))])))
+(define-record WirePreview
+  [kind : WireValueKind]
+  [summary : String]
+  [gc-id : Option Int])
+(define-record WireCapture
+  [index : Int]
+  [name : String]
+  [ty : String]
+  [summary : String]
+  [gc-id : Option Int])
+(define-type WireValueDetails
+  ScalarDetails
+  (StringDetails String)
+  (GlobalDetails String String span.Span (Option String))
+  (ClosureDetails
+    Int
+    String
+    (Option String)
+    span.Span
+    (Option String)
+    [WireCapture])
+  (AdtDetails String String String [WirePreview])
+  (VectorDetails Int [WirePreview])
+  (IntMapDetails Int [Pair Int WirePreview])
+  (StrMapDetails Int [Pair String WirePreview])
+  (PartialCtorDetails String String String Int [WirePreview])
+  (PartialPrimDetails String [WirePreview]))
+(define-record InspectedValue
+  [preview : WirePreview]
+  [ty : Option String]
+  [retaining-paths : [[repair.PathStep]]]
+  [details : WireValueDetails])
+(define (preview-doc (WirePreview kind summary gc))
+  (WList
+    [(wire-field "kind" (value-kind-doc kind))
+      (text-field "summary" summary)
+      (gc-field gc)]))
+(define (capture-doc (WireCapture index name ty summary gc))
+  (WList
+    [(number-field "index" index)
+      (text-field "name" name)
+      (text-field "ty" ty)
+      (text-field "summary" summary)
+      (gc-field gc)]))
+(define (map-entry-doc key-doc (Pair key preview))
+  (WList [(key-doc key) (preview-doc preview)]))
+(define (details-fields details)
+  (match details
+    [ScalarDetails vec.empty]
+    [(StringDetails text) [(text-field "string" text)]]
+    [(GlobalDetails def revision at source)
+      [(text-field "def" def)
+        (text-field "revision" revision)
+        (wire-field "span" (span-doc at))
+        (optional-text-field "source-excerpt" source)]]
+    [(ClosureDetails code revision def at source captures)
+      [(number-field "code-id" code)
+        (text-field "revision" revision)
+        (optional-text-field "def" def)
+        (wire-field "span" (span-doc at))
+        (optional-text-field "source-excerpt" source)
+        (wire-field "captures" (wire-list-of capture-doc captures))]]
+    [(AdtDetails id ty ctor fields)
+      [(text-field "type-id" id)
+        (text-field "type-name" ty)
+        (text-field "ctor-name" ctor)
+        (wire-field "fields" (wire-list-of preview-doc fields))]]
+    [(VectorDetails len elems)
+      [(number-field "len" len)
+        (wire-field "elements" (wire-list-of preview-doc elems))]]
+    [(IntMapDetails len entries)
+      [(number-field "len" len)
+        (wire-field
+          "entries"
+          (wire-list-of (map-entry-doc wire-number) entries))]]
+    [(StrMapDetails len entries)
+      [(number-field "len" len)
+        (wire-field "entries" (wire-list-of (map-entry-doc WText) entries))]]
+    [(PartialCtorDetails id ty ctor arity args)
+      [(text-field "type-id" id)
+        (text-field "type-name" ty)
+        (text-field "ctor-name" ctor)
+        (number-field "arity" arity)
+        (wire-field "args" (wire-list-of preview-doc args))]]
+    [(PartialPrimDetails name args)
+      [(text-field "name" name)
+        (wire-field "args" (wire-list-of preview-doc args))]]))
+(define (encode-inspect
+          (InspectedValue (WirePreview kind summary gc) ty paths details))
+  (render-wire
+    (WList
+      (vec-concat
+        [(wire-field "kind" (value-kind-doc kind))
+          (text-field "summary" summary)
+          (optional-text-field "ty" ty)
+          (gc-field gc)
+          (wire-field "retaining-paths" (wire-list-of path-doc paths))]
+        (details-fields details)))))
+(define-type WireRetention
+  (ActiveGeneration Int String)
+  (PinnedGeneration Int String)
+  (ActiveFrame Int)
+  (LiveClosure String [repair.PathStep] Int Int)
+  (LiveConstant String Int Int)
+  (LiveRootOrigin String)
+  (CandidateReason Int))
+(define (retention-doc reason)
+  (match reason
+    [(ActiveGeneration gen def)
+      (WTag
+        "active-generation"
+        [(number-field "gen" gen) (text-field "def" def)])]
+    [(PinnedGeneration gen def)
+      (WTag
+        "pinned-generation"
+        [(number-field "gen" gen) (text-field "def" def)])]
+    [(ActiveFrame code)
+      (wire-field "active-frame" (number-field "code-id" code))]
+    [(LiveClosure root path gc code)
+      (WTag
+        "live-closure"
+        [(text-field "root" root)
+          (wire-field "path" (path-doc path))
+          (number-field "gc-id" gc)
+          (number-field "code-id" code)])]
+    [(LiveConstant def gc code)
+      (WTag
+        "live-constant"
+        [(text-field "def" def)
+          (number-field "gc-id" gc)
+          (number-field "code-id" code)])]
+    [(LiveRootOrigin root)
+      (wire-field "live-root-origin" (text-field "root" root))]
+    [(CandidateReason id) (number-field "candidate" id)]))
+(define (encode-why-live reasons)
+  (render-wire (wire-list-of retention-doc reasons)))
+(define-record ReclaimReport
+  [heap-freed : Int]
+  [revisions-freed : Int]
+  [code-chunks-freed : Int]
+  [snapshots-freed : Int]
+  [live-revisions : Int]
+  [live-code-chunks : Int]
+  [live-snapshots : Int])
+(define (encode-reclaim-report
+          (ReclaimReport
+            heap
+            revisions
+            code
+            snapshots
+            live-revs
+            live-code
+            live-snaps))
+  (render-wire
+    (WList
+      [(number-field "heap-freed" heap)
+        (number-field "revisions-freed" revisions)
+        (number-field "code-chunks-freed" code)
+        (number-field "snapshots-freed" snapshots)
+        (number-field "live-revisions" live-revs)
+        (number-field "live-code-chunks" live-code)
+        (number-field "live-snapshots" live-snaps)])))
+
+(define (diagnostic-location-doc location)
+  (match location
+    [(repair.NamedLocation named) (repair-location-doc named)]
+    [(repair.AnonymousLocation file at line column)
+      (source-location-doc None file at line column)]))
+(define (encode-repair-error id error)
+  (define (error-frame code message details)
+    (encode-err id (WireError id code message (vec.map render-wire details))))
+  (define (diagnostic-frame code prefix diagnostic location note-locations)
+    (error-frame
+      code
+      (str-concat prefix (diag.rich-diagnostic-message diagnostic))
+      (diagnostic-docs
+        vec.builder-empty
+        diagnostic-location-doc
+        diagnostic
+        location
+        note-locations)))
+  (match error
+    [(repair.KernelRejected code message details)
+      (encode-err id (WireError id code message details))]
+    [(repair.StaleGeneration expected active)
+      (error-frame
+        "stale-generation"
+        (str.join
+          ""
+          ["stale generation: expected "
+            (int->str expected)
+            ", active is "
+            (int->str active)
+            " (rebase candidate first)"])
+        [(number-field "expected-gen" expected) (number-field "gen" active)])]
+    [(repair.UnknownCandidate candidate)
+      (error-frame
+        "unknown-candidate"
+        (str-concat "unknown candidate #" (int->str candidate))
+        vec.empty)]
+    [(repair.CandidateNotOpen candidate status)
+      (error-frame
+        "invalid-request"
+        (str.join
+          ""
+          ["candidate #"
+            (int->str candidate)
+            " is "
+            (render-wire (candidate-state-doc status))
+            ", not open"])
+        vec.empty)]
+    [(repair.ConditionsRemain c)
+      (error-frame
+        "conditions-remain"
+        (str.join
+          ""
+          ["candidate #"
+            (int->str (repair.candidate-id c))
+            " still has "
+            (int->str (vec-len (repair.candidate-conditions c)))
+            " unresolved condition(s)"])
+        [(number-field "candidate" (repair.candidate-id c))
+          (candidate-conditions-field c)])]
+    [(repair.UnknownRoot name)
+      (error-frame "unknown-root" (str-concat "unknown root " name) vec.empty)]
+    [(repair.UnknownModule name)
+      (error-frame
+        "unknown-module"
+        (str-concat "unknown module " name)
+        vec.empty)]
+    [(repair.InvalidReplacement name diagnostic location notes)
+      (diagnostic-frame
+        "invalid-replacement"
+        (str.join "" ["invalid replacement for root " name ": "])
+        diagnostic
+        location
+        notes)]
+    [(repair.SpliceFailed diagnostic location notes)
+      (diagnostic-frame "invalid-request" "" diagnostic location notes)]))
+
+; Stage 7 graph values retain their domain tag, including VRef versus VStr.
+(define-type WireFactValue
+  (FactString String)
+  (FactInt Int)
+  (FactBool Bool)
+  (FactReference String)
+  (FactSexp String))
+(define (fact-value-doc value)
+  (match value
+    [(FactString text) (text-field "VStr" text)]
+    [(FactInt n) (number-field "VInt" n)]
+    [(FactBool yes) (wire-field "VBool" (WAtom (if yes "true" "false")))]
+    [(FactReference target) (text-field "VRef" target)]
+    [(FactSexp text) (text-field "VSexp" text)]))
+(define-type FactChange
+  FactAsserted
+  FactRetracted
+  FactPromoted)
+(define (encode-graph-change change entity pred value)
+  (render-wire
+    (WTag
+      (match change
+        [FactAsserted "asserted"]
+        [FactRetracted "retracted"]
+        [FactPromoted "promoted"])
+      [(WText entity) (WText pred) (fact-value-doc value)])))
+(define (encode-graph-query rows)
+  (render-wire
+    (wire-list-of
+      (fn [row]
+        (wire-list-of
+          (fn [(Pair variable value)]
+            (WList [(WText variable) (fact-value-doc value)]))
+          (str-map-entries row)))
+      rows)))
+(define (encode-graph-reachable paths)
+  (render-wire
+    (wire-list-of
+      (fn [(Pair target nodes)]
+        (WTag
+          "reachable"
+          [(text-field "target" target) (texts-field "path" nodes)]))
+      paths)))
+(define-type WireCheckpointStatus
+  CheckpointConfirmed
+  CheckpointProbation)
+(define-record WireSnapshot
+  [id : Int]
+  [gen : Int]
+  [label : String]
+  [state : WireCheckpointStatus])
+(define (encode-snapshot-list snapshots)
+  (render-wire
+    (wire-field
+      "snapshots"
+      (wire-list-of
+        (fn [(WireSnapshot id gen label state)]
+          (WList
+            [(wire-number id)
+              (wire-number gen)
+              (WText label)
+              (WAtom
+                (match state
+                  [CheckpointConfirmed "confirmed"]
+                  [CheckpointProbation "probation"]))]))
+        snapshots))))
+; The kernel's snapshot push/switch/pop replies contain two sibling fields.
+(define (encode-snapshot-selected id gen)
+  (str.join
+    " "
+    [(render-wire (number-field "snapshot" id))
+      (render-wire (number-field "gen" gen))]))
+(define (encode-confirmed gen) (render-wire (number-field "gen" gen)))
+(define (encode-rolled-back gen snapshot)
+  (render-wire
+    (WTag
+      "rolled-back"
+      [(number-field "gen" gen) (number-field "snapshot" snapshot)])))
+(define-record WireParam
+  [name : String]
+  [ty : String]
+  [doc : String])
+(define-record WireTool
+  [name : String]
+  [doc : String]
+  [params : [WireParam]])
+(define (encode-list-tools tools)
+  (define (parameter (WireParam name ty doc))
+    (WTag
+      "param"
+      [(text-field "name" name) (text-field "ty" ty) (text-field "doc" doc)]))
+  (render-wire
+    (wire-list-of
+      (fn [(WireTool name doc params)]
+        (WTag
+          "tool"
+          [(text-field "name" name)
+            (text-field "doc" doc)
+            (wire-field "params" (wire-list-of parameter params))]))
+      tools)))
+(define (encode-invoke-tool result) (encode-string result))
+(define (encode-expand-form expanded origins)
+  (render-wire
+    (WTag
+      "expanded"
+      [(text-field "source" expanded)
+        (wire-field
+          "origins"
+          (wire-list-of
+            (fn [(syntax.Origin call name template)]
+              (WTag
+                "origin"
+                [(wire-field "call-span" (span-doc call))
+                  (text-field "macro-name" name)
+                  (wire-field "template-span" (span-doc template))]))
+            origins))])))
+(define (encode-formatted text)
+  (render-wire (wire-field "formatted" (text-field "source" text))))
+(define (encode-released root) (render-wire (text-field "released" root)))
