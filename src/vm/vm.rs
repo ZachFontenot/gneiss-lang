@@ -20,6 +20,7 @@ pub struct CallFrame {
     pub base: usize,
     pub locals_base: usize,
     pub locals_len: usize,
+    direct_self: bool,
 }
 #[derive(Clone, Debug)]
 pub(crate) struct NativeFrame {
@@ -256,12 +257,31 @@ impl Vm {
     pub fn set_live_roots(&mut self, roots: Vec<Value>) {
         self.live_roots = roots;
     }
-    fn code_locals(&self, code: usize) -> usize {
-        if self.live_mode {
-            self.code_store.get(CodeId(code as u32)).code.locals
+    fn frame_layout(&self, code: usize) -> (usize, bool) {
+        let chunk = if self.live_mode {
+            &*self.code_store.get(CodeId(code as u32)).code
         } else {
-            self.program.code[code].locals
-        }
+            &self.program.code[code]
+        };
+        // A retained partial can enter an old revision in a new evaluation.
+        // Decide once on entry whether a named call would reach this body.
+        // Host inspection can observe intermediate partial closures on the
+        // stack, so preserve their ordinary construction when it is enabled.
+        let direct_self = chunk.loop_entry.as_ref().is_none_or(|entry| {
+            let id = entry.global.0 as usize;
+            self.host_access.is_none()
+                && self.functions.get(id) == Some(&true)
+                && self.evaluation_generation.code[id] == entry.initializer
+                && self.function_entries.contains_key(&entry.initializer)
+                && (!self.live_mode
+                    || self.code_store.get(CodeId(code as u32)).meta.revision
+                        == self
+                            .code_store
+                            .get(CodeId(entry.initializer as u32))
+                            .meta
+                            .revision)
+        });
+        (chunk.locals, direct_self)
     }
     pub(crate) fn trap(&self, message: impl Into<String>) -> Trap {
         Trap {
@@ -337,9 +357,10 @@ impl Vm {
         self.stack.clear();
         self.frames.clear();
         self.locals.clear();
-        let locals_len = self.code_locals(code);
+        let (locals_len, direct_self) = self.frame_layout(code);
         self.locals.resize(locals_len, Value::Unit);
         self.frames.push(Frame::Byte(CallFrame {
+            direct_self,
             code,
             ip: 0,
             base: 0,
@@ -401,13 +422,25 @@ impl Vm {
         self.gc_byte_threshold = self.heap.live_bytes().saturating_mul(2).max(MIN_GC_BYTES);
         freed
     }
+    fn gc_due(&self) -> bool {
+        self.heap.live() > self.gc_threshold || self.heap.live_bytes() > self.gc_byte_threshold
+    }
+
+    fn charge(&mut self, used: u64) {
+        self.steps = self.steps.wrapping_add(used);
+        if let Some(fuel) = &mut self.fuel {
+            *fuel -= used;
+        }
+    }
+
     fn execute(&mut self) -> RuntimeResult<Value> {
         let program = Rc::clone(&self.program);
-        // Hold only the current chunk while executing. Cloning the entire
-        // arena at every initializer/eval would make loading N definitions
-        // quadratic in the number of compiled chunks.
         let mut live_code: Option<(usize, Rc<Code>)> = None;
         let host = self.host_access.clone();
+        // A poll can fall between the Closure and Return steps of an
+        // elided partial application. Finish charging them before the next
+        // argument, at the same application span as the curried path.
+        let mut partial_steps = 0;
         loop {
             if let Some(host) = &host {
                 if host.pending.replace(false) {
@@ -415,66 +448,166 @@ impl Vm {
                 }
             }
             if self.frames.is_empty() {
-                break;
+                return self.pop();
             }
-            if let Some(fuel) = &mut self.fuel {
-                if *fuel == 0 {
-                    return Err(self.trap("execution fuel exhausted"));
+            let mut limit = self.fuel.unwrap_or(u64::MAX);
+            if limit == 0 {
+                return Err(self.trap("execution fuel exhausted"));
+            }
+            if let Some(cancel) = &self.cancel {
+                let until_poll = 1024 - self.steps % 1024;
+                if until_poll == 1024 && cancel.load(Ordering::Relaxed) {
+                    // Fuel is charged before cancellation, even on an interrupted step.
+                    if let Some(fuel) = &mut self.fuel {
+                        *fuel -= 1;
+                    }
+                    return Err(self.trap("execution interrupted"));
                 }
-                *fuel -= 1;
+                limit = limit.min(until_poll);
             }
-            if self.steps.is_multiple_of(1024)
-                && self
-                    .cancel
-                    .as_ref()
-                    .is_some_and(|c| c.load(Ordering::Relaxed))
-            {
-                return Err(self.trap("execution interrupted"));
-            }
-            self.steps = self.steps.wrapping_add(1);
-            self.max_frames = self.max_frames.max(self.frames.len());
-            self.max_stack = self.max_stack.max(self.stack.len());
-            if self.heap.live() > self.gc_threshold
-                || self.heap.live_bytes() > self.gc_byte_threshold
-            {
-                self.collect(&[]);
-            }
-            if matches!(self.frames.last(), Some(Frame::Native(_))) {
-                self.native_step()?;
+            if partial_steps != 0 {
+                let used = limit.min(partial_steps);
+                partial_steps -= used;
+                self.charge(used);
                 continue;
             }
-            if self.live_mode {
-                let code = self.frame().code;
-                if live_code.as_ref().is_none_or(|(id, _)| *id != code) {
-                    live_code = Some((
-                        code,
-                        Rc::clone(&self.code_store.get(CodeId(code as u32)).code),
-                    ));
-                }
+            self.max_frames = self.max_frames.max(self.frames.len());
+            if self.gc_due() {
+                self.collect(&[]);
             }
-            let ins = {
-                let Frame::Byte(f) = self.frames.last_mut().unwrap() else {
-                    unreachable!()
-                };
-                let code = match &live_code {
-                    Some((_, code)) => code.as_ref(),
-                    None => &program.code[f.code],
-                };
-                let ins = &code.instructions[f.ip];
-                f.ip += 1;
-                ins
+            let mut used = 0;
+            let result = match self.frames.last().unwrap() {
+                Frame::Native(_) => {
+                    self.max_stack = self.max_stack.max(self.stack.len());
+                    used = 1;
+                    self.native_step()
+                }
+                Frame::Byte(f) => {
+                    let code_idx = f.code;
+                    let code = if self.live_mode {
+                        if live_code.as_ref().is_none_or(|(id, _)| *id != code_idx) {
+                            live_code = Some((
+                                code_idx,
+                                Rc::clone(&self.code_store.get(CodeId(code_idx as u32)).code),
+                            ));
+                        }
+                        &*live_code.as_ref().unwrap().1
+                    } else {
+                        &program.code[code_idx]
+                    };
+                    let mut cursor = f.clone();
+                    let result = self.run_chunk(
+                        &code.instructions,
+                        &mut cursor,
+                        limit,
+                        &mut used,
+                        &mut partial_steps,
+                    );
+                    // Calls publish the suspended caller before dispatch. A trapping
+                    // straight-line operation still points past the offending opcode.
+                    if result.is_err() {
+                        if let Some(Frame::Byte(frame)) = self.frames.last_mut() {
+                            if frame.code == code_idx && frame.locals_base == cursor.locals_base {
+                                frame.ip = cursor.ip;
+                            }
+                        }
+                    }
+                    result
+                }
             };
+            self.charge(used);
+            result?;
+        }
+    }
+
+    // Run until a frame change, a pending collection, or the next exact
+    // fuel/cancellation boundary. Host requests originate in native I/O and
+    // are serviced after the borrowed primitive arguments are restored.
+    fn run_chunk(
+        &mut self,
+        instructions: &[Instruction],
+        cursor: &mut CallFrame,
+        limit: u64,
+        used: &mut u64,
+        partial_steps: &mut u64,
+    ) -> RuntimeResult<()> {
+        let (locals_base, base, direct_self) =
+            (cursor.locals_base, cursor.base, cursor.direct_self);
+        let ip = &mut cursor.ip;
+        while *used < limit {
+            self.max_stack = self.max_stack.max(self.stack.len());
+            let ins = &instructions[*ip];
+            *ip += 1;
+            *used += 1;
             use Instruction as I;
+            // The compiler emits these instructions only for a saturated call. Read the
+            // arguments in place, then overwrite the first operand with the result.
+            macro_rules! inline_primitive {
+                ($site:expr, [$($arg:ident),+], $value:expr) => {{
+                    self.span = $site.span;
+                    let args = self.stack.last_chunk().expect("primitive operands");
+                    let start = self.stack.len() - args.len();
+                    let [$($arg),+] = args;
+                    let value = $value;
+                    let base = if $site.tail { self.pop_frame().base } else { start };
+                    self.stack[base] = value;
+                    self.stack.truncate(base + 1);
+                    if $site.tail {
+                        return Ok(());
+                    }
+                }};
+            }
             match ins {
                 I::Literal(l) => {
                     let v = self.literal(l.clone());
-                    self.stack.push(v)
+                    self.stack.push(v);
+                    if matches!(l, Literal::String(_)) && self.gc_due() {
+                        break;
+                    }
+                }
+                I::LocalIntConst {
+                    slot,
+                    rhs,
+                    op,
+                    span,
+                } => {
+                    let left = self.locals[locals_base + slot];
+                    if limit - *used < 2 {
+                        self.stack.push(left);
+                    } else {
+                        // The ordinary scalar opcode would see both operands on the stack.
+                        self.max_stack = self.max_stack.max(self.stack.len() + 2);
+                        *ip += 2;
+                        *used += 2;
+                        self.span = *span;
+                        let right = Value::Int(*rhs);
+                        let value = match op {
+                            IntConstOp::Add => {
+                                self.checked_int(&left, &right, i64::checked_add, false)?
+                            }
+                            IntConstOp::Sub => {
+                                self.checked_int(&left, &right, i64::checked_sub, false)?
+                            }
+                            IntConstOp::Mul => {
+                                self.checked_int(&left, &right, i64::checked_mul, false)?
+                            }
+                            IntConstOp::Div => {
+                                self.checked_int(&left, &right, i64::checked_div, true)?
+                            }
+                            IntConstOp::Mod => {
+                                self.checked_int(&left, &right, i64::checked_rem, true)?
+                            }
+                            IntConstOp::Eq => self.compare_int(&left, &right, |x, y| x == y)?,
+                        };
+                        self.stack.push(value);
+                    }
                 }
                 I::Local(id) => {
-                    let v = self.frame_locals()[*id];
+                    let v = self.locals[locals_base + *id];
                     self.stack.push(v)
                 }
-                I::Global(id, span) => {
+                I::SelfGlobal(_, span) if direct_self => self.span = *span,
+                I::Global(id, span) | I::SelfGlobal(id, span) => {
                     self.span = *span;
                     let name = &self.evaluation_generation.names[id.0 as usize];
                     let v = self
@@ -493,7 +626,10 @@ impl Vm {
                         }
                     };
                     let v = self.heap.alloc(o);
-                    self.stack.push(v)
+                    self.stack.push(v);
+                    if self.gc_due() {
+                        break;
+                    }
                 }
                 I::Prim(op) => {
                     let v = match op {
@@ -508,20 +644,29 @@ impl Vm {
                             args: vec![],
                         }),
                     };
-                    self.stack.push(v)
+                    self.stack.push(v);
+                    if self.gc_due() {
+                        break;
+                    }
                 }
                 I::Closure {
                     code,
                     multi,
                     captures,
                 } => {
-                    let env = captures.iter().map(|id| self.frame_locals()[*id]).collect();
+                    let env = captures
+                        .iter()
+                        .map(|id| self.locals[locals_base + *id])
+                        .collect();
                     let v = self.heap.alloc(Object::Closure {
                         code: *code,
                         multi: *multi,
                         env,
                     });
-                    self.stack.push(v)
+                    self.stack.push(v);
+                    if self.gc_due() {
+                        break;
+                    }
                 }
                 I::Rec(bindings) => {
                     for binding in bindings {
@@ -530,9 +675,9 @@ impl Vm {
                             multi: binding.multi,
                             env: vec![Value::Unit; binding.captures.len()],
                         });
-                        self.frame_locals_mut()[binding.slot] = v;
+                        self.locals[locals_base + binding.slot] = v;
                     }
-                    let base = self.frame().locals_base;
+                    let base = locals_base;
                     for binding in bindings {
                         let Value::Heap(id) = self.locals[base + binding.slot] else {
                             unreachable!()
@@ -542,17 +687,70 @@ impl Vm {
                             *capture = self.locals[base + *slot];
                         }
                     }
+                    if self.gc_due() {
+                        break;
+                    }
                 }
                 I::Bind(id) => {
                     let v = self.pop()?;
-                    self.frame_locals_mut()[*id] = v;
+                    self.locals[locals_base + *id] = v;
                 }
                 I::Unbind(ids) => {
                     for id in ids {
-                        self.frame_locals_mut()[*id] = Value::Unit;
+                        self.locals[locals_base + *id] = Value::Unit;
                     }
                 }
+                I::AddInt(site) => inline_primitive!(
+                    site,
+                    [x, y],
+                    self.checked_int(x, y, i64::checked_add, false)?
+                ),
+                I::SubInt(site) => inline_primitive!(
+                    site,
+                    [x, y],
+                    self.checked_int(x, y, i64::checked_sub, false)?
+                ),
+                I::MulInt(site) => inline_primitive!(
+                    site,
+                    [x, y],
+                    self.checked_int(x, y, i64::checked_mul, false)?
+                ),
+                I::DivInt(site) => inline_primitive!(
+                    site,
+                    [x, y],
+                    self.checked_int(x, y, i64::checked_div, true)?
+                ),
+                I::ModInt(site) => inline_primitive!(
+                    site,
+                    [x, y],
+                    self.checked_int(x, y, i64::checked_rem, true)?
+                ),
+                I::EqInt(site) => {
+                    inline_primitive!(site, [x, y], self.compare_int(x, y, |a, b| a == b)?)
+                }
+                I::LtInt(site) => {
+                    inline_primitive!(site, [x, y], self.compare_int(x, y, |a, b| a < b)?)
+                }
+                I::LeInt(site) => {
+                    inline_primitive!(site, [x, y], self.compare_int(x, y, |a, b| a <= b)?)
+                }
+                I::GtInt(site) => {
+                    inline_primitive!(site, [x, y], self.compare_int(x, y, |a, b| a > b)?)
+                }
+                I::GeInt(site) => {
+                    inline_primitive!(site, [x, y], self.compare_int(x, y, |a, b| a >= b)?)
+                }
+                I::NotBool(site) => inline_primitive!(site, [v], Value::Bool(!self.bool_value(v)?)),
+                I::VecGet(site) => inline_primitive!(site, [i, v], self.vec_get(i, v)?),
+                I::VecLen(site) => {
+                    inline_primitive!(site, [v], Value::Int(self.vec_ref(v)?.len() as i64))
+                }
+                I::StrByteAt(site) => inline_primitive!(site, [i, s], self.str_byte_at(i, s)?),
+                I::StrByteLen(site) => {
+                    inline_primitive!(site, [s], Value::Int(self.str_ref(s)?.len() as i64))
+                }
                 I::CallPrim { op, span, tail } => {
+                    self.frame_mut().ip = *ip;
                     self.span = *span;
                     // Temporarily move the stack so primitive execution can borrow its
                     // argument slice while mutating the heap and I/O state. No allocation.
@@ -575,14 +773,19 @@ impl Vm {
                     if let Some(v) = result? {
                         self.stack.push(v);
                     }
+                    return Ok(());
                 }
                 I::MakeAdt(ctor, n) => {
                     let start = self.stack.len() - *n as usize;
                     let fields = self.stack.split_off(start);
                     let v = self.heap.alloc(Object::Adt(*ctor, fields));
                     self.stack.push(v);
+                    if self.gc_due() {
+                        break;
+                    }
                 }
                 I::ApplyN { arity, tail, span } => {
+                    self.frame_mut().ip = *ip;
                     self.span = *span;
                     let mut stack = std::mem::take(&mut self.stack);
                     let start = stack.len() - *arity as usize;
@@ -596,34 +799,77 @@ impl Vm {
                     stack.truncate(base);
                     self.stack = stack;
                     result?;
+                    return Ok(());
                 }
                 I::Apply { tail, span } => {
+                    self.frame_mut().ip = *ip;
+                    return self.apply(*tail, *span);
+                }
+                I::SelfApply(span) => {
+                    if !direct_self {
+                        self.frame_mut().ip = *ip;
+                        return self.apply(false, *span);
+                    }
+                    // The intermediate unary chunk contained Closure + Return.
                     self.span = *span;
-                    let arg = self.pop()?;
-                    let func = self.pop()?;
-                    let base = if *tail {
-                        let f = self.pop_frame();
-                        self.stack.truncate(f.base);
-                        f.base
-                    } else {
-                        self.stack.len()
-                    };
-                    self.dispatch(func, arg, base)?;
+                    let charged = (limit - *used).min(2);
+                    *used += charged;
+                    *partial_steps = 2 - charged;
                 }
                 I::Vector(n) => {
                     let start = self.stack.len() - *n;
                     let v = self.stack.split_off(start);
                     let v = self.vector(v);
-                    self.stack.push(v)
+                    self.stack.push(v);
+                    if self.gc_due() {
+                        break;
+                    }
                 }
                 I::Branch { yes, no } => {
                     let v = self.pop()?;
                     let Value::Bool(b) = v else {
                         return Err(self.trap("non-boolean branch"));
                     };
-                    self.frame_mut().ip = if b { *yes } else { *no }
+                    *ip = if b { *yes } else { *no }
                 }
-                I::Jump(ip) => self.frame_mut().ip = *ip,
+                I::Jump(target) => {
+                    if *target < *ip {
+                        *ip = *target;
+                        break;
+                    }
+                    *ip = *target;
+                }
+                I::JumpLoop(jump) => {
+                    if !direct_self {
+                        self.frame_mut().ip = *ip;
+                        return self.apply(true, jump.span);
+                    }
+                    let temps = match &jump.params {
+                        LoopParams::Contiguous { first_slot, arity } => {
+                            let first = locals_base + first_slot;
+                            let end = first + arity;
+                            let start = self.stack.len() - arity;
+                            self.locals[first..end].copy_from_slice(&self.stack[start..]);
+                            end
+                        }
+                        LoopParams::Mapped { slots, temporaries } => {
+                            let start = self.stack.len() - slots.len();
+                            for (slot, arg) in slots.iter().zip(&self.stack[start..]) {
+                                if let Some(slot) = slot {
+                                    self.locals[locals_base + slot] = *arg;
+                                }
+                            }
+                            locals_base + temporaries
+                        }
+                    };
+                    self.locals[temps..].fill(Value::Unit);
+                    self.stack.truncate(base);
+                    self.span = jump.span;
+                    *ip = jump.target;
+                    if self.gc_due() || self.host_access.as_ref().is_some_and(|h| h.pending.get()) {
+                        break;
+                    }
+                }
                 I::Case { arms, default } => {
                     let val = self.pop()?;
                     let mut selected = None;
@@ -639,12 +885,8 @@ impl Vm {
                                 if let Value::Heap(h) = &val {
                                     if let Object::Adt(tag, fields) = self.heap.get(*h) {
                                         if tag == c {
-                                            let Some(Frame::Byte(frame)) = self.frames.last_mut()
-                                            else {
-                                                unreachable!()
-                                            };
                                             for (id, v) in ids.iter().zip(fields) {
-                                                self.locals[frame.locals_base + *id] = *v;
+                                                self.locals[locals_base + *id] = *v;
                                             }
                                             selected = Some(*ip);
                                             break;
@@ -654,7 +896,7 @@ impl Vm {
                             }
                         }
                     }
-                    self.frame_mut().ip = selected
+                    *ip = selected
                         .or(*default)
                         .ok_or_else(|| self.trap("non-exhaustive bytecode case"))?;
                 }
@@ -662,32 +904,19 @@ impl Vm {
                     let v = self.pop()?;
                     let f = self.pop_frame();
                     self.stack.truncate(f.base);
-                    self.stack.push(v)
+                    self.stack.push(v);
+                    return Ok(());
                 }
             }
         }
-        self.pop()
-    }
-    fn frame(&self) -> &CallFrame {
-        let Frame::Byte(f) = self.frames.last().unwrap() else {
-            unreachable!()
-        };
-        f
+        self.frame_mut().ip = *ip;
+        Ok(())
     }
     fn frame_mut(&mut self) -> &mut CallFrame {
         let Frame::Byte(f) = self.frames.last_mut().unwrap() else {
             unreachable!()
         };
         f
-    }
-    fn frame_locals(&self) -> &[Value] {
-        let f = self.frame();
-        &self.locals[f.locals_base..f.locals_base + f.locals_len]
-    }
-    fn frame_locals_mut(&mut self) -> &mut [Value] {
-        let f = self.frame();
-        let (base, len) = (f.locals_base, f.locals_len);
-        &mut self.locals[base..base + len]
     }
     fn pop_frame(&mut self) -> CallFrame {
         let Frame::Byte(f) = self.frames.pop().unwrap() else {
@@ -696,8 +925,21 @@ impl Vm {
         self.locals.truncate(f.locals_base);
         f
     }
+    fn apply(&mut self, tail: bool, span: Span) -> RuntimeResult<()> {
+        self.span = span;
+        let arg = self.pop()?;
+        let func = self.pop()?;
+        let base = if tail {
+            let base = self.pop_frame().base;
+            self.stack.truncate(base);
+            base
+        } else {
+            self.stack.len()
+        };
+        self.dispatch(func, arg, base)
+    }
+
     // ApplyN is emitted only for a statically known intra-revision lambda chain.
-    // Neither entering a closure nor invoking a primitive is a GC safepoint.
     fn dispatch_multi(&mut self, func: Value, args: &[Value], base: usize) -> RuntimeResult<()> {
         let Value::Heap(id) = func else {
             return Err(self.trap("calling a non-function"));
@@ -713,12 +955,13 @@ impl Vm {
         debug_assert_eq!(*arity as usize, args.len());
         let code = *code;
         let locals_base = self.locals.len();
-        let locals_len = self.code_locals(code);
+        let (locals_len, direct_self) = self.frame_layout(code);
         self.locals.resize(locals_base + locals_len, Value::Unit);
         self.locals[locals_base..locals_base + env.len()].copy_from_slice(env);
         let args_base = locals_base + env.len();
         self.locals[args_base..args_base + args.len()].copy_from_slice(args);
         self.frames.push(Frame::Byte(CallFrame {
+            direct_self,
             code,
             ip: 0,
             base,
@@ -776,11 +1019,12 @@ impl Vm {
             Object::Closure { code, env, .. } => {
                 let code = *code;
                 let locals_base = self.locals.len();
-                let locals_len = self.code_locals(code);
+                let (locals_len, direct_self) = self.frame_layout(code);
                 self.locals.resize(locals_base + locals_len, Value::Unit);
                 self.locals[locals_base..locals_base + env.len()].copy_from_slice(env);
                 self.locals[locals_base + env.len()] = arg;
                 self.frames.push(Frame::Byte(CallFrame {
+                    direct_self,
                     code,
                     ip: 0,
                     base,
@@ -939,6 +1183,152 @@ mod tests {
     }
 
     #[test]
+    fn loop_budget_and_cancel_match_ordinary_calls_at_every_step() {
+        let run = |program: &Program, budget, cancel: Option<bool>| {
+            let mut vm = Vm::new(program.clone());
+            vm.initialize().unwrap();
+            vm.steps = 1024 - budget;
+            vm.fuel = Some(if cancel.is_some() { 200 } else { budget });
+            vm.cancel = cancel.map(|flag| Arc::new(AtomicBool::new(flag)));
+            let f = vm.global(&DefId("budget.f".into())).unwrap();
+            let result = vm.call(f, Value::Int(3)).map_err(|e| (e.message, e.span));
+            (result, vm.fuel, vm.steps)
+        };
+        for source in [
+            "(module budget) (define (f x)
+                (define (loop n acc) (if (int= n 0) acc (loop (- n 1) (+ acc 2))))
+                (loop x 1))",
+            "(module budget)
+             (define (loop n acc) (if (int= n 0) acc (loop (- n 1) (+ acc 2))))
+             (define (f x) (loop x 1))",
+        ] {
+            let resolved = crate::resolve::resolve_source(source).unwrap();
+            let program = compile(&crate::types::infer::infer(&resolved).unwrap()).unwrap();
+            let mut baseline = program.clone();
+            let mut replaced = 0;
+            for code in &mut baseline.code {
+                let named = code.loop_entry.take().is_some();
+                for ins in &mut code.instructions {
+                    *ins = match ins {
+                        Instruction::SelfGlobal(id, span) => Instruction::Global(*id, *span),
+                        Instruction::SelfApply(span) => Instruction::Apply {
+                            tail: false,
+                            span: *span,
+                        },
+                        Instruction::JumpLoop(jump) => {
+                            replaced += 1;
+                            if named {
+                                Instruction::Apply {
+                                    tail: true,
+                                    span: jump.span,
+                                }
+                            } else {
+                                Instruction::ApplyN {
+                                    arity: 2,
+                                    tail: true,
+                                    span: jump.span,
+                                }
+                            }
+                        }
+                        _ => continue,
+                    };
+                }
+            }
+            assert_eq!(replaced, 1);
+            for cancel in [None, Some(false), Some(true)] {
+                for budget in 0..100 {
+                    let expected = run(&baseline, budget, cancel);
+                    let actual = run(&program, budget, cancel);
+                    assert_eq!(actual, expected, "budget {budget}, cancel {cancel:?}");
+                    match &actual.0 {
+                        Ok(value) => assert_eq!(*value, Value::Int(7)),
+                        Err((reason, _)) => assert_eq!(
+                            reason,
+                            if cancel == Some(true) {
+                                "execution interrupted"
+                            } else {
+                                "execution fuel exhausted"
+                            }
+                        ),
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn loop_back_edge_drops_only_dead_roots_before_either_gc_threshold() {
+        // Enter the back edge with the old argument, a dead temporary, and
+        // the new argument all still live. Polling must publish the header
+        // IP with the new roots in place before the collector runs.
+        for byte_pressure in [false, true] {
+            let code = Code {
+                arity: 1,
+                locals: 3,
+                instructions: vec![
+                    Instruction::Local(1),
+                    Instruction::Return,
+                    Instruction::JumpLoop(Box::new(LoopJump {
+                        params: LoopParams::Contiguous {
+                            first_slot: 1,
+                            arity: 1,
+                        },
+                        target: 0,
+                        span: s(),
+                    })),
+                ],
+                loop_entry: None,
+            };
+            let mut vm = Vm::new(Program {
+                code: vec![code],
+                generation: GenTable::default(),
+                initializers: vec![],
+                functions: Default::default(),
+            });
+            let capture = vm.string("capture");
+            let previous = vm.string("previous");
+            let dead = vm.string("temporary");
+            let next = vm.string("next");
+            vm.locals.extend([capture, previous, dead]);
+            vm.stack.extend([Value::Unit, next]);
+            vm.gc_threshold = if byte_pressure { usize::MAX } else { 3 };
+            vm.gc_byte_threshold = if byte_pressure {
+                vm.heap.live_bytes() - 1
+            } else {
+                usize::MAX
+            };
+            let mut frame = CallFrame {
+                code: 0,
+                ip: 2,
+                base: 0,
+                locals_base: 0,
+                locals_len: 3,
+                direct_self: true,
+            };
+            vm.frames.push(Frame::Byte(frame.clone()));
+            let program = vm.program.clone();
+            let mut used = 0;
+            vm.run_chunk(
+                &program.code[0].instructions,
+                &mut frame,
+                u64::MAX,
+                &mut used,
+                &mut 0,
+            )
+            .unwrap();
+            assert_eq!(used, 1);
+            assert_eq!(vm.frame_mut().ip, 0);
+            assert_eq!(vm.locals, [capture, next, Value::Unit]);
+            assert!(vm.stack.is_empty());
+            assert_eq!(vm.execute().unwrap(), next);
+            assert_eq!(vm.heap.collections, 1);
+            assert_eq!(vm.heap.reclaimed, 2);
+            assert_eq!(vm.string_value(&capture).unwrap(), "capture");
+            assert_eq!(vm.string_value(&next).unwrap(), "next");
+        }
+    }
+
+    #[test]
     fn native_continuations_consume_fuel_and_check_cancellation() {
         let mut vm = Vm::new(Program {
             code: vec![],
@@ -985,6 +1375,79 @@ mod tests {
     use super::*;
     use crate::vm::compile::compile;
     use crate::vm::prims::{self, PrimOp};
+    #[test]
+    fn fused_integer_operands_match_scalar_execution_at_every_fuel_boundary() {
+        let source = "(module budget) (define (f x) (if (int= x 1) (+ x 41) (+ 0 (+ x 1))))";
+        let resolved = crate::resolve::resolve_source(source).unwrap();
+        let core = crate::types::infer::infer(&resolved).unwrap();
+        let program = compile(&core).unwrap();
+        let mut scalar = program.clone();
+        let mut fusions = 0;
+        for op in scalar.code.iter_mut().flat_map(|c| &mut c.instructions) {
+            if let Instruction::LocalIntConst { slot, .. } = op {
+                *op = Instruction::Local(*slot);
+                fusions += 1;
+            }
+        }
+        assert_eq!(fusions, 2);
+        let span_of = |expr: &str| {
+            let at = source.find(expr).unwrap();
+            Span::new(0, at, at + expr.len())
+        };
+        let comparison = span_of("(int= x 1)");
+        let overflow = span_of("(+ x 1)");
+        for arg in [1, i64::MAX] {
+            for fuel in 0..=10 {
+                let run = |code: &Program| {
+                    let mut vm = Vm::new(code.clone());
+                    vm.initialize().unwrap();
+                    let f = vm.global(&DefId("budget.f".into())).unwrap();
+                    vm.fuel = Some(fuel);
+                    let result = vm.call(f, Value::Int(arg)).map_err(|e| (e.message, e.span));
+                    (result, vm.fuel, vm.max_stack, vm.steps)
+                };
+                let fused = run(&program);
+                assert_eq!(fused, run(&scalar), "argument {arg}, budget {fuel}");
+                let expected = match (arg, fuel) {
+                    (_, 0..=2) => Err(("execution fuel exhausted".into(), Span::default())),
+                    (1, 7..) => Ok(Value::Int(42)),
+                    (i64::MAX, 8..) => Err(("Int overflow".into(), overflow)),
+                    _ => Err(("execution fuel exhausted".into(), comparison)),
+                };
+                assert_eq!(fused.0, expected, "argument {arg}, budget {fuel}");
+            }
+        }
+    }
+
+    #[test]
+    fn inline_and_first_class_primitive_traps_have_identical_messages_and_spans() {
+        for (op, args, message) in [
+            ("+", "9223372036854775807 1", "Int overflow"),
+            ("-", "-9223372036854775808 1", "Int overflow"),
+            ("*", "9223372036854775807 2", "Int overflow"),
+            ("/", "-9223372036854775808 -1", "Int overflow"),
+            ("mod", "-9223372036854775808 -1", "Int overflow"),
+            ("/", "7 0", "division by zero"),
+            ("mod", "7 0", "division by zero"),
+            ("vec-get", "-1 [3]", "vector index out of bounds"),
+            ("str-byte-at", "2 \"é\"", "string byte index out of bounds"),
+        ] {
+            // Equal-width callee names give both representations the very same byte offsets.
+            let alias = "f".repeat(op.len());
+            let prefix = format!("(module parity) (define (main args) (let [{alias} {op}] ");
+            let span = Span::new(0, prefix.len(), prefix.len() + op.len() + args.len() + 3);
+            for callee in [op, &alias] {
+                let source = format!("{prefix}({callee} {args})))");
+                let resolved = crate::resolve::resolve_source(&source).unwrap();
+                let core = crate::types::infer::infer(&resolved).unwrap();
+                let mut vm = Vm::new(compile(&core).unwrap());
+                let trap = vm.run(&DefId("parity.main".into()), &[]).unwrap_err();
+                assert_eq!(trap.message, message, "{source}");
+                assert_eq!(trap.span, span, "{source}");
+            }
+        }
+    }
+
     #[test]
     fn trapped_boundaries_clear_stacks_and_global_reads_keep_spans() {
         let source =

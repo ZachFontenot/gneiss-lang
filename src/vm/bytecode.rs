@@ -4,10 +4,34 @@ use crate::{
     vm::{heap::GlobalId, prims::PrimId},
 };
 use std::collections::BTreeMap;
+/// A saturated primitive keeps the source location and tail-return behavior of CallPrim.
+#[derive(Clone, Copy, Debug)]
+pub struct InlineSite {
+    pub span: Span,
+    pub tail: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum IntConstOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Eq,
+}
 #[derive(Clone, Debug)]
 pub enum Instruction {
     Literal(Literal),
     Local(usize),
+    // The following Literal and scalar opcode also serve as the slow path for
+    // a fuel or cancellation boundary inside this three-instruction sequence.
+    LocalIntConst {
+        slot: usize,
+        rhs: i64,
+        op: IntConstOp,
+        span: Span,
+    },
     Global(GlobalId, Span),
     Ctor(CtorId, usize),
     Prim(PrimId),
@@ -28,6 +52,21 @@ pub enum Instruction {
         tail: bool,
         span: Span,
     },
+    AddInt(InlineSite),
+    SubInt(InlineSite),
+    MulInt(InlineSite),
+    DivInt(InlineSite),
+    ModInt(InlineSite),
+    EqInt(InlineSite),
+    LtInt(InlineSite),
+    LeInt(InlineSite),
+    GtInt(InlineSite),
+    GeInt(InlineSite),
+    NotBool(InlineSite),
+    VecGet(InlineSite),
+    VecLen(InlineSite),
+    StrByteAt(InlineSite),
+    StrByteLen(InlineSite),
     CallPrim {
         op: PrimId,
         span: Span,
@@ -40,11 +79,37 @@ pub enum Instruction {
         no: usize,
     },
     Jump(usize),
+    // These stages preserve curried dispatch for host inspection and for
+    // retained code whose named recursive call targets a different revision.
+    SelfGlobal(GlobalId, Span),
+    SelfApply(Span),
+    JumpLoop(Box<LoopJump>),
     Case {
         arms: Vec<(Test, usize)>,
         default: Option<usize>,
     },
     Return,
+}
+/// Keep the back-edge operands out of line so they do not increase the
+/// footprint of every instruction in every chunk.
+#[derive(Clone, Debug)]
+pub struct LoopJump {
+    pub params: LoopParams,
+    pub target: usize,
+    pub span: Span,
+}
+#[derive(Clone, Debug)]
+pub enum LoopParams {
+    Contiguous {
+        first_slot: usize,
+        arity: usize,
+    },
+    // A curried entry captures only earlier parameters it uses, in LocalId
+    // order. External Core may number the parameters in any order.
+    Mapped {
+        slots: Vec<Option<usize>>,
+        temporaries: usize,
+    },
 }
 #[derive(Clone, Debug)]
 pub struct RecBinding {
@@ -63,6 +128,13 @@ pub struct Code {
     pub arity: usize,
     pub locals: usize,
     pub instructions: Vec<Instruction>,
+    pub loop_entry: Option<Box<LoopEntry>>,
+}
+/// A named loop can jump in place while this initializer supplies its global.
+#[derive(Clone, Debug)]
+pub struct LoopEntry {
+    pub global: GlobalId,
+    pub initializer: usize,
 }
 /// Immutable definition-to-code dispatch table for one evaluation generation.
 /// Compatible generations preserve the name registry and its GlobalIds; only

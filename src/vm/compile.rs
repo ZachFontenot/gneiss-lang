@@ -12,6 +12,7 @@ pub fn compile(program: &CoreProgram) -> Result<Program> {
     }
     let mut c = Compiler {
         globals: generation.definitions.clone(),
+        loop_bodies: vec![],
         code: vec![],
         closures: BTreeMap::new(),
         capture_meta: BTreeMap::new(),
@@ -24,7 +25,7 @@ pub fn compile(program: &CoreProgram) -> Result<Program> {
     };
     let mut functions = BTreeSet::new();
     for d in &program.defs {
-        let code = c.function(&d.body, &[], None);
+        let code = c.definition(d);
         generation.code[generation.definitions[&d.id].0 as usize] = code;
         if matches!(d.body, CoreExpr::Lam { .. }) {
             functions.insert(d.id.clone());
@@ -66,6 +67,8 @@ pub fn compile(program: &CoreProgram) -> Result<Program> {
 type ClosureKey = (usize, Vec<(LocalId, u16)>, bool);
 type ClosureEntries = (usize, Option<(u16, usize)>);
 struct Compiler {
+    // Each nested recursive definition supplies the identity of its final body.
+    loop_bodies: Vec<(usize, SelfName, Vec<LocalId>)>,
     capture_meta: BTreeMap<usize, (crate::span::Span, Vec<CaptureMeta>)>,
     metadata: Vec<(crate::span::Span, Vec<CaptureMeta>)>,
     closures: BTreeMap<ClosureKey, ClosureEntries>,
@@ -74,10 +77,91 @@ struct Compiler {
     globals: BTreeMap<DefId, GlobalId>,
 }
 
+#[derive(Clone, Copy)]
+enum SelfName {
+    Global(GlobalId),
+    Local(LocalId),
+}
+
+struct LoopCall {
+    name: SelfName,
+    // Compare the lexical slot as well as the LocalId to respect shadowing.
+    self_slot: Option<usize>,
+    // For a curried final entry, an unused earlier argument has no capture.
+    arg_slots: Vec<Option<usize>>,
+    temporaries: usize,
+    seen: bool,
+}
+impl LoopCall {
+    fn at_entry(
+        name: SelfName,
+        all_params: &[LocalId],
+        captures: &[LocalId],
+        arity: usize,
+        slots: &Slots,
+    ) -> Option<Self> {
+        let self_slot = match name {
+            // A curried local call can enter the direct body with its usual
+            // ApplyN on the first iteration. Loop in that body thereafter.
+            SelfName::Local(_) if arity != all_params.len() => return None,
+            SelfName::Local(id) => Some(captures.iter().position(|&capture| capture == id)?),
+            SelfName::Global(_) => None,
+        };
+        let arg_slots = if arity == all_params.len() {
+            (captures.len()..slots.next).map(Some).collect()
+        } else {
+            // Only the innermost binder for a reused Core LocalId is visible.
+            let mut seen = BTreeSet::new();
+            let mut destinations: Vec<_> = all_params
+                .iter()
+                .rev()
+                .map(|id| {
+                    if seen.insert(*id) {
+                        slots.bindings.get(id).copied()
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            destinations.reverse();
+            destinations
+        };
+        Some(Self {
+            name,
+            self_slot,
+            arg_slots,
+            temporaries: slots.next,
+            seen: false,
+        })
+    }
+    fn instruction(&self, span: crate::span::Span) -> Instruction {
+        let arity = self.arg_slots.len();
+        let contiguous = self.arg_slots[0].filter(|&first| {
+            self.arg_slots
+                .iter()
+                .copied()
+                .eq((first..first + arity).map(Some))
+        });
+        let params = match contiguous {
+            Some(first_slot) => LoopParams::Contiguous { first_slot, arity },
+            None => LoopParams::Mapped {
+                slots: self.arg_slots.clone(),
+                temporaries: self.temporaries,
+            },
+        };
+        Instruction::JumpLoop(Box::new(LoopJump {
+            params,
+            target: 0,
+            span,
+        }))
+    }
+}
+
 /// Each lexical scope owns a contiguous suffix of the frame. Restoring a scope
 /// makes its slots available to siblings, but never aliases a live outer local.
 #[derive(Default)]
 struct Slots {
+    loop_call: Option<LoopCall>,
     bindings: BTreeMap<LocalId, usize>,
     arities: BTreeMap<usize, u16>,
     next: usize,
@@ -100,7 +184,90 @@ impl Slots {
         }
     }
 }
+fn saturated_primitive(op: PrimId, site: InlineSite) -> Instruction {
+    use Instruction as I;
+    match op {
+        PrimId::Add => I::AddInt(site),
+        PrimId::Sub => I::SubInt(site),
+        PrimId::Mul => I::MulInt(site),
+        PrimId::Div => I::DivInt(site),
+        PrimId::Mod => I::ModInt(site),
+        PrimId::IntEq => I::EqInt(site),
+        PrimId::IntLt => I::LtInt(site),
+        PrimId::IntLe => I::LeInt(site),
+        PrimId::IntGt => I::GtInt(site),
+        PrimId::IntGe => I::GeInt(site),
+        PrimId::Not => I::NotBool(site),
+        PrimId::VecGet => I::VecGet(site),
+        PrimId::VecLen => I::VecLen(site),
+        PrimId::StrByteAt => I::StrByteAt(site),
+        PrimId::StrByteLen => I::StrByteLen(site),
+        _ => I::CallPrim {
+            op,
+            span: site.span,
+            tail: site.tail,
+        },
+    }
+}
+
+// Application operands are collected from right to left. Only these two AST
+// leaves can enter the fusion, so it never straddles a branch destination.
+fn local_int_const(
+    instruction: &Instruction,
+    args: &[&CoreExpr],
+    slots: &Slots,
+) -> Option<Instruction> {
+    use Instruction as I;
+    let [CoreExpr::Lit {
+        val: Literal::Int(rhs),
+        ..
+    }, CoreExpr::Local { id, .. }] = args
+    else {
+        return None;
+    };
+    let (op, site) = match instruction {
+        I::AddInt(site) => (IntConstOp::Add, site),
+        I::SubInt(site) => (IntConstOp::Sub, site),
+        I::MulInt(site) => (IntConstOp::Mul, site),
+        I::DivInt(site) => (IntConstOp::Div, site),
+        I::ModInt(site) => (IntConstOp::Mod, site),
+        I::EqInt(site) => (IntConstOp::Eq, site),
+        _ => return None,
+    };
+    (!site.tail).then(|| I::LocalIntConst {
+        slot: slots.bindings[id],
+        rhs: *rhs,
+        op,
+        span: site.span,
+    })
+}
+
 impl Compiler {
+    fn record_loop(&mut self, lambda: &CoreExpr, name: SelfName) {
+        let (params, body) = lambda_chain(lambda);
+        if !params.is_empty() {
+            self.loop_bodies
+                .push((body as *const CoreExpr as usize, name, params));
+        }
+    }
+    fn definition(&mut self, def: &CoreDef) -> usize {
+        if def
+            .deps
+            .iter()
+            .any(|dep| matches!(dep, DepRef::Def { id, .. } if *id == def.id))
+        {
+            self.record_loop(&def.body, SelfName::Global(self.globals[&def.id]));
+        }
+        let start = self.code.len();
+        let initializer = self.function(&def.body, &[], None);
+        self.loop_bodies.clear();
+        for code in &mut self.code[start..] {
+            if let Some(entry) = &mut code.loop_entry {
+                entry.initializer = initializer;
+            }
+        }
+        initializer
+    }
     fn function(&mut self, e: &CoreExpr, captures: &[LocalId], param: Option<LocalId>) -> usize {
         self.entry(
             e,
@@ -126,15 +293,34 @@ impl Compiler {
         for id in params {
             slots.bind(*id);
         }
+        slots.loop_call = self
+            .loop_bodies
+            .last()
+            .filter(|(body, _, _)| *body == e as *const CoreExpr as usize)
+            .and_then(|(_, name, all_params)| {
+                LoopCall::at_entry(*name, all_params, captures, params.len(), &slots)
+            });
         let mut ins = vec![];
         self.expr(e, true, &mut ins, &mut slots);
         ins.push(Instruction::Return);
+        let loop_entry = match slots.loop_call {
+            Some(LoopCall {
+                name: SelfName::Global(global),
+                seen: true,
+                ..
+            }) => Some(Box::new(LoopEntry {
+                global,
+                initializer: 0,
+            })),
+            _ => None,
+        };
         let id = self.code.len();
         self.metadata.push((crate::span::Span::default(), vec![]));
         self.code.push(Code {
             arity: params.len(),
             instructions: ins,
             locals: slots.peak,
+            loop_entry,
         });
         id
     }
@@ -185,6 +371,30 @@ impl Compiler {
         self.closures.insert(key, (code, multi));
         (code, multi, captures)
     }
+    // Charge each elided global load and each intermediate Apply, Closure,
+    // Return at its original position. A later argument can trap before the
+    // jump; a subsequent evaluation can observe the cancellation poll phase.
+    fn named_loop_args(
+        &mut self,
+        e: &CoreExpr,
+        last: bool,
+        o: &mut Vec<Instruction>,
+        slots: &mut Slots,
+    ) {
+        match e {
+            CoreExpr::Global { id, span, .. } => {
+                o.push(Instruction::SelfGlobal(self.globals[id], *span))
+            }
+            CoreExpr::App { func, arg, span } => {
+                self.named_loop_args(func, false, o, slots);
+                self.expr(arg, false, o, slots);
+                if !last {
+                    o.push(Instruction::SelfApply(*span));
+                }
+            }
+            _ => unreachable!("verified named self-call"),
+        }
+    }
     fn expr(&mut self, e: &CoreExpr, tail: bool, o: &mut Vec<Instruction>, slots: &mut Slots) {
         use CoreExpr::*;
         use Instruction as I;
@@ -209,16 +419,40 @@ impl Compiler {
                     args.push(arg.as_ref());
                     head = func;
                 }
+                if let Some(call) = &mut slots.loop_call {
+                    let same = match (call.name, head) {
+                        (SelfName::Global(expected), Global { id, .. }) => {
+                            self.globals[id] == expected
+                        }
+                        (SelfName::Local(expected), Local { id, .. }) => {
+                            *id == expected && slots.bindings.get(id) == call.self_slot.as_ref()
+                        }
+                        _ => false,
+                    };
+                    if tail && same && args.len() == call.arg_slots.len() {
+                        call.seen = true;
+                        let jump = call.instruction(*span);
+                        if let Some(slot) = call.self_slot {
+                            // Preserve the instruction boundary and GC root of
+                            // the original Apply/ApplyN, even under fuel limits.
+                            o.push(I::Local(slot));
+                            for arg in args.into_iter().rev() {
+                                self.expr(arg, false, o, slots);
+                            }
+                        } else {
+                            self.named_loop_args(e, true, o, slots);
+                        }
+                        o.push(jump);
+                        return;
+                    }
+                }
                 // A local syntactic lambda chain has effect-free partial steps.
                 // Globals retain generation dispatch and curried staging.
                 let saturated = match head {
                     Prim { op, .. } => {
                         let op = PrimId::from_op(op).expect("verified primitive");
-                        (op.arity() > 0 && args.len() == op.arity()).then_some(I::CallPrim {
-                            op,
-                            span: *span,
-                            tail,
-                        })
+                        (op.arity() > 0 && args.len() == op.arity())
+                            .then(|| saturated_primitive(op, InlineSite { span: *span, tail }))
                     }
                     Ctor { id, .. } if args.len() == self.ctors[id] => u16::try_from(args.len())
                         .ok()
@@ -236,6 +470,8 @@ impl Compiler {
                     _ => None,
                 };
                 if let Some(instruction) = saturated {
+                    let fused = local_int_const(&instruction, &args, slots);
+                    let start = o.len();
                     if matches!(instruction, I::ApplyN { .. }) {
                         self.expr(head, false, o, slots);
                     }
@@ -243,6 +479,10 @@ impl Compiler {
                         self.expr(arg, false, o, slots);
                     }
                     o.push(instruction);
+                    if let Some(fused) = fused {
+                        debug_assert_eq!(o.len() - start, 3);
+                        o[start] = fused;
+                    }
                 } else {
                     self.expr(func, false, o, slots);
                     self.expr(arg, false, o, slots);
@@ -283,7 +523,13 @@ impl Compiler {
                 }
                 let mut rs = vec![];
                 for (b, (slot, _)) in bindings.iter().zip(&locals) {
+                    if bindings.len() == 1 {
+                        self.record_loop(&b.rhs, SelfName::Local(b.id));
+                    }
                     let (code, multi, captures) = self.closure(&b.rhs, slots, true);
+                    if bindings.len() == 1 {
+                        self.loop_bodies.pop();
+                    }
                     rs.push(RecBinding {
                         slot: *slot,
                         code,
@@ -475,6 +721,7 @@ mod tests {
 
     fn compiler() -> Compiler {
         Compiler {
+            loop_bodies: vec![],
             code: vec![],
             closures: BTreeMap::new(),
             capture_meta: BTreeMap::new(),
@@ -597,8 +844,8 @@ mod tests {
         let code = compiler.function(&expression, &[], None);
         assert!(matches!(compiler.code[code].instructions.as_slice(), [
             Instruction::Literal(Literal::Int(12)), Instruction::Literal(Literal::Int(7)),
-            Instruction::CallPrim { op, span: actual, tail: true }, Instruction::Return,
-        ] if *op == PrimId::from_op(&PrimOp("-".into())).unwrap() && *actual == span(3)));
+            Instruction::SubInt(InlineSite { span: actual, tail: true }), Instruction::Return,
+        ] if *actual == span(3)));
     }
 
     #[test]
@@ -831,6 +1078,127 @@ mod tests {
             Instruction::Apply { tail: true, span: second }, Instruction::Return,
         ] if *first == span(2) && *second == span(3)));
     }
+
+    fn source_program(source: &str) -> Program {
+        let resolved = crate::resolve::resolve_source(source).unwrap();
+        compile(&crate::types::infer::infer(&resolved).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn saturated_named_and_lexical_loops_reuse_their_parameter_slots() {
+        let program = source_program(
+            r#"(module loops)
+            (define (one n) (if (int= n 0) 10 (one (- n 1))))
+            (define (two n acc) (if (int= n 0) acc (two (- n 1) (+ acc 2))))
+            (define (lexical offset)
+              (define (down n) (if (int= n 0) offset (down (- n 1))))
+              (define (sum n acc) (if (int= n 0) acc (sum (- n 1) (+ acc offset))))
+              (+ (down 5) (sum 7 1)))
+            (define (main args) (+ (one 10) (+ (two 8 3) (lexical 5))))"#,
+        );
+        for (name, arity) in [("one", 1), ("two", 2)] {
+            let global = program.generation.definitions[&DefId(format!("loops.{name}"))];
+            let chunk = program
+                .code
+                .iter()
+                .find(|code| {
+                    code.loop_entry
+                        .as_ref()
+                        .is_some_and(|entry| entry.global == global)
+                })
+                .unwrap();
+            let entry = chunk.loop_entry.as_ref().unwrap();
+            assert_eq!(
+                entry.initializer,
+                program.generation.code[global.0 as usize]
+            );
+            assert!(chunk
+                .instructions
+                .iter()
+                .any(|i| matches!(i, Instruction::SelfGlobal(id, _) if *id == global)));
+            assert_eq!(
+                chunk
+                    .instructions
+                    .iter()
+                    .filter(|i| matches!(i, Instruction::SelfApply(_)))
+                    .count(),
+                arity - 1
+            );
+            assert!(chunk.instructions.iter().any(|i| matches!(i, Instruction::JumpLoop(jump)
+                if jump.target == 0
+                && matches!(jump.params, LoopParams::Contiguous { first_slot: 0, arity: n } if n == arity))));
+        }
+        for arity in [1, 2] {
+            let (binding, chunk) = program
+                .code
+                .iter()
+                .flat_map(|code| &code.instructions)
+                .filter_map(|i| {
+                    if let Instruction::Rec(bs) = i {
+                        Some(bs)
+                    } else {
+                        None
+                    }
+                })
+                .flatten()
+                .find_map(|b| {
+                    let code = &program.code[b.multi.map_or(b.code, |(_, multi)| multi)];
+                    (code.arity == arity).then_some((b, code))
+                })
+                .unwrap();
+            assert!(chunk.instructions.iter().any(|i| matches!(i, Instruction::JumpLoop(jump)
+                if jump.target == 0 &&
+                matches!(jump.params, LoopParams::Contiguous { first_slot, arity: n } if n == arity && first_slot == binding.captures.len()))));
+        }
+        let mut vm = crate::vm::vm::Vm::new(program);
+        assert_eq!(vm.run(&DefId("loops.main".into()), &[]).unwrap(), 70);
+    }
+
+    #[test]
+    fn unused_curried_parameter_is_evaluated_and_has_no_capture_slot() {
+        let source = r#"(module sparse)
+            (define (loop unused n) (if (int= n 0) 7 (loop (/ 4 (- n 1)) (- n 1))))
+            (define (main args) (loop 99 5))"#;
+        let program = source_program(source);
+        assert!(program.code.iter().flat_map(|code| &code.instructions).any(|i|
+            matches!(i, Instruction::JumpLoop(jump) if
+                matches!(&jump.params, LoopParams::Mapped { slots, temporaries: 1 } if slots == &[None, Some(0)]))));
+        let mut vm = crate::vm::vm::Vm::new(program);
+        let err = vm.run(&DefId("sparse.main".into()), &[]).unwrap_err();
+        assert_eq!(err.message, "division by zero");
+        let start = source.find("(/ 4 (- n 1))").unwrap();
+        assert_eq!(err.span, Span::new(0, start, start + "(/ 4 (- n 1))".len()));
+    }
+
+    #[test]
+    fn trapping_arguments_preserve_the_next_evaluations_cancellation_phase() {
+        use crate::vm::{heap::Value, vm::Vm};
+        use std::sync::{atomic::AtomicBool, Arc};
+        let source = r#"(module budget)
+            (define (f n acc) (if (int= n 0) acc (f (- n 1) (/ 4 (- n 1)))))
+            (define (spin n) (spin (+ n 1)))
+            (define (main args) (f 5 0))"#;
+        let program = source_program(source);
+        let mut polls = vec![];
+        for fuel in [None, Some(10_000)] {
+            let mut vm = Vm::new(program.clone());
+            vm.fuel = fuel;
+            let trap = vm.run(&DefId("budget.main".into()), &[]).unwrap_err();
+            let expr = "(/ 4 (- n 1))";
+            let start = source.find(expr).unwrap();
+            assert_eq!(trap.message, "division by zero");
+            assert_eq!(trap.span, Span::new(0, start, start + expr.len()));
+            vm.cancel = Some(Arc::new(AtomicBool::new(true)));
+            vm.fuel = Some(2048);
+            let spin = vm.global(&DefId("budget.spin".into())).unwrap();
+            let trap = vm.call(spin, Value::Int(0)).unwrap_err();
+            assert_eq!(trap.message, "execution interrupted");
+            let start = source.find("(spin (+ n 1))").unwrap() + 1;
+            assert_eq!(trap.span, Span::new(0, start, start + "spin".len()));
+            polls.push(vm.fuel);
+        }
+        assert_eq!(polls[0], polls[1]);
+    }
 }
 
 /// Compile one definition of a verified program into a reclaimable arena.
@@ -876,6 +1244,7 @@ pub(crate) fn compile_live_verified(
         }
     }
     let mut compiler = Compiler {
+        loop_bodies: vec![],
         closures: BTreeMap::new(),
         capture_meta: BTreeMap::new(),
         metadata: vec![],
@@ -888,7 +1257,7 @@ pub(crate) fn compile_live_verified(
         globals: generation.definitions.clone(),
     };
     capture_metadata(&def.body, &mut BTreeMap::new(), &mut compiler.capture_meta);
-    let entry = compiler.function(&def.body, &[], None);
+    let entry = compiler.definition(def);
     compiler.metadata[entry] = (def.span, vec![]);
     // Allocate all IDs before rewriting cross-chunk references, including reused slots.
     let ids: Vec<_> = compiler
@@ -907,6 +1276,9 @@ pub(crate) fn compile_live_verified(
         })
         .collect();
     for (index, mut code) in compiler.code.into_iter().enumerate() {
+        if let Some(entry) = &mut code.loop_entry {
+            entry.initializer = ids[entry.initializer].0 as usize;
+        }
         for instruction in &mut code.instructions {
             match instruction {
                 Instruction::Closure { code, multi, .. } => {
@@ -1044,6 +1416,59 @@ fn capture_metadata(
 #[cfg(test)]
 mod live_capture_tests {
     use super::*;
+
+    #[test]
+    fn retained_partial_dispatches_its_named_recursion_in_the_call_generation() {
+        use crate::vm::{heap::Value, vm::Vm};
+        use std::rc::Rc;
+        let old =
+            "(module pinned) (define (loop n acc) (if (int= n 0) acc (loop (- n 1) (+ acc 2))))";
+        // Same curried signature, but the new first stage has observable work.
+        let new =
+            "(module pinned) (define (loop n) (let [base (+ n 100)] (fn [acc] (+ base acc))))";
+        let id = DefId("pinned.loop".into());
+        let global = GlobalId(0);
+        let mut generation = GenTable {
+            names: vec![id.clone()],
+            definitions: BTreeMap::from([(id.clone(), global)]),
+            code: vec![0],
+        };
+        let mut store = CodeStore::default();
+        let mut publish = |source: &str, revision, gen_table: &mut GenTable| {
+            let r = crate::resolve::resolve_source(source).unwrap();
+            let core = crate::types::infer::infer(&r).unwrap();
+            let def = core.defs.iter().find(|d| d.id == id).unwrap();
+            let (entry, _) = compile_live(
+                &core,
+                def,
+                RevisionId(revision),
+                Some(id.clone()),
+                gen_table,
+                &mut store,
+            )
+            .unwrap();
+            gen_table.code[global.0 as usize] = entry.0 as usize;
+            store.clone()
+        };
+        let first = publish(old, 1, &mut generation);
+        let mut vm = Vm::new_live(first.clone(), Rc::new(generation.clone()));
+        vm.install_live(
+            first,
+            Rc::new(generation.clone()),
+            BTreeSet::from([id.clone()]),
+        );
+        vm.initialize_def(&id).unwrap();
+        let named = vm.global(&id).unwrap();
+        let partial = vm.call(named, Value::Int(2)).unwrap();
+        assert_eq!(vm.call(partial, Value::Int(10)).unwrap(), Value::Int(14));
+        vm.set_live_roots(vec![partial]);
+        let second = publish(new, 2, &mut generation);
+        vm.install_live(second, Rc::new(generation), BTreeSet::from([id.clone()]));
+        vm.clear_global(global);
+        vm.initialize_def(&id).unwrap();
+        // The old body first supplies (1, 12) to the newly installed loop.
+        assert_eq!(vm.call(partial, Value::Int(10)).unwrap(), Value::Int(113));
+    }
 
     #[test]
     fn public_live_compilation_verifies_before_allocating() {

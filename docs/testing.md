@@ -618,3 +618,170 @@ slowest individual case 1.544 s), without changing timeouts. Generated `.elc`
 files were removed. The six specified live modules contain none of `parser::`,
 `infer::`, `resolve_sources`, or `resolve::groups`; `info.rs` also contains no
 reader/parser calls.
+
+## Phase A2 release VM benchmarks
+
+Both columns were measured on macOS arm64 with rustc 1.91.0-nightly
+(`07d246fc6`). The baseline executable was built from `53b9988` with
+`cargo build --release`. The seven VM inputs below reconstruct the workloads
+from the slice description. Each input was emitted once with the baseline
+`emit-core --frontend seed`, then passed to both executables with `run-core`.
+The timed interval includes process launch, Core parsing and verification,
+bytecode compilation, initialization and execution. Each invocation checked
+its result and exited successfully.
+
+| Workload | Before (ms) | After (ms) | Speedup | Before RSS (MiB) | After RSS (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Tight tail loop, 5M iterations | 540.25 | 160.59 | 3.36× | 3.22 | 3.21 |
+| Collatz, 1 through 100,000 | 1,602.62 | 548.20 | 2.92× | 3.30 | 3.30 |
+| Binary tree, 20 × depth 15 | 360.47 | 253.46 | 1.42× | 10.48 | 10.52 |
+| IntMap, 50k inserts + 50k lookups | 138.52 | 130.18 | 1.06× | 18.79 | 18.80 |
+| StrMap, 50k inserts + 50k lookups | 198.22 | 187.52 | 1.06× | 20.92 | 20.92 |
+| VecBuilder + sort, 50k integers | 603.78 | 338.83 | 1.78× | 21.60 | 21.61 |
+| StrBuilder, 100k lines | 240.00 | 163.39 | 1.47× | 11.08 | 11.06 |
+| Warm `serve define-form` | 8.79 | 7.36 | 1.19× | 289.88 | 289.28 |
+| Warm `serve load-module` | 9.05 | 7.35 | 1.23× | 289.88 | 289.28 |
+| Warm `fmt --check`, all 52 source files | 3,328.06 | 2,280.52 | 1.46× | 45.38 | 45.39 |
+
+The time and RSS columns report independent medians. Each Core input used six
+pairs of fresh processes, alternating which binary ran first. The formatter
+used three pairs after one invocation per build warmed its own artifact cache
+for the same 52 files. RSS is the macOS `wait4` process high-water mark in MiB.
+
+Each build started three self-hosted `serve --stdio` processes, each with a
+fresh artifact cache. After a `status` request and an initial definition in
+module `user`, each process handled seven synchronous edits of each kind.
+The edits changed the integer literal in `(define (f x) (+ x N))`.
+Every response returned `ok`. The table gives the median of 21 round trips
+per method and the median peak RSS of the three server processes.
+
+Both numerical loops exceeded the 2.5× target. Before and after peak RSS
+ranges overlapped on every workload. The largest median increase among the
+seven Core inputs was 0.03 MiB for the binary tree. A separate
+in-process run measured the VM heap directly. Sort peak heap payload fell
+from 10,879,056 to 10,667,808 bytes and collections fell from 907 to 726.
+Tree and StrMap retained identical peak heap sizes and collection counts
+across builds (5,252,400 bytes and 139 collections for tree, 9,159,670 bytes
+and 196 collections for StrMap). An additional untimed sort check verified
+all 50,000 output positions on both binaries.
+
+<details>
+<summary>VM input sources and reproduction commands</summary>
+
+Save each module below as a separate file named for its module. From the
+repository root, set `baseline` and `optimized` to the paths of the two
+release executables and `inputs` to the directory containing these files.
+A mismatched checksum makes `run-core` exit with status 1.
+
+```sh
+for input in "$inputs"/*.gneiss; do
+  core="${input%.gneiss}.core"
+  "$baseline" emit-core --frontend seed --sysroot "$PWD" "$input" > "$core" || exit 1
+  for binary in "$baseline" "$optimized"; do
+    "$binary" run-core "$core" || exit 1
+  done
+done
+```
+
+```scheme
+(module loop)
+
+(define (work ignored)
+  (define (loop i acc)
+    (if (int= i 0) acc (loop (- i 1) (+ acc (mod i 97)))))
+  (loop 5000000 0))
+(decl main : [String] -> Int)
+(define (main args) (if (int= (work args) 239998917) 0 1))
+
+(module collatz)
+
+(define (work ignored)
+  (define (steps n count)
+    (if (int= n 1) count
+      (steps (if (int= (mod n 2) 0) (/ n 2) (+ (* 3 n) 1)) (+ count 1))))
+  (define (loop i total)
+    (if (int= i 0) total (loop (- i 1) (+ total (steps i 0)))))
+  (loop 100000 0))
+(decl main : [String] -> Int)
+(define (main args) (if (int= (work args) 10753840) 0 1))
+
+(module tree)
+(define-type Tree Leaf (Node Tree Tree))
+(define (tree depth)
+  (if (int= depth 0) Leaf (Node (tree (- depth 1)) (tree (- depth 1)))))
+(define (count tree)
+  (match tree [Leaf 1] [(Node left right) (+ 1 (+ (count left) (count right)))]))
+
+(define (work ignored)
+  (define (loop i total)
+    (if (int= i 0) total (loop (- i 1) (+ total (count (tree 15))))))
+  (loop 20 0))
+(decl main : [String] -> Int)
+(define (main args) (if (int= (work args) 1310700) 0 1))
+
+(module intmap)
+
+(define (work ignored)
+  (define (build i m)
+    (if (int= i 0) m (build (- i 1) (int-map-insert i i m))))
+  (define (lookup i m total)
+    (if (int= i 0) total
+      (match (int-map-get i m)
+        [None (panic "missing")] [(Some v) (lookup (- i 1) m (+ total v))])))
+  (lookup 50000 (build 50000 int-map-empty) 0))
+(decl main : [String] -> Int)
+(define (main args) (if (int= (work args) 1250025000) 0 1))
+
+(module strmap)
+
+(define (work ignored)
+  (define (build i m)
+    (if (int= i 0) m (build (- i 1) (str-map-insert (int->str i) i m))))
+  (define (lookup i m total)
+    (if (int= i 0) total
+      (match (str-map-get (int->str i) m)
+        [None (panic "missing")] [(Some v) (lookup (- i 1) m (+ total v))])))
+  (lookup 50000 (build 50000 str-map-empty) 0))
+(decl main : [String] -> Int)
+(define (main args) (if (int= (work args) 1250025000) 0 1))
+
+(module vec)
+(import gneiss.vec as vec)
+(define (work ignored)
+  (define (build i acc)
+    (if (int= i 0) (vec.builder-finish acc)
+      (build (- i 1) (vec.builder-push i acc))))
+  (let [sorted (vec.sort-ints (build 50000 vec.builder-empty))]
+    (+ (vec-get 0 sorted) (vec-get 49999 sorted))))
+(decl main : [String] -> Int)
+(define (main args) (if (int= (work args) 50001) 0 1))
+
+(module str)
+(import gneiss.str as str)
+(define (work ignored)
+  (define (build i acc)
+    (if (int= i 0) (str-byte-len (str.builder-finish acc))
+      (build (- i 1) (str.builder-push-line "hello" acc))))
+  (build 100000 str.builder-empty))
+(decl main : [String] -> Int)
+(define (main args) (if (int= (work args) 600000) 0 1))
+
+```
+
+</details>
+
+### A2 verification and timing audit
+
+The formal-required suite passed 512 tests. The eight new VM tests took
+at most 7 ms each in the debug test profile. They compare exact trap spans,
+fuel and cancellation boundaries, and cover retained partials, parameter
+layout, dead temporary roots and both collection thresholds.
+
+With default test parallelism, 69 existing tests exceeded two seconds.
+The two bootstrap tests share the three-generation build and self-check
+(49.72 s maximum). Graph/project, info/registry and protocol/repair tests
+include waits for shared harness initialization (6.39, 25.67 and 29.47 s
+maxima). The remaining flagged tests exercise Box 1 compilation, real CLI
+and project startup, compiler/stdlib entry graphs, or server edits and
+restart. These cases retain their distinct end-to-end coverage. No timing
+threshold or existing behavior assertion was relaxed.

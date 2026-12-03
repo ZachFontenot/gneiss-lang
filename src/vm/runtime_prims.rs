@@ -15,7 +15,7 @@ impl Vm {
             Err(self.trap("expected Int"))
         }
     }
-    fn bool_value(&self, v: &Value) -> RuntimeResult<bool> {
+    pub(super) fn bool_value(&self, v: &Value) -> RuntimeResult<bool> {
         if let Value::Bool(n) = v {
             Ok(*n)
         } else {
@@ -29,7 +29,7 @@ impl Vm {
             Err(self.trap("expected Char"))
         }
     }
-    fn vec_ref(&self, v: &Value) -> RuntimeResult<&Vec<Value>> {
+    pub(super) fn vec_ref(&self, v: &Value) -> RuntimeResult<&Vec<Value>> {
         if let Value::Heap(id) = v {
             if let Object::Vector(xs) = self.heap.get(*id) {
                 return Ok(xs);
@@ -43,7 +43,7 @@ impl Vm {
     pub fn string_value(&self, v: &Value) -> RuntimeResult<String> {
         Ok(self.str_ref(v)?.to_owned())
     }
-    fn str_ref(&self, v: &Value) -> RuntimeResult<&str> {
+    pub(super) fn str_ref(&self, v: &Value) -> RuntimeResult<&str> {
         if let Value::Heap(id) = v {
             if let Object::String(s) = self.heap.get(*id) {
                 return Ok(s);
@@ -91,28 +91,64 @@ impl Vm {
             Ok((a as usize, b as usize))
         }
     }
+    #[inline]
+    pub(super) fn checked_int(
+        &self,
+        left: &Value,
+        right: &Value,
+        operation: impl FnOnce(i64, i64) -> Option<i64>,
+        divisor: bool,
+    ) -> RuntimeResult<Value> {
+        let x = self.int_value(left)?;
+        let y = self.int_value(right)?;
+        operation(x, y).map(Value::Int).ok_or_else(|| {
+            self.trap(if divisor && y == 0 {
+                "division by zero"
+            } else {
+                "Int overflow"
+            })
+        })
+    }
+    #[inline]
+    pub(super) fn compare_int(
+        &self,
+        left: &Value,
+        right: &Value,
+        operation: impl FnOnce(i64, i64) -> bool,
+    ) -> RuntimeResult<Value> {
+        Ok(Value::Bool(operation(
+            self.int_value(left)?,
+            self.int_value(right)?,
+        )))
+    }
+    #[inline]
+    pub(super) fn vec_index(&self, index: &Value, vector: &Value) -> RuntimeResult<Option<Value>> {
+        let i = usize::try_from(self.int_value(index)?).unwrap_or(usize::MAX);
+        Ok(self.vec_ref(vector)?.get(i).copied())
+    }
+    #[inline]
+    pub(super) fn vec_get(&self, index: &Value, vector: &Value) -> RuntimeResult<Value> {
+        self.vec_index(index, vector)?
+            .ok_or_else(|| self.trap("vector index out of bounds"))
+    }
+    #[inline]
+    pub(super) fn str_byte_at(&self, index: &Value, string: &Value) -> RuntimeResult<Value> {
+        let i = usize::try_from(self.int_value(index)?).unwrap_or(usize::MAX);
+        self.str_ref(string)?
+            .as_bytes()
+            .get(i)
+            .map(|byte| Value::Int(i64::from(*byte)))
+            .ok_or_else(|| self.trap("string byte index out of bounds"))
+    }
     pub(crate) fn primitive(&mut self, op: PrimId, a: &[Value]) -> RuntimeResult<Value> {
         use PrimId::*;
         use Value as V;
         Ok(match op {
-            Add | Sub | Mul | Div | Mod => {
-                let x = self.int_value(&a[0])?;
-                let y = self.int_value(&a[1])?;
-                let n = match op {
-                    Add => x.checked_add(y),
-                    Sub => x.checked_sub(y),
-                    Mul => x.checked_mul(y),
-                    Div => x.checked_div(y),
-                    _ => x.checked_rem(y),
-                };
-                V::Int(n.ok_or_else(|| {
-                    self.trap(if y == 0 && matches!(op, Div | Mod) {
-                        "division by zero"
-                    } else {
-                        "Int overflow"
-                    })
-                })?)
-            }
+            Add => self.checked_int(&a[0], &a[1], i64::checked_add, false)?,
+            Sub => self.checked_int(&a[0], &a[1], i64::checked_sub, false)?,
+            Mul => self.checked_int(&a[0], &a[1], i64::checked_mul, false)?,
+            Div => self.checked_int(&a[0], &a[1], i64::checked_div, true)?,
+            Mod => self.checked_int(&a[0], &a[1], i64::checked_rem, true)?,
             BitAnd => V::Int(self.int_value(&a[0])? & self.int_value(&a[1])?),
             BitOr => V::Int(self.int_value(&a[0])? | self.int_value(&a[1])?),
             BitXor => V::Int(self.int_value(&a[0])? ^ self.int_value(&a[1])?),
@@ -137,17 +173,11 @@ impl Vm {
                     .checked_neg()
                     .ok_or_else(|| self.trap("Int overflow"))?,
             ),
-            IntEq | IntLt | IntLe | IntGt | IntGe => {
-                let x = self.int_value(&a[0])?;
-                let y = self.int_value(&a[1])?;
-                V::Bool(match op {
-                    IntEq => x == y,
-                    IntLt => x < y,
-                    IntLe => x <= y,
-                    IntGt => x > y,
-                    _ => x >= y,
-                })
-            }
+            IntEq => self.compare_int(&a[0], &a[1], |x, y| x == y)?,
+            IntLt => self.compare_int(&a[0], &a[1], |x, y| x < y)?,
+            IntLe => self.compare_int(&a[0], &a[1], |x, y| x <= y)?,
+            IntGt => self.compare_int(&a[0], &a[1], |x, y| x > y)?,
+            IntGe => self.compare_int(&a[0], &a[1], |x, y| x >= y)?,
             IntToStr => {
                 let s = self.int_value(&a[0])?.to_string();
                 self.string(s)
@@ -179,16 +209,7 @@ impl Vm {
                 self.string(s)
             }
             StrByteLen => V::Int(self.str_ref(&a[0])?.len() as i64),
-            StrByteAt => {
-                let i = self.int_value(&a[0])?;
-                let s = self.str_ref(&a[1])?;
-                V::Int(
-                    *s.as_bytes()
-                        .get(usize::try_from(i).unwrap_or(usize::MAX))
-                        .ok_or_else(|| self.trap("string byte index out of bounds"))?
-                        as i64,
-                )
-            }
+            StrByteAt => self.str_byte_at(&a[0], &a[1])?,
             StrSliceBytes => {
                 let s = self.str_ref(&a[2])?;
                 let (i, j) =
@@ -212,14 +233,10 @@ impl Vm {
                 self.string(s)
             }
             VecLen => V::Int(self.vec_ref(&a[0])?.len() as i64),
-            VecGet | VecGetOpt => {
-                let i = usize::try_from(self.int_value(&a[0])?).unwrap_or(usize::MAX);
-                let v = self.vec_ref(&a[1])?.get(i).copied();
-                if op == VecGetOpt {
-                    self.option(v)
-                } else {
-                    v.ok_or_else(|| self.trap("vector index out of bounds"))?
-                }
+            VecGet => self.vec_get(&a[0], &a[1])?,
+            VecGetOpt => {
+                let value = self.vec_index(&a[0], &a[1])?;
+                self.option(value)
             }
             VecPush => {
                 let source = self.vec_ref(&a[1])?;
