@@ -344,10 +344,14 @@ impl Vm {
                     text.push('\n');
                 }
                 if op == IoEprintln {
-                    self.stderr.push_str(&text);
+                    if self.host_io.capture_in_vm_buffer() {
+                        self.stderr.push_str(&text);
+                    }
                     self.host_io.write_stderr(&text).map_err(|e| self.trap(e))?;
                 } else {
-                    self.stdout.push_str(&text);
+                    if self.host_io.capture_in_vm_buffer() {
+                        self.stdout.push_str(&text);
+                    }
                     self.host_io.write_stdout(&text).map_err(|e| self.trap(e))?;
                 }
                 V::Unit

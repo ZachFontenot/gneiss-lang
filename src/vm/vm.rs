@@ -38,9 +38,20 @@ enum Frame {
     Byte(CallFrame),
     Native(NativeFrame),
 }
+/// An in-process host may request a view of the live heap at a GC-safe
+/// instruction boundary (after primitive argument slices return to the VM).
+#[derive(Clone)]
+pub(crate) struct HostAccess {
+    pub pending: Rc<std::cell::Cell<bool>>,
+    pub service: Rc<dyn Fn(&mut Vm)>,
+}
+
 #[derive(Clone)]
 pub struct Vm {
     pub code_store: CodeStore,
+    pub(crate) host_access: Option<HostAccess>,
+    /// Additional pinned handles supplied lazily at collection time.
+    pub(crate) checkpoint_roots: Option<Rc<dyn Fn() -> Vec<Value>>>,
     live_mode: bool,
     live_roots: Vec<Value>,
     evaluation_generation: Rc<GenTable>,
@@ -75,6 +86,8 @@ impl Vm {
             .collect();
         Self {
             code_store: CodeStore::default(),
+            host_access: None,
+            checkpoint_roots: None,
             live_mode: false,
             live_roots: vec![],
             evaluation_generation: Rc::new(program.generation.clone()),
@@ -155,6 +168,47 @@ impl Vm {
     }
     pub fn clear_global(&mut self, id: GlobalId) {
         self.globals[id.0 as usize] = None;
+    }
+    pub(crate) fn checkpoint_slots(&self) -> (Vec<Option<Value>>, Vec<bool>) {
+        (self.globals.clone(), self.functions.clone())
+    }
+
+    pub(crate) fn restore_slots(
+        &mut self,
+        generation: Rc<GenTable>,
+        globals: &[Option<Value>],
+        functions: &[bool],
+    ) {
+        debug_assert!(self.frames.is_empty());
+        self.function_entries.clear();
+        for (i, value) in globals.iter().enumerate() {
+            if functions[i] {
+                if let Some(v) = value {
+                    self.function_entries.insert(generation.code[i], *v);
+                }
+            }
+        }
+        self.globals = globals.to_vec();
+        self.functions = functions.to_vec();
+        self.evaluation_generation = generation.clone();
+        self.generation = generation;
+    }
+
+    /// Called only on a private publication candidate. Its initializers may
+    /// collect, so keep the suspended caller's allocations at their handles.
+    pub(crate) fn detach_evaluator(&mut self) -> Vec<Value> {
+        let mut pins = std::mem::take(&mut self.stack);
+        pins.append(&mut self.locals);
+        pins.extend(self.globals.iter().flatten().copied());
+        for frame in self.frames.drain(..) {
+            if let Frame::Native(f) = frame {
+                pins.extend([f.func, f.acc]);
+                pins.extend(f.items);
+                pins.extend(f.output);
+            }
+        }
+        self.host_access = None;
+        pins
     }
     pub fn constants(&self) -> std::collections::BTreeMap<GlobalId, Value> {
         self.globals
@@ -305,6 +359,11 @@ impl Vm {
             .collect()
     }
     pub fn collect(&mut self, pins: &[Value]) -> usize {
+        let checkpoint_roots = self
+            .checkpoint_roots
+            .as_ref()
+            .map(|trace| trace())
+            .unwrap_or_default();
         let roots = self
             .stack
             .iter()
@@ -312,6 +371,7 @@ impl Vm {
             .chain(self.globals.iter().flatten())
             .chain(self.function_entries.values())
             .chain(pins)
+            .chain(&checkpoint_roots)
             .chain(self.live_roots.iter())
             .copied()
             .chain(
@@ -339,7 +399,16 @@ impl Vm {
         // arena at every initializer/eval would make loading N definitions
         // quadratic in the number of compiled chunks.
         let mut live_code: Option<(usize, Rc<Code>)> = None;
-        while !self.frames.is_empty() {
+        let host = self.host_access.clone();
+        loop {
+            if let Some(host) = &host {
+                if host.pending.replace(false) {
+                    (host.service)(self);
+                }
+            }
+            if self.frames.is_empty() {
+                break;
+            }
             if let Some(fuel) = &mut self.fuel {
                 if *fuel == 0 {
                     return Err(self.trap("execution fuel exhausted"));

@@ -2,6 +2,7 @@
 mod analysis;
 mod formatter;
 pub mod frontend;
+pub mod kernel;
 pub use frontend::*;
 pub mod protocol;
 mod protocol_encode;
@@ -116,8 +117,26 @@ impl LiveSession {
         sources: BTreeMap<String, String>,
         frontend: Rc<dyn Frontend>,
     ) -> Result<Self> {
+        let mut session = Self::empty(frontend);
+        match session.publish(sources) {
+            PublishOutcome::Published { .. } => Ok(session),
+            PublishOutcome::Rejected { diagnostic } => Err(diagnostic),
+            PublishOutcome::NeedsRepair { conditions, .. } => {
+                let diagnostic = conditions
+                    .into_iter()
+                    .find_map(|c| match c {
+                        Condition::CompileError { diagnostic } => Some(diagnostic),
+                        _ => None,
+                    })
+                    .expect("initial load has no retained obstacles");
+                Err(diagnostic)
+            }
+        }
+    }
+
+    fn empty(frontend: Rc<dyn Frontend>) -> Self {
         let table = Rc::new(GenTable::default());
-        let mut session = Self {
+        Self {
             active_gen: Rc::new(Generation {
                 id: GenId(0),
                 table: table.clone(),
@@ -149,20 +168,6 @@ impl LiveSession {
             sysroot: None,
             cache_disabled: false,
             formatter: Rc::new(std::cell::RefCell::new(None)),
-        };
-        match session.publish(sources) {
-            PublishOutcome::Published { .. } => Ok(session),
-            PublishOutcome::Rejected { diagnostic } => Err(diagnostic),
-            PublishOutcome::NeedsRepair { conditions, .. } => {
-                let diagnostic = conditions
-                    .into_iter()
-                    .find_map(|c| match c {
-                        Condition::CompileError { diagnostic } => Some(diagnostic),
-                        _ => None,
-                    })
-                    .expect("initial load has no retained obstacles");
-                Err(diagnostic)
-            }
         }
     }
     /// Select the module used by eval when no module is supplied. Initially this
@@ -544,7 +549,6 @@ impl LiveSession {
             ));
         }
         let span = forms[0].span;
-        let eval_id = DefId(format!("$eval.{}", self.next_snapshot));
         let mut root_schemes = BTreeMap::new();
         let mut globals: BTreeMap<_, _> = self
             .core
@@ -582,31 +586,71 @@ impl LiveSession {
                 "eval frontend must return one definition",
             ));
         }
-        let mut def = inferred.defs.remove(0);
-        def.id = eval_id;
+        self.eval_definition(
+            inferred.defs.remove(0),
+            span,
+            root_ids,
+            Some(expr_source),
+            bind_root,
+            check_only,
+        )
+    }
+
+    // Both source eval and the verified-Core kernel enter the live heap here.
+    fn eval_definition(
+        &mut self,
+        mut def: CoreDef,
+        span: Span,
+        root_ids: BTreeMap<DefId, LiveRoot>,
+        expr_source: Option<&str>,
+        bind_root: Option<&str>,
+        check_only: bool,
+    ) -> Result<EvalOutput> {
+        def.id = DefId(format!("$eval.{}", self.next_snapshot));
+        let file_id = span.file_id;
         let result_ty = def.scheme.body.clone();
-        root_ids.retain(|id, _| {
-            def.deps
-                .iter()
-                .any(|dep| matches!(dep, DepRef::Def { id: target, .. } if target == id))
-        });
+        let mut root_params = BTreeMap::new();
+        for dep in &def.deps {
+            if let DepRef::Def {
+                id,
+                expected_scheme,
+            } = dep
+            {
+                if let Some(root) = root_ids.get(id) {
+                    let mut vars = BTreeSet::new();
+                    crate::types::lower::free(&root.ty, &mut vars);
+                    let scheme = TypeScheme {
+                        vars: vars.into_iter().collect(),
+                        body: root.ty.clone(),
+                    };
+                    if !compatible_schemes(&scheme, expected_scheme)
+                        || root_params.insert(id.clone(), expected_scheme).is_some()
+                    {
+                        return Err(Diagnostic::new(
+                            span,
+                            "mismatched or duplicate live root dependency",
+                        ));
+                    }
+                }
+            }
+        }
         // Root references become lexical parameters. Returned closures capture
         // actual values, rather than temporary globals or source re-evaluation.
-        let mut max_local = 0;
+        let mut max_local = 0u64;
         walk_expr(&mut def.body, &mut |e| match e {
             CoreExpr::Local { id, .. }
             | CoreExpr::Lam { param: id, .. }
-            | CoreExpr::Let { id, .. } => max_local = max_local.max(id.0 + 1),
+            | CoreExpr::Let { id, .. } => max_local = max_local.max(u64::from(id.0) + 1),
             CoreExpr::LetRec { bindings, .. } => {
                 for b in bindings {
-                    max_local = max_local.max(b.id.0 + 1);
+                    max_local = max_local.max(u64::from(b.id.0) + 1);
                 }
             }
             CoreExpr::Case { arms, .. } => {
                 for arm in arms {
                     if let CoreCaseArm::Ctor { binders, .. } = arm {
                         for (id, _) in binders {
-                            max_local = max_local.max(id.0 + 1);
+                            max_local = max_local.max(u64::from(id.0) + 1);
                         }
                     }
                 }
@@ -615,12 +659,18 @@ impl LiveSession {
         });
         let mut parameters = Vec::<(CoreType, Value)>::new();
         let mut instances = BTreeMap::new();
+        let mut invalid_root = None;
         walk_expr(&mut def.body, &mut |e| {
             if let CoreExpr::Global { id, ty_args, span } = e {
-                if let Some(root) = root_ids.get(id) {
+                if let (Some(root), Some(scheme)) = (root_ids.get(id), root_params.get(id)) {
+                    if scheme.vars.len() != ty_args.len()
+                        || max_local + parameters.len() as u64 > u64::from(u32::MAX)
+                    {
+                        invalid_root = Some(*span);
+                        return;
+                    }
                     let key = (id.clone(), ty_args.clone());
                     let index = *instances.entry(key).or_insert_with(|| {
-                        let scheme = &globals[id];
                         let substitutions = scheme
                             .vars
                             .iter()
@@ -633,16 +683,26 @@ impl LiveSession {
                         index
                     });
                     *e = CoreExpr::Local {
-                        id: LocalId(max_local + index as u32),
+                        id: LocalId((max_local + index as u64) as u32),
                         ty_args: vec![],
                         span: *span,
                     };
                 }
             }
         });
+        if let Some(at) = invalid_root {
+            return Err(Diagnostic::new(
+                at,
+                "invalid live root instantiation or local ID overflow",
+            ));
+        }
+        let used_roots: BTreeSet<_> = instances.keys().map(|(id, _)| id).collect();
+        if used_roots.len() != root_params.len() {
+            return Err(Diagnostic::new(span, "unused live root dependency"));
+        }
         for (index, (ty, _)) in parameters.iter().enumerate().rev() {
             def.body = CoreExpr::Lam {
-                param: LocalId(max_local + index as u32),
+                param: LocalId((max_local + index as u64) as u32),
                 param_ty: ty.clone(),
                 body: Box::new(def.body),
                 span,
@@ -687,13 +747,15 @@ impl LiveSession {
         }
         let snapshot = SnapshotId(self.next_snapshot);
         let mut files = BTreeMap::new();
-        files.insert(
-            file_id,
-            resolve::SourceFile {
-                path: "<eval>".into(),
-                text: expr_source.into(),
-            },
-        );
+        if let Some(source) = expr_source {
+            files.insert(
+                file_id,
+                resolve::SourceFile {
+                    path: "<eval>".into(),
+                    text: source.into(),
+                },
+            );
+        }
         self.snapshots.insert(
             snapshot,
             SourceSnapshot {

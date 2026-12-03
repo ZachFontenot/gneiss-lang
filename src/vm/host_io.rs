@@ -8,6 +8,9 @@ pub enum HostError {
 }
 
 pub trait HostIo {
+    fn capture_in_vm_buffer(&self) -> bool {
+        true
+    }
     fn read_file(&self, path: &str) -> Result<String, HostError>;
     fn write_file(&self, path: &str, contents: &str) -> Result<(), HostError>;
     fn is_file(&self, path: &str) -> Result<bool, HostError>;

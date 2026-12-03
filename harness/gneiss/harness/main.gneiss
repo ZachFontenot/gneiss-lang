@@ -1,0 +1,66 @@
+(module gneiss.harness.main)
+(export init-state handle-request refresh-user-view)
+
+; The prototype state is the last canonical User VM summary.
+(decl init-state : String)
+(define init-state "")
+
+(decl rpc : String -> String)
+(define (rpc frame)
+  (io-print frame)
+  (match (io-read-line ())
+    [(Some reply) reply]
+    [None (panic "missing kernel response")]))
+
+; The kernel calls this on the restored state after switch, pop, or rollback.
+(decl refresh-user-view : String -> String)
+(define (refresh-user-view state) (rpc "(kreq user-summary)"))
+
+; Rust validates the frame. Scan only the three header tokens; the argument
+; suffix can carry an entire quoted Core program and stays opaque here.
+(define (skip-space index text)
+  (if (and (int< index (str-byte-len text)) (int<= (str-byte-at index text) 32))
+    (skip-space (+ index 1) text)
+    index))
+(define (token-end index text)
+  (cond
+    [(int>= index (str-byte-len text)) index]
+    [(int<= (str-byte-at index text) 32) index]
+    [(int= (str-byte-at index text) 41) index]
+    [:else (token-end (+ index 1) text)]))
+
+(define (response id body)
+  (str-concat "(res " (str-concat id (str-concat " " (str-concat body ")")))))
+
+(define (wire-body reply)
+  (if (str= "(kok" (str-slice-bytes 0 4 reply))
+    (str-concat "(ok" (str-slice-bytes 4 (str-byte-len reply) reply))
+    (str-concat "(err" (str-slice-bytes 5 (str-byte-len reply) reply))))
+
+(define (kernel-op op)
+  (match op
+    ["eval" "eval-live"]
+    [(or "define-form" "stage-user") "stage-and-commit \"user\""]
+    [(or "harness-edit" "stage-harness") "stage-and-commit \"harness\""]
+    ["status" "user-summary"]
+    [_ op]))
+
+(decl handle-request : String -> String -> String -> Pair String [String])
+(define (handle-request state channel line)
+  (let [start (skip-space 0 line)
+        req-start (skip-space (+ start 1) line)
+        id-start (skip-space (token-end req-start line) line)
+        id-end (token-end id-start line)
+        id (str-slice-bytes id-start id-end line)
+        op-start (skip-space id-end line)
+        op-end (token-end op-start line)
+        op (str-slice-bytes op-start op-end line)
+        suffix (str-slice-bytes op-end (str-byte-len line) line)]
+    (match op
+      [(or "version" "ping") (Pair state [(response id "(ok \"pong-A\")")])]
+      ["echo" (Pair state [(response id (str-concat "(ok" suffix))])]
+      [_
+        (let [reply (rpc
+                      (str-concat "(kreq " (str-concat (kernel-op op) suffix)))
+              next-state (if (str= op "status") reply state)]
+          (Pair next-state [(response id (wire-body reply))]))])))
