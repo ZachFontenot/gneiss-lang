@@ -1,6 +1,32 @@
 //! Immutable AVL trees. Updates copy only the search path; snapshots share subtrees.
 use std::{borrow::Borrow, cmp::Ordering, rc::Rc};
 
+/// A borrowed physical node for GC tracing. Its identity is valid while a map
+/// snapshot owns the node. Child references allow traversal to skip shared trees.
+pub(super) struct MapNode<'a, K, V> {
+    pub(super) id: usize,
+    pub(super) left: &'a PersistentMap<K, V>,
+    pub(super) right: &'a PersistentMap<K, V>,
+    pub(super) value: &'a V,
+    pub(super) bytes: usize,
+}
+
+pub(super) trait MapKey {
+    fn buffer_bytes(&self) -> usize;
+}
+
+impl MapKey for i64 {
+    fn buffer_bytes(&self) -> usize {
+        0
+    }
+}
+
+impl MapKey for String {
+    fn buffer_bytes(&self) -> usize {
+        self.capacity()
+    }
+}
+
 #[derive(Debug)]
 pub struct PersistentMap<K, V>(Option<Rc<Node<K, V>>>);
 
@@ -27,6 +53,23 @@ impl<K, V> Default for PersistentMap<K, V> {
 impl<K, V> PersistentMap<K, V> {
     pub fn new() -> Self {
         Self(None)
+    }
+    pub(super) fn root_id(&self) -> Option<usize> {
+        self.0.as_ref().map(|n| Rc::as_ptr(n) as usize)
+    }
+    pub(super) fn root_node(&self) -> Option<MapNode<'_, K, V>>
+    where
+        K: MapKey,
+    {
+        let node = self.0.as_ref()?;
+        Some(MapNode {
+            id: Rc::as_ptr(node) as usize,
+            left: &node.left,
+            right: &node.right,
+            value: &node.value,
+            // Rc allocates its strong and weak counters together with the node.
+            bytes: size_of::<(usize, usize, Node<K, V>)>() + node.key.buffer_bytes(),
+        })
     }
     pub fn len(&self) -> usize {
         self.0.as_ref().map_or(0, |n| n.len)
@@ -321,5 +364,22 @@ mod tests {
         assert_eq!(map.get("a"), Some(&1));
         assert_eq!(changed.get("a"), Some(&9));
         assert_eq!(changed.remove("a").get("a"), None);
+
+        let mut key = String::with_capacity(128);
+        key.push('b');
+        let capacity = key.capacity();
+        let replaced = map.insert(key, 4);
+        let before = map.root_node().unwrap();
+        let after = replaced.root_node().unwrap();
+        assert_eq!(
+            after.bytes,
+            size_of::<Node<String, i32>>() + 2 * size_of::<usize>() + capacity
+        );
+        assert_eq!(*after.value, 4);
+        assert_ne!(before.id, after.id);
+        assert_eq!(Some(before.id), clone.root_id());
+        assert_eq!(before.left.root_id(), after.left.root_id());
+        assert_eq!(before.right.root_id(), after.right.root_id());
+        assert_eq!(after.left.root_node().unwrap().left.root_id(), None);
     }
 }

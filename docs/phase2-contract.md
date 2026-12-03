@@ -11,13 +11,14 @@ Every host-facing VM primitive (`io-read-file`, `io-write-file`, `io-is-file?`, 
 
 - **`HostError::Io(String)`** — returned to Gneiss as `Err msg` for `Result`-returning primitives (`io-read-file`, `io-write-file`).
 - **`HostError::Trap(String)`** — immediately aborts evaluation with a structured VM `Trap` at the call span (e.g., capability denied or unavailable host channel).
-- Captured `vm.stdout` and `vm.stderr` buffers always accumulate per-`Vm` output regardless of `HostIo` mode (keeping cloned staging VMs isolated).
+- Each `Vm` appends output to its own `stdout` and `stderr` buffers when `HostIo::capture_in_vm_buffer()` is true. Cloned staging VMs keep separate buffers.
 
-Three built-in policies are defined:
+The standard, live, and sandbox hosts provide the following policies.
 
 | Policy | Filesystem (`read`/`write`/`is-file?`) | Stdout / Stderr | `io-read-line` | Intended Callers |
 | --- | --- | --- | --- | --- |
-| `StdHostIo` | Allowed (`std::fs`) | Streams to host stdout/stderr + captures | Reads host stdin | `gneiss run`, `gneiss run-core`, `gneiss fmt` |
+| `StdHostIo::default()` | Allowed (`std::fs`) | Streams to host stdout/stderr and captures in the VM | Reads host stdin | `gneiss fmt`, callers requesting capture |
+| `StdHostIo::streaming()` | Allowed (`std::fs`) | Streams directly to host stdout/stderr | Reads host stdin | `gneiss run`, `gneiss run-core` |
 | `LiveHostIo` | Allowed (`std::fs`) | Captures in `vm.stdout`/`vm.stderr` only | Traps cleanly (`io-read-line is unavailable in non-interactive live eval`) | `LiveSession` (`gneiss serve --stdio` / `--listen`) |
 | `SandboxHostIo` | Denied (`HostError::Trap`) | Captures in `vm.stdout`/`vm.stderr` only | Denied (`HostError::Trap`) | Compiler service VM, warm formatter VM, future compile-time macro VMs |
 

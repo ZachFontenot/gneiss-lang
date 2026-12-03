@@ -46,6 +46,9 @@ pub(crate) struct HostAccess {
     pub service: Rc<dyn Fn(&mut Vm)>,
 }
 
+const MIN_GC_OBJECTS: usize = 1024;
+const MIN_GC_BYTES: usize = 2 * 1024 * 1024;
+
 #[derive(Clone)]
 pub struct Vm {
     pub code_store: CodeStore,
@@ -73,6 +76,7 @@ pub struct Vm {
     pub max_frames: usize,
     pub max_stack: usize,
     gc_threshold: usize,
+    gc_byte_threshold: usize,
     pub(crate) span: Span,
 }
 impl Vm {
@@ -108,7 +112,8 @@ impl Vm {
             steps: 0,
             max_frames: 0,
             max_stack: 0,
-            gc_threshold: 1024,
+            gc_threshold: MIN_GC_OBJECTS,
+            gc_byte_threshold: MIN_GC_BYTES,
             span: Span::default(),
         }
     }
@@ -391,7 +396,10 @@ impl Vm {
                             .chain(f.output.iter().copied())
                     }),
             );
-        self.heap.collect(roots)
+        let freed = self.heap.collect(roots);
+        self.gc_threshold = self.heap.live().saturating_mul(2).max(MIN_GC_OBJECTS);
+        self.gc_byte_threshold = self.heap.live_bytes().saturating_mul(2).max(MIN_GC_BYTES);
+        freed
     }
     fn execute(&mut self) -> RuntimeResult<Value> {
         let program = Rc::clone(&self.program);
@@ -426,9 +434,10 @@ impl Vm {
             self.steps = self.steps.wrapping_add(1);
             self.max_frames = self.max_frames.max(self.frames.len());
             self.max_stack = self.max_stack.max(self.stack.len());
-            if self.heap.live() > self.gc_threshold {
+            if self.heap.live() > self.gc_threshold
+                || self.heap.live_bytes() > self.gc_byte_threshold
+            {
                 self.collect(&[]);
-                self.gc_threshold = (self.heap.live() * 2).max(1024);
             }
             if matches!(self.frames.last(), Some(Frame::Native(_))) {
                 self.native_step()?;
@@ -519,21 +528,18 @@ impl Vm {
                         let v = self.heap.alloc(Object::Closure {
                             code: binding.code,
                             multi: binding.multi,
-                            env: vec![],
+                            env: vec![Value::Unit; binding.captures.len()],
                         });
                         self.frame_locals_mut()[binding.slot] = v;
                     }
+                    let base = self.frame().locals_base;
                     for binding in bindings {
-                        let env = binding
-                            .captures
-                            .iter()
-                            .map(|id| self.frame_locals()[*id])
-                            .collect();
-                        let Value::Heap(id) = self.frame_locals()[binding.slot] else {
+                        let Value::Heap(id) = self.locals[base + binding.slot] else {
                             unreachable!()
                         };
-                        if let Object::Closure { env: e, .. } = self.heap.get_mut(id) {
-                            *e = env;
+                        let env = self.heap.closure_captures_mut(id);
+                        for (capture, slot) in env.iter_mut().zip(&binding.captures) {
+                            *capture = self.locals[base + *slot];
                         }
                     }
                 }

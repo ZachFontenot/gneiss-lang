@@ -120,7 +120,7 @@ fn execute() -> Result<i64, String> {
         return Ok(0);
     }
     let mut vm = Vm::new(program);
-    vm.set_host_io(Rc::new(StdHostIo));
+    vm.set_host_io(Rc::new(StdHostIo::streaming()));
     vm.run(&DefId(format!("{entry}.main")), &program_args)
         .map_err(|trap| render(Diagnostic::new(trap.span, trap.message).with_title("RUNTIME TRAP")))
 }
@@ -433,7 +433,7 @@ fn execute_fmt(mut args: impl Iterator<Item = String>) -> Result<i64, String> {
     let render = |error: Diagnostic| render_diagnostic(&error, &sources);
     let program = compile::compile(&core).map_err(render)?;
     let mut vm = Vm::new(program);
-    vm.set_host_io(Rc::new(StdHostIo));
+    vm.set_host_io(Rc::new(StdHostIo::default()));
     vm.run(&DefId("gneiss.fmt-cli.main".into()), &formatter_args)
         .map_err(|trap| render(Diagnostic::new(trap.span, trap.message).with_title("RUNTIME TRAP")))
 }
@@ -487,7 +487,7 @@ fn execute_core(command: &str, mut args: impl Iterator<Item = String>) -> Result
     };
     let program = compile::compile(&core).map_err(|error| error.to_string())?;
     let mut vm = Vm::new(program);
-    vm.set_host_io(Rc::new(StdHostIo));
+    vm.set_host_io(Rc::new(StdHostIo::streaming()));
     vm.run(&entry, &program_args)
         .map_err(|error| error.to_string())
 }

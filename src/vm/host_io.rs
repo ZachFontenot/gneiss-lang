@@ -20,13 +20,24 @@ pub trait HostIo {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-pub struct StdHostIo;
+pub struct StdHostIo {
+    streaming: bool,
+}
+impl StdHostIo {
+    /// Use process I/O without retaining a second copy of output in the VM.
+    pub fn streaming() -> Self {
+        Self { streaming: true }
+    }
+}
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LiveHostIo;
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SandboxHostIo;
 
 impl HostIo for StdHostIo {
+    fn capture_in_vm_buffer(&self) -> bool {
+        !self.streaming
+    }
     fn read_file(&self, path: &str) -> Result<String, HostError> {
         std::fs::read_to_string(path).map_err(|e| HostError::Io(e.to_string()))
     }
@@ -68,13 +79,13 @@ impl HostIo for StdHostIo {
 }
 impl HostIo for LiveHostIo {
     fn read_file(&self, path: &str) -> Result<String, HostError> {
-        StdHostIo.read_file(path)
+        StdHostIo::default().read_file(path)
     }
     fn write_file(&self, path: &str, contents: &str) -> Result<(), HostError> {
-        StdHostIo.write_file(path, contents)
+        StdHostIo::default().write_file(path, contents)
     }
     fn is_file(&self, path: &str) -> Result<bool, HostError> {
-        StdHostIo.is_file(path)
+        StdHostIo::default().is_file(path)
     }
     fn write_stdout(&self, _: &str) -> Result<(), String> {
         Ok(())

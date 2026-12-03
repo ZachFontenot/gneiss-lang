@@ -27,6 +27,7 @@ Before editing `src/vm/heap.rs`, model the handle-indexed slab heap (`slots : Ar
 ### 1.2 Rust Memory Hardening (`src/vm/heap.rs`, `src/vm/vm.rs`, `src/vm/host_io.rs`, `src/main.rs`)
 1. **Exact `live_bytes` accounting & dual GC trigger:**
    - Implement `Object::approx_bytes(&self) -> usize` (exact heap payload + wrapper size for `String`, `Vector`, `Adt`, `Closure`, `Ctor`, `Prim`, `IntMap`, `StrMap`, and slot overhead) and track `live_bytes` + `peak_live_bytes` on `Heap` following `HeapSpec.lean`.
+   - A persistent map wrapper points to a tree of shared AVL allocations. The slab represents each distinct node as a private backing slot and charges its node, reference counters, and owned string-key capacity once. A path copy adds slots only for new nodes. Backing slots participate in byte accounting and tracing. User-visible handles and live-object counts continue to describe Gneiss values. The byte measure excludes allocator and lookup-table bookkeeping, unused slab capacity and transient collector buffers.
    - In `Vm::execute`, trigger GC when **either**:
      - `self.heap.live() > self.gc_threshold` (`(live * 2).max(1024)`), **or**
      - `self.heap.live_bytes() > self.gc_byte_threshold` (`(live_bytes * 2).max(2 * 1024 * 1024)` — 2 MiB floor).
