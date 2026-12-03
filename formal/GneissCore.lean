@@ -1,3 +1,4 @@
+import GneissCore.HeapSpec
 import GneissCore.Syntax
 import GneissCore.Verify
 import GneissCore.Program

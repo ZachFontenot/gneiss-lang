@@ -1,3 +1,4 @@
+import GneissCore.HeapSpec
 import GneissCore.SoundnessExamples
 import GneissCore.SubstitutionExamples
 import GneissCore.Soundness
@@ -393,3 +394,14 @@ import GneissCore.OperationalExamples
 #print axioms GneissCore.SubstitutionExample.identity_value_generic
 #print axioms GneissCore.SubstitutionExample.retained_identity_two_instances
 #print axioms GneissCore.SubstitutionExample.open_instance_avoids_nested_capture
+
+-- Slab accounting, free-list integrity and reachable handle stability
+#print axioms GneissCore.HeapSpec.empty_wf
+#print axioms GneissCore.HeapSpec.empty_accounted
+#print axioms GneissCore.HeapSpec.alloc_wf
+#print axioms GneissCore.HeapSpec.alloc_accounted
+#print axioms GneissCore.HeapSpec.trimTrailing_wf
+#print axioms GneissCore.HeapSpec.trimTrailing_accounted
+#print axioms GneissCore.HeapSpec.collect_wf
+#print axioms GneissCore.HeapSpec.collect_accounted
+#print axioms GneissCore.HeapSpec.collect_preserves_reachable
