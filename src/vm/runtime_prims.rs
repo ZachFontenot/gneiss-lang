@@ -102,6 +102,10 @@ impl Vm {
         Err(self.trap("expected Bytes"))
     }
 
+    fn byte_value(&self, value: &Value) -> RuntimeResult<u8> {
+        u8::try_from(self.int_value(value)?).map_err(|_| self.trap("byte out of range"))
+    }
+
     fn bytes_offset(&self, value: &Value, len: usize) -> RuntimeResult<usize> {
         usize::try_from(self.int_value(value)?)
             .ok()
@@ -310,6 +314,10 @@ impl Vm {
                     .collect::<RuntimeResult<String>>()?;
                 self.string(s)
             }
+            BytesSingleton => {
+                let byte = self.byte_value(&a[0])?;
+                self.heap.alloc(Object::bytes([byte].as_slice()))
+            }
             BytesFromStr => {
                 let s = self.str_ref(&a[0])?;
                 let bytes = Object::bytes(s.as_bytes());
@@ -352,8 +360,7 @@ impl Vm {
                 V::Bool(self.bytes_view(&a[0])?.contents() == self.bytes_view(&a[1])?.contents())
             }
             BytesIndexOfByte | StrIndexOfByte => {
-                let byte = u8::try_from(self.int_value(&a[0])?)
-                    .map_err(|_| self.trap("byte out of range"))?;
+                let byte = self.byte_value(&a[0])?;
                 let contents = if op == StrIndexOfByte {
                     self.str_ref(&a[2])?.as_bytes()
                 } else {

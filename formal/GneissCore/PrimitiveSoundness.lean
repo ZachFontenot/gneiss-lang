@@ -1360,6 +1360,12 @@ private theorem primitive_ready {T : TypeEnv} {G : GlobalEnv} {vs : List Nat}
   · exact io_println_ready generation k call
   · exact io_eprintln_ready generation k call
   · exact io_read_line_ready generation k call
+  -- bytes-singleton
+  · obtain ⟨rfl, _, x, rfl, hx⟩ := mono_call_one call rfl rfl
+    obtain ⟨byte, rfl⟩ := HasTypeVal_int_canonical hx
+    apply Or.inl
+    refine ⟨_, rfl, ?_⟩
+    split <;> first | exact HasTypeVal.bytes | trivial
   -- bytes-from-str
   · obtain ⟨rfl, _, x, rfl, hx⟩ := mono_call_one call rfl rfl
     obtain ⟨s, rfl⟩ := HasTypeVal_string_canonical hx

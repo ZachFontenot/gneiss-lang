@@ -789,8 +789,8 @@ threshold or existing behavior assertion was relaxed.
 
 ## Phase A3 native string scan
 
-Reading a 5,688,890-byte file and splitting its 200,000 lines took **251.96 ms**
-with the native scan, down from **538.46 ms** at `973ba69` (**2.14× faster**).
+Reading a 5,688,890-byte file and splitting its 200,000 lines took **251.46 ms**
+with the native scan, down from **538.58 ms** at `973ba69` (**2.14× faster**).
 Both times are medians of six measurements on macOS arm64 with rustc
 1.91.0-nightly (`07d246fc6`). Each build used its own release executable and
 its own `gneiss.str`. Two warm-up pairs preceded the six measured pairs. The
@@ -823,11 +823,11 @@ includes Core verification, file I/O, splitting and validation.
           0 1))]))
 ```
 
-The formal-required debug run passed 523 tests. The six end-to-end byte tests
-took 4–71 ms each, and the two heap tests took at most 1 ms. Compiling and
-resolving the new stdlib entry through the differential harness took 0.98 s
-and 1.17 s respectively. Seventy existing tests exceeded the two-second review
+The formal-required debug run passed 525 tests. The eight end-to-end byte tests
+took 3–83 ms each, and the two heap tests took at most 1 ms. Compiling and
+resolving the new stdlib entry through the differential harness took 1.17 s
+and 1.25 s respectively. Seventy existing tests exceeded the two-second review
 threshold. They retain distinct CLI, project, server, and compiler-entry
 coverage, including shared fixture startup. The longest were the three-stage
-bootstrap and self-check (57.15 s), Stage 7 protocol and repair (30.10 s), and
-information and registry tests (26.42 s).
+bootstrap and self-check (53.25 s), Stage 7 protocol and repair (30.11 s), and
+information and registry tests (26.73 s).

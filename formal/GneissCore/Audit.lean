@@ -408,6 +408,10 @@ import GneissCore.OperationalExamples
 #print axioms GneissCore.HeapSpec.collect_accounted
 #print axioms GneissCore.HeapSpec.collect_preserves_reachable
 
+-- Binary construction accepts exactly unsigned byte values.
+#print axioms GneissCore.bytes_singleton_in_range
+#print axioms GneissCore.bytes_singleton_out_of_range
+
 -- Byte views preserve their contents and release oversized backing buffers.
 #print axioms GneissCore.bytes_slice_refinement
 #print axioms GneissCore.bytes_compact_refinement

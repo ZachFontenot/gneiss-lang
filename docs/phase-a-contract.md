@@ -10,7 +10,7 @@ This contract specifies **Phase A** — hardening the Gneiss runtime for long-ru
 2. **Formal Verification Discipline (`formal/`):**
    - Slice A1 adds a standalone Lean 4 heap-accounting & slab-shrinking model (`formal/GneissCore/HeapSpec.lean`) verified with **0 `sorry`** and **0 custom axioms** before implementing the exact algorithm in `src/vm/heap.rs`.
    - Slice A2 (`src/vm/` bytecode optimization) makes **zero** changes to `src/core/`, `src/vm/prims.rs`, `src/syntax/`, `src/resolve.rs`, `src/types/`, or `formal/`.
-   - Slice A3 formalizes `PrimType.bytes`, `Val.bytes`, all 14 new primitives, and the `BytesView` anti-leak invariant in `formal/GneissCore/` **first** (`A3-Lean`, 0 `sorry`, 0 custom axioms), then implements Rust + compiler + `stdlib/gneiss/bytes.gneiss` + `tests/formal_parity.rs` (`A3-Impl`).
+   - Slice A3 formalizes `PrimType.bytes`, `Val.bytes`, all 15 new primitives, and the `BytesView` anti-leak invariant in `formal/GneissCore/` **first** (`A3-Lean`, 0 `sorry`, 0 custom axioms), then implements Rust + compiler + `stdlib/gneiss/bytes.gneiss` + `tests/formal_parity.rs` (`A3-Impl`).
 3. **Stage 0 Bootstrap Compatibility:** `compiler/gneiss/compiler/*.gneiss`, `tools/gneiss/*.gneiss`, and Stage 0 `stdlib/gneiss/*.gneiss` (including `stdlib/gneiss/bytes.gneiss`) remain strictly Stage 0 Gneiss so `tests/bootstrap.rs` stays byte-identical.
 4. **Baseline files untouched:** Leave `examples/basic.gneiss`, `README.md`, and `examples/day01.gneiss` untouched.
 
@@ -95,6 +95,7 @@ Zero surface syntax changes (`Bytes` is a built-in `PrimType`, just like `String
 
 | Primitive | Type Signature | Behavior / Traps |
 | --- | --- | --- |
+| `bytes-singleton` | `Int -> Bytes` | Produces one octet for integers 0 through 255 inclusive. Other integers trap with `byte out of range` at the call span. |
 | `bytes-from-str` | `String -> Bytes` | UTF-8 bytes of string |
 | `bytes-to-str` | `Bytes -> Result String String` | Strict UTF-8 decode (`Ok s` or `Err msg`) |
 | `bytes-len` | `Bytes -> Int` | Byte length `>= 0` |
@@ -111,7 +112,7 @@ Zero surface syntax changes (`Bytes` is a built-in `PrimType`, just like `String
 | `io-write-bytes` | `String -> Bytes -> Result String Unit` | Binary file write (`SandboxHostIo` traps) |
 
 ### 3.3 Lean 4 Proof Obligations (`A3-Lean`)
-- Extend `formal/GneissCore/{Syntax,Primitives,Verifier,Semantics,Soundness,LiveUpdate,Audit}.lean` with `PrimType.bytes`, `Val.bytes`, and all 14 primitives.
+- Extend `formal/GneissCore/{Syntax,Primitives,Verifier,Semantics,Soundness,LiveUpdate,Audit}.lean` with `PrimType.bytes`, `Val.bytes`, and all 15 primitives.
 - Add `formal/GneissCore/BytesView.lean` proving:
   1. `viewBytes (slice b start end) == (viewBytes b).extract start end`
   2. Small-slice / `compact` post-condition: `backing.size == len` (anti-leak guarantee!)
@@ -123,17 +124,17 @@ Zero surface syntax changes (`Bytes` is a built-in `PrimType`, just like `String
   - `BytesBuilder`: `builder-empty`, `builder-push`, `builder-push-str`, `builder-push-byte`, `builder-finish` (uses `bytes-concat-many` for single-pass $O(N)$ assembly!)
   - Encodings & binary codecs: `hex-encode`, `hex-decode`, `base64-encode`, `base64-decode`, `u16-be`, `u32-be`, `u64-be`, `u16-le`, `u32-le`, `u64-le` (read/write helpers)
 - Upgrade `stdlib/gneiss/str.gneiss` (`index-of-byte`, `split-lines`, `split-char`) to use `str-index-of-byte` and re-benchmark `5d. File read + str.split-lines (200k)`.
-- Update `tests/formal_parity.rs` to verify Rust ↔ Lean agreement on all 14 new primitives + `Bytes` Core IR serialization!
+- Update `tests/formal_parity.rs` to verify Rust ↔ Lean agreement on all 15 new primitives + `Bytes` Core IR serialization!
 
 ### 3.5 Pure byte construction
 
-The fourteen operations in §3.2 leave one requirement in §3.4 unresolved.
-For example, decoding `"ff"` must produce a one-byte buffer containing 255.
-No valid UTF-8 string contains that octet. Slicing, compacting, and concatenating
-preserve the set of octets present in their input. Binary file reads can supply
-arbitrary octets, but are unavailable in sandboxed evaluation.
+The pure constructor `bytes-singleton` makes every octet available in sandboxed
+evaluation. For example, `hex-decode "ff"` produces the same one-byte buffer as
+`bytes-singleton 255`. Both `bytes-singleton -1` and `bytes-singleton 256` trap.
 
-Consequently `builder-push-byte`, `hex-decode`, `base64-decode`, and the six
-`from-u*` writers need a pure source of arbitrary octets. A checked
-`bytes-singleton : Int -> Bytes` would suffice. It requires its own Lean
-signature, semantics and preservation/progress proof before implementation.
+`builder-push-byte` accepts the same range. Hex decoding accepts either letter
+case. Base64 uses the standard RFC 4648 alphabet, requires padding in the last
+quartet when applicable, and rejects nonzero unused bits. Both decoders return
+`Err` for malformed input. The `from-u16-*` and `from-u32-*` writers encode the
+low 16 or 32 bits. The `from-u64-*` writers preserve all 64 bits, including
+the sign bit.

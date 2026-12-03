@@ -341,6 +341,7 @@ def primSignature (op : String) : Option TypeScheme :=
   | "io-is-file?" => signature 0 [s] b
   | "io-print" | "io-println" | "io-eprintln" => signature 0 [s] u
   | "io-read-line" => signature 0 [u] (opt s)
+  | "bytes-singleton" => signature 0 [i] bytes
   | "bytes-from-str" => signature 0 [s] bytes
   | "bytes-to-str" => signature 0 [bytes] (res s)
   | "bytes-len" => signature 0 [bytes] i

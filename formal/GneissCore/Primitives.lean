@@ -125,6 +125,9 @@ def evalPurePrim (op : String) (args : List RuntimeValue) : Option PrimOutcome :
     some (.val (.vec (s.toList.map (fun c => .lit (.char c)))))
   | "chars->str", [.vec values] =>
     (charsOfValues values).map (fun cs => .val (.lit (.string (String.ofList cs))))
+  | "bytes-singleton", [.lit (.int byte)] =>
+    some (if 0 ≤ byte ∧ byte ≤ 255 then .val (.bytes ⟨#[byte.toNat.toUInt8]⟩)
+      else .trap .invalidByte)
   | "bytes-from-str", [.lit (.string s)] => some (.val (.bytes s.toUTF8))
   | "bytes-to-str", [.bytes b] => some (match String.fromUTF8? b with
     | some s => .val (resultValue (.ok (.lit (.string s))))

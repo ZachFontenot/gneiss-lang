@@ -39,6 +39,13 @@ fn stdlib_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("stdlib")
 }
 
+fn resolve_entry(source: &str) -> resolve::Program {
+    let dir = TempDir::new();
+    let entry = dir.0.join("test.gneiss");
+    fs::write(&entry, source).unwrap();
+    resolve::load_with_roots(&entry, &[stdlib_root()]).unwrap()
+}
+
 fn vm(program: &resolve::Program) -> Vm {
     let core = infer::infer(program).unwrap_or_else(|e| {
         let source = &program.sources[e.span.file_id as usize];
@@ -67,11 +74,9 @@ fn run(definitions: &str, checks: &[&str]) -> Vm {
         writeln!(source, "(if {expr} () (panic \"check {i}\"))").unwrap();
     }
     source.push_str("0)");
-    let dir = TempDir::new();
-    let entry = dir.0.join("test.gneiss");
-    fs::write(&entry, source).unwrap();
-    let program = resolve::load_with_roots(&entry, &[stdlib_root()]).unwrap();
+    let program = resolve_entry(&source);
     let mut vm = vm(&program);
+    vm.set_host_io(Rc::new(SandboxHostIo));
     if let Err(trap) = vm.run(&DefId("test.main".into()), &[]) {
         if let Some(index) = trap
             .message
@@ -100,6 +105,9 @@ fn bytes_primitives_and_data_last_wrappers() {
 "#,
         &[
             "(b.is-empty? b.empty)",
+            "(int= 1 (bytes-len (bytes-singleton 0)))",
+            "(int= 0 (bytes-get 0 (bytes-singleton 0)))",
+            "(int= 255 (bytes-get 0 (bytes-singleton 255)))",
             "(int= (b.len data) 6)",
             "(int= (b.get 2 data) 169)",
             "(int= (index (b.get-opt 1 data)) 195)",
@@ -188,6 +196,10 @@ fn checked_byte_operations_trap_at_the_call() {
     }
     // An invalid byte takes precedence over an invalid start, as in indexOfByte.
     for call in [
+        "(bytes-singleton -1)",
+        "(bytes-singleton 256)",
+        "(bytes-singleton -9223372036854775808)",
+        "(bytes-singleton 9223372036854775807)",
         "(bytes-index-of-byte -1 0 data)",
         "(bytes-index-of-byte 256 3 data)",
         r#"(str-index-of-byte -1 3 "é")"#,
@@ -282,58 +294,124 @@ fn bytes_builder_contents_are_private() {
 }
 
 #[test]
-fn encoders_and_readers_accept_arbitrary_binary_input() {
-    let dir = TempDir::new();
-    let input = dir.0.join("bytes.bin");
-    fs::write(&input, [0, 0xfb, 0xff, 0xc0, 0xc1, 0xf5, 0xfe, 0x80, 0x01]).unwrap();
-    let definitions = format!(r#"(define raw (unwrap (io-read-bytes {input:?})))"#);
-    let mut checks = vec![
-        r#"(str= "00fbffc0c1f5fe8001" (b.hex-encode raw))"#.to_owned(),
-        r#"(str= "APv/wMH1/oAB" (b.base64-encode raw))"#.to_owned(),
-    ];
-    for (raw, encoded) in [
-        ("", ""),
-        ("f", "Zg=="),
-        ("fo", "Zm8="),
-        ("foo", "Zm9v"),
-        ("foob", "Zm9vYg=="),
-        ("fooba", "Zm9vYmE="),
-        ("foobar", "Zm9vYmFy"),
-    ] {
-        checks.push(format!(
-            r#"(str= "{encoded}" (b.base64-encode (b.from-str "{raw}")))"#
-        ));
+fn builder_rejects_out_of_range_octets() {
+    let program = resolve_entry(
+        r#"(module test)
+           (import gneiss.bytes as b)
+           (define (main args)
+             (let [byte (if (int= 0 (vec-len args)) -1 256)
+                   ignored (b.builder-push-byte byte b.builder-empty)]
+               0))"#,
+    );
+    let mut vm = vm(&program);
+    for args in [vec![], vec!["upper".to_owned()]] {
+        let trap = vm.run(&DefId("test.main".into()), &args).unwrap_err();
+        assert_eq!(trap.message, "byte out of range");
+        let file = &program.sources[trap.span.file_id as usize];
+        assert!(
+            file.path.ends_with("gneiss/bytes.gneiss"),
+            "{}",
+            file.path.display()
+        );
+        assert_eq!(
+            &file.text[trap.span.start as usize..trap.span.end as usize],
+            "(bytes-singleton byte)"
+        );
     }
-    let payload: [u8; 8] = [0xfb, 0xff, 0xc0, 0xc1, 0xf5, 0xfe, 0x80, 0x01];
-    for (kind, expected) in [
+}
+
+#[test]
+fn hexadecimal_and_rfc4648_base64() {
+    run(
+        r#"
+(define (base64-vector raw encoded)
+  (let [bytes (b.from-str raw)]
+    (and (str= encoded (b.base64-encode bytes))
+         (b.eq? bytes (unwrap (b.base64-decode encoded))))))
+(define (build-all i acc)
+  (if (int= i 256) (b.builder-finish acc)
+    (build-all (+ i 1) (b.builder-push-byte i acc))))
+(define all (build-all 0 b.builder-empty))
+(define (all-in-order? i)
+  (if (int= i 256) true
+    (and (int= i (b.get i all)) (all-in-order? (+ i 1)))))
+(define binary (unwrap (b.hex-decode "00aBC0c1f5FEff")))
+(define high-bits (unwrap (b.hex-decode "fbff")))
+"#,
+        &[
+            r#"(str= "" (b.hex-encode (unwrap (b.hex-decode ""))))"#,
+            r#"(str= "00abc0c1f5feff" (b.hex-encode binary))"#,
+            "(int= 255 (b.get 6 binary))",
+            "(int= 256 (b.len all))",
+            "(all-in-order? 0)",
+            "(b.eq? all (unwrap (b.hex-decode (b.hex-encode all))))",
+            "(b.eq? all (unwrap (b.base64-decode (b.base64-encode all))))",
+            r#"(error-is "odd hex length" (b.hex-decode "a"))"#,
+            r#"(error-is "invalid hex digit" (b.hex-decode "aG"))"#,
+            r#"(error-is "invalid hex digit" (b.hex-decode "é"))"#,
+            r#"(base64-vector "" "")"#,
+            r#"(base64-vector "f" "Zg==")"#,
+            r#"(base64-vector "fo" "Zm8=")"#,
+            r#"(base64-vector "foo" "Zm9v")"#,
+            r#"(base64-vector "foob" "Zm9vYg==")"#,
+            r#"(base64-vector "fooba" "Zm9vYmE=")"#,
+            r#"(base64-vector "foobar" "Zm9vYmFy")"#,
+            r#"(str= "+/8=" (b.base64-encode high-bits))"#,
+            r#"(b.eq? high-bits (unwrap (b.base64-decode "+/8=")))"#,
+            r#"(error-is "invalid base64 length" (b.base64-decode "Zg="))"#,
+            r#"(error-is "invalid base64 digit" (b.base64-decode "Zm?v"))"#,
+            r#"(error-is "invalid base64 digit" (b.base64-decode "AA A"))"#,
+            r#"(error-is "invalid base64 padding" (b.base64-decode "=AAA"))"#,
+            r#"(error-is "invalid base64 padding" (b.base64-decode "A==="))"#,
+            r#"(error-is "invalid base64 padding" (b.base64-decode "AA=A"))"#,
+            r#"(error-is "invalid base64 padding" (b.base64-decode "AA==AAAA"))"#,
+            r#"(error-is "invalid base64 padding" (b.base64-decode "AB=="))"#,
+            r#"(error-is "invalid base64 padding" (b.base64-decode "AAB="))"#,
+        ],
+    );
+}
+
+#[test]
+fn fixed_width_codecs_preserve_byte_order_and_all_64_bits() {
+    let mut checks = Vec::new();
+    for (width, value, decoded) in [
+        (16, 0x1_81fd, 0x81fd),
+        (16, -2, 65534),
+        (32, 0x1_80c0feff, 0x80c0feff),
+        (32, -2, 4294967294),
         (
-            "u16-le",
-            i64::from(u16::from_le_bytes(payload[..2].try_into().unwrap())),
+            64,
+            0xfedcba9876543210u64 as i64,
+            0xfedcba9876543210u64 as i64,
         ),
-        (
-            "u16-be",
-            i64::from(u16::from_be_bytes(payload[..2].try_into().unwrap())),
-        ),
-        (
-            "u32-le",
-            i64::from(u32::from_le_bytes(payload[..4].try_into().unwrap())),
-        ),
-        (
-            "u32-be",
-            i64::from(u32::from_be_bytes(payload[..4].try_into().unwrap())),
-        ),
-        ("u64-le", i64::from_le_bytes(payload)),
-        ("u64-be", i64::from_be_bytes(payload)),
+        (64, i64::MIN, i64::MIN),
+        (64, i64::MAX, i64::MAX),
     ] {
-        checks.push(format!("(int= {expected} (index (b.{kind} 1 raw)))"));
-        for offset in [-1, 9, i64::MAX] {
+        for order in ["le", "be"] {
+            let bytes = if order == "le" {
+                value.to_le_bytes()[..width / 8].to_vec()
+            } else {
+                value.to_be_bytes()[8 - width / 8..].to_vec()
+            };
+            let hex = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+            let kind = format!("u{width}-{order}");
             checks.push(format!(
-                "(match (b.{kind} {offset} raw) [None true] [(Some _) false])"
+                r#"(str= "{hex}" (b.hex-encode (b.from-{kind} {value})))"#
+            ));
+            checks.push(format!(
+                r#"(int= {decoded} (index (b.{kind} 1 (unwrap (b.hex-decode "ff{hex}")))))"#
+            ));
+            checks.push(format!(
+                "(int= {decoded} (index (b.{kind} 0 (b.from-{kind} {value}))))"
             ));
         }
     }
-    run(
-        &definitions,
-        &checks.iter().map(String::as_str).collect::<Vec<_>>(),
-    );
+    for kind in ["u16-be", "u16-le", "u32-be", "u32-le", "u64-be", "u64-le"] {
+        for offset in [-1, 1, i64::MAX] {
+            checks.push(format!(
+                "(match (b.{kind} {offset} (b.from-{kind} 0)) [None true] [(Some _) false])"
+            ));
+        }
+    }
+    run("", &checks.iter().map(String::as_str).collect::<Vec<_>>());
 }

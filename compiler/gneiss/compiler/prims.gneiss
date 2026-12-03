@@ -108,6 +108,7 @@
     "bit-ushr"
     "int-map-len"
     "str-map-len"
+    "bytes-singleton"
     "bytes-from-str"
     "bytes-to-str"
     "bytes-len"
@@ -176,6 +177,7 @@
       ["str<" (signature [] [s s b])]
       ["str-concat" (signature [] [s s s])]
       ["str-byte-len" (signature [] [s i])]
+      ["bytes-singleton" (signature [] [i bytes])]
       ["bytes-from-str" (signature [] [s bytes])]
       ["bytes-to-str" (signature [] [bytes (res s)])]
       ["bytes-len" (signature [] [bytes i])]

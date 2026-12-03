@@ -24,6 +24,18 @@ theorem empty_utf8_interior_slice_traps :
     evalPurePrim "str-slice-bytes" [.lit (.int 1), .lit (.int 1), .lit (.string "λ")] =
       some (.trap .invalidUtf8Boundary) := by rfl
 
+/-- Every representable byte forms exactly one byte, including 0 and 255. -/
+theorem bytes_singleton_in_range (byte : Int) (bounds : 0 ≤ byte ∧ byte ≤ 255) :
+    evalPurePrim "bytes-singleton" [.lit (.int byte)] =
+      some (.val (.bytes ⟨#[byte.toNat.toUInt8]⟩)) := by
+  change some (if 0 ≤ byte ∧ byte ≤ 255 then _ else _) = _
+  rw [ite_eq_left bounds]
+
+theorem bytes_singleton_out_of_range (byte : Int) (outside : byte < 0 ∨ 255 < byte) :
+    evalPurePrim "bytes-singleton" [.lit (.int byte)] = some (.trap .invalidByte) := by
+  change some (if 0 ≤ byte ∧ byte ≤ 255 then _ else _) = _
+  rw [ite_eq_right (by omega)]
+
 /-- A valid slice in the storage model implements the primitive on observable bytes. -/
 theorem bytes_slice_refinement (b : BytesView) (s e : Nat) (ordered : s ≤ e) (bounded : e ≤ b.len) :
     evalPurePrim "bytes-slice" [.lit (.int s), .lit (.int e), .bytes ⟨b.viewBytes⟩] =

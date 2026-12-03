@@ -21,15 +21,24 @@
   builder-empty
   builder-push
   builder-push-str
+  builder-push-byte
   builder-finish
   hex-encode
+  hex-decode
   base64-encode
+  base64-decode
   u16-be
   u32-be
   u64-be
   u16-le
   u32-le
-  u64-le)
+  u64-le
+  from-u16-be
+  from-u32-be
+  from-u64-be
+  from-u16-le
+  from-u32-le
+  from-u64-le)
 
 (decl empty : Bytes)
 (define empty (bytes-from-str ""))
@@ -111,15 +120,52 @@
 (decl builder-push-str : String -> BytesBuilder -> BytesBuilder)
 (define (builder-push-str text builder)
   (builder-push (bytes-from-str text) builder))
+(decl builder-push-byte : Int -> BytesBuilder -> BytesBuilder)
+(define (builder-push-byte byte builder)
+  (builder-push (bytes-singleton byte) builder))
 (decl builder-finish : BytesBuilder -> Bytes)
 (define (builder-finish builder)
   (let [(BytesBuilder (Chunks chunks)) builder]
     (bytes-concat-many (vec.builder-finish chunks))))
 
 (define hex-alphabet (str->chars "0123456789abcdef"))
-(define base64-alphabet
-  (str->chars
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"))
+(define base64-characters
+  "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
+(define base64-alphabet (str->chars base64-characters))
+
+; Known-size writers collect handles to these octets in one flat vector.
+(define octets (vec-from-fn 256 bytes-singleton))
+(define (pack size byte-at)
+  (bytes-concat-many (vec-from-fn size (fn [i] (vec-get (byte-at i) octets)))))
+
+; Negative entries mark invalid digits. Each alphabet is decoded by byte offset.
+(define hex-values
+  (vec-from-fn
+    256
+    (fn [byte]
+      (if (and (int>= byte 48) (int<= byte 57))
+        (- byte 48)
+        (let [lower (bit-or byte 32)]
+          (if (and (int>= lower 97) (int<= lower 102))
+            (- lower 87)
+            -1))))))
+(define base64-values
+  (vec-from-fn
+    256
+    (fn [byte]
+      (match (str-index-of-byte byte 0 base64-characters)
+        [(Some value) value]
+        [None -1]))))
+
+(define (invalid-digit values end text)
+  (define (loop i)
+    (if (int= i end)
+      None
+      (let [byte (str-byte-at i text)]
+        (if (int< (vec-get byte values) 0)
+          (Some byte)
+          (loop (+ i 1))))))
+  (loop 0))
 
 (decl hex-encode : Bytes -> String)
 (define (hex-encode contents)
@@ -128,6 +174,20 @@
           shift (if (int= (mod i 2) 0) 4 0)]
       (vec-get (bit-and 15 (bit-ushr shift byte)) hex-alphabet)))
   (chars->str (vec-from-fn (* 2 (bytes-len contents)) digit)))
+
+(decl hex-decode : String -> Result String Bytes)
+(define (hex-decode text)
+  (let [size (str-byte-len text)]
+    (define (output-byte i)
+      (let [start (* 2 i)
+            high (vec-get (str-byte-at start text) hex-values)
+            low (vec-get (str-byte-at (+ start 1) text) hex-values)]
+        (bit-or (bit-shl 4 high) low)))
+    (if (int= (mod size 2) 1)
+      (Err "odd hex length")
+      (match (invalid-digit hex-values size text)
+        [(Some _) (Err "invalid hex digit")]
+        [None (Ok (pack (/ size 2) output-byte))]))))
 
 (decl base64-encode : Bytes -> String)
 (define (base64-encode contents)
@@ -155,6 +215,43 @@
             (vec-get value base64-alphabet)))))
     (chars->str (vec-from-fn (* 4 (/ (+ size 2) 3)) digit))))
 
+; Only the last quartet may be padded. Its unused low bits must be zero.
+(define (base64-padding size text)
+  (if (or (int= size 0) (not (int= (str-byte-at (- size 1) text) 61)))
+    0
+    (if (int= (str-byte-at (- size 2) text) 61) 2 1)))
+
+(decl base64-decode : String -> Result String Bytes)
+(define (base64-decode text)
+  (let [size (str-byte-len text)]
+    (if (not (int= (mod size 4) 0))
+      (Err "invalid base64 length")
+      (let [padding (base64-padding size text)
+            end (- size padding)
+            output-size (- (* (/ size 4) 3) padding)]
+        (define (digit i) (vec-get (str-byte-at i text) base64-values))
+        ; Each output byte straddles two successive 6-bit digits.
+        (define (output-byte i)
+          (let [at (+ i (/ i 3))
+                shift (* 2 (+ 1 (mod i 3)))]
+            (bit-and
+              255
+              (bit-or
+                (bit-shl shift (digit at))
+                (bit-ushr (- 6 shift) (digit (+ at 1)))))))
+        (match (invalid-digit base64-values end text)
+          [(Some 61) (Err "invalid base64 padding")]
+          [(Some _) (Err "invalid base64 digit")]
+          [None
+            (if (and
+                  (int> padding 0)
+                  (not
+                    (int=
+                      0
+                      (bit-and (if (int= padding 2) 15 3) (digit (- end 1))))))
+              (Err "invalid base64 padding")
+              (Ok (pack output-size output-byte)))])))))
+
 ; Read most significant byte first so bit-shl preserves all 64 bits,
 ; including the sign bit. Subtract width before testing the offset.
 (define (read-word width little-endian? offset contents)
@@ -178,3 +275,24 @@
 (define u32-le (read-word 4 true))
 (decl u64-le : Int -> Bytes -> Option Int)
 (define u64-le (read-word 8 true))
+
+; Narrow writes keep the low-order bits. Logical shifts preserve the high bit
+; for a full-width write of a negative Int.
+(define (write-word width little-endian? value)
+  (pack
+    width
+    (fn [i]
+      (let [shift (* 8 (if little-endian? i (- (- width 1) i)))]
+        (bit-and 255 (bit-ushr shift value))))))
+(decl from-u16-be : Int -> Bytes)
+(define from-u16-be (write-word 2 false))
+(decl from-u32-be : Int -> Bytes)
+(define from-u32-be (write-word 4 false))
+(decl from-u64-be : Int -> Bytes)
+(define from-u64-be (write-word 8 false))
+(decl from-u16-le : Int -> Bytes)
+(define from-u16-le (write-word 2 true))
+(decl from-u32-le : Int -> Bytes)
+(define from-u32-le (write-word 4 true))
+(decl from-u64-le : Int -> Bytes)
+(define from-u64-le (write-word 8 true))
