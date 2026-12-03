@@ -1,0 +1,44 @@
+(module gneiss.harness.channel)
+(import gneiss.str-map as map)
+(export
+  ChannelId
+  ChannelKind
+  ChannelMeta
+  ChannelEvent
+  ChannelOut
+  ChannelTable
+  empty
+  register
+  unregister
+  lookup
+  list)
+
+(define-type ChannelId (ChannelId String))
+(define-type ChannelKind
+  EmacsWire
+  StdioRepl
+  TcpClient
+  RexBridge
+  AgentRpc)
+(define-record ChannelMeta
+  [id : ChannelId]
+  [kind : ChannelKind]
+  [label : String])
+(define-type ChannelEvent
+  (ReqEvent ChannelId Int String String)
+  (ControlEvent ChannelId String)
+  (CloseEvent ChannelId))
+(define-type ChannelOut
+  (SendFrame ChannelId String)
+  (BroadcastFrame ChannelKind String))
+(define-type ChannelTable (ChannelTable (StrMap ChannelMeta)))
+
+(define empty (ChannelTable str-map-empty))
+(define (key (ChannelId id)) id)
+(define (register meta (ChannelTable channels))
+  (ChannelTable (str-map-insert (key (channel-meta-id meta)) meta channels)))
+(define (unregister id (ChannelTable channels))
+  (ChannelTable (str-map-remove (key id) channels)))
+(define (lookup id (ChannelTable channels))
+  (str-map-get (key id) channels))
+(define (list (ChannelTable channels)) (map.values channels))
