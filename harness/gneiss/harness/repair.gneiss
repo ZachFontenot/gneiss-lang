@@ -1,0 +1,1129 @@
+(module gneiss.harness.repair)
+(import gneiss.compiler.core as core)
+(import gneiss.compiler.diag as diag)
+(import gneiss.compiler.hash as hash)
+(import gneiss.str-map as smap)
+(import gneiss.int-map as imap)
+(import gneiss.compiler.resolve as resolve)
+(import gneiss.compiler.infer as infer)
+(import gneiss.compiler.service as service)
+(import gneiss.compiler.sexp as sexp)
+(import gneiss.reader as reader)
+(import gneiss.list as list)
+(import gneiss.option as option)
+(import gneiss.span as span)
+(import gneiss.str as str)
+(import gneiss.vec as vec)
+(export
+  CandidateStatus
+  Location
+  PathStep
+  ObstacleTarget
+  ObstacleKind
+  Condition
+  RootAction
+  RootPlan
+  Candidate
+  RepairStore
+  SourceEdit
+  Proposal
+  ActiveProject
+  active-project
+  analyze-prepared
+  analyze-candidate
+  changed-defs
+  removed-types
+  source-index
+  locate
+  compatible-schemes?
+  format-type
+  DiagnosticLocation
+  RepairContext
+  RepairError
+  ReadyToCommit
+  empty-store
+  empty-plan
+  lookup-candidate
+  open-candidate
+  open-with-edits
+  repair-edit
+  repair-define-form
+  repair-replace-root
+  repair-release-root
+  repair-retry
+  repair-rebase
+  repair-shelve
+  repair-discard
+  repair-commit)
+
+(define-type CandidateStatus
+  CandActive
+  CandShelved
+  CandCommitted
+  CandDiscarded)
+(define-record Location
+  [path : String]
+  [file-id : Int]
+  [span : span.Span]
+  [line : Int]
+  [col : Int])
+(define-type PathStep
+  (RootStep String)
+  (VecIndex Int)
+  (AdtField String Int)
+  (ClosureCapture Int String)
+  (CtorArg Int)
+  (PrimArg Int)
+  (IntMapValue Int)
+  (StrMapValue String))
+(define-type ObstacleTarget
+  (TargetDef String)
+  (TargetType String))
+(define-type ObstacleKind
+  (RetainedValue String String)
+  (RetainedClosure String (Option String) ObstacleTarget String))
+(define-type Condition
+  (CompileErrorCondition
+    diag.RichDiagnostic
+    (Option Location)
+    [Option Location])
+  (IncompatibleCallerCondition
+    String
+    String
+    core.TypeScheme
+    (Option core.TypeScheme)
+    span.Span
+    (Option Location)
+    String
+    (Option String))
+  (RetainedObstacleCondition String (Option Int) [PathStep] ObstacleKind))
+(define-type RootAction
+  (ReplaceRoot (Option String) String)
+  ReleaseRoot)
+(define-record RootPlan [actions : StrMap RootAction])
+(define-type SourceEdit
+  (SetModule String String)
+  (SpliceForm String String)
+  (RemoveModule String))
+(define-record Candidate
+  [id : Int]
+  [base-gen : Int]
+  [status : CandidateStatus]
+  [sources : StrMap String]
+  [root-plan : RootPlan]
+  [conditions : [Condition]]
+  [edits : list.List SourceEdit])
+(define-record RepairStore
+  [next-id : Int]
+  [candidates : IntMap Candidate])
+(define-record Proposal
+  [compiled : Option sexp.Doc]
+  [conditions : [Condition]]
+  [schemes : StrMap core.TypeScheme]
+  [types : StrMap core.CoreTypeDecl])
+(define-record ActiveProject
+  [sources : StrMap String]
+  [files : [span.SourceFile]]
+  [file-ids : StrMap Int]
+  [module-paths : StrMap String]
+  [defs : StrMap core.CoreDef]
+  [schemes : StrMap core.TypeScheme]
+  [types : StrMap core.CoreTypeDecl])
+
+(define (source-index sources)
+  (vec.map-indexed
+    (fn [id (Pair path text)] (span.source-file id path text))
+    (str-map-entries sources)))
+
+(define (active-project sources (core.CoreProgram types defs))
+  (let [files (source-index sources)]
+    (ActiveProject
+      sources
+      files
+      (vec-fold
+        (fn [out file]
+          (str-map-insert
+            (span.source-file-path file)
+            (span.source-file-id file)
+            out))
+        smap.empty
+        files)
+      (module-path-index sources)
+      (vec-fold
+        (fn [out def] (str-map-insert (core.core-def-id def) def out))
+        smap.empty
+        defs)
+      (vec-fold
+        (fn [out def]
+          (str-map-insert (core.core-def-id def) (core.core-def-scheme def) out))
+        smap.empty
+        defs)
+      (vec-fold
+        (fn [out ty] (str-map-insert (core.core-type-decl-id ty) ty out))
+        smap.empty
+        types))))
+
+(define (boundary? text i)
+  (and*
+    (int>= i 0)
+    (int<= i (str-byte-len text))
+    (or*
+      (int= i (str-byte-len text))
+      (int< (str-byte-at i text) 128)
+      (int>= (str-byte-at i text) 192))))
+
+(define (locate files at)
+  (let [(span.Span file-id start end) at]
+    (let-some [file (vec.get-opt file-id files)]
+      (let [text (span.source-file-text file)]
+        (if (and* (int<= start end) (boundary? text start) (boundary? text end))
+          (let [(span.Pos line col) (span.offset->pos
+                                      (span.source-file-lines file)
+                                      start)]
+            (Some (Location (span.source-file-path file) file-id at line col)))
+          None)))))
+
+(define (primitive-name primitive)
+  (match primitive
+    [core.PrimInt "Int"]
+    [core.PrimBool "Bool"]
+    [core.PrimUnit "Unit"]
+    [core.PrimChar "Char"]
+    [core.PrimString "String"]))
+
+; Compare quantified variables by first occurrence. Free variables and nominal
+; TypeIds retain identity. The work list traverses both shapes in lockstep.
+(define (compatible-schemes? (core.TypeScheme av a) (core.TypeScheme bv b))
+  (define (bound vars)
+    (vec-fold (fn [m id] (int-map-insert id true m)) imap.empty vars))
+  (let [left-bound (bound av)
+        right-bound (bound bv)]
+    (define (walk jobs forward backward)
+      (match jobs
+        [list.Nil true]
+        [(list.Cons (Pair x y) rest)
+          (match (Pair x y)
+            [(Pair (core.TyVar u) (core.TyVar v))
+              (match (Pair
+                       (int-map-get u left-bound)
+                       (int-map-get v right-bound))
+                [(Pair None None)
+                  (and* (int= u v) (walk rest forward backward))]
+                [(Pair (Some _) (Some _))
+                  (match (Pair (int-map-get u forward) (int-map-get v backward))
+                    [(Pair None None)
+                      (walk
+                        rest
+                        (int-map-insert u v forward)
+                        (int-map-insert v u backward))]
+                    [(Pair (Some mapped) (Some _))
+                      (and* (int= mapped v) (walk rest forward backward))]
+                    [_ false])]
+                [_ false])]
+            [(Pair (core.TyPrim p) (core.TyPrim q))
+              (and*
+                (str= (primitive-name p) (primitive-name q))
+                (walk rest forward backward))]
+            [(or
+               (Pair (core.TyIntMap p) (core.TyIntMap q))
+               (Pair (core.TyStrMap p) (core.TyStrMap q))
+               (Pair (core.TyVec p) (core.TyVec q)))
+              (walk (list.Cons (Pair p q) rest) forward backward)]
+            [(Pair (core.TyFun p q) (core.TyFun u v))
+              (walk
+                (list.Cons (Pair p u) (list.Cons (Pair q v) rest))
+                forward
+                backward)]
+            [(Pair (core.TyAdt i xs) (core.TyAdt j ys))
+              (and*
+                (str= i j)
+                (int= (vec-len xs) (vec-len ys))
+                (walk
+                  (vec.fold-rev-indexed
+                    (fn [stack n t] (list.Cons (Pair t (vec-get n ys)) stack))
+                    rest
+                    xs)
+                  forward
+                  backward))]
+            [_ false])]))
+    (and*
+      (int= (vec-len av) (vec-len bv))
+      (walk (list.Cons (Pair a b) list.Nil) imap.empty imap.empty))))
+
+(define-type PrintJob
+  (PrintType core.CoreType Int)
+  (PrintText String))
+(define (variable-name n)
+  (if (int< n 26)
+    (chars->str [(option.unwrap-or #\a (int->char (+ 97 n)))])
+    (str-concat "t" (int->str (- n 25)))))
+(define (short-name text)
+  (let [segments (str.split-char #\. text)]
+    (vec-get (- (vec-len segments) 1) segments)))
+(define (format-type types ty)
+  (define (render work vars out)
+    (match work
+      [list.Nil (str.builder-finish out)]
+      [(list.Cons (PrintText s) rest)
+        (render rest vars (str.builder-push s out))]
+      [(list.Cons (PrintType node outer) rest)
+        (define (wrapped precedence prefix children)
+          (let [parens (int< precedence outer)
+                tail (if parens (list.Cons (PrintText ")") rest) rest)
+                out (if parens (str.builder-push "(" out) out)]
+            (render (children tail) vars (str.builder-push prefix out))))
+        (match node
+          [(core.TyVar id)
+            (match (int-map-get id vars)
+              [(Some name) (render rest vars (str.builder-push name out))]
+              [None
+                (let [name (variable-name (int-map-len vars))]
+                  (render
+                    rest
+                    (int-map-insert id name vars)
+                    (str.builder-push name out)))])]
+          [(core.TyPrim p)
+            (render rest vars (str.builder-push (primitive-name p) out))]
+          [(core.TyFun a b)
+            (wrapped
+              0
+              ""
+              (fn [tail]
+                (list.Cons
+                  (PrintType a 1)
+                  (list.Cons
+                    (PrintText " -> ")
+                    (list.Cons (PrintType b 0) tail)))))]
+          [(core.TyVec t)
+            (render
+              (list.Cons (PrintType t 0) (list.Cons (PrintText "]") rest))
+              vars
+              (str.builder-push "[" out))]
+          [(core.TyIntMap t)
+            (wrapped 1 "IntMap " (fn [tail] (list.Cons (PrintType t 2) tail)))]
+          [(core.TyStrMap t)
+            (wrapped 1 "StrMap " (fn [tail] (list.Cons (PrintType t 2) tail)))]
+          [(core.TyAdt id args)
+            (let [name (match (str-map-get id types)
+                         [(Some d) (short-name (core.core-type-decl-name d))]
+                         [None (str-concat "Type#" (hash.hex16->dec id))])]
+              (wrapped
+                (if (int= (vec-len args) 0) 2 1)
+                name
+                (fn [tail]
+                  (vec.fold-rev-indexed
+                    (fn [jobs i arg]
+                      (list.Cons
+                        (PrintText " ")
+                        (list.Cons (PrintType arg 2) jobs)))
+                    tail
+                    args))))])]))
+  (render (list.Cons (PrintType ty 0) list.Nil) imap.empty str.builder-empty))
+
+; Keep source ranges rather than copying the text of every definition.
+(define (atom-of form)
+  (match (reader.sexp-kind form)
+    [(reader.SexpAtom name) (Some name)]
+    [_ None]))
+(define (definition-name form)
+  (match (reader.sexp-kind form)
+    [(reader.SexpList _ items) :when (int>= (vec-len items) 2)
+      (match (atom-of (vec-get 0 items))
+        [(Some (or "define" "define-fn"))
+          (let [head (vec-get 1 items)]
+            (match (reader.sexp-kind head)
+              [(reader.SexpList _ names)
+                (let-some [name (vec.first names)]
+                  (atom-of name))]
+              [_ (atom-of head)]))]
+        [_ None])]
+    [_ None]))
+
+(define (form-index files)
+  (vec-fold
+    (fn [paths file]
+      (let [forms (match (reader.read
+                           (span.source-file-id file)
+                           (span.source-file-text file))
+                    [(Err _) smap.empty]
+                    [(Ok forms)
+                      (vec-fold
+                        (fn [out form]
+                          (match (definition-name form)
+                            [(Some name)
+                              (str-map-insert name (reader.sexp-span form) out)]
+                            [None out]))
+                        smap.empty
+                        forms)])]
+        (str-map-insert
+          (span.source-file-path file)
+          (Pair (span.source-file-text file) forms)
+          paths)))
+    smap.empty
+    files))
+
+(define (same-range? old old-start old-end new new-start new-end)
+  (define (loop i j)
+    (or*
+      (int= i old-end)
+      (and*
+        (int= (str-byte-at i old) (str-byte-at j new))
+        (loop (+ i 1) (+ j 1)))))
+  (and*
+    (int>= old-start 0)
+    (int>= old-end old-start)
+    (int<= old-end (str-byte-len old))
+    (int= (- old-end old-start) (- new-end new-start))
+    (loop old-start new-start)))
+
+(define (caller-unchanged? paths active def)
+  (let [(span.Span file-id start end) (core.core-def-span def)]
+    (option.unwrap-or
+      false
+      (let-some [old-file (vec.get-opt file-id (active-project-files active))
+                 source (str-map-get (span.source-file-path old-file) paths)]
+        (let [(Pair new forms) source]
+          (let-some [at (str-map-get (short-name (core.core-def-id def)) forms)]
+            (Some
+              (same-range?
+                (span.source-file-text old-file)
+                start
+                end
+                new
+                (span.span-start at)
+                (span.span-end at)))))))))
+
+; Keep schema changes and deletions ordered by their stable identifiers for the
+; kernel's live-root obstacle scan. Candidate additions cannot invalidate roots.
+(define (compatible-with? expected actual)
+  (match actual
+    [None false]
+    [(Some next) (compatible-schemes? expected next)]))
+(define (changed-defs active schemes)
+  (vec.filter-map
+    (fn [(Pair name old)]
+      (if (compatible-with? old (str-map-get name schemes))
+        None
+        (Some name)))
+    (str-map-entries (active-project-schemes active))))
+(define (removed-types active types)
+  (vec.filter-map
+    (fn [(Pair id old)]
+      (match (str-map-get id types)
+        [(Some _) None]
+        [None (Some id)]))
+    (str-map-entries (active-project-types active))))
+
+(define (error-key error)
+  (let [(span.Span file start end) (diag.rich-diagnostic-span error)]
+    (str.join
+      ":"
+      [(int->str file)
+        (int->str start)
+        (int->str end)
+        (diag.rich-diagnostic-message error)])))
+
+; The first copy of a diagnostic retains all of its structured fields.
+(define (analyze-failure active files original recovery)
+  (let [schemes (service.recovery-schemes recovery)
+        actual-types (vec-fold
+                       (fn [out (Pair id declaration)]
+                         (str-map-insert id declaration out))
+                       (active-project-types active)
+                       (str-map-entries (service.recovery-types recovery)))
+        failed (str-map-entries (service.recovery-failed-defs recovery))
+        forms (if (int= 0 (vec-len failed))
+                smap.empty
+                (form-index files))]
+    (define (location at)
+      (if (int< (span.span-file-id at) (vec-len files))
+        (locate files at)
+        (locate (active-project-files active) at)))
+    (define (push-error (Pair seen conditions) error)
+      (let [key (error-key error)]
+        (match (str-map-get key seen)
+          [(Some _) (Pair seen conditions)]
+          [None
+            (Pair
+              (str-map-insert key true seen)
+              (vec.builder-push
+                (CompileErrorCondition
+                  error
+                  (location (diag.rich-diagnostic-span error))
+                  (vec.map
+                    (fn [note] (location (diag.secondary-span-span note)))
+                    (diag.rich-diagnostic-notes error)))
+                conditions))])))
+    (define (describe types scheme)
+      (format-type types (core.type-scheme-body scheme)))
+    (define (attribute caller error def (Pair seen conditions))
+      (let [at (diag.rich-diagnostic-span error)
+            site (location at)]
+        (define (dependency state dep)
+          (match dep
+            [(core.DepType _) state]
+            [(core.DepDef target expected)
+              (let [actual (str-map-get target schemes)]
+                (if (compatible-with? expected actual)
+                  state
+                  (let [(Pair _ conditions) state
+                        why (IncompatibleCallerCondition
+                              caller
+                              target
+                              expected
+                              actual
+                              at
+                              site
+                              (describe (active-project-types active) expected)
+                              (option.map (describe actual-types) actual))]
+                    (Pair true (vec.builder-push why conditions)))))]))
+        (let [(Pair attributed out) (vec-fold
+                                      dependency
+                                      (Pair false conditions)
+                                      (core.core-def-deps def))
+              result (Pair seen out)]
+          (if (and* attributed (caller-unchanged? forms active def))
+            result
+            (push-error result error)))))
+    (let [original-key (error-key original)
+          initial (vec-fold
+                    push-error
+                    (Pair smap.empty vec.builder-empty)
+                    (service.recovery-errors recovery))
+          (Pair accounted state) (vec-fold
+                                   (fn [(Pair accounted state)
+                                         (Pair caller error)]
+                                     (Pair
+                                       (or*
+                                         accounted
+                                         (str= original-key (error-key error)))
+                                       (match (str-map-get
+                                                caller
+                                                (active-project-defs active))
+                                         [None (push-error state error)]
+                                         [(Some def)
+                                           (attribute caller error def state)])))
+                                   (Pair false initial)
+                                   failed)
+          (Pair seen conditions) (if accounted
+                                   state
+                                   (push-error state original))]
+      conditions)))
+
+(define (constant? def)
+  (match (core.core-def-body def)
+    [(core.Lam _ _ _ _) false]
+    [_ true]))
+
+; Record direct effects and the first source span of each global edge in Core
+; expression order. The shape of a LetRec or Case never copies its children.
+(define (direct-effects expr)
+  (define (arm-body arm)
+    (match arm
+      [(core.ArmCtor _ _ body) body]
+      [(core.ArmLit _ body) body]))
+  (define (walk pending effect refs)
+    (match pending
+      [list.Nil (Pair effect refs)]
+      [(list.Cons node tail)
+        (match node
+          [(core.Prim op _ at)
+            (walk
+              tail
+              (match effect
+                [None :when (or* (str.starts-with? "io-" op) (str= op "panic"))
+                  (Some (Pair at op))]
+                [_ effect])
+              refs)]
+          [(core.Global id _ at)
+            (walk
+              tail
+              effect
+              (match (str-map-get id refs)
+                [None (str-map-insert id at refs)]
+                [_ refs]))]
+          [(core.Lam _ _ body _) (walk (list.Cons body tail) effect refs)]
+          [(or (core.App a b _) (core.Let _ _ _ a b _))
+            (walk (list.Cons a (list.Cons b tail)) effect refs)]
+          [(core.If a b c _)
+            (walk (list.Cons a (list.Cons b (list.Cons c tail))) effect refs)]
+          [(core.LetRec _ bindings body _)
+            (walk
+              (vec.fold-rev-indexed
+                (fn [stack i binding]
+                  (list.Cons (core.core-rec-binding-rhs binding) stack))
+                (list.Cons body tail)
+                bindings)
+              effect
+              refs)]
+          [(core.VecLit _ items _)
+            (walk
+              (vec.fold-rev-indexed
+                (fn [stack i item] (list.Cons item stack))
+                tail
+                items)
+              effect
+              refs)]
+          [(core.Case value _ _ arms default _)
+            (let [rest (match default
+                         [None tail]
+                         [(Some body) (list.Cons body tail)])
+                  rest (vec.fold-rev-indexed
+                         (fn [stack i arm] (list.Cons (arm-body arm) stack))
+                         rest
+                         arms)]
+              (walk (list.Cons value rest) effect refs))]
+          [_ (walk tail effect refs)])]))
+  (walk (list.Cons expr list.Nil) None smap.empty))
+
+; Only the resolver's function-only SCCs reach here. Every direct or transitive
+; effect gets visited once; carry its reference span along the reverse edge.
+(define (purity-error defs)
+  (define (index-def (Pair effects reverse) def)
+    (let [caller (core.core-def-id def)
+          (Pair direct refs) (direct-effects (core.core-def-body def))]
+      (Pair
+        (match direct
+          [None effects]
+          [(Some reason) (str-map-insert caller reason effects)])
+        (vec-fold
+          (fn [paths (Pair target at)]
+            (str-map-insert
+              target
+              (list.Cons
+                (Pair caller at)
+                (option.unwrap-or list.Nil (str-map-get target paths)))
+              paths))
+          reverse
+          (str-map-entries refs)))))
+  (define (propagate reverse pending effects)
+    (match pending
+      [list.Nil effects]
+      [(list.Cons target rest)
+        (let [callers (option.unwrap-or list.Nil (str-map-get target reverse))
+              reason (str-concat "effectful dependency " target)
+              (Pair next effects) (list.foldr
+                                    (fn [(Pair caller at) (Pair todo known)]
+                                      (match (str-map-get caller known)
+                                        [(Some _) (Pair todo known)]
+                                        [None
+                                          (Pair
+                                            (list.Cons caller todo)
+                                            (str-map-insert
+                                              caller
+                                              (Pair at reason)
+                                              known))]))
+                                    (Pair rest effects)
+                                    callers)]
+          (propagate reverse next effects))]))
+  (define (first-error effects i)
+    (if (int= i (vec-len defs))
+      None
+      (let [def (vec-get i defs)
+            name (core.core-def-id def)]
+        (match (str-map-get name effects)
+          [(Some (Pair at reason)) :when (constant? def)
+            (Some
+              (diag.diagnostic
+                at
+                (str.join "" ["live purity: " name " contains " reason])))]
+          [_ (first-error effects (+ 1 i))]))))
+  (if (vec.any? constant? defs)
+    (let [(Pair effects reverse) (vec-fold
+                                   index-def
+                                   (Pair smap.empty smap.empty)
+                                   defs)
+          pending (vec-fold
+                    (fn [stack (Pair name _)] (list.Cons name stack))
+                    list.Nil
+                    (str-map-entries effects))]
+      (first-error (propagate reverse pending effects) 0))
+    None))
+
+(define (typed-project sources)
+  (let [(Pair files load) (resolve.resolve-sources sources)]
+    (match load
+      [(Err error) (Err (resolve.enrich-error files error))]
+      [(Ok resolved) (infer.infer resolved)])))
+
+(define (failed-proposal active sources error)
+  (let [recovery (service.recover-project
+                   sources
+                   (active-project-schemes active))]
+    (Proposal
+      None
+      (vec.builder-finish
+        (analyze-failure active (source-index sources) error recovery))
+      (service.recovery-schemes recovery)
+      (service.recovery-types recovery))))
+
+; compile-project returns the complete publication document; its Core is
+; already serialized. Obtain the typed program for purity and compatibility
+; directly, without a reader round trip or treating recovery as executable.
+(define (prepare-proposal active sources)
+  (match (service.compile-project sources)
+    [(Err error) (failed-proposal active sources error)]
+    [(Ok doc)
+      (match (typed-project sources)
+        [(Err error) (failed-proposal active sources error)]
+        [(Ok (core.CoreProgram types defs))
+          (let [schemes (vec-fold
+                          (fn [out def]
+                            (str-map-insert
+                              (core.core-def-id def)
+                              (core.core-def-scheme def)
+                              out))
+                          smap.empty
+                          defs)
+                declarations (vec-fold
+                               (fn [out ty]
+                                 (str-map-insert
+                                   (core.core-type-decl-id ty)
+                                   ty
+                                   out))
+                               smap.empty
+                               types)]
+            (match (purity-error defs)
+              [None (Proposal (Some doc) vec.empty schemes declarations)]
+              [(Some error)
+                (Proposal
+                  None
+                  [(CompileErrorCondition
+                     error
+                     (locate
+                       (source-index sources)
+                       (diag.rich-diagnostic-span error))
+                     vec.empty)]
+                  schemes
+                  declarations)]))])]))
+
+(decl
+  analyze-prepared
+  :
+  ActiveProject
+  ->
+  StrMap
+  String
+  ->
+  RootPlan
+  ->
+  ([String] -> [String] -> [Condition])
+  ->
+  Proposal)
+(define (analyze-prepared active sources plan scan)
+  (let [proposal (prepare-proposal active sources)
+        obsolete (removed-types active (proposal-types proposal))
+        changed (changed-defs active (proposal-schemes proposal))]
+    (if (and* (int= 0 (vec-len obsolete)) (int= 0 (vec-len changed)))
+      proposal
+      (let [conditions (vec.builder-push-all
+                         (proposal-conditions proposal)
+                         vec.builder-empty)]
+        (proposal-with-conditions
+          (vec.builder-finish
+            (vec-fold
+              (fn [out condition]
+                (match condition
+                  [(RetainedObstacleCondition root _ _ _)
+                    (match (str-map-get root (root-plan-actions plan))
+                      [(Some _) out]
+                      [None (vec.builder-push condition out)])]
+                  [_ (vec.builder-push condition out)]))
+              conditions
+              (scan obsolete changed)))
+          proposal)))))
+(define (analyze-candidate active sources plan scan)
+  (proposal-conditions (analyze-prepared active sources plan scan)))
+
+; The host supplies current user-session facts at request entry. Form splicing
+; belongs to the splice module; passing it here also lets rebase replay the
+; original splice against the newest sibling definitions.
+(define-record RepairContext
+  [gen : Int]
+  [project : ActiveProject]
+  [entry : String]
+  [roots : StrMap core.TypeScheme]
+  [scan : [String] -> [String] -> [Condition]]
+  [splice : Int -> String -> String -> Result diag.RichDiagnostic String])
+
+(define-type DiagnosticLocation
+  (NamedLocation Location)
+  (AnonymousLocation Int span.Span Int Int))
+(define-type RepairError
+  (KernelRejected String String [String])
+  (StaleGeneration Int Int)
+  (UnknownCandidate Int)
+  (CandidateNotOpen Int CandidateStatus)
+  (ConditionsRemain Candidate)
+  (UnknownRoot String)
+  (UnknownModule String)
+  (InvalidReplacement
+    String
+    diag.RichDiagnostic
+    (Option DiagnosticLocation)
+    [Option DiagnosticLocation])
+  (SpliceFailed
+    diag.RichDiagnostic
+    (Option DiagnosticLocation)
+    [Option DiagnosticLocation]))
+
+; The kernel must verify and stage all these programs in the same transaction.
+; The store remains open until the kernel acknowledges successful publication.
+(define-record ReadyToCommit
+  [candidate : Candidate]
+  [project : sexp.Doc]
+  [replacements : StrMap core.CoreProgram])
+
+(define empty-store (RepairStore 1 imap.empty))
+(define empty-plan (RootPlan smap.empty))
+(define (lookup-candidate id store)
+  (match (int-map-get id (repair-store-candidates store))
+    [(Some c) (Ok c)]
+    [None (Err (UnknownCandidate id))]))
+(define (save-candidate c store)
+  (repair-store-with-candidates
+    (int-map-insert (candidate-id c) c (repair-store-candidates store))
+    store))
+(define (generation expected ctx)
+  (if (int= expected (repair-context-gen ctx))
+    (Ok ())
+    (Err (StaleGeneration expected (repair-context-gen ctx)))))
+(define (guarded expected id rebasing ctx store)
+  (let-ok [_ (generation expected ctx)
+           c (lookup-candidate id store)]
+    (match (candidate-status c)
+      [CandActive
+        (if (or rebasing (int= (candidate-base-gen c) expected))
+          (Ok c)
+          (Err (StaleGeneration (candidate-base-gen c) expected)))]
+      [CandShelved :when rebasing (Ok c)]
+      [state (Err (CandidateNotOpen id state))])))
+(define (inspect-proposal c ctx)
+  (analyze-prepared
+    (repair-context-project ctx)
+    (candidate-sources c)
+    (candidate-root-plan c)
+    (repair-context-scan ctx)))
+
+; Retain a linear edit history. Iterate each sorted source map exactly once
+; when a whole-project submission adds, replaces, or deletes modules.
+(define (initial-edits old sources)
+  (let [removed (vec-fold
+                  (fn [edits (Pair key _)]
+                    (match (str-map-get key sources)
+                      [None (list.Cons (RemoveModule key) edits)]
+                      [_ edits]))
+                  list.Nil
+                  (str-map-entries old))]
+    (vec-fold
+      (fn [edits (Pair key source)]
+        (match (str-map-get key old)
+          [(Some previous) :when (str= source previous) edits]
+          [_ (list.Cons (SetModule key source) edits)]))
+      removed
+      (str-map-entries sources))))
+(define (open-with-edits expected sources edits ctx store)
+  (let-ok [_ (generation expected ctx)]
+    (let [id (repair-store-next-id store)
+          c (Candidate
+              id
+              expected
+              CandActive
+              sources
+              empty-plan
+              vec.empty
+              edits)
+          checked (candidate-with-conditions
+                    (proposal-conditions (inspect-proposal c ctx))
+                    c)]
+      (Ok (save-candidate checked (repair-store-with-next-id (+ id 1) store))))))
+(define (open-candidate expected sources ctx store)
+  (let-ok [_ (generation expected ctx)]
+    (open-with-edits
+      expected
+      sources
+      (initial-edits
+        (active-project-sources (repair-context-project ctx))
+        sources)
+      ctx
+      store)))
+
+(define (module-name text)
+  (match (reader.read 0 text)
+    [(Ok forms) :when (int> (vec-len forms) 0)
+      (match (reader.sexp-kind (vec-get 0 forms))
+        [(reader.SexpList reader.Paren parts) :when (int= (vec-len parts) 2)
+          (match (Pair
+                   (reader.sexp-kind (vec-get 0 parts))
+                   (reader.sexp-kind (vec-get 1 parts)))
+            [(Pair (reader.SexpAtom "module") (reader.SexpAtom name))
+              (Some name)]
+            [_ None])]
+        [_ None])]
+    [_ None]))
+(define (module-path-index sources)
+  (vec-fold
+    (fn [paths (Pair path source)]
+      (match (module-name source)
+        [None paths]
+        [(Some name) (str-map-insert name path paths)]))
+    smap.empty
+    (str-map-entries sources)))
+(define (source-key aliases name)
+  (match (str-map-get name aliases)
+    [(Some path) path]
+    [None name]))
+(define (candidate-aliases c ctx)
+  (let [old (active-project-module-paths (repair-context-project ctx))]
+    (vec-fold
+      (fn [paths (Pair name path)] (str-map-insert name path paths))
+      (module-path-index (candidate-sources c))
+      (str-map-entries old))))
+(define (fragment-locator file text)
+  (let [lines (span.build-line-index text)]
+    (fn [at]
+      (let [(span.Span id start end) at]
+        (if (and*
+              (int= id file)
+              (int<= start end)
+              (boundary? text start)
+              (boundary? text end))
+          (let [(span.Pos line col) (span.offset->pos lines start)]
+            (Some (AnonymousLocation id at line col)))
+          None)))))
+(define (located-notes locations d)
+  (vec.map
+    (fn [note] (locations (diag.secondary-span-span note)))
+    (diag.rich-diagnostic-notes d)))
+(define (expression-diagnostic root expr sources d)
+  (let [file (str-map-len sources)
+        files (source-index sources)
+        fragment (fragment-locator file expr)
+        locations (fn [at]
+                    (if (int= file (span.span-file-id at))
+                      (fragment at)
+                      (option.map NamedLocation (locate files at))))]
+    (InvalidReplacement
+      root
+      d
+      (locations (diag.rich-diagnostic-span d))
+      (located-notes locations d))))
+(define (parse-replacement root expr sources)
+  (let [file (str-map-len sources)]
+    (match (reader.read file expr)
+      [(Ok forms) :when (int= (vec-len forms) 1) (Ok ())]
+      [(Ok _)
+        (Err
+          (expression-diagnostic
+            root
+            expr
+            sources
+            (diag.diagnostic
+              (span.Span file 0 (str-byte-len expr))
+              "eval requires one expression")))]
+      [(Err d)
+        (Err (expression-diagnostic root expr sources (diag.from-diagnostic d)))])))
+(define (known-root root ctx)
+  (match (str-map-get root (repair-context-roots ctx))
+    [None (Err (UnknownRoot root))]
+    [_ (Ok ())]))
+(define (replacement-programs c proposal ctx)
+  (let [entries (str-map-entries (root-plan-actions (candidate-root-plan c)))]
+    (define (check-roots i)
+      (if (int= i (vec-len entries))
+        (Ok ())
+        (let [(Pair root _) (vec-get i entries)]
+          (let-ok [_ (known-root root ctx)]
+            (check-roots (+ i 1))))))
+    (let-ok [_ (check-roots 0)]
+      (cond
+        [(int= 0 (vec-len entries)) (Ok smap.empty)]
+        [:else
+          (match (proposal-compiled proposal)
+            [None (Ok smap.empty)]
+            [(Some _)
+              (let [sources (candidate-sources c)
+                    visible (vec-fold
+                              (fn [roots (Pair name _)]
+                                (str-map-remove name roots))
+                              (repair-context-roots ctx)
+                              entries)
+                    types (vec.map
+                            (fn [(Pair _ value)] value)
+                            (str-map-entries (proposal-types proposal)))
+                    modules (module-path-index sources)]
+                (define (loop i programs)
+                  (if (int= i (vec-len entries))
+                    (Ok programs)
+                    (match (vec-get i entries)
+                      [(Pair _ ReleaseRoot) (loop (+ i 1) programs)]
+                      [(Pair root (ReplaceRoot owner-option expr))
+                        (let [owner (match owner-option
+                                      [None (repair-context-entry ctx)]
+                                      [(Some name) name])]
+                          (match (str-map-get owner modules)
+                            [None
+                              (Err
+                                (expression-diagnostic
+                                  root
+                                  expr
+                                  sources
+                                  (diag.diagnostic
+                                    (span.Span 0 0 0)
+                                    (str-concat "unknown module " owner))))]
+                            [(Some _)
+                              (match (service.compile-eval
+                                       (service.EvalRequest
+                                         owner
+                                         expr
+                                         (str-map-len sources)
+                                         smap.empty
+                                         smap.empty
+                                         types
+                                         (proposal-schemes proposal)
+                                         visible
+                                         sources))
+                                [(Ok program)
+                                  (loop
+                                    (+ i 1)
+                                    (str-map-insert root program programs))]
+                                [(Err d)
+                                  (Err
+                                    (expression-diagnostic root expr sources d))])]))])))
+                (loop 0 smap.empty))])]))))
+(define (update-candidate c ctx store)
+  (let [proposal (inspect-proposal c ctx)]
+    (let-ok [_ (replacement-programs c proposal ctx)]
+      (Ok
+        (save-candidate
+          (candidate-with-conditions (proposal-conditions proposal) c)
+          store)))))
+(define (repair-edit expected id edits ctx store)
+  (let-ok [c (guarded expected id false ctx store)]
+    (let [aliases (candidate-aliases c ctx)
+          (Pair sources history) (vec-fold
+                                   (fn [(Pair sources history) (Pair name text)]
+                                     (let [key (source-key aliases name)]
+                                       (Pair
+                                         (str-map-insert key text sources)
+                                         (list.Cons
+                                           (SetModule key text)
+                                           history))))
+                                   (Pair
+                                     (candidate-sources c)
+                                     (candidate-edits c))
+                                   (str-map-entries edits))]
+      (update-candidate
+        (candidate-with-edits history (candidate-with-sources sources c))
+        ctx
+        store))))
+(define (apply-source-edit edit sources ctx)
+  (match edit
+    [(RemoveModule key) (Ok (str-map-remove key sources))]
+    [(SetModule key text) (Ok (str-map-insert key text sources))]
+    [(SpliceForm key fragment)
+      (match (str-map-get key sources)
+        [None (Err (UnknownModule key))]
+        [(Some previous)
+          (match ((repair-context-splice ctx)
+                   (option.unwrap-or
+                     0
+                     (str-map-get
+                       key
+                       (active-project-file-ids (repair-context-project ctx))))
+                   previous
+                   fragment)
+            [(Err d)
+              (let [locations (fragment-locator
+                                (span.span-file-id
+                                  (diag.rich-diagnostic-span d))
+                                fragment)]
+                (Err
+                  (SpliceFailed
+                    d
+                    (locations (diag.rich-diagnostic-span d))
+                    (located-notes locations d))))]
+            [(Ok text) (Ok (str-map-insert key text sources))])])]))
+(define (repair-define-form expected id module-id fragment ctx store)
+  (let-ok [c (guarded expected id false ctx store)]
+    (let [edit (SpliceForm
+                 (source-key (candidate-aliases c ctx) module-id)
+                 fragment)]
+      (let-ok [sources (apply-source-edit edit (candidate-sources c) ctx)]
+        (update-candidate
+          (candidate-with-edits
+            (list.Cons edit (candidate-edits c))
+            (candidate-with-sources sources c))
+          ctx
+          store)))))
+(define (stage-root root action c ctx store)
+  (let [plan (RootPlan
+               (str-map-insert
+                 root
+                 action
+                 (root-plan-actions (candidate-root-plan c))))]
+    (update-candidate (candidate-with-root-plan plan c) ctx store)))
+(define (repair-replace-root expected id root owner-option expr ctx store)
+  (let-ok [c (guarded expected id false ctx store)
+           _ (known-root root ctx)
+           _ (parse-replacement root expr (candidate-sources c))]
+    (stage-root root (ReplaceRoot owner-option expr) c ctx store)))
+(define (repair-release-root expected id root ctx store)
+  (let-ok [c (guarded expected id false ctx store)
+           _ (known-root root ctx)]
+    (stage-root root ReleaseRoot c ctx store)))
+(define (repair-retry expected id ctx store)
+  (let-ok [c (guarded expected id false ctx store)]
+    (let [proposal (inspect-proposal c ctx)
+          checked (candidate-with-conditions (proposal-conditions proposal) c)]
+      (let-ok [programs (replacement-programs checked proposal ctx)]
+        (match (proposal-compiled proposal)
+          [(Some doc) :when (int= 0 (vec-len (candidate-conditions checked)))
+            (Ok (ReadyToCommit checked doc programs))]
+          [_ (Err (ConditionsRemain checked))])))))
+(define (repair-rebase expected id ctx store)
+  (let-ok [c (guarded expected id true ctx store)]
+    (let [base (active-project-sources (repair-context-project ctx))]
+      (define (replay edits sources)
+        (match edits
+          [list.Nil (Ok sources)]
+          [(list.Cons edit rest)
+            (let-ok [next (apply-source-edit edit sources ctx)]
+              (replay rest next))]))
+      (let-ok [sources (replay (list.rev (candidate-edits c)) base)]
+        (update-candidate
+          (Candidate
+            id
+            expected
+            CandActive
+            sources
+            (candidate-root-plan c)
+            vec.empty
+            (candidate-edits c))
+          ctx
+          store)))))
+(define (repair-shelve expected id ctx store)
+  (let-ok [c (guarded expected id false ctx store)]
+    (Ok (save-candidate (candidate-with-status CandShelved c) store))))
+(define (terminal state c store)
+  (save-candidate
+    (Candidate
+      (candidate-id c)
+      (candidate-base-gen c)
+      state
+      smap.empty
+      empty-plan
+      vec.empty
+      list.Nil)
+    store))
+(define (repair-discard expected id ctx store)
+  (let-ok [c (guarded expected id false ctx store)]
+    (Ok (terminal CandDiscarded c store))))
+; Publication and the terminal store transition share a request boundary.
+(define (repair-commit expected id ctx publish store)
+  (let-ok [ready (repair-retry expected id ctx store)
+           reply (publish expected ready)]
+    (Ok
+      (Pair
+        (terminal CandCommitted (ready-to-commit-candidate ready) store)
+        reply))))
