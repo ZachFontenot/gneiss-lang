@@ -21,6 +21,20 @@ fn slice(source: &str, span: Span) -> &str {
 fn arguments_and_body_expectations() {
     for (body, fragment, title, reason, hint) in [
         (
+            r#"(bytes-len "abc")"#,
+            r#""abc""#,
+            "TYPE MISMATCH",
+            "expected `Bytes`, got `String`",
+            Some("bytes-from-str"),
+        ),
+        (
+            r#"(str-byte-len (bytes-from-str "x"))"#,
+            r#"(bytes-from-str "x")"#,
+            "TYPE MISMATCH",
+            "expected `String`, got `Bytes`",
+            Some("bytes-to-str"),
+        ),
+        (
             "(io-println 1)",
             "1",
             "TYPE MISMATCH",

@@ -172,17 +172,7 @@
                   (int-map-insert id label names)
                   (str.builder-push label out)))]
             [(core.TyPrim p)
-              (walk
-                rest
-                names
-                (str.builder-push
-                  (match p
-                    [core.PrimInt "Int"]
-                    [core.PrimChar "Char"]
-                    [core.PrimUnit "Unit"]
-                    [core.PrimString "String"]
-                    [core.PrimBool "Bool"])
-                  out))]
+              (walk rest names (str.builder-push (core.prim-type-name p) out))]
             [(core.TyVec a)
               (walk
                 (list.Cons (PrintType a 0) (list.Cons (PrintText "]") rest))

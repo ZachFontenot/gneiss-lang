@@ -56,13 +56,6 @@
     [core.LitUnit (Atom "()")]
     [(core.LitChar c) (Atom (str.escape-char c))]
     [(core.LitString s) (string s)]))
-(define (primitive p)
-  (match p
-    [core.PrimInt "Int"]
-    [core.PrimBool "Bool"]
-    [core.PrimUnit "Unit"]
-    [core.PrimChar "Char"]
-    [core.PrimString "String"]))
 (define (binder pair)
   (let [(Pair id ty) pair]
     (Group true [(number id) (TypeDoc ty)])))
@@ -74,7 +67,7 @@
 (define (type-doc ty)
   (match ty
     [(core.TyVar id) (tag "var" [(number id)])]
-    [(core.TyPrim p) (tag "prim" [(string (primitive p))])]
+    [(core.TyPrim p) (tag "prim" [(string (core.prim-type-name p))])]
     [(core.TyVec item) (tag "vec" [(TypeDoc item)])]
     [(core.TyIntMap item) (tag "int-map" [(TypeDoc item)])]
     [(core.TyStrMap item) (tag "str-map" [(TypeDoc item)])]
@@ -325,13 +318,7 @@
                       (if (int= n 2)
                         (result.and-then
                           (fn [name]
-                            (let [primitive (match name
-                                              ["Int" (Some core.PrimInt)]
-                                              ["Bool" (Some core.PrimBool)]
-                                              ["Unit" (Some core.PrimUnit)]
-                                              ["Char" (Some core.PrimChar)]
-                                              ["String" (Some core.PrimString)]
-                                              [_ None])]
+                            (let [primitive (core.prim-type-from-name name)]
                               (match primitive
                                 [(Some p)
                                   (loop rest (list.Cons (core.TyPrim p) values))]

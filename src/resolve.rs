@@ -306,9 +306,9 @@ fn resolve(modules: Vec<Module>, entry: String, sources: &mut Vec<SourceFile>) -
         let mut type_names = BTreeSet::new();
         let mut ctor_names = BTreeSet::new();
         for t in &m.types {
-            if parser::builtin_type_name(&t.name) {
+            if BUILTIN_TYPE_NAMES.contains(&t.name.as_str()) {
                 return Err(Diagnostic::new(
-                    t.span,
+                    type_name_span(t, sources),
                     format!("cannot redefine built-in type '{}'", t.name),
                 ));
             }
@@ -522,8 +522,29 @@ fn hash(s: &str) -> u64 {
     }
     h | 1 << 63
 }
-pub(crate) const BUILTIN_TYPE_NAMES: [&str; 8] = [
-    "Int", "Bool", "Unit", "Char", "String", "Vec", "IntMap", "StrMap",
+// The frozen seed AST keeps the whole declaration span. Recover the name only
+// on this diagnostic path, including comments and parameterized type heads.
+fn type_name_span(decl: &TypeDecl, sources: &[SourceFile]) -> Span {
+    use crate::syntax::lexer::{read, SexpKind};
+    let span = decl.span;
+    let text = &sources[span.file_id as usize].text[span.start as usize..span.end as usize];
+    let forms = read(span.file_id, text).expect("parsed type declaration");
+    let SexpKind::List(_, fields) = &forms[0].kind else {
+        unreachable!("parsed type declaration")
+    };
+    let name = match &fields[1].kind {
+        SexpKind::List(_, head) => &head[0],
+        _ => &fields[1],
+    };
+    Span {
+        file_id: span.file_id,
+        start: span.start + name.span.start,
+        end: span.start + name.span.end,
+    }
+}
+
+pub(crate) const BUILTIN_TYPE_NAMES: [&str; 9] = [
+    "Int", "Bool", "Unit", "Char", "String", "Bytes", "Vec", "IntMap", "StrMap",
 ];
 
 pub(crate) fn unknown_name<'a>(
@@ -670,26 +691,19 @@ pub fn resolve_type(
             _ => CoreType::StrMap(a),
         });
     }
-    let p = match n.as_str() {
-        "Int" => PrimType::Int,
-        "Bool" => PrimType::Bool,
-        "Unit" => PrimType::Unit,
-        "Char" => PrimType::Char,
-        "String" => PrimType::String,
-        _ => {
-            return Err(unknown_name(
-                head.span,
-                "UNKNOWN TYPE",
-                format!("unknown type or unbound type variable {n}"),
-                n,
-                types
-                    .keys()
-                    .chain(vars.keys())
-                    .map(String::as_str)
-                    .chain(BUILTIN_TYPE_NAMES),
-            ))
-        }
-    };
+    let p = PrimType::from_name(n).ok_or_else(|| {
+        unknown_name(
+            head.span,
+            "UNKNOWN TYPE",
+            format!("unknown type or unbound type variable {n}"),
+            n,
+            types
+                .keys()
+                .chain(vars.keys())
+                .map(String::as_str)
+                .chain(BUILTIN_TYPE_NAMES),
+        )
+    })?;
     if !args.is_empty() {
         return Err(Diagnostic::new(t.span, "primitive type takes no arguments"));
     }

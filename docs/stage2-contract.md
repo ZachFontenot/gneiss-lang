@@ -104,7 +104,7 @@ DepRef       ::= "(type-dep" TypeIdHex ")"
 TypeScheme   ::= "(scheme" "[" TyVarId* "]" CoreType ")"
 
 CoreType     ::= "(var" TyVarId ")"
-               | "(prim" ("\"Int\"" | "\"Bool\"" | "\"Unit\"" | "\"Char\"" | "\"String\"") ")"
+               | "(prim" ("\"Int\"" | "\"Bool\"" | "\"Unit\"" | "\"Char\"" | "\"String\"" | "\"Bytes\"") ")"
                | "(vec" CoreType ")"
                | "(int-map" CoreType ")"
                | "(str-map" CoreType ")"

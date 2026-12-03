@@ -168,6 +168,8 @@ const DRIVER: &str = r#"
           [(core.DepDef "app.f" (core.scheme-mono (core.TyPrim core.PrimInt)))] []))]
       ["completion" (wire.encode-completions
         [(wire.WireCompletion wire.SymbolCtor "Box" None (Some "make one"))])]
+      ["bytes" (wire.encode-inspect (wire.InspectedValue (wire.WirePreview wire.BytesValue "<bytes len 512>" gc)
+        (Some "Bytes") [] (wire.BytesDetails 512 4096)))]
       ["inspect" (wire.encode-inspect (wire.InspectedValue (wire.WirePreview wire.ClosureValue "closure" gc)
         None [[(repair.RootStep "callback")]] (wire.ClosureDetails 9 "999" (Some "app.f") at None
           [(wire.WireCapture 0 "x" "Int" "3" None)])))]
@@ -555,6 +557,7 @@ fn typed_payloads_preserve_wire_shape_and_nominal_identity() {
         ("eval", r#"((value "42") (kind int) (ty "Int") (gc-id nil) (stdout "hello\n") (stderr "") (gen 8) (revision "18446744073709551615"))"#),
         ("symbol", r#"((kind def) (canonical-name "app.g") (ty nil) (scheme ((vars (8)) (body (adt "18446744073709551615" ((var 8)))))) (type-decl nil) (location ((path nil) (file-id 7) (span ((file-id 7) (start 91) (end 100))) (line 3) (col 4))) (doc nil) (revision nil) (deps ((def "app.f" (expected-scheme ((vars ()) (body Int)))))) (dependents ()))"#),
         ("completion", r#"((completion (kind ctor) (label "Box") (detail nil) (doc "make one")))"#),
+        ("bytes", r#"((kind bytes) (summary "<bytes len 512>") (ty "Bytes") (gc-id 12) (retaining-paths ()) (length 512) (backing-length 4096))"#),
         ("inspect", r#"((kind closure) (summary "closure") (ty nil) (gc-id 12) (retaining-paths (((root "callback")))) (code-id 9) (revision "999") (def "app.f") (span ((file-id 7) (start 91) (end 100))) (source-excerpt nil) (captures (((index 0) (name "x") (ty "Int") (summary "3") (gc-id nil)))))"#),
         ("gc", "((heap-freed 1) (revisions-freed 2) (code-chunks-freed 3) (snapshots-freed 4) (live-revisions 5) (live-code-chunks 6) (live-snapshots 7))"),
         ("notes", r#"(compile-error (message "bad") (span ((file-id 7) (start 91) (end 100))) (location nil) (title "title") (label "label") (hint "hint") (notes ((note (location ((path "mac") (file-id 7) (span ((file-id 7) (start 91) (end 100))) (line 3) (col 4))) (label "expanded here")))))"#),

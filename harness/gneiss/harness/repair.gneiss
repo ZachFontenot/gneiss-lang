@@ -188,14 +188,6 @@
             (Some (Location (span.source-file-path file) file-id at line col)))
           None)))))
 
-(define (primitive-name primitive)
-  (match primitive
-    [core.PrimInt "Int"]
-    [core.PrimBool "Bool"]
-    [core.PrimUnit "Unit"]
-    [core.PrimChar "Char"]
-    [core.PrimString "String"]))
-
 ; Compare quantified variables by first occurrence. Free variables and nominal
 ; TypeIds retain identity. The work list traverses both shapes in lockstep.
 (define (compatible-schemes? (core.TypeScheme av a) (core.TypeScheme bv b))
@@ -227,7 +219,7 @@
                 [_ false])]
             [(Pair (core.TyPrim p) (core.TyPrim q))
               (and*
-                (str= (primitive-name p) (primitive-name q))
+                (str= (core.prim-type-name p) (core.prim-type-name q))
                 (walk rest forward backward))]
             [(or
                (Pair (core.TyIntMap p) (core.TyIntMap q))
@@ -288,7 +280,7 @@
                     (int-map-insert id name vars)
                     (str.builder-push name out)))])]
           [(core.TyPrim p)
-            (render rest vars (str.builder-push (primitive-name p) out))]
+            (render rest vars (str.builder-push (core.prim-type-name p) out))]
           [(core.TyFun a b)
             (wrapped
               0

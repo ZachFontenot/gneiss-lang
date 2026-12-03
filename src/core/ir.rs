@@ -186,6 +186,31 @@ pub enum PrimType {
     Unit,
     Char,
     String,
+    Bytes,
+}
+impl PrimType {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Int => "Int",
+            Self::Bool => "Bool",
+            Self::Unit => "Unit",
+            Self::Char => "Char",
+            Self::String => "String",
+            Self::Bytes => "Bytes",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "Int" => Self::Int,
+            "Bool" => Self::Bool,
+            "Unit" => Self::Unit,
+            "Char" => Self::Char,
+            "String" => Self::String,
+            "Bytes" => Self::Bytes,
+            _ => return None,
+        })
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Literal {

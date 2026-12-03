@@ -612,6 +612,8 @@ impl Checker<'_> {
                     }
                     CoreType::Prim(PrimType::Unit) => lits.contains(&Literal::Unit),
                     CoreType::Prim(PrimType::Int | PrimType::Char | PrimType::String) => false,
+                    // Bytes has no literals or constructors. Even a default-only
+                    // Case on Bytes is outside the Lean verifier's case domains.
                     _ => return error(*span, "Core Case requires an ADT or literal domain"),
                 };
                 if !exhaustive && default.is_none() {

@@ -254,13 +254,7 @@
                   ["IntMap" (core.TyIntMap (vec-get 0 args))]
                   [_ (core.TyStrMap (vec-get 0 args))]))
               (fail sp "collection type expects one argument"))
-            (let [primitive (match name
-                              ["Int" (Some core.PrimInt)]
-                              ["Bool" (Some core.PrimBool)]
-                              ["Unit" (Some core.PrimUnit)]
-                              ["Char" (Some core.PrimChar)]
-                              ["String" (Some core.PrimString)]
-                              [_ None])]
+            (let [primitive (core.prim-type-from-name name)]
               (match primitive
                 [None
                   (fail

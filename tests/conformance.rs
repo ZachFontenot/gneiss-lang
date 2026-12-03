@@ -440,7 +440,7 @@ fn record_helpers_have_linear_case_count() {
 #[test]
 fn primitive_type_names_are_reserved_at_the_name_span() {
     for name in [
-        "Int", "Bool", "Unit", "Char", "String", "Vec", "IntMap", "StrMap",
+        "Int", "Bool", "Unit", "Char", "String", "Bytes", "Vec", "IntMap", "StrMap",
     ] {
         for declaration in [
             format!("(define-type {name} C)"),

@@ -1,12 +1,54 @@
 //! Primitive execution. Higher-order vector operations use VM continuation frames.
 use super::host_io::HostError;
 use super::{
-    heap::{Object, Value},
+    heap::{BytesView, Object, Value},
     pmap::PersistentMap,
     prims::{PrimId, OPTION, PAIR, RESULT},
     vm::{RuntimeResult, Vm},
 };
 use crate::core::ir::CtorId;
+use std::sync::Arc;
+
+const BYTES_BOUNDS: &str = "bytes index out of bounds";
+
+/// Search short needles in place. For longer needles a prefix table bounds
+/// repeated-prefix inputs to linear time in the two buffer lengths.
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    if needle.len() > haystack.len() {
+        return None;
+    }
+    if needle.len() <= 16 {
+        return haystack.windows(needle.len()).position(|s| s == needle);
+    }
+    let mut prefix = vec![0; needle.len()];
+    let mut matched = 0;
+    for i in 1..needle.len() {
+        while matched != 0 && needle[i] != needle[matched] {
+            matched = prefix[matched - 1];
+        }
+        if needle[i] == needle[matched] {
+            matched += 1;
+        }
+        prefix[i] = matched;
+    }
+    matched = 0;
+    for (i, &byte) in haystack.iter().enumerate() {
+        while matched != 0 && byte != needle[matched] {
+            matched = prefix[matched - 1];
+        }
+        if byte == needle[matched] {
+            matched += 1;
+            if matched == needle.len() {
+                return Some(i + 1 - matched);
+            }
+        }
+    }
+    None
+}
+
 impl Vm {
     pub(crate) fn int_value(&self, v: &Value) -> RuntimeResult<i64> {
         if let Value::Int(n) = v {
@@ -50,6 +92,42 @@ impl Vm {
             }
         }
         Err(self.trap("expected String"))
+    }
+    fn bytes_view(&self, value: &Value) -> RuntimeResult<BytesView<'_>> {
+        if let Value::Heap(id) = value {
+            if let Some(view) = self.heap.get(*id).bytes_view() {
+                return Ok(view);
+            }
+        }
+        Err(self.trap("expected Bytes"))
+    }
+
+    fn bytes_offset(&self, value: &Value, len: usize) -> RuntimeResult<usize> {
+        usize::try_from(self.int_value(value)?)
+            .ok()
+            .filter(|&offset| offset <= len)
+            .ok_or_else(|| self.trap(BYTES_BOUNDS))
+    }
+
+    fn concat_bytes(&self, chunks: &[Value]) -> RuntimeResult<Object> {
+        let len = chunks.iter().try_fold(0usize, |len, chunk| {
+            len.checked_add(self.bytes_view(chunk)?.len)
+                .filter(|&n| n <= isize::MAX as usize)
+                .ok_or_else(|| self.trap("byte buffer too large"))
+        })?;
+        if len == 0 {
+            return Ok(Object::empty_bytes());
+        }
+        // The exact-length iterator allocates the final Arc slice directly.
+        let mut buf: Arc<[u8]> = std::iter::repeat_n(0, len).collect();
+        let mut dest = Arc::get_mut(&mut buf).expect("fresh byte buffer");
+        for chunk in chunks {
+            let view = self.bytes_view(chunk)?;
+            let (head, tail) = dest.split_at_mut(view.len);
+            head.copy_from_slice(view.contents());
+            dest = tail;
+        }
+        Ok(Object::bytes(buf))
     }
     fn int_map_ref(&self, v: &Value) -> RuntimeResult<&PersistentMap<i64, Value>> {
         if let Value::Heap(id) = v {
@@ -232,6 +310,70 @@ impl Vm {
                     .collect::<RuntimeResult<String>>()?;
                 self.string(s)
             }
+            BytesFromStr => {
+                let s = self.str_ref(&a[0])?;
+                let bytes = Object::bytes(s.as_bytes());
+                self.heap.alloc(bytes)
+            }
+            BytesToStr => {
+                let result = std::str::from_utf8(self.bytes_view(&a[0])?.contents())
+                    .map(str::to_owned)
+                    .map_err(|_| "invalid UTF-8".to_owned());
+                let result = result.map(|s| self.string(s));
+                self.result(result)
+            }
+            BytesLen => V::Int(self.bytes_view(&a[0])?.len as i64),
+            BytesGet => {
+                let contents = self.bytes_view(&a[1])?.contents();
+                let i = self.bytes_offset(&a[0], contents.len())?;
+                V::Int(i64::from(
+                    *contents.get(i).ok_or_else(|| self.trap(BYTES_BOUNDS))?,
+                ))
+            }
+            BytesSlice => {
+                let view = self.bytes_view(&a[2])?;
+                let start = self.bytes_offset(&a[0], view.len)?;
+                let end = self.bytes_offset(&a[1], view.len)?;
+                if end < start {
+                    return Err(self.trap(BYTES_BOUNDS));
+                }
+                self.heap.alloc(view.slice(start..end))
+            }
+            BytesConcat | BytesConcatMany => {
+                let chunks = if op == BytesConcat {
+                    a
+                } else {
+                    self.vec_ref(&a[0])?
+                };
+                let bytes = self.concat_bytes(chunks)?;
+                self.heap.alloc(bytes)
+            }
+            BytesEq => {
+                V::Bool(self.bytes_view(&a[0])?.contents() == self.bytes_view(&a[1])?.contents())
+            }
+            BytesIndexOfByte | StrIndexOfByte => {
+                let byte = u8::try_from(self.int_value(&a[0])?)
+                    .map_err(|_| self.trap("byte out of range"))?;
+                let contents = if op == StrIndexOfByte {
+                    self.str_ref(&a[2])?.as_bytes()
+                } else {
+                    self.bytes_view(&a[2])?.contents()
+                };
+                let start = self.bytes_offset(&a[1], contents.len())?;
+                let index = contents[start..].iter().position(|&b| b == byte);
+                self.option(index.map(|i| V::Int((start + i) as i64)))
+            }
+            BytesIndexOf => {
+                let needle = self.bytes_view(&a[0])?.contents();
+                let contents = self.bytes_view(&a[2])?.contents();
+                let start = self.bytes_offset(&a[1], contents.len())?;
+                let index = find_bytes(&contents[start..], needle);
+                self.option(index.map(|i| V::Int((start + i) as i64)))
+            }
+            BytesCompact => match self.bytes_view(&a[0])?.compact() {
+                Some(tight) => self.heap.alloc(tight),
+                None => a[0],
+            },
             VecLen => V::Int(self.vec_ref(&a[0])?.len() as i64),
             VecGet => self.vec_get(&a[0], &a[1])?,
             VecGetOpt => {
@@ -330,21 +472,26 @@ impl Vm {
                 }
             }
             Panic => return Err(self.trap(self.string_value(&a[0])?)),
-            IoReadFile => {
-                let result = self.host_io.read_file(self.str_ref(&a[0])?);
-                let result = match result {
-                    Ok(text) => Ok(self.string(text)),
-                    Err(HostError::Io(message)) => Err(message),
-                    Err(HostError::Trap(message)) => return Err(self.trap(message)),
+            IoReadFile | IoReadBytes | IoWriteFile | IoWriteBytes => {
+                let path = self.str_ref(&a[0])?;
+                let result = match op {
+                    IoReadFile => self.host_io.read_file(path).map(|s| self.string(s)),
+                    IoReadBytes => self
+                        .host_io
+                        .read_bytes(path)
+                        .map(|buf| self.heap.alloc(Object::bytes(buf))),
+                    IoWriteFile => self
+                        .host_io
+                        .write_file(path, self.str_ref(&a[1])?)
+                        .map(|()| V::Unit),
+                    IoWriteBytes => self
+                        .host_io
+                        .write_bytes(path, self.bytes_view(&a[1])?.contents())
+                        .map(|()| V::Unit),
+                    _ => unreachable!(),
                 };
-                self.result(result)
-            }
-            IoWriteFile => {
-                let result = self
-                    .host_io
-                    .write_file(self.str_ref(&a[0])?, self.str_ref(&a[1])?);
                 let result = match result {
-                    Ok(()) => Ok(V::Unit),
+                    Ok(value) => Ok(value),
                     Err(HostError::Io(message)) => Err(message),
                     Err(HostError::Trap(message)) => return Err(self.trap(message)),
                 };

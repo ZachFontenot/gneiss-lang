@@ -51,6 +51,7 @@ pub(super) fn kind(k: ValueKind) -> &'static str {
         ValueKind::Unit => "unit",
         ValueKind::Char => "char",
         ValueKind::String => "string",
+        ValueKind::Bytes => "bytes",
         ValueKind::Vector => "vector",
         ValueKind::Adt => "adt",
         ValueKind::Closure => "closure",
@@ -93,6 +94,9 @@ pub(super) fn inspected(v: &InspectedValue) -> String {
     match &v.details {
         ValueDetails::Scalar => (),
         ValueDetails::String(s) => fields.push(field("string", quote(s))),
+        ValueDetails::Bytes { len, backing_len } => {
+            fields.extend([field("length", len), field("backing-length", backing_len)])
+        }
         ValueDetails::Global {
             def_id,
             revision,

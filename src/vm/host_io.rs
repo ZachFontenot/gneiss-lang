@@ -13,6 +13,8 @@ pub trait HostIo {
     }
     fn read_file(&self, path: &str) -> Result<String, HostError>;
     fn write_file(&self, path: &str, contents: &str) -> Result<(), HostError>;
+    fn read_bytes(&self, path: &str) -> Result<Vec<u8>, HostError>;
+    fn write_bytes(&self, path: &str, data: &[u8]) -> Result<(), HostError>;
     fn is_file(&self, path: &str) -> Result<bool, HostError>;
     fn write_stdout(&self, text: &str) -> Result<(), String>;
     fn write_stderr(&self, text: &str) -> Result<(), String>;
@@ -43,6 +45,12 @@ impl HostIo for StdHostIo {
     }
     fn write_file(&self, path: &str, contents: &str) -> Result<(), HostError> {
         std::fs::write(path, contents).map_err(|e| HostError::Io(e.to_string()))
+    }
+    fn read_bytes(&self, path: &str) -> Result<Vec<u8>, HostError> {
+        std::fs::read(path).map_err(|e| HostError::Io(e.to_string()))
+    }
+    fn write_bytes(&self, path: &str, data: &[u8]) -> Result<(), HostError> {
+        std::fs::write(path, data).map_err(|e| HostError::Io(e.to_string()))
     }
     fn is_file(&self, path: &str) -> Result<bool, HostError> {
         Ok(std::path::Path::new(path).is_file())
@@ -84,6 +92,12 @@ impl HostIo for LiveHostIo {
     fn write_file(&self, path: &str, contents: &str) -> Result<(), HostError> {
         StdHostIo::default().write_file(path, contents)
     }
+    fn read_bytes(&self, path: &str) -> Result<Vec<u8>, HostError> {
+        StdHostIo::default().read_bytes(path)
+    }
+    fn write_bytes(&self, path: &str, data: &[u8]) -> Result<(), HostError> {
+        StdHostIo::default().write_bytes(path, data)
+    }
     fn is_file(&self, path: &str) -> Result<bool, HostError> {
         StdHostIo::default().is_file(path)
     }
@@ -103,6 +117,12 @@ impl HostIo for SandboxHostIo {
         Err(HostError::Trap(SANDBOX_DENIED.into()))
     }
     fn write_file(&self, _: &str, _: &str) -> Result<(), HostError> {
+        Err(HostError::Trap(SANDBOX_DENIED.into()))
+    }
+    fn read_bytes(&self, _: &str) -> Result<Vec<u8>, HostError> {
+        Err(HostError::Trap(SANDBOX_DENIED.into()))
+    }
+    fn write_bytes(&self, _: &str, _: &[u8]) -> Result<(), HostError> {
         Err(HostError::Trap(SANDBOX_DENIED.into()))
     }
     fn is_file(&self, _: &str) -> Result<bool, HostError> {

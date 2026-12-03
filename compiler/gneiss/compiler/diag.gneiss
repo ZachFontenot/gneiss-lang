@@ -12,6 +12,7 @@
   with-note
   with-origins
   with-hint
+  conversion-hint
   render-rich-diagnostic
   encode-diagnostic)
 
@@ -34,6 +35,23 @@
 (define (with-label label value)
   (rich-diagnostic-with-label (Some label) value))
 (define (with-hint hint value) (rich-diagnostic-with-hint (Some hint) value))
+(decl conversion-hint : String -> String -> Option String)
+(define (conversion-hint expected actual)
+  (match (Pair expected actual)
+    [(Pair "String" "Int")
+      (Some "Convert an `Int` to a `String` with `int->str`.")]
+    [(Pair "Int" "String")
+      (Some
+        "Parse a `String` as an `Int` with `str->int` (returns `Option Int`).")]
+    [(Pair "String" "Char")
+      (Some "Convert a `Char` to a `String` with `(chars->str [c])`.")]
+    [(Pair "Int" "Char")
+      (Some "Convert a `Char` to its scalar value with `char->int`.")]
+    [(Pair "Bytes" "String")
+      (Some "Encode the string as UTF-8 with `bytes-from-str`.")]
+    [(Pair "String" "Bytes")
+      (Some "Decode UTF-8 with `bytes-to-str` and handle the `Result`.")]
+    [_ None]))
 (define (with-note location label value)
   (rich-diagnostic-with-notes
     (vec.builder-finish

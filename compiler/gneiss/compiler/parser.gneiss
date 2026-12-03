@@ -848,6 +848,7 @@
     ["Unit" true]
     ["Char" true]
     ["String" true]
+    ["Bytes" true]
     ["Vec" true]
     ["IntMap" true]
     ["StrMap" true]

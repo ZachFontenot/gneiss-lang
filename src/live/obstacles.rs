@@ -176,7 +176,7 @@ pub(super) fn scan(
                 }
                 Object::Vector(_) | Object::Prim { .. } | Object::IntMap(_) | Object::StrMap(_) => {
                 }
-                Object::String(_) => {}
+                Object::String(_) | Object::Bytes { .. } => {}
             }
         }
         // Empty containers and phantom type parameters have no concrete ADT
@@ -323,7 +323,7 @@ pub(super) fn retaining_values(
             Some(Object::StrMap(map)) => {
                 map.for_each(&mut |key, value| enqueue(*value, PathStep::StrMapValue(key.clone())))
             }
-            Some(Object::String(_)) | None => {}
+            Some(Object::String(_) | Object::Bytes { .. }) | None => {}
         }
     }
     result

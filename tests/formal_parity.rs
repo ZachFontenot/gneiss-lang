@@ -144,8 +144,57 @@ fn every_primitive_signature() {
     }
     let text = sexp::format_core(&core);
     let decoded = sexp::parse_core(0, &text).unwrap();
+    assert_eq!(decoded, core, "primitive ABI canonical round trip");
     verify(&decoded).unwrap();
     lean_accepts(&binary, "every primitive signature", &text, true);
+}
+
+#[test]
+fn bytes_is_a_distinct_core_type() {
+    let Some(binary) = verifier() else { return };
+    let body = CoreExpr::App {
+        func: Box::new(CoreExpr::Prim {
+            op: PrimOp("bytes-from-str".into()),
+            ty_args: vec![],
+            span: span(),
+        }),
+        arg: Box::new(CoreExpr::Lit {
+            val: Literal::String("é".into()),
+            span: span(),
+        }),
+        span: span(),
+    };
+    let bytes = CoreType::Prim(PrimType::Bytes);
+    let mut core = program(body.clone(), bytes.clone(), vec![]);
+    let text = sexp::format_core(&core);
+    assert!(text.contains("(prim \"Bytes\")"));
+    let decoded = sexp::parse_core(0, &text).unwrap();
+    assert_eq!(core, decoded);
+    verify(&decoded).unwrap();
+    lean_accepts(&binary, "Bytes result", &text, true);
+
+    main_def(&mut core).scheme = TypeScheme::mono(CoreType::Prim(PrimType::String));
+    reject(
+        &binary,
+        "Bytes returned as String",
+        core,
+        "Core type mismatch",
+    );
+
+    let case = CoreExpr::Case {
+        scrutinee: Box::new(body),
+        scrutinee_ty: bytes,
+        result_ty: int(),
+        arms: vec![],
+        default: Some(Box::new(lit(1))),
+        span: span(),
+    };
+    reject(
+        &binary,
+        "default-only Case over Bytes",
+        program(case, int(), vec![]),
+        "Core Case requires an ADT or literal domain",
+    );
 }
 
 #[test]

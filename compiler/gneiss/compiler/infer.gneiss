@@ -71,7 +71,7 @@
 ; strings remain intact: qualified candidates use a byte start offset.
 (define suggestion-initial [3 3 0 1 2])
 (define builtin-type-names
-  ["Bool" "Int" "String" "Char" "Unit" "IntMap" "StrMap" "Vec"])
+  ["Bool" "Bytes" "Int" "String" "Char" "Unit" "IntMap" "StrMap" "Vec"])
 (define (min-int a b)
   (if (int< a b) a b))
 (define (bounded-distance name candidate start)
@@ -266,6 +266,7 @@
     [(Pair core.PrimUnit core.PrimUnit) true]
     [(Pair core.PrimChar core.PrimChar) true]
     [(Pair core.PrimString core.PrimString) true]
+    [(Pair core.PrimBytes core.PrimBytes) true]
     [_ false]))
 (define-type DescriptionWork
   (Describe core.CoreType Int)
@@ -379,14 +380,7 @@
                   rest
                   names
                   count
-                  (str.builder-push
-                    (match primitive
-                      [core.PrimInt "Int"]
-                      [core.PrimBool "Bool"]
-                      [core.PrimUnit "Unit"]
-                      [core.PrimChar "Char"]
-                      [core.PrimString "String"])
-                    output))]
+                  (str.builder-push (core.prim-type-name primitive) output))]
               [(core.TyFun a b)
                 (compound
                   0
@@ -552,19 +546,7 @@
                             ""
                             ["This argument expects `" expected "` here"])
                           error)])
-              hint (match (Pair expected actual)
-                     [(Pair "String" "Int")
-                       (Some "Convert an `Int` to a `String` with `int->str`.")]
-                     [(Pair "Int" "String")
-                       (Some
-                         "Parse a `String` as an `Int` with `str->int` (returns `Option Int`).")]
-                     [(Pair "String" "Char")
-                       (Some
-                         "Convert a `Char` to a `String` with `(chars->str [c])`.")]
-                     [(Pair "Int" "Char")
-                       (Some
-                         "Convert a `Char` to its scalar value with `char->int`.")]
-                     [_ None])]
+              hint (diag.conversion-hint expected actual)]
           (match hint
             [None error]
             [(Some hint) (diag.with-hint hint error)]))]
@@ -891,13 +873,7 @@
                     name
                     "`; introduce it in a decl or binding annotation"))
                 state))]))
-      (let [primitive (match name
-                        ["Int" (Some core.PrimInt)]
-                        ["Bool" (Some core.PrimBool)]
-                        ["Unit" (Some core.PrimUnit)]
-                        ["Char" (Some core.PrimChar)]
-                        ["String" (Some core.PrimString)]
-                        [_ None])]
+      (let [primitive (core.prim-type-from-name name)]
         (match primitive
           [(Some p)
             (if (int= (vec-len args) 0)

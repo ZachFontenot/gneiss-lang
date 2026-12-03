@@ -190,6 +190,7 @@ fn s2_p2_every_structure_variant_and_order_round_trips() {
         CoreType::Prim(PrimType::Unit),
         CoreType::Prim(PrimType::Char),
         CoreType::Prim(PrimType::String),
+        CoreType::Prim(PrimType::Bytes),
         CoreType::vec(int()),
         CoreType::IntMap(Box::new(int())),
         CoreType::StrMap(Box::new(int())),

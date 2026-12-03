@@ -771,6 +771,12 @@ impl HostIo for InitializerIo {
     fn write_file(&self, path: &str, text: &str) -> std::result::Result<(), HostError> {
         SandboxHostIo.write_file(path, text)
     }
+    fn read_bytes(&self, path: &str) -> std::result::Result<Vec<u8>, HostError> {
+        SandboxHostIo.read_bytes(path)
+    }
+    fn write_bytes(&self, path: &str, data: &[u8]) -> std::result::Result<(), HostError> {
+        SandboxHostIo.write_bytes(path, data)
+    }
     fn is_file(&self, path: &str) -> std::result::Result<bool, HostError> {
         SandboxHostIo.is_file(path)
     }
@@ -822,6 +828,12 @@ impl HostIo for KernelHostIo {
     }
     fn write_file(&self, path: &str, text: &str) -> std::result::Result<(), HostError> {
         SandboxHostIo.write_file(path, text)
+    }
+    fn read_bytes(&self, path: &str) -> std::result::Result<Vec<u8>, HostError> {
+        SandboxHostIo.read_bytes(path)
+    }
+    fn write_bytes(&self, path: &str, data: &[u8]) -> std::result::Result<(), HostError> {
+        SandboxHostIo.write_bytes(path, data)
     }
     fn is_file(&self, path: &str) -> std::result::Result<bool, HostError> {
         SandboxHostIo.is_file(path)
@@ -1878,6 +1890,12 @@ mod ops {
         fn write_file(&self, p: &str, v: &str) -> std::result::Result<(), HostError> {
             SandboxHostIo.write_file(p, v)
         }
+        fn read_bytes(&self, path: &str) -> std::result::Result<Vec<u8>, HostError> {
+            SandboxHostIo.read_bytes(path)
+        }
+        fn write_bytes(&self, path: &str, data: &[u8]) -> std::result::Result<(), HostError> {
+            SandboxHostIo.write_bytes(path, data)
+        }
         fn is_file(&self, p: &str) -> std::result::Result<bool, HostError> {
             SandboxHostIo.is_file(p)
         }
@@ -1957,6 +1975,7 @@ mod ops {
             Value::Global(g) => format!("<global {}>", vm.generation.names[g.0 as usize].0),
             Value::Heap(id) => match vm.heap.get(id) {
                 Object::String(s) => wire::quote(s),
+                Object::Bytes { len, .. } => format!("<bytes len {len}>"),
                 Object::Adt(c, _) => program
                     .types
                     .iter()
@@ -2025,6 +2044,9 @@ mod ops {
             wire::list(out)
         };
         let detail = match s.vm.heap.get(id) {
+            Object::Bytes { len, buf, .. } => {
+                format!("bytes (length {len}) (backing-length {})", buf.len())
+            }
             Object::String(text) => format!(
                 "string (value {})",
                 wire::quote(&text.chars().take((*items).min(4096)).collect::<String>())

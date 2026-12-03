@@ -1053,14 +1053,7 @@
 (define (core-type-doc ty)
   (match ty
     [(core.TyVar n) (number-field "var" n)]
-    [(core.TyPrim prim)
-      (WAtom
-        (match prim
-          [core.PrimInt "Int"]
-          [core.PrimBool "Bool"]
-          [core.PrimUnit "Unit"]
-          [core.PrimChar "Char"]
-          [core.PrimString "String"]))]
+    [(core.TyPrim prim) (WAtom (core.prim-type-name prim))]
     [(core.TyVec t) (wire-field "vec" (core-type-doc t))]
     [(core.TyIntMap t) (wire-field "int-map" (core-type-doc t))]
     [(core.TyStrMap t) (wire-field "str-map" (core-type-doc t))]
@@ -1416,6 +1409,7 @@
   UnitValue
   CharValue
   StringValue
+  BytesValue
   VectorValue
   AdtValue
   ClosureValue
@@ -1432,6 +1426,7 @@
       [UnitValue "unit"]
       [CharValue "char"]
       [StringValue "string"]
+      [BytesValue "bytes"]
       [VectorValue "vector"]
       [AdtValue "adt"]
       [ClosureValue "closure"]
@@ -1503,6 +1498,7 @@
 (define-type WireValueDetails
   ScalarDetails
   (StringDetails String)
+  (BytesDetails Int Int)
   (GlobalDetails String String span.Span (Option String))
   (ClosureDetails
     Int
@@ -1540,6 +1536,8 @@
   (match details
     [ScalarDetails vec.empty]
     [(StringDetails text) [(text-field "string" text)]]
+    [(BytesDetails len backing)
+      [(number-field "length" len) (number-field "backing-length" backing)]]
     [(GlobalDetails def revision at source)
       [(text-field "def" def)
         (text-field "revision" revision)

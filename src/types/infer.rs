@@ -78,6 +78,12 @@ impl Expectation<'_> {
                     d = d.with_note(*note, format!("This argument expects `{expected}` here"));
                 }
                 if let Some(h) = match (expected, actual) {
+                    ("Bytes", "String") => {
+                        Some("Encode the string as UTF-8 with `bytes-from-str`.")
+                    }
+                    ("String", "Bytes") => {
+                        Some("Decode UTF-8 with `bytes-to-str` and handle the `Result`.")
+                    }
                     ("String", "Int") => Some("Convert an `Int` to a `String` with `int->str`."),
                     ("Int", "String") => {
                         Some("Parse a `String` as an `Int` with `str->int` (returns `Option Int`).")
@@ -340,15 +346,7 @@ impl Infer {
                     .into_iter()
                     .map(|a| self.annotation(a, scope, introduce))
                     .collect::<Result<_>>()?;
-                let prim = match name.as_str() {
-                    "Int" => Some(PrimType::Int),
-                    "Bool" => Some(PrimType::Bool),
-                    "Unit" => Some(PrimType::Unit),
-                    "String" => Some(PrimType::String),
-                    "Char" => Some(PrimType::Char),
-                    _ => None,
-                };
-                if let Some(p) = prim {
+                if let Some(p) = PrimType::from_name(name) {
                     if !args.is_empty() {
                         return Err(Diagnostic::new(
                             ty.span,
@@ -377,9 +375,10 @@ impl Infer {
                         "UNKNOWN TYPE",
                         format!("unknown type `{name}`"),
                         name,
-                        self.names.keys().map(String::as_str).chain([
-                            "Bool", "Int", "String", "Char", "Unit", "IntMap", "StrMap", "Vec",
-                        ]),
+                        self.names
+                            .keys()
+                            .map(String::as_str)
+                            .chain(crate::resolve::BUILTIN_TYPE_NAMES),
                     )
                 })?;
                 if args.len() != *arity {

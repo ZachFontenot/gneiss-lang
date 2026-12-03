@@ -107,7 +107,21 @@
     "bit-shr"
     "bit-ushr"
     "int-map-len"
-    "str-map-len"])
+    "str-map-len"
+    "bytes-from-str"
+    "bytes-to-str"
+    "bytes-len"
+    "bytes-get"
+    "bytes-slice"
+    "bytes-concat"
+    "bytes-concat-many"
+    "bytes-eq"
+    "bytes-index-of-byte"
+    "bytes-index-of"
+    "bytes-compact"
+    "str-index-of-byte"
+    "io-read-bytes"
+    "io-write-bytes"])
 
 ; The vector lists argument types followed by the result, just as the seed table.
 (define (signature vars types)
@@ -122,6 +136,7 @@
         b (core.TyPrim core.PrimBool)
         c (core.TyPrim core.PrimChar)
         s (core.TyPrim core.PrimString)
+        bytes (core.TyPrim core.PrimBytes)
         u (core.TyPrim core.PrimUnit)
         a (core.TyVar 0)
         z (core.TyVar 1)
@@ -161,6 +176,20 @@
       ["str<" (signature [] [s s b])]
       ["str-concat" (signature [] [s s s])]
       ["str-byte-len" (signature [] [s i])]
+      ["bytes-from-str" (signature [] [s bytes])]
+      ["bytes-to-str" (signature [] [bytes (res s)])]
+      ["bytes-len" (signature [] [bytes i])]
+      ["bytes-get" (signature [] [i bytes i])]
+      ["bytes-slice" (signature [] [i i bytes bytes])]
+      ["bytes-concat" (signature [] [bytes bytes bytes])]
+      ["bytes-concat-many" (signature [] [(core.TyVec bytes) bytes])]
+      ["bytes-eq" (signature [] [bytes bytes b])]
+      ["bytes-index-of-byte" (signature [] [i i bytes (opt i)])]
+      ["bytes-index-of" (signature [] [bytes i bytes (opt i)])]
+      ["bytes-compact" (signature [] [bytes bytes])]
+      ["str-index-of-byte" (signature [] [i i s (opt i)])]
+      ["io-read-bytes" (signature [] [s (res bytes)])]
+      ["io-write-bytes" (signature [] [s bytes (res u)])]
       ["str-byte-at" (signature [] [i s i])]
       ["str-slice-bytes" (signature [] [i i s s])]
       ["str->chars" (signature [] [s (core.TyVec c)])]

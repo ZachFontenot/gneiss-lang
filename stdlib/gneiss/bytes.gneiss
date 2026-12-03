@@ -1,0 +1,180 @@
+(module gneiss.bytes)
+(import gneiss.vec as vec)
+(export
+  empty
+  is-empty?
+  len
+  get
+  get-opt
+  slice
+  compact
+  eq?
+  from-str
+  to-str
+  starts-with?
+  ends-with?
+  index-of-byte
+  index-of
+  split-byte
+  split-once
+  BytesBuilder
+  builder-empty
+  builder-push
+  builder-push-str
+  builder-finish
+  hex-encode
+  base64-encode
+  u16-be
+  u32-be
+  u64-be
+  u16-le
+  u32-le
+  u64-le)
+
+(decl empty : Bytes)
+(define empty (bytes-from-str ""))
+(decl is-empty? : Bytes -> Bool)
+(define (is-empty? contents) (int= 0 (bytes-len contents)))
+(decl len : Bytes -> Int)
+(define len bytes-len)
+(decl get : Int -> Bytes -> Int)
+(define get bytes-get)
+(decl get-opt : Int -> Bytes -> Option Int)
+(define (get-opt i contents)
+  (if (and (int>= i 0) (int< i (bytes-len contents)))
+    (Some (bytes-get i contents))
+    None))
+(decl slice : Int -> Int -> Bytes -> Bytes)
+(define slice bytes-slice)
+(decl compact : Bytes -> Bytes)
+(define compact bytes-compact)
+(decl eq? : Bytes -> Bytes -> Bool)
+(define eq? bytes-eq)
+(decl from-str : String -> Bytes)
+(define from-str bytes-from-str)
+(decl to-str : Bytes -> Result String String)
+(define to-str bytes-to-str)
+
+(decl starts-with? : Bytes -> Bytes -> Bool)
+(define (starts-with? prefix contents)
+  (let [width (bytes-len prefix)]
+    (and
+      (int<= width (bytes-len contents))
+      (bytes-eq prefix (bytes-slice 0 width contents)))))
+(decl ends-with? : Bytes -> Bytes -> Bool)
+(define (ends-with? suffix contents)
+  (let [end (bytes-len contents)
+        start (- end (bytes-len suffix))]
+    (and (int>= start 0) (bytes-eq suffix (bytes-slice start end contents)))))
+(decl index-of-byte : Int -> Bytes -> Option Int)
+(define (index-of-byte byte contents) (bytes-index-of-byte byte 0 contents))
+(decl index-of : Bytes -> Bytes -> Option Int)
+(define (index-of needle contents) (bytes-index-of needle 0 contents))
+
+; Keep empty fields, including the field after a trailing separator.
+(decl split-byte : Int -> Bytes -> [Bytes])
+(define (split-byte byte contents)
+  (define (loop start fields)
+    (match (bytes-index-of-byte byte start contents)
+      [None
+        (vec.builder-finish
+          (vec.builder-push
+            (bytes-slice start (bytes-len contents) contents)
+            fields))]
+      [(Some end)
+        (loop
+          (+ end 1)
+          (vec.builder-push (bytes-slice start end contents) fields))]))
+  (loop 0 vec.builder-empty))
+(decl split-once : Bytes -> Bytes -> Option (Pair Bytes Bytes))
+(define (split-once separator contents)
+  (match (index-of separator contents)
+    [None None]
+    [(Some at)
+      (Some
+        (Pair
+          (bytes-slice 0 at contents)
+          (bytes-slice
+            (+ at (bytes-len separator))
+            (bytes-len contents)
+            contents)))]))
+
+; Accumulate handles and copy the byte payloads only once, at finish.
+(define-type Contents (Chunks (vec.VecBuilder Bytes)))
+(define-record BytesBuilder [contents : Contents])
+(decl builder-empty : BytesBuilder)
+(define builder-empty (BytesBuilder (Chunks vec.builder-empty)))
+(decl builder-push : Bytes -> BytesBuilder -> BytesBuilder)
+(define (builder-push chunk builder)
+  (let [(BytesBuilder (Chunks chunks)) builder]
+    (BytesBuilder (Chunks (vec.builder-push chunk chunks)))))
+(decl builder-push-str : String -> BytesBuilder -> BytesBuilder)
+(define (builder-push-str text builder)
+  (builder-push (bytes-from-str text) builder))
+(decl builder-finish : BytesBuilder -> Bytes)
+(define (builder-finish builder)
+  (let [(BytesBuilder (Chunks chunks)) builder]
+    (bytes-concat-many (vec.builder-finish chunks))))
+
+(define hex-alphabet (str->chars "0123456789abcdef"))
+(define base64-alphabet
+  (str->chars
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"))
+
+(decl hex-encode : Bytes -> String)
+(define (hex-encode contents)
+  (define (digit i)
+    (let [byte (bytes-get (/ i 2) contents)
+          shift (if (int= (mod i 2) 0) 4 0)]
+      (vec-get (bit-and 15 (bit-ushr shift byte)) hex-alphabet)))
+  (chars->str (vec-from-fn (* 2 (bytes-len contents)) digit)))
+
+(decl base64-encode : Bytes -> String)
+(define (base64-encode contents)
+  (let [size (bytes-len contents)]
+    (define (padded-byte i)
+      (if (int< i size) (bytes-get i contents) 0))
+    (define (digit i)
+      (let [start (* 3 (/ i 4))
+            column (mod i 4)]
+        (if (int> column (- size start))
+          #\=
+          (let [value (match column
+                        [0 (bit-ushr 2 (bytes-get start contents))]
+                        [1
+                          (bit-or
+                            (bit-shl 4 (bit-and 3 (bytes-get start contents)))
+                            (bit-ushr 4 (padded-byte (+ start 1))))]
+                        [2
+                          (bit-or
+                            (bit-shl
+                              2
+                              (bit-and 15 (bytes-get (+ start 1) contents)))
+                            (bit-ushr 6 (padded-byte (+ start 2))))]
+                        [_ (bit-and 63 (bytes-get (+ start 2) contents))])]
+            (vec-get value base64-alphabet)))))
+    (chars->str (vec-from-fn (* 4 (/ (+ size 2) 3)) digit))))
+
+; Read most significant byte first so bit-shl preserves all 64 bits,
+; including the sign bit. Subtract width before testing the offset.
+(define (read-word width little-endian? offset contents)
+  (define (loop i word)
+    (if (int= i width)
+      (Some word)
+      (let [position (+ offset (if little-endian? (- (- width 1) i) i))]
+        (loop (+ i 1) (bit-or (bit-shl 8 word) (bytes-get position contents))))))
+  (if (or (int< offset 0) (int> offset (- (bytes-len contents) width)))
+    None
+    (loop 0 0)))
+(decl u16-be : Int -> Bytes -> Option Int)
+(define u16-be (read-word 2 false))
+(decl u32-be : Int -> Bytes -> Option Int)
+(define u32-be (read-word 4 false))
+(decl u64-be : Int -> Bytes -> Option Int)
+(define u64-be (read-word 8 false))
+(decl u16-le : Int -> Bytes -> Option Int)
+(define u16-le (read-word 2 true))
+(decl u32-le : Int -> Bytes -> Option Int)
+(define u32-le (read-word 4 true))
+(decl u64-le : Int -> Bytes -> Option Int)
+(define u64-le (read-word 8 true))

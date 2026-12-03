@@ -88,6 +88,20 @@ primitives! {
     BitUshr => ("bit-ushr", 2),
     IntMapLen => ("int-map-len", 1),
     StrMapLen => ("str-map-len", 1),
+    BytesFromStr => ("bytes-from-str", 1),
+    BytesToStr => ("bytes-to-str", 1),
+    BytesLen => ("bytes-len", 1),
+    BytesGet => ("bytes-get", 2),
+    BytesSlice => ("bytes-slice", 3),
+    BytesConcat => ("bytes-concat", 2),
+    BytesConcatMany => ("bytes-concat-many", 1),
+    BytesEq => ("bytes-eq", 2),
+    BytesIndexOfByte => ("bytes-index-of-byte", 3),
+    BytesIndexOf => ("bytes-index-of", 3),
+    BytesCompact => ("bytes-compact", 1),
+    StrIndexOfByte => ("str-index-of-byte", 3),
+    IoReadBytes => ("io-read-bytes", 1),
+    IoWriteBytes => ("io-write-bytes", 2),
 }
 pub fn signature(op: &PrimOp) -> Option<TypeScheme> {
     use CoreType as T;
@@ -96,6 +110,7 @@ pub fn signature(op: &PrimOp) -> Option<TypeScheme> {
     let b = T::Prim(Bool);
     let c = T::Prim(Char);
     let s = T::Prim(String);
+    let bytes = T::Prim(Bytes);
     let u = T::Prim(Unit);
     let a = T::Var(TyVarId(0));
     let z = T::Var(TyVarId(1));
@@ -118,6 +133,20 @@ pub fn signature(op: &PrimOp) -> Option<TypeScheme> {
         "str=" | "str<" => vec![s.clone(), s, b],
         "str-concat" => vec![s.clone(), s.clone(), s],
         "str-byte-len" => vec![s, i],
+        "bytes-from-str" => vec![s, bytes],
+        "bytes-to-str" => vec![bytes, res(s.clone())],
+        "bytes-len" => vec![bytes, i],
+        "bytes-get" => vec![i.clone(), bytes, i],
+        "bytes-slice" => vec![i.clone(), i, bytes.clone(), bytes],
+        "bytes-concat" => vec![bytes.clone(), bytes.clone(), bytes],
+        "bytes-concat-many" => vec![T::vec(bytes.clone()), bytes],
+        "bytes-eq" => vec![bytes.clone(), bytes, b],
+        "bytes-index-of-byte" => vec![i.clone(), i.clone(), bytes, opt(i)],
+        "bytes-index-of" => vec![bytes.clone(), i.clone(), bytes, opt(i)],
+        "bytes-compact" => vec![bytes.clone(), bytes],
+        "str-index-of-byte" => vec![i.clone(), i.clone(), s, opt(i)],
+        "io-read-bytes" => vec![s.clone(), res(bytes)],
+        "io-write-bytes" => vec![s.clone(), bytes, res(u)],
         "str-byte-at" => vec![i.clone(), s, i],
         "str-slice-bytes" => vec![i.clone(), i, s.clone(), s],
         "str->chars" => vec![s, T::vec(c)],

@@ -6,6 +6,8 @@
   Literal
   CtorId
   PrimType
+  prim-type-name
+  prim-type-from-name
   CoreType
   TypeScheme
   CoreCtorDecl
@@ -39,7 +41,27 @@
   PrimBool
   PrimUnit
   PrimChar
-  PrimString)
+  PrimString
+  PrimBytes)
+(decl prim-type-name : PrimType -> String)
+(define (prim-type-name p)
+  (match p
+    [PrimInt "Int"]
+    [PrimBool "Bool"]
+    [PrimUnit "Unit"]
+    [PrimChar "Char"]
+    [PrimString "String"]
+    [PrimBytes "Bytes"]))
+(decl prim-type-from-name : String -> Option PrimType)
+(define (prim-type-from-name name)
+  (match name
+    ["Int" (Some PrimInt)]
+    ["Bool" (Some PrimBool)]
+    ["Unit" (Some PrimUnit)]
+    ["Char" (Some PrimChar)]
+    ["String" (Some PrimString)]
+    ["Bytes" (Some PrimBytes)]
+    [_ None]))
 (define-type CoreType
   (TyVar Int)
   (TyPrim PrimType)

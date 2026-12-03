@@ -230,7 +230,7 @@ Desugars to:
 
 ### 3.3 Implicit Stage 0 Prelude & Built-in Primitives
 
-Every module starts with the Stage 0 prelude automatically in scope (value bindings and prelude ADTs `Option`/`Result`/`Pair` are shadowable by explicit imports or local bindings). Built-in primitive type names (`Int`, `Bool`, `Unit`, `Char`, `String`, `Vec`, `IntMap`, `StrMap`) are reserved and may not be shadowed by local `define-type` or `define-record` declarations. The prelude contains all primitives below plus three canonical stdlib ADTs:
+Every module starts with the Stage 0 prelude automatically in scope (value bindings and prelude ADTs `Option`/`Result`/`Pair` are shadowable by explicit imports or local bindings). Built-in primitive type names (`Int`, `Bool`, `Unit`, `Char`, `String`, `Bytes`, `Vec`, `IntMap`, `StrMap`) are reserved and may not be shadowed by local `define-type` or `define-record` declarations. The prelude contains all primitives below plus three canonical stdlib ADTs:
 
 ```scheme
 (define-type (Option a) None (Some a))
@@ -251,6 +251,7 @@ All arithmetic, bitwise, and equality primitives are **monomorphic**. Overflow o
 | **Char** (Unicode scalar) | `char=` : `Char -> Char -> Bool`; `char<` : `Char -> Char -> Bool`; `char->int` : `Char -> Int`; `int->char` : `Int -> Option Char` |
 | **String** (immutable UTF-8) | `str=` : `String -> String -> Bool`; `str<` : `String -> String -> Bool`; `str-concat` : `String -> String -> String`; `str-byte-len` : `String -> Int`; `str-byte-at` : `Int -> String -> Int`; `str-slice-bytes` : `Int -> Int -> String -> String`; `str->chars` : `String -> [Char]`; `chars->str` : `[Char] -> String` |
 | **Vec** (`[a]`, data-last) | `vec-len` : `[a] -> Int`; `vec-get` : `Int -> [a] -> a`; `vec-get-opt` : `Int -> [a] -> Option a`; `vec-push` : `a -> [a] -> [a]` (appends to end); `vec-concat` : `[a] -> [a] -> [a]`; `vec-slice` : `Int -> Int -> [a] -> [a]`; `vec-map` : `(a -> b) -> [a] -> [b]`; `vec-fold` : `(b -> a -> b) -> b -> [a] -> b`; `vec-from-fn` : `Int -> (Int -> a) -> [a]` |
+| **Bytes** (immutable) | [Phase A §3.1–3.2](phase-a-contract.md#32-primitive-signatures-formalized-first-in-formalgneisscore) specifies the byte primitives, native string scan, binary host I/O, and slice retention policy. `Bytes` has no literal syntax or Core case arms. |
 | **Deterministic Maps** | `int-map-empty` : `IntMap v`; `int-map-len` : `IntMap v -> Int` ($O(1)$); `int-map-get` : `Int -> IntMap v -> Option v`; `int-map-insert` : `Int -> v -> IntMap v -> IntMap v`; `int-map-remove` : `Int -> IntMap v -> IntMap v`; `int-map-entries` : `IntMap v -> [Pair Int v]` (sorted ascending by key). Identical set for `StrMap v` (`str-map-*`, sorted lexicographically). |
 | **Errors & Debug** | `panic` : `String -> a` |
 | **Host I/O (seed)** | `io-read-file` : `String -> Result String String`; `io-write-file` : `String -> String -> Result String Unit`; `io-is-file?` : `String -> Bool`; `io-print` : `String -> Unit`; `io-println` : `String -> Unit`; `io-eprintln` : `String -> Unit`; `io-read-line` : `Unit -> Option String` |
@@ -291,7 +292,7 @@ struct Span { file_id: u32, start: u32, end: u32 }
 // Explicit Core Types (prenex rank-1 in Stage 0)
 enum CoreType {
     Var(TyVarId),
-    Prim(PrimType),                       // Int, Bool, Unit, Char, String
+    Prim(PrimType),                       // Int, Bool, Unit, Char, String, Bytes
     Vec(Box<CoreType>),
     IntMap(Box<CoreType>),
     StrMap(Box<CoreType>),

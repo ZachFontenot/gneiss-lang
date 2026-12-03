@@ -134,6 +134,23 @@ fn inspection_covers_scalars_collections_and_partial_values() {
         assert_eq!(inspected.summary, summary);
         assert!(inspected.ty.is_some());
     }
+    let bytes = format!(
+        r#"(bytes-slice 1 258 (bytes-from-str "{}"))"#,
+        "x".repeat(300)
+    );
+    live.eval(None, &bytes, Some("binary")).unwrap();
+    let binary = live.inspect_root("binary").unwrap();
+    assert_eq!(binary.kind, ValueKind::Bytes);
+    assert_eq!(binary.summary, "<bytes len 257>");
+    assert_eq!(binary.formatted_type.as_deref(), Some("Bytes"));
+    assert!(matches!(
+        binary.details,
+        ValueDetails::Bytes {
+            len: 257,
+            backing_len: 300
+        }
+    ));
+
     let large_map = (0..12).rev().fold("int-map-empty".to_owned(), |map, key| {
         format!("(int-map-insert {key} {key} {map})")
     });

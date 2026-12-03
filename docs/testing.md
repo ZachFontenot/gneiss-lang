@@ -15,6 +15,7 @@ Language contracts remain authoritative.
 | Impact analysis, dependency changes and obstacle classification | `stage6_analysis` | Focused source graphs exercise Gneiss repair decisions through HarnessKernel |
 | Information queries, retained provenance, revision GC and manifest recovery (`L7`, `L9`, `LN6`) | `stage6_inspect_gc` | HarnessKernel information queries, direct kernel heap/GC checks and RAII manifest directories |
 | Canonical wire framing, dispatch, stdio/TCP lifecycle and CLI startup (`L10`, `LN7`) | `stage6_server` | Real subprocess pipes and localhost sockets; parse every response; retain sessions across invalid requests and reconnects |
+| Byte strings, scans and codecs | `stdlib_bytes`, `vm::heap` | Exercise observable results and trap spans through Gneiss source. Check backing identity and retained heap bytes inside the heap. |
 | Hostile Core rejection | `core_verify` | Direct malformed IR; independent of either front end |
 | Rust/Lean Core acceptance parity | `formal_parity` | Canonical interchange for P1–P6, four representative stdlib entries, every primitive signature, and focused hostile typing/dependency/layout/depth cases; no VM execution or bootstrap duplication |
 | Formal Core verifier/runtime soundness and nominal/global live-update preservation | `formal/` | Dependency-free Lean 4 build and theorem dependency audit; differential tests supplement rather than establish the proofs |
@@ -785,3 +786,48 @@ maxima). The remaining flagged tests exercise Box 1 compilation, real CLI
 and project startup, compiler/stdlib entry graphs, or server edits and
 restart. These cases retain their distinct end-to-end coverage. No timing
 threshold or existing behavior assertion was relaxed.
+
+## Phase A3 native string scan
+
+Reading a 5,688,890-byte file and splitting its 200,000 lines took **251.96 ms**
+with the native scan, down from **538.46 ms** at `973ba69` (**2.14× faster**).
+Both times are medians of six measurements on macOS arm64 with rustc
+1.91.0-nightly (`07d246fc6`). Each build used its own release executable and
+its own `gneiss.str`. Two warm-up pairs preceded the six measured pairs. The
+order alternated, with no concurrent tests or builds during measurement.
+
+The input was generated with the following Python snippet.
+
+```python
+with open("lines.txt", "wb") as output:
+    for i in range(200_000):
+        output.write(f"line {i} sample benchmark\n".encode("ascii"))
+```
+
+For each revision, compile this module once with
+`gneiss emit-core --frontend seed --sysroot "$PWD" scan.gneiss > scan.core`.
+Time `gneiss run-core scan.core -- lines.txt` in a fresh process. The interval
+includes Core verification, file I/O, splitting and validation.
+
+```scheme
+(module scan)
+(import gneiss.str as str)
+(decl main : [String] -> Int)
+(define (main args)
+  (match (io-read-file (vec-get 0 args))
+    [(Err message) (panic message)]
+    [(Ok text)
+      (let [lines (str.split-lines text)]
+        (if (and (int= 200000 (vec-len lines))
+                 (str= "line 199999 sample benchmark" (vec-get 199999 lines)))
+          0 1))]))
+```
+
+The formal-required debug run passed 523 tests. The six end-to-end byte tests
+took 4–71 ms each, and the two heap tests took at most 1 ms. Compiling and
+resolving the new stdlib entry through the differential harness took 0.98 s
+and 1.17 s respectively. Seventy existing tests exceeded the two-second review
+threshold. They retain distinct CLI, project, server, and compiler-entry
+coverage, including shared fixture startup. The longest were the three-stage
+bootstrap and self-check (57.15 s), Stage 7 protocol and repair (30.10 s), and
+information and registry tests (26.42 s).

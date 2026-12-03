@@ -276,6 +276,7 @@ impl Canon for PrimType {
                 Self::Unit => "PrimUnit",
                 Self::Char => "PrimChar",
                 Self::String => "PrimString",
+                Self::Bytes => "PrimBytes",
             },
             vec![],
         )
@@ -868,6 +869,7 @@ mod library_entries {
         result => "stdlib/gneiss/result.gneiss",
         span => "tools/gneiss/span.gneiss",
         str => "stdlib/gneiss/str.gneiss",
+        bytes => "stdlib/gneiss/bytes.gneiss",
         vec => "stdlib/gneiss/vec.gneiss",
         int_map => "stdlib/gneiss/int-map.gneiss",
         str_map => "stdlib/gneiss/str-map.gneiss",
@@ -1078,7 +1080,7 @@ fn s3_n2_qualified_type_only_import_collision() {
 #[test]
 fn builtin_type_shadowing_has_exact_name_spans_in_both_frontends() {
     for name in [
-        "Int", "Bool", "Unit", "Char", "String", "Vec", "IntMap", "StrMap",
+        "Int", "Bool", "Unit", "Char", "String", "Bytes", "Vec", "IntMap", "StrMap",
     ] {
         for declaration in [
             format!("(define-type {name} C)"),

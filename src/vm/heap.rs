@@ -1,6 +1,10 @@
 use super::pmap::{MapKey, PersistentMap};
 use crate::{core::ir::*, vm::prims::PrimId};
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    ops::Range,
+    sync::{Arc, LazyLock},
+};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct GcId(pub u32);
 /// Stable handle into the generation's definition-name registry.
@@ -18,6 +22,11 @@ pub enum Value {
 #[derive(Clone, Debug)]
 pub enum Object {
     String(String),
+    Bytes {
+        buf: Arc<[u8]>,
+        start: usize,
+        len: usize,
+    },
     Vector(Vec<Value>),
     Adt(CtorId, Vec<Value>),
     Closure {
@@ -37,14 +46,86 @@ pub enum Object {
     IntMap(PersistentMap<i64, Value>),
     StrMap(PersistentMap<String, Value>),
 }
+/// Borrowed, well-formed half-open interval, as in GneissCore.BytesView.
+#[derive(Clone, Copy)]
+pub(super) struct BytesView<'a> {
+    buf: &'a Arc<[u8]>,
+    start: usize,
+    pub(super) len: usize,
+}
+impl<'a> BytesView<'a> {
+    pub(super) fn contents(self) -> &'a [u8] {
+        &self.buf[self.start..self.start + self.len]
+    }
+
+    pub(super) fn slice(self, range: Range<usize>) -> Object {
+        let start = self.start + range.start;
+        let len = range.len();
+        if len == 0 {
+            Object::empty_bytes()
+        } else if len <= 256 || (self.buf.len() > 4096 && len.saturating_mul(8) < self.buf.len()) {
+            Object::bytes(&self.buf[start..start + len])
+        } else {
+            Object::Bytes {
+                buf: Arc::clone(self.buf),
+                start,
+                len,
+            }
+        }
+    }
+
+    /// A tight view already is its own compacted result.
+    pub(super) fn compact(self) -> Option<Object> {
+        (self.start != 0 || self.len != self.buf.len()).then(|| Object::bytes(self.contents()))
+    }
+}
+
+fn byte_buffer_payload(len: usize) -> usize {
+    // Arc stores the strong and weak counters before the slice.
+    (2 * size_of::<usize>() + len).next_multiple_of(align_of::<usize>())
+}
+
 impl Object {
+    pub(super) fn bytes(data: impl AsRef<[u8]> + Into<Arc<[u8]>>) -> Self {
+        let len = data.as_ref().len();
+        if len == 0 {
+            return Self::empty_bytes();
+        }
+        Self::Bytes {
+            buf: data.into(),
+            start: 0,
+            len,
+        }
+    }
+
+    pub(super) fn empty_bytes() -> Self {
+        static EMPTY: LazyLock<Arc<[u8]>> = LazyLock::new(Arc::default);
+        Self::Bytes {
+            buf: Arc::clone(&EMPTY),
+            start: 0,
+            len: 0,
+        }
+    }
+
+    pub(super) fn bytes_view(&self) -> Option<BytesView<'_>> {
+        match self {
+            Self::Bytes { buf, start, len } => Some(BytesView {
+                buf,
+                start: *start,
+                len: *len,
+            }),
+            _ => None,
+        }
+    }
+
     /// Standalone footprint including the slab slot, generation and owned
-    /// buffers. For a map this includes the backing slots of the entire tree.
+    /// buffers. Maps include their tree backing slots. Bytes include their backing slot.
     /// The heap charges those slots once across all snapshots. References to
     /// other Gneiss values are handles and do not include their targets.
     pub fn approx_bytes(&self) -> usize {
         let payload = match self {
             Self::String(s) => s.capacity(),
+            Self::Bytes { buf, .. } => SLOT_BYTES + byte_buffer_payload(buf.len()),
             Self::Vector(v)
             | Self::Adt(_, v)
             | Self::Ctor { args: v, .. }
@@ -56,7 +137,7 @@ impl Object {
         SLOT_BYTES + payload
     }
 
-    fn trace(&self, todo: &mut Vec<GcId>, map_nodes: &HashMap<usize, GcId>) {
+    fn trace(&self, todo: &mut Vec<GcId>, heap: &Heap) {
         let mark = |v: &Value| {
             if let Value::Heap(id) = v {
                 todo.push(*id);
@@ -68,18 +149,22 @@ impl Object {
             | Self::Ctor { args: v, .. }
             | Self::Prim { args: v, .. }
             | Self::Closure { env: v, .. } => v.iter().for_each(mark),
-            Self::IntMap(m) => todo.extend(m.root_id().map(|root| map_nodes[&root])),
-            Self::StrMap(m) => todo.extend(m.root_id().map(|root| map_nodes[&root])),
+            Self::IntMap(m) => todo.extend(m.root_id().map(|root| heap.map_nodes[&root])),
+            Self::StrMap(m) => todo.extend(m.root_id().map(|root| heap.map_nodes[&root])),
+            Self::Bytes { buf, .. } => todo.push(heap.byte_buffers[&(buf.as_ptr() as usize)]),
             Self::String(_) => {}
         }
     }
 }
-// Each physical AVL allocation is one backing slot, regardless of how many
-// map snapshots reach it. This gives the slab an additive byte measure and
-// lets marking skip shared subtrees it has already visited.
+// Byte buffers and AVL nodes each occupy one private backing slot. All views
+// or snapshots sharing an allocation trace that slot, so it is charged once.
 #[derive(Clone, Debug)]
 enum Slot {
     Object(Object),
+    ByteBuffer {
+        address: usize,
+        len: usize,
+    },
     MapNode {
         address: usize,
         children: [Option<GcId>; 2],
@@ -101,8 +186,11 @@ fn map_bytes<K: MapKey>(map: &PersistentMap<K, Value>) -> usize {
 impl Slot {
     fn bytes(&self) -> usize {
         match self {
-            Self::Object(Object::IntMap(_) | Object::StrMap(_)) => SLOT_BYTES,
+            Self::Object(Object::IntMap(_) | Object::StrMap(_) | Object::Bytes { .. }) => {
+                SLOT_BYTES
+            }
             Self::Object(obj) => obj.approx_bytes(),
+            Self::ByteBuffer { len, .. } => SLOT_BYTES + byte_buffer_payload(*len),
             Self::MapNode { payload, .. } => SLOT_BYTES + payload,
         }
     }
@@ -111,9 +199,10 @@ impl Slot {
 #[derive(Default, Debug)]
 pub struct Heap {
     slots: Vec<Option<Slot>>,
-    // Used for identity lookup only. No address is dereferenced. Every entry
-    // is owned transitively by at least one unreclaimed map object.
+    // Addresses are used only for identity lookup. Each backing allocation
+    // is owned transitively by at least one unreclaimed object.
     map_nodes: HashMap<usize, GcId>,
+    byte_buffers: HashMap<usize, GcId>,
     free: Vec<u32>,
     generations: Vec<u64>,
     next_generation: u64,
@@ -134,6 +223,7 @@ impl Clone for Heap {
         Self {
             slots,
             map_nodes: self.map_nodes.clone(),
+            byte_buffers: self.byte_buffers.clone(),
             free: self.free.clone(),
             generations: self.generations.clone(),
             next_generation: self.next_generation,
@@ -167,6 +257,16 @@ impl Heap {
 
     pub fn alloc(&mut self, obj: Object) -> Value {
         match &obj {
+            Object::Bytes { buf, .. } => {
+                let address = buf.as_ptr() as usize;
+                if !self.byte_buffers.contains_key(&address) {
+                    let id = self.alloc_slot(Slot::ByteBuffer {
+                        address,
+                        len: buf.len(),
+                    });
+                    self.byte_buffers.insert(address, id);
+                }
+            }
             Object::IntMap(m) => {
                 self.intern_map(m);
             }
@@ -203,7 +303,7 @@ impl Heap {
     pub fn get_opt(&self, id: GcId) -> Option<&Object> {
         match self.slots.get(id.0 as usize)?.as_ref()? {
             Slot::Object(o) => Some(o),
-            Slot::MapNode { .. } => None,
+            Slot::MapNode { .. } | Slot::ByteBuffer { .. } => None,
         }
     }
     pub fn alloc_generation(&self, id: GcId) -> Option<u64> {
@@ -241,7 +341,7 @@ impl Heap {
         self.slots.capacity()
     }
     pub fn live(&self) -> usize {
-        self.slots.len() - self.free.len() - self.map_nodes.len()
+        self.slots.len() - self.free.len() - self.map_nodes.len() - self.byte_buffers.len()
     }
     pub fn collect(&mut self, roots: impl IntoIterator<Item = Value>) -> usize {
         let mut marks = vec![false; self.slots.len()];
@@ -260,7 +360,8 @@ impl Heap {
             if !marks[n] {
                 marks[n] = true;
                 match self.slots[n].as_ref().expect("live GC handle") {
-                    Slot::Object(o) => o.trace(&mut todo, &self.map_nodes),
+                    Slot::Object(o) => o.trace(&mut todo, self),
+                    Slot::ByteBuffer { .. } => {}
                     Slot::MapNode {
                         children, value, ..
                     } => {
@@ -280,6 +381,9 @@ impl Heap {
             } else {
                 match slot.take() {
                     Some(Slot::Object(_)) => freed += 1,
+                    Some(Slot::ByteBuffer { address, .. }) => {
+                        self.byte_buffers.remove(&address);
+                    }
                     Some(Slot::MapNode { address, .. }) => {
                         self.map_nodes.remove(&address);
                     }
@@ -307,6 +411,9 @@ impl Heap {
                 .filter_map(|(i, slot)| slot.is_none().then_some(i as u32)),
         );
         let len = self.slots.len();
+        if self.byte_buffers.capacity() > self.byte_buffers.len().saturating_mul(4).max(1024) {
+            self.byte_buffers.shrink_to_fit();
+        }
         if self.map_nodes.capacity() > self.map_nodes.len().saturating_mul(4).max(1024) {
             self.map_nodes.shrink_to_fit();
         }
@@ -320,6 +427,69 @@ impl Heap {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bytes_slices_share_or_detach_at_the_retention_boundaries() {
+        const MIB: usize = 1024 * 1024;
+        let parent = Object::bytes((0..MIB).map(|i| (i % 251) as u8).collect::<Arc<[u8]>>());
+        let full = parent.bytes_view().unwrap();
+        assert!(full.compact().is_none());
+        let half = full.slice(37..37 + MIB / 2);
+        let half = half.bytes_view().unwrap();
+        assert!(Arc::ptr_eq(full.buf, half.buf));
+        assert_eq!(half.start, 37);
+
+        for size in [16, MIB / 8 - 1, MIB / 8] {
+            let sub = half.slice(18..18 + size);
+            let sub = sub.bytes_view().unwrap();
+            assert_eq!(sub.contents(), &full.contents()[55..55 + size]);
+            if size == MIB / 8 {
+                assert!(Arc::ptr_eq(full.buf, sub.buf));
+            } else {
+                assert_eq!((sub.start, sub.buf.len()), (0, size));
+            }
+        }
+
+        let compact = half.compact().unwrap();
+        let compact = compact.bytes_view().unwrap();
+        assert!(!Arc::ptr_eq(half.buf, compact.buf));
+        assert_eq!(compact.contents(), half.contents());
+        assert_eq!((compact.start, compact.buf.len()), (0, MIB / 2));
+
+        for (backing, len, shares) in [(4096, 256, false), (4096, 257, true), (4097, 257, false)] {
+            let object = Object::bytes(vec![0; backing]);
+            let view = object.bytes_view().unwrap();
+            let slice = view.slice(1..1 + len);
+            assert_eq!(
+                Arc::ptr_eq(view.buf, slice.bytes_view().unwrap().buf),
+                shares
+            );
+        }
+        let first = full.slice(5..5);
+        let last = half.slice(half.len..half.len);
+        let empty = first.bytes_view().unwrap();
+        assert_eq!((empty.start, empty.len, empty.buf.len()), (0, 0, 0));
+        assert!(Arc::ptr_eq(empty.buf, last.bytes_view().unwrap().buf));
+    }
+
+    #[test]
+    fn bytes_charge_shared_backing_once_until_the_last_view_is_swept() {
+        let mut heap = Heap::default();
+        let parent = Object::bytes(vec![42; 8192]);
+        let view = parent.bytes_view().unwrap().slice(1000..4000);
+        let parent_bytes = parent.approx_bytes();
+        assert_eq!(parent_bytes, 2 * SLOT_BYTES + byte_buffer_payload(8192));
+        let _parent = heap.alloc(parent);
+        let child = heap.alloc(view);
+        assert_eq!(heap.live(), 2);
+        assert_eq!(heap.live_bytes(), parent_bytes + SLOT_BYTES);
+        assert_eq!(heap.clone().live_bytes(), heap.live_bytes());
+        assert_eq!(heap.collect([child]), 1);
+        assert_eq!(heap.live_bytes(), parent_bytes);
+        assert_eq!(heap.collect([]), 1);
+        assert_eq!(heap.live_bytes(), 0);
+        assert!(heap.byte_buffers.is_empty());
+        assert_eq!(heap.slots_len(), 0);
+    }
     #[test]
     fn map_snapshots_charge_shared_nodes_once_and_trace_their_values() {
         let mut heap = Heap::default();

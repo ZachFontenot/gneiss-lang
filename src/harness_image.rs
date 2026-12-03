@@ -119,6 +119,12 @@ impl HostIo for ImageOutput {
     fn read_file(&self, path: &str) -> Result<String, HostError> {
         LiveHostIo.read_file(path)
     }
+    fn read_bytes(&self, path: &str) -> Result<Vec<u8>, HostError> {
+        LiveHostIo.read_bytes(path)
+    }
+    fn write_bytes(&self, path: &str, data: &[u8]) -> Result<(), HostError> {
+        SandboxHostIo.write_bytes(path, data)
+    }
     fn is_file(&self, path: &str) -> Result<bool, HostError> {
         LiveHostIo.is_file(path)
     }

@@ -54,6 +54,7 @@ pub enum ValueKind {
     Unit,
     Char,
     String,
+    Bytes,
     Vector,
     Adt,
     Closure,
@@ -82,6 +83,10 @@ pub struct InspectedCapture {
 pub enum ValueDetails {
     Scalar,
     String(String),
+    Bytes {
+        len: usize,
+        backing_len: usize,
+    },
     Global {
         def_id: DefId,
         revision: RevisionId,
@@ -192,6 +197,7 @@ impl LiveSession {
             Value::Heap(id) => (
                 match self.vm.heap.get(id) {
                     Object::String(_) => ValueKind::String,
+                    Object::Bytes { .. } => ValueKind::Bytes,
                     Object::Vector(_) => ValueKind::Vector,
                     Object::Adt(..) => ValueKind::Adt,
                     Object::Closure { .. } => ValueKind::Closure,
@@ -227,6 +233,7 @@ impl LiveSession {
                 }
                 let result = match self.vm.heap.get(id) {
                     Object::String(s) => format!("{s:?}"),
+                    Object::Bytes { len, .. } => format!("<bytes len {len}>"),
                     Object::Adt(ctor, fields) if fields.is_empty() => self.ctor_names(*ctor).1,
                     Object::Vector(values) | Object::Adt(_, values) => {
                         let parts: Vec<_> = values
@@ -291,6 +298,10 @@ impl LiveSession {
             }
             Value::Heap(id) => match self.vm.heap.get(id) {
                 Object::String(s) => ValueDetails::String(s.clone()),
+                Object::Bytes { len, buf, .. } => ValueDetails::Bytes {
+                    len: *len,
+                    backing_len: buf.len(),
+                },
                 Object::Closure { code, env, .. } => {
                     let code_id = CodeId(*code as u32);
                     let meta = &self.vm.code_store.get(code_id).meta;

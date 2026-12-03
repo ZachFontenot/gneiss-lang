@@ -124,3 +124,16 @@ Zero surface syntax changes (`Bytes` is a built-in `PrimType`, just like `String
   - Encodings & binary codecs: `hex-encode`, `hex-decode`, `base64-encode`, `base64-decode`, `u16-be`, `u32-be`, `u64-be`, `u16-le`, `u32-le`, `u64-le` (read/write helpers)
 - Upgrade `stdlib/gneiss/str.gneiss` (`index-of-byte`, `split-lines`, `split-char`) to use `str-index-of-byte` and re-benchmark `5d. File read + str.split-lines (200k)`.
 - Update `tests/formal_parity.rs` to verify Rust ↔ Lean agreement on all 14 new primitives + `Bytes` Core IR serialization!
+
+### 3.5 Pure byte construction
+
+The fourteen operations in §3.2 leave one requirement in §3.4 unresolved.
+For example, decoding `"ff"` must produce a one-byte buffer containing 255.
+No valid UTF-8 string contains that octet. Slicing, compacting, and concatenating
+preserve the set of octets present in their input. Binary file reads can supply
+arbitrary octets, but are unavailable in sandboxed evaluation.
+
+Consequently `builder-push-byte`, `hex-decode`, `base64-decode`, and the six
+`from-u*` writers need a pure source of arbitrary octets. A checked
+`bytes-singleton : Int -> Bytes` would suffice. It requires its own Lean
+signature, semantics and preservation/progress proof before implementation.

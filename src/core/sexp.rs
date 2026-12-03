@@ -74,16 +74,7 @@ fn vars(v: &[TyVarId]) -> Doc {
 fn ty(t: &CoreType) -> Doc {
     match t {
         CoreType::Var(v) => list("var", vec![a(v.0)]),
-        CoreType::Prim(p) => list(
-            "prim",
-            vec![string(match p {
-                PrimType::Int => "Int",
-                PrimType::Bool => "Bool",
-                PrimType::Unit => "Unit",
-                PrimType::Char => "Char",
-                PrimType::String => "String",
-            })],
-        ),
+        CoreType::Prim(p) => list("prim", vec![string(p.name())]),
         CoreType::Vec(t) => list("vec", vec![ty(t)]),
         CoreType::IntMap(t) => list("int-map", vec![ty(t)]),
         CoreType::StrMap(t) => list("str-map", vec![ty(t)]),
@@ -429,14 +420,9 @@ fn parse_ty_at(s: &Sexp, depth: usize) -> Result<CoreType> {
         "var" => CoreType::Var(TyVarId(uint(f.next()?, "TyVarId (u32)")?)),
         "prim" => {
             let s = f.next()?;
-            CoreType::Prim(match text(s)?.as_str() {
-                "Int" => PrimType::Int,
-                "Bool" => PrimType::Bool,
-                "Unit" => PrimType::Unit,
-                "Char" => PrimType::Char,
-                "String" => PrimType::String,
-                _ => return Err(err(s, "unknown primitive type")),
-            })
+            CoreType::Prim(
+                PrimType::from_name(&text(s)?).ok_or_else(|| err(s, "unknown primitive type"))?,
+            )
         }
         "vec" => CoreType::Vec(Box::new(parse_ty_at(f.next()?, depth + 1)?)),
         "int-map" => CoreType::IntMap(Box::new(parse_ty_at(f.next()?, depth + 1)?)),

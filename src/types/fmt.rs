@@ -102,13 +102,7 @@ impl<'a> TypePrinter<'a> {
                 });
                 output.push_str(name);
             }
-            CoreType::Prim(p) => output.push_str(match p {
-                PrimType::Bool => "Bool",
-                PrimType::Int => "Int",
-                PrimType::Unit => "Unit",
-                PrimType::Char => "Char",
-                PrimType::String => "String",
-            }),
+            CoreType::Prim(p) => output.push_str(p.name()),
             CoreType::Vec(t) => {
                 output.push('[');
                 self.write(t, 0, output);

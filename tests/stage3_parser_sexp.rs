@@ -598,7 +598,7 @@ const CORE_CORPUS: &str = r##"(module test)
   (c.CoreTypeDecl "fedcba9876543210" "demo.All" [3]
     [(c.CoreCtorDecl (c.CtorId "fedcba9876543210" 0) "demo.All"
       [(c.TyVar 3) int (c.TyPrim c.PrimBool) (c.TyPrim c.PrimUnit)
-       (c.TyPrim c.PrimChar) (c.TyPrim c.PrimString) (c.TyVec int)
+       (c.TyPrim c.PrimChar) (c.TyPrim c.PrimString) (c.TyPrim c.PrimBytes) (c.TyVec int)
        (c.TyIntMap int) (c.TyStrMap int) option-int (c.TyFun int int)])] s))
 (define program
   (c.CoreProgram (vec-concat p.prelude-types [all-types])
@@ -644,6 +644,12 @@ const PRIMS_CORPUS: &str = r#"(module test)
     ["vec-get-opt" [(c.DepType p.option-type-id)]]
     ["int-map-get" [(c.DepType p.option-type-id)]]
     ["str-map-get" [(c.DepType p.option-type-id)]]
+    ["bytes-index-of-byte" [(c.DepType p.option-type-id)]]
+    ["bytes-index-of" [(c.DepType p.option-type-id)]]
+    ["str-index-of-byte" [(c.DepType p.option-type-id)]]
+    ["bytes-to-str" [(c.DepType p.result-type-id)]]
+    ["io-read-bytes" [(c.DepType p.result-type-id)]]
+    ["io-write-bytes" [(c.DepType p.result-type-id)]]
     ["io-read-line" [(c.DepType p.option-type-id)]]
     ["io-read-file" [(c.DepType p.result-type-id)]]
     ["io-write-file" [(c.DepType p.result-type-id)]]
