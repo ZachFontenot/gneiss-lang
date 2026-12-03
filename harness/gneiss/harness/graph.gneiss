@@ -1,0 +1,556 @@
+(module gneiss.harness.graph)
+(import gneiss.str-map as map)
+(import gneiss.str as str)
+(import gneiss.option as option)
+(import gneiss.vec as vec)
+(import gneiss.list as list)
+(import gneiss.queue as queue)
+(import gneiss.reader as reader)
+(import gneiss.span as span)
+(export
+  FactVal
+  Fact
+  Term
+  Clause
+  Layer
+  Graph
+  GraphStore
+  ReachPath
+  value-key
+  empty-graph
+  assert-fact
+  retract-fact
+  has-fact?
+  all-facts
+  empty-store
+  store-replace-ephemeral
+  store-assert-scratch
+  store-retract-scratch
+  store-assert-durable
+  store-retract-durable
+  store-promote-scratch
+  query
+  graph-query
+  reachable
+  reachable-rev
+  encode-journal-assert
+  encode-journal-retract
+  encode-journal-snapshot
+  replay-journal)
+
+(define-type FactVal
+  (VStr String)
+  (VInt Int)
+  (VBool Bool)
+  (VRef String)
+  (VSexp String))
+(define-record Fact
+  [entity : String]
+  [pred : String]
+  [val : FactVal])
+(define-type Term
+  (Var String)
+  (Const FactVal))
+(define-record Clause
+  [entity : Term]
+  [pred : Term]
+  [val : Term])
+(define-type Layer
+  LayerEphemeral
+  LayerScratch
+  LayerDurable
+  LayerAll)
+(define-record Graph
+  [spo : StrMap (StrMap (StrMap FactVal))]
+  [pos : StrMap (StrMap (StrMap Bool))]
+  [osp : StrMap (StrMap (StrMap Bool))])
+(define-record GraphStore
+  [ephemeral : Graph]
+  [scratch : Graph]
+  [durable : Graph])
+(define-record ReachPath
+  [target : String]
+  [path : [String]])
+
+; The one-byte tag makes keys injective even for empty or arbitrary text payloads.
+(decl value-key : FactVal -> String)
+(define-fn value-key
+  [((VStr s)) (str-concat "s" s)]
+  [((VInt i)) (str-concat "i" (int->str i))]
+  [((VBool b)) (if b "b1" "b0")]
+  [((VRef e)) (str-concat "r" e)]
+  [((VSexp s)) (str-concat "x" s)])
+
+(define empty-graph (Graph map.empty map.empty map.empty))
+(define empty-store (GraphStore empty-graph empty-graph empty-graph))
+
+(define (branch key table) (map.get-or map.empty key table))
+(define (put-leaf a b c value index)
+  (let [middle (branch a index)
+        leaves (branch b middle)]
+    (map.insert a (map.insert b (map.insert c value leaves) middle) index)))
+(define (replace-branch key child parent)
+  (if (map.is-empty? child)
+    (map.remove key parent)
+    (map.insert key child parent)))
+(define (drop-leaf a b c index)
+  (let [middle (branch a index)
+        leaves (map.remove c (branch b middle))]
+    (replace-branch a (replace-branch b leaves middle) index)))
+
+(decl assert-fact : Fact -> Graph -> Graph)
+(define (assert-fact (Fact e p v) (Graph spo pos osp))
+  (let [k (value-key v)]
+    (Graph
+      (put-leaf e p k v spo)
+      (put-leaf p k e true pos)
+      (put-leaf k e p true osp))))
+(decl retract-fact : Fact -> Graph -> Graph)
+(define (retract-fact (Fact e p v) (Graph spo pos osp))
+  (let [k (value-key v)]
+    (Graph (drop-leaf e p k spo) (drop-leaf p k e pos) (drop-leaf k e p osp))))
+(define (get-value e p k spo) (map.get k (branch p (branch e spo))))
+(decl has-fact? : Fact -> Graph -> Bool)
+(define (has-fact? (Fact e p v) graph)
+  (option.is-some? (get-value e p (value-key v) (graph-spo graph))))
+
+; A bound component always probes one map entry. Only unbound suffixes enumerate.
+(define (fold-key key step acc table)
+  (match key
+    [None (map.fold step acc table)]
+    [(Some k)
+      (match (map.get k table)
+        [None acc]
+        [(Some v) (step acc k v)])]))
+(define (fold-index a b c step acc index)
+  (fold-key
+    a
+    (fn [outer x branches]
+      (fold-key
+        b
+        (fn [middle y leaves]
+          (fold-key c (fn [inner z v] (step inner x y z v)) middle leaves))
+        outer
+        branches))
+    acc
+    index))
+
+; Rotate to the index with the longest bound prefix. POS needs one SPO
+; lookup to recover a variable value because its leaf stores membership.
+(define (fold-matches entity pred val step acc (Graph spo pos osp))
+  (let [key (option.map value-key val)]
+    (match (Pair entity (Pair pred val))
+      [(Pair None (Pair (Some p) (Some v)))
+        (fold-index
+          pred
+          key
+          entity
+          (fn [a _ _ e _] (step a (Fact e p v)))
+          acc
+          pos)]
+      [(Pair _ (Pair None (Some v)))
+        (fold-index
+          key
+          entity
+          pred
+          (fn [a _ e p _] (step a (Fact e p v)))
+          acc
+          osp)]
+      [(Pair None (Pair (Some p) None))
+        (fold-index
+          pred
+          key
+          entity
+          (fn [a _ k e _]
+            (match (get-value e p k spo)
+              [(Some v) (step a (Fact e p v))]
+              [None (panic "POS fact missing from SPO")]))
+          acc
+          pos)]
+      [_
+        (fold-index
+          entity
+          pred
+          key
+          (fn [a e p _ v] (step a (Fact e p v)))
+          acc
+          spo)])))
+
+(decl all-facts : Graph -> [Fact])
+(define (all-facts graph)
+  (vec.builder-finish
+    (fold-matches
+      None
+      None
+      None
+      (fn [b f] (vec.builder-push f b))
+      vec.builder-empty
+      graph)))
+
+(define (store-replace-ephemeral fresh (GraphStore _ s d))
+  (GraphStore fresh s d))
+(define (store-assert-scratch f (GraphStore e s d))
+  (GraphStore e (assert-fact f s) d))
+(define (store-retract-scratch f (GraphStore e s d))
+  (GraphStore e (retract-fact f s) d))
+(define (store-assert-durable f (GraphStore e s d))
+  (GraphStore e s (assert-fact f d)))
+(define (store-retract-durable f (GraphStore e s d))
+  (GraphStore e s (retract-fact f d)))
+
+; Union only the matching ranges. Earlier layers own coincident triples.
+(define (fold-layer layer entity pred val step acc (GraphStore e s d))
+  (let [scan (fold-matches entity pred val)]
+    (match layer
+      [LayerEphemeral (scan step acc e)]
+      [LayerScratch (scan step acc s)]
+      [LayerDurable (scan step acc d)]
+      [LayerAll
+        (let [after-first (scan step acc e)
+              after-second (scan
+                             (fn [a f]
+                               (if (has-fact? f e) a (step a f)))
+                             after-first
+                             s)]
+          (scan
+            (fn [a f]
+              (if (or (has-fact? f e) (has-fact? f s))
+                a
+                (step a f)))
+            after-second
+            d))])))
+
+(define (bound term row)
+  (match term
+    [(Var name) (map.get name row)]
+    [(Const v) (Some v)]))
+(define-fn same-value?
+  [((VStr a) (VStr b)) (str= a b)]
+  [((VRef a) (VRef b)) (str= a b)]
+  [((VSexp a) (VSexp b)) (str= a b)]
+  [((VInt a) (VInt b)) (int= a b)]
+  [((VBool a) (VBool b)) (bool= a b)]
+  [(_ _) false])
+(define (unify term v row)
+  (match (bound term row)
+    [(Some old) (if (same-value? old v) (Some row) None)]
+    [None
+      (match term
+        [(Var name) (Some (map.insert name v row))]
+        [(Const _) None])]))
+
+(define (reference v)
+  (match v
+    [(VRef s) (Some s)]
+    [_ None]))
+(define (string-value v)
+  (match v
+    [(VStr s) (Some s)]
+    [_ None]))
+; None is an open slot. A bound value of the wrong type has no candidates.
+(define (slot extract value)
+  (match value
+    [None (Some None)]
+    [(Some v) (option.map Some (extract v))]))
+(define (join-row layer store (Clause et pt vt) out row)
+  (match (Pair
+           (slot reference (bound et row))
+           (slot string-value (bound pt row)))
+    [(Pair (Some e) (Some p))
+      (fold-layer
+        layer
+        e
+        p
+        (bound vt row)
+        (fn [b (Fact entity pred val)]
+          (match (let-some [r (unify et (VRef entity) row)
+                            r2 (unify pt (VStr pred) r)]
+                   (unify vt val r2))
+            [(Some next) (vec.builder-push next b)]
+            [None b]))
+        out
+        store)]
+    [_ out]))
+
+; All result rows bind the same variable names. In map order, a sequence
+; of quoted tagged values is a collision-free, sortable tuple.
+(define (row-key row)
+  (str.builder-finish
+    (map.fold
+      (fn [b _ value]
+        (str.builder-push (str.escape-string (value-key value)) b))
+      str.builder-empty
+      row)))
+(define unit-relation [map.empty])
+(decl query : Layer -> [Clause] -> GraphStore -> [StrMap FactVal])
+(define (query layer clauses store)
+  (let [rows (vec-fold
+               (fn [previous clause]
+                 (vec.builder-finish
+                   (vec-fold
+                     (join-row layer store clause)
+                     vec.builder-empty
+                     previous)))
+               unit-relation
+               clauses)]
+    (map.values
+      (vec-fold (fn [m r] (map.insert (row-key r) r m)) map.empty rows))))
+
+; Entity and value positions name variables by default. (:const expr)
+; supplies a typed constant. Predicate positions default to literal names.
+(define-syntax
+  query-term
+  (syntax-rules
+    []
+    [(query-term (:const value)) (Const value)]
+    [(query-term name) (Var name)]))
+(define-syntax
+  query-pred
+  (syntax-rules
+    []
+    [(query-pred (:var name)) (Var name)]
+    [(query-pred name) (Const (VStr name))]))
+(define-syntax
+  query-layer
+  (syntax-rules
+    []
+    [(query-layer :all) LayerAll]
+    [(query-layer :ephemeral) LayerEphemeral]
+    [(query-layer :scratch) LayerScratch]
+    [(query-layer :durable) LayerDurable]
+    [(query-layer layer) layer]))
+(define-syntax
+  graph-query
+  (syntax-rules
+    []
+    [(graph-query store layer [(entity pred val) ...])
+      (query
+        (query-layer layer)
+        [(Clause (query-term entity) (query-pred pred) (query-term val)) ...]
+        store)]))
+
+(define (neighbors reverse layer pred target store)
+  (let [collect (if reverse
+                  (fn [m f] (map.insert (fact-entity f) true m))
+                  (fn [m f]
+                    (match (fact-val f)
+                      [(VRef next) (map.insert next true m)]
+                      [_ m])))]
+    (map.keys
+      (if reverse
+        (fold-layer
+          layer
+          None
+          (Some pred)
+          (Some (VRef target))
+          collect
+          map.empty
+          store)
+        (fold-layer
+          layer
+          (Some target)
+          (Some pred)
+          None
+          collect
+          map.empty
+          store)))))
+
+; Enqueue each vertex once. Reversed paths share tails in the queue.
+(define-record Visit
+  [target : String]
+  [trail : list.List String]
+  [depth : Int])
+(define (breadth-first reverse layer pred start limit store)
+  (define (walk pending seen output)
+    (match (queue.pop pending)
+      [None (vec.builder-finish output)]
+      [(Some (Pair (Visit target trail depth) rest))
+        (let [paths (if (int= depth 0)
+                      output
+                      (vec.builder-push
+                        (ReachPath target (vec.from-list (list.rev trail)))
+                        output))]
+          (if (int>= depth limit)
+            (walk rest seen paths)
+            (let [(Pair q marked) (vec-fold
+                                    (fn [(Pair q m) next]
+                                      (if (map.contains? next m)
+                                        (Pair q m)
+                                        (Pair
+                                          (queue.push
+                                            (Visit
+                                              next
+                                              (list.Cons next trail)
+                                              (+ depth 1))
+                                            q)
+                                          (map.insert next true m))))
+                                    (Pair rest seen)
+                                    (neighbors reverse layer pred target store))]
+              (walk q marked paths))))]))
+  (walk
+    (queue.singleton (Visit start (list.Cons start list.Nil) 0))
+    (map.singleton start true)
+    vec.builder-empty))
+; Arguments are layer, predicate, start entity, inclusive hop limit, store.
+; The start is already visited. Equal-depth ties follow lexical neighbor order.
+(decl reachable : Layer -> String -> String -> Int -> GraphStore -> [ReachPath])
+(define reachable (breadth-first false))
+(decl
+  reachable-rev
+  :
+  Layer
+  ->
+  String
+  ->
+  String
+  ->
+  Int
+  ->
+  GraphStore
+  ->
+  [ReachPath])
+(define reachable-rev (breadth-first true))
+
+; Each record occupies one physical line. The kernel supplies the LF commit
+; marker for a single append. Snapshot text includes a marker for every fact.
+(define (journal-value value)
+  (match value
+    [(VStr s) (str-concat "(VStr " (str-concat (str.escape-string s) ")"))]
+    [(VInt n) (str-concat "(VInt " (str-concat (int->str n) ")"))]
+    [(VBool b) (if b "(VBool true)" "(VBool false)")]
+    [(VRef e) (str-concat "(VRef " (str-concat (str.escape-string e) ")"))]
+    [(VSexp s) (str-concat "(VSexp " (str-concat (str.escape-string s) ")"))]))
+
+(define (journal-record op (Fact entity pred value))
+  (str.join
+    ""
+    ["("
+      op
+      " "
+      (str.escape-string entity)
+      " "
+      (str.escape-string pred)
+      " "
+      (journal-value value)
+      ")"]))
+
+(decl encode-journal-assert : Fact -> String)
+(define encode-journal-assert (journal-record "assert"))
+(decl encode-journal-retract : Fact -> String)
+(define encode-journal-retract (journal-record "retract"))
+
+(decl encode-journal-snapshot : Graph -> String)
+(define (encode-journal-snapshot graph)
+  (let [facts (all-facts graph)]
+    (define (append-next i text)
+      (if (int= i (vec-len facts))
+        (str.builder-finish text)
+        (append-next
+          (+ i 1)
+          (str.builder-push-line (encode-journal-assert (vec-get i facts)) text))))
+    (append-next 0 str.builder-empty)))
+
+(define (journal-error node message)
+  (Err (span.Diagnostic (reader.sexp-span node) message)))
+(define (journal-string node)
+  (match (reader.sexp-kind node)
+    [(reader.SexpLit (reader.LitString text)) (Ok text)]
+    [_ (journal-error node "expected journal string")]))
+(define (journal-fields count node message)
+  (match (reader.sexp-kind node)
+    [(reader.SexpList reader.Paren fields) :when (int= count (vec-len fields))
+      (Ok fields)]
+    [_ (journal-error node message)]))
+(define (journal-decode-value node)
+  (let-ok [fields (journal-fields 2 node "expected tagged journal value")]
+    (let [tag (vec-get 0 fields)
+          payload (vec-get 1 fields)]
+      (match (reader.sexp-kind tag)
+        [(reader.SexpAtom "VStr")
+          (let-ok [text (journal-string payload)]
+            (Ok (VStr text)))]
+        [(reader.SexpAtom "VRef")
+          (let-ok [text (journal-string payload)]
+            (Ok (VRef text)))]
+        [(reader.SexpAtom "VSexp")
+          (let-ok [text (journal-string payload)]
+            (Ok (VSexp text)))]
+        [(reader.SexpAtom "VInt")
+          (match (reader.sexp-kind payload)
+            [(reader.SexpLit (reader.LitInt n)) (Ok (VInt n))]
+            [_ (journal-error payload "expected journal integer")])]
+        [(reader.SexpAtom "VBool")
+          (match (reader.sexp-kind payload)
+            [(reader.SexpLit (reader.LitBool b)) (Ok (VBool b))]
+            [_ (journal-error payload "expected journal boolean")])]
+        [_ (journal-error tag "unknown journal value tag")]))))
+
+(define (journal-entry line)
+  (let-ok [forms (reader.read 0 line)]
+    (cond
+      [(int= (vec-len forms) 0)
+        (Err
+          (span.Diagnostic
+            (span.Span 0 0 (str-byte-len line))
+            "expected a journal entry"))]
+      [(int> (vec-len forms) 1)
+        (journal-error (vec-get 1 forms) "expected one journal entry per line")]
+      [:else
+        (let-ok [fields (journal-fields
+                          4
+                          (vec-get 0 forms)
+                          "expected journal operation and three fields")]
+          (let [op (vec-get 0 fields)]
+            (let-ok [update (match (reader.sexp-kind op)
+                              [(reader.SexpAtom "assert") (Ok assert-fact)]
+                              [(reader.SexpAtom "retract") (Ok retract-fact)]
+                              [_ (journal-error op "unknown journal operation")])
+                     entity (journal-string (vec-get 1 fields))
+                     pred (journal-string (vec-get 2 fields))
+                     val (journal-decode-value (vec-get 3 fields))]
+              (Ok (update (Fact entity pred val))))))])))
+
+(decl replay-journal : String -> Result span.Diagnostic (Pair Graph [String]))
+(define (replay-journal text)
+  ; Split once into disjoint lines. Keep CR in each line so offsets also agree
+  ; with CRLF input. Only the final (unterminated) field is uncommitted.
+  (let [lines (str.split "\n" text)
+        last (- (vec-len lines) 1)]
+    (define (replay i offset graph)
+      (let [line (vec-get i lines)]
+        (if (int= i last)
+          (Ok
+            (Pair
+              graph
+              (if (str.is-empty? line)
+                vec.empty
+                [(str-concat
+                   "truncated trailing journal line at byte "
+                   (int->str offset))])))
+          (match (journal-entry line)
+            [(Ok update)
+              (replay
+                (+ i 1)
+                (+ offset (+ (str-byte-len line) 1))
+                (update graph))]
+            [(Err (span.Diagnostic (span.Span file start end) message))
+              (Err
+                (span.Diagnostic
+                  (span.Span file (+ offset start) (+ offset end))
+                  message))]))))
+    (replay 0 0 empty-graph)))
+
+(decl store-promote-scratch : GraphStore -> Pair GraphStore [String])
+(define (store-promote-scratch (GraphStore e s d))
+  (let [(Pair durable entries) (vec-fold
+                                 (fn [(Pair graph records) fact]
+                                   (if (has-fact? fact graph)
+                                     (Pair graph records)
+                                     (Pair
+                                       (assert-fact fact graph)
+                                       (vec.builder-push
+                                         (encode-journal-assert fact)
+                                         records))))
+                                 (Pair d vec.builder-empty)
+                                 (all-facts s))]
+    (Pair (GraphStore e empty-graph durable) (vec.builder-finish entries))))

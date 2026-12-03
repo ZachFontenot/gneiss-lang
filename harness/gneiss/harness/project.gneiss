@@ -1,0 +1,345 @@
+(module gneiss.harness.project)
+(import gneiss.reader as reader)
+(import gneiss.span as span)
+(import gneiss.str as str)
+(import gneiss.vec as vec)
+(import gneiss.list as list)
+(import gneiss.str-map as maps)
+(export Manifest Dependency Spec Directory parse-manifest resolve-roots)
+
+(define-type Spec
+  (Path String)
+  (Sysroot String))
+(define-record Dependency
+  [name : String]
+  [spec : Spec]
+  [location : span.Span])
+(define-record Manifest
+  [name : String]
+  [version : Option String]
+  [entry : Option String]
+  [roots : [String]]
+  [deps : [Dependency]])
+
+; A caller supplies the directory inventory, including source text, file ID and
+; whether "src" exists. A present directory with no manifest is a direct root.
+(define-type Directory
+  PlainDir
+  (ManifestDir Int Bool String))
+
+(define (fail location message) (Err (span.Diagnostic location message)))
+(define (invalid node message) (fail (reader.sexp-span node) message))
+(define (quoted prefix value) (str-concat prefix (str.escape-string value)))
+
+(define (paren node)
+  (match (reader.sexp-kind node)
+    [(reader.SexpList reader.Paren fields) (Ok fields)]
+    [_ (invalid node "expected parenthesized form")]))
+(define (bracket node)
+  (match (reader.sexp-kind node)
+    [(reader.SexpList reader.Bracket fields) (Ok fields)]
+    [_ (invalid node "expected bracketed vector")]))
+(define (first-atom fields)
+  (match (vec.first fields)
+    [(Some (reader.Sexp (reader.SexpAtom name) _)) name]
+    [_ ""]))
+(define (nonempty node)
+  (match (reader.sexp-kind node)
+    [(reader.SexpLit (reader.LitString value)) :when (not (str= value ""))
+      (Ok value)]
+    [_ (invalid node "expected non-empty string")]))
+
+; Normalize directory identities lexically, so "." and ".." agree across
+; diamond edges. Absolute directories clamp at their root.
+(define (normalize path)
+  (define absolute (str.starts-with? "/" path))
+  (define (component stack name)
+    (match name
+      [(or "" ".") stack]
+      [".."
+        (match stack
+          [(list.Cons top rest) :when (not (str= top "..")) rest]
+          [_ (if absolute stack (list.Cons name stack))])]
+      [_ (list.Cons name stack)]))
+  (let [parts (vec.fold component list.Nil (str.split "/" path))
+        joined (str.join "/" (vec.from-list (list.rev parts)))]
+    (cond
+      [absolute (str-concat "/" joined)]
+      [(str= joined "") "."]
+      [:else joined])))
+(define (join-path dir path)
+  (normalize (str-concat dir (str-concat "/" path))))
+(define (relative dir node)
+  (let-ok [path (nonempty node)]
+    (if (or (str.starts-with? "/" path) (str.contains-char? #\u{0} path))
+      (invalid node "expected relative path without NUL")
+      (Ok (join-path dir path)))))
+
+(define (parse-dependency dir name node)
+  (let-ok [parts (paren node)]
+    (if (int= 2 (vec-len parts))
+      (let [value (vec-get 1 parts)]
+        (match (first-atom parts)
+          ["path"
+            (let-ok [path (relative dir value)]
+              (Ok (Dependency name (Path path) (reader.sexp-span value))))]
+          ["sysroot"
+            (let-ok [tier (nonempty value)]
+              (match tier
+                [(or "stdlib" "tools" "compiler" "harness")
+                  (Ok (Dependency name (Sysroot tier) (reader.sexp-span value)))]
+                [_
+                  (invalid
+                    value
+                    (str-concat
+                      (quoted "unknown sysroot package " tier)
+                      "; expected \"stdlib\", \"tools\", \"compiler\" or \"harness\""))]))]
+          [_
+            (invalid
+              (vec-get 0 parts)
+              "expected path or sysroot dependency spec")]))
+      (invalid node "dependency spec requires exactly two fields"))))
+
+(define (parse-deps dir parts)
+  (define (scan i seen deps)
+    (if (int= i (vec-len parts))
+      (Ok (vec.builder-finish deps))
+      (let [dep (vec-get i parts)]
+        (let-ok [fields (bracket dep)]
+          (if (int= 2 (vec-len fields))
+            (let [label (vec-get 0 fields)
+                  spec-node (vec-get 1 fields)]
+              (let-ok [name (nonempty label)]
+                (if (maps.contains? name seen)
+                  (invalid label (quoted "duplicate dependency name " name))
+                  (let-ok [dependency (parse-dependency dir name spec-node)]
+                    (scan
+                      (+ i 1)
+                      (str-map-insert name true seen)
+                      (vec.builder-push dependency deps))))))
+            (invalid dep "dependency requires a name and a spec"))))))
+  (scan 1 str-map-empty vec.builder-empty))
+
+(define (read-clause dir key fields manifest)
+  (let [value (vec-get 1 fields)]
+    (match key
+      ["name"
+        (let-ok [name (nonempty value)]
+          (Ok (manifest-with-name name manifest)))]
+      ["version"
+        (let-ok [version (nonempty value)]
+          (Ok (manifest-with-version (Some version) manifest)))]
+      ["entry"
+        (let-ok [path (relative dir value)]
+          (Ok (manifest-with-entry (Some path) manifest)))]
+      [_
+        (let-ok [items (bracket value)
+                 roots (vec.traverse-result (relative dir) items)]
+          (Ok (manifest-with-roots roots manifest)))])))
+
+(define initial-manifest (Manifest "" None None [] []))
+(define (parse-project dir has-src form)
+  (let-ok [clauses (paren form)]
+    (define (scan i seen manifest)
+      (if (int= i (vec-len clauses))
+        (cond
+          [(str= "" (manifest-name manifest))
+            (invalid form "missing required name clause")]
+          [(maps.contains? "roots" seen) (Ok manifest)]
+          [:else
+            (Ok
+              (manifest-with-roots
+                [(if has-src (join-path dir "src") (normalize dir))]
+                manifest))])
+        (let [clause (vec-get i clauses)]
+          (let-ok [parts (paren clause)]
+            (let [key (first-atom parts)
+                  canonical (if (str= "source-dirs" key) "roots" key)]
+              (match canonical
+                ["" (invalid clause "expected project clause")]
+                [(or "name" "version" "entry" "roots" "deps")
+                  (cond
+                    [(maps.contains? canonical seen)
+                      (invalid
+                        (vec-get 0 parts)
+                        (quoted "duplicate project clause " key))]
+                    [(and
+                       (not (str= key "deps"))
+                       (not (int= 2 (vec-len parts))))
+                      (invalid
+                        clause
+                        (str-concat key " requires exactly one value"))]
+                    [:else
+                      (let-ok [next (if (str= key "deps")
+                                      (let-ok [deps (parse-deps dir parts)]
+                                        (Ok (manifest-with-deps deps manifest)))
+                                      (read-clause dir canonical parts manifest))]
+                        (scan (+ i 1) (str-map-insert canonical true seen) next))])]
+                [_
+                  (invalid
+                    (vec-get 0 parts)
+                    (quoted "unknown project clause " key))]))))))
+    (if (str= "project" (first-atom clauses))
+      (scan 1 str-map-empty initial-manifest)
+      (invalid form "expected (project ...) form"))))
+
+(decl
+  parse-manifest
+  :
+  Int
+  ->
+  String
+  ->
+  Bool
+  ->
+  String
+  ->
+  Result
+  span.Diagnostic
+  Manifest)
+(define (parse-manifest file dir has-src source)
+  (let-ok [forms (reader.read file source)]
+    (match (vec-len forms)
+      [1 (parse-project dir has-src (vec-get 0 forms))]
+      [0
+        (fail
+          (span.Span file 0 (str-byte-len source))
+          "expected a single (project ...) form")]
+      [_ (invalid (vec-get 1 forms) "expected a single (project ...) form")])))
+
+; Frames carry a cursor over each manifest's original dependency vector. The
+; active and completed directory sets distinguish cycles from shared deps.
+(define-type Work
+  Done
+  (Frame String [Dependency] Int Work))
+(define-record Ordered
+  [seen : StrMap Bool]
+  [paths : vec.VecBuilder String])
+(define empty-ordered (Ordered str-map-empty vec.builder-empty))
+(define (add-root roots path)
+  (if (maps.contains? path (ordered-seen roots))
+    roots
+    (Ordered
+      (str-map-insert path true (ordered-seen roots))
+      (vec.builder-push path (ordered-paths roots)))))
+(define (cycle-message dir stack)
+  (define (parents work path)
+    (match work
+      [Done path]
+      [(Frame name _ _ parent)
+        (let [next (list.Cons name path)]
+          (if (str= name dir) next (parents parent next)))]))
+  (str-concat
+    "project dependency cycle: "
+    (str.join " -> " (vec.from-list (parents stack (list.Cons dir list.Nil))))))
+
+(define compiler-tiers ["compiler" "tools"])
+(define harness-tiers ["harness" "compiler" "tools"])
+(define tools-tiers ["tools"])
+(define stdlib-tiers ["stdlib"])
+(define (add-package packages roots (Pair name location))
+  (define tiers
+    (match name
+      ["harness" harness-tiers]
+      ["compiler" compiler-tiers]
+      ["tools" tools-tiers]
+      [_ stdlib-tiers]))
+  (vec.fold-result
+    (fn [acc tier]
+      (match (str-map-get tier packages)
+        [(Some path) (Ok (add-root acc (normalize path)))]
+        [None
+          (fail
+            location
+            (str-concat (quoted "sysroot package " tier) " is unavailable"))]))
+    roots
+    tiers))
+
+; CLI roots are supplied in caller order relative to the caller's working
+; directory. Directory keys are normalized paths. The host supplies canonical
+; directory identities if its filesystem supports symbolic links.
+(decl
+  resolve-roots
+  :
+  String
+  ->
+  [String]
+  ->
+  StrMap
+  Directory
+  ->
+  StrMap
+  String
+  ->
+  Bool
+  ->
+  Result
+  span.Diagnostic
+  [String])
+(define (resolve-roots root cli dirs packages include-stdlib)
+  (define (visit dir location pending active visited roots requests)
+    (cond
+      [(maps.contains? dir active) (fail location (cycle-message dir pending))]
+      [(maps.contains? dir visited)
+        (walk pending active visited roots requests)]
+      [:else
+        (match (str-map-get dir dirs)
+          [None
+            (fail
+              location
+              (str-concat "path dependency directory does not exist: " dir))]
+          [(Some PlainDir)
+            (walk
+              pending
+              active
+              (str-map-insert dir true visited)
+              (add-root roots dir)
+              requests)]
+          [(Some (ManifestDir file has-src source))
+            (let-ok [manifest (parse-manifest file dir has-src source)]
+              (walk
+                (Frame dir (manifest-deps manifest) 0 pending)
+                (str-map-insert dir true active)
+                visited
+                (vec.fold add-root roots (manifest-roots manifest))
+                requests))])]))
+  (define (walk work active visited roots requests)
+    (match work
+      [Done
+        (let-ok [all (vec.fold-result
+                       (add-package packages)
+                       roots
+                       (vec.builder-finish requests))]
+          (let [final (match (str-map-get "stdlib" packages)
+                        [(Some path) :when include-stdlib
+                          (add-root all (normalize path))]
+                        [_ all])]
+            (Ok (vec.builder-finish (ordered-paths final)))))]
+      [(Frame dir deps index rest)
+        (if (int= index (vec-len deps))
+          (walk
+            rest
+            (str-map-remove dir active)
+            (str-map-insert dir true visited)
+            roots
+            requests)
+          (let [(Dependency _ spec location) (vec-get index deps)
+                pending (Frame dir deps (+ index 1) rest)]
+            (match spec
+              [(Path path)
+                (visit path location pending active visited roots requests)]
+              [(Sysroot tier)
+                (walk
+                  pending
+                  active
+                  visited
+                  roots
+                  (vec.builder-push (Pair tier location) requests))])))]))
+  (visit
+    (normalize root)
+    (span.Span 0 0 0)
+    Done
+    str-map-empty
+    str-map-empty
+    (vec.fold (fn [acc path] (add-root acc (normalize path))) empty-ordered cli)
+    vec.builder-empty))
