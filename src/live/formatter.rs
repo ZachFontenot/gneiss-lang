@@ -152,7 +152,6 @@ mod tests {
             stdlib: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("stdlib"),
             tools: Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tools")),
             compiler: None,
-            harness: None,
         });
         let clone = session.clone();
         assert!(Rc::ptr_eq(&session.formatter, &clone.formatter));
@@ -175,7 +174,6 @@ mod tests {
             stdlib: PathBuf::new(),
             tools: None,
             compiler: None,
-            harness: None,
         });
         let diagnostic = session.format_source("").unwrap_err();
         assert_eq!(diagnostic.message, "sysroot package tools is unavailable");

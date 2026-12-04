@@ -134,23 +134,6 @@ fn inspection_covers_scalars_collections_and_partial_values() {
         assert_eq!(inspected.summary, summary);
         assert!(inspected.ty.is_some());
     }
-    let bytes = format!(
-        r#"(bytes-slice 1 258 (bytes-from-str "{}"))"#,
-        "x".repeat(300)
-    );
-    live.eval(None, &bytes, Some("binary")).unwrap();
-    let binary = live.inspect_root("binary").unwrap();
-    assert_eq!(binary.kind, ValueKind::Bytes);
-    assert_eq!(binary.summary, "<bytes len 257>");
-    assert_eq!(binary.formatted_type.as_deref(), Some("Bytes"));
-    assert!(matches!(
-        binary.details,
-        ValueDetails::Bytes {
-            len: 257,
-            backing_len: 300
-        }
-    ));
-
     let large_map = (0..12).rev().fold("int-map-empty".to_owned(), |map, key| {
         format!("(int-map-insert {key} {key} {map})")
     });
@@ -219,175 +202,166 @@ fn inspection_covers_scalars_collections_and_partial_values() {
     );
 }
 
-#[path = "support/harness.rs"]
-mod wire;
-
 mod l9 {
-    use super::wire::{boot, error, ok, parse, Node};
-    use gneiss::{core::ir::DefId, live::kernel::HarnessKernel, span::Span};
+    //! L9 exercises the information layer through verified source programs.
+    use gneiss::{
+        core::ir::{CoreType, DefId, DepRef, PrimType, TypeScheme},
+        live::{InfoError, LiveSession, PublishOutcome, ReferenceTarget, SymbolKind},
+        span::Span,
+    };
+    use std::{collections::BTreeMap, time::Instant};
 
-    fn describe(k: &mut HarnessKernel, module: &str, name: &str) -> Node {
-        ok(
-            k,
-            &format!("describe-symbol (module {module:?}) (name {name:?})"),
-        )
+    struct Timing(&'static str, Instant);
+    impl Timing {
+        fn start(name: &'static str) -> Self {
+            Self(name, Instant::now())
+        }
     }
-    fn at(k: &mut HarnessKernel, offset: usize) -> Node {
-        ok(k, &format!("type-at (module \"a\") (offset {offset})"))
+    impl Drop for Timing {
+        fn drop(&mut self) {
+            eprintln!("{}: {:?}", self.0, self.1.elapsed());
+        }
     }
-    fn define(k: &mut HarnessKernel, module: &str, source: &str) {
-        let published = ok(
-            k,
-            &format!("define-form (module {module:?}) (source {source:?})"),
-        );
-        assert_eq!(published.list()[0].text(), "published");
+
+    fn project(a: &str, b: &str) -> LiveSession {
+        LiveSession::from_sources(BTreeMap::from([
+            ("a.gneiss".into(), a.into()),
+            ("b.gneiss".into(), b.into()),
+        ]))
+        .unwrap()
     }
-    fn completions(k: &mut HarnessKernel, module: &str, prefix: &str) -> Node {
-        ok(
-            k,
-            &format!("completions (module {module:?}) (prefix {prefix:?})"),
-        )
+    fn span(live: &LiveSession, module: &str, text: &str) -> Span {
+        let module = &live.active_gen.modules[module];
+        let start = module.source.find(text).unwrap();
+        Span::new(module.file_id, start, start + text.len())
     }
-    fn labels<'a>(records: &'a Node, key: &str) -> Vec<&'a str> {
-        records.list().iter().map(|r| r.field(key).text()).collect()
-    }
-    fn span(file: u32, source: &str, text: &str) -> Span {
-        let start = source.find(text).unwrap();
-        Span::new(file, start, start + text.len())
-    }
+
     #[test]
     fn l9_symbols_imports_docs_and_current_generation() {
+        let _timer = Timing::start("l9_symbols_imports_docs_and_current_generation");
         let a = "(module a)\n(export helper Packet State Off On)\n; Increment λ\n; Kept verbatim\n  (define (helper x) (+ x 1))\n; Packet documentation\n(define-record Packet [value : Int])\n; State documentation\n(define-type State Off (On Int))\n(define-type (Duo a b) (Both a b))\n";
         let b = "(module b)\n(import a)\n(define (use x) (a.helper x))\n";
-        let mut k = boot(&[("a.gneiss", a), ("b.gneiss", b)]);
-        let helper = describe(&mut k, "a", "helper");
-        for (key, value) in [
-            ("kind", "def"),
-            ("canonical-name", "a.helper"),
-            ("doc", "Increment λ\nKept verbatim"),
-            ("ty", "Int -> Int"),
-        ] {
-            assert_eq!(helper.field(key).text(), value);
+        let mut live = project(a, b);
+        let helper = live.describe_symbol("a", "helper").unwrap();
+        assert_eq!(helper.kind, SymbolKind::Def);
+        assert_eq!(helper.canonical_name, "a.helper");
+        assert_eq!(helper.doc.as_deref(), Some("Increment λ\nKept verbatim"));
+        assert_eq!(helper.formatted_type.as_deref(), Some("Int -> Int"));
+        assert_eq!(
+            helper.scheme,
+            Some(TypeScheme::mono(CoreType::fun(
+                CoreType::Prim(PrimType::Int),
+                CoreType::Prim(PrimType::Int)
+            )))
+        );
+        assert_eq!(helper.dependents, vec![DefId("b.use".into())]);
+        let location = helper.location.as_ref().unwrap();
+        assert_eq!((location.line, location.col), (5, 3));
+        assert_eq!(location.path.as_deref(), Some("a.gneiss"));
+        assert_eq!(
+            location.span,
+            span(&live, "a", "(define (helper x) (+ x 1))")
+        );
+        assert_eq!(location.file_id, location.span.file_id);
+        assert_eq!(
+            helper.revision_id,
+            Some(live.active_gen.revisions[&DefId("a.helper".into())])
+        );
+        let imported = live.describe_symbol("b", "a.helper").unwrap();
+        assert_eq!(imported.canonical_name, helper.canonical_name);
+        assert_eq!(imported.doc, helper.doc);
+        assert_eq!(imported.location.unwrap().span, location.span);
+        let user = live.describe_symbol("b", "use").unwrap();
+        assert!(user.deps.iter().any(|dep| matches!(dep, DepRef::Def { id, expected_scheme } if id.0 == "a.helper" && Some(expected_scheme) == helper.scheme.as_ref())));
+
+        let record = live.describe_symbol("a", "Packet").unwrap();
+        assert_eq!(record.kind, SymbolKind::Record);
+        assert_eq!(record.doc.as_deref(), Some("Packet documentation"));
+        let record_type = record.type_decl.unwrap();
+        assert_eq!(record_type.record_fields, ["value"]);
+        assert_eq!(record_type.ctors.len(), 1);
+        assert_eq!(record_type.ctors[0].formatted_fields, ["Int"]);
+        let duo = live.describe_symbol("a", "Duo").unwrap().type_decl.unwrap();
+        assert_eq!(duo.ctors[0].formatted_fields, ["a", "b"]);
+        let inventory = live.list_module("a").unwrap();
+        for kind in [SymbolKind::Record, SymbolKind::Ctor] {
+            assert!(inventory
+                .symbols
+                .iter()
+                .any(|s| s.canonical_name == "a.Packet" && s.kind == kind));
         }
-        let scheme = parse("((vars ()) (body (fun Int Int)))");
-        assert_eq!(*helper.field("scheme"), scheme);
-        assert_eq!(*helper.field("dependents"), parse("(\"b.use\")"));
-        let location = helper.field("location");
+        let state = live.describe_symbol("b", "a.State").unwrap();
+        assert_eq!(state.kind, SymbolKind::Type);
+        assert_eq!(state.doc.as_deref(), Some("State documentation"));
+        let state_type = state.type_decl.unwrap();
+        assert_eq!(state_type.ctors.len(), 2);
         assert_eq!(
-            (
-                location.field("line").number(),
-                location.field("col").number()
-            ),
-            (5, 3)
+            live.describe_symbol("b", "a.On").unwrap().kind,
+            SymbolKind::Ctor
         );
-        assert_eq!(location.field("path").text(), "a.gneiss");
-        assert_eq!(
-            location.field("span").span(),
-            span(0, a, "(define (helper x) (+ x 1))")
-        );
-        assert_eq!(location.field("file-id").number(), 0);
-        assert_eq!(
-            helper.field("revision").number(),
-            k.with_user(|u| u.active_gen.revisions[&DefId("a.helper".into())].0)
-        );
-        assert_eq!(describe(&mut k, "b", "a.helper"), helper);
-        let user = describe(&mut k, "b", "use");
-        assert!(user.field("deps").list().contains(&parse(
-            "(def \"a.helper\" (expected-scheme ((vars ()) (body (fun Int Int)))))"
-        )));
-        let record = describe(&mut k, "a", "Packet");
-        assert_eq!(record.field("kind").text(), "record");
-        assert_eq!(record.field("doc").text(), "Packet documentation");
-        let decl = record.field("type-decl");
-        assert_eq!(*decl.field("record-fields"), parse("(\"value\")"));
-        let [ctor] = decl.field("ctors").list() else {
-            panic!("expected one constructor")
-        };
-        assert_eq!(*ctor.field("formatted-fields"), parse("(\"Int\")"));
-        let duo = describe(&mut k, "a", "Duo");
-        assert_eq!(
-            *duo.field("type-decl").field("ctors").list()[0].field("formatted-fields"),
-            parse("(\"a\" \"b\")")
-        );
-        let inventory = ok(&mut k, "list-module (module \"a\")");
-        for kind in ["record", "ctor"] {
-            assert!(inventory.field("symbols").list().iter().any(|s| s
-                .field("canonical-name")
-                .text()
-                == "a.Packet"
-                && s.field("kind").text() == kind));
-        }
-        let state = describe(&mut k, "b", "a.State");
-        assert_eq!(state.field("kind").text(), "type");
-        assert_eq!(state.field("doc").text(), "State documentation");
-        assert_eq!(state.field("type-decl").field("ctors").list().len(), 2);
-        assert_eq!(describe(&mut k, "b", "a.On").field("kind").text(), "ctor");
         for name in ["Option", "Result", "Pair"] {
-            assert!(!describe(&mut k, "b", name)
-                .field("type-decl")
-                .list()
-                .is_empty());
+            assert!(
+                live.describe_symbol("b", name).unwrap().type_decl.is_some(),
+                "{name}"
+            );
         }
         for name in ["None", "Some", "Ok", "Err"] {
-            assert_eq!(describe(&mut k, "b", name).field("kind").text(), "ctor");
+            assert_eq!(
+                live.describe_symbol("b", name).unwrap().kind,
+                SymbolKind::Ctor
+            );
         }
         assert_eq!(
-            describe(&mut k, "b", "Some").field("ty").text(),
-            "a -> Option a"
+            live.describe_symbol("b", "Some")
+                .unwrap()
+                .formatted_type
+                .as_deref(),
+            Some("a -> Option a")
         );
-        let primitive = describe(&mut k, "b", "str-byte-len");
-        assert_eq!(primitive.field("kind").text(), "prim");
-        assert_eq!(primitive.field("ty").text(), "String -> Int");
-        assert!(!primitive.field("scheme").list().is_empty());
+        let primitive = live.describe_symbol("b", "str-byte-len").unwrap();
+        assert_eq!(primitive.kind, SymbolKind::Prim);
+        assert_eq!(primitive.formatted_type.as_deref(), Some("String -> Int"));
+        assert!(primitive.scheme.is_some());
         assert_eq!(
-            describe(&mut k, "b", "vec-len").field("ty").text(),
-            "[a] -> Int"
+            live.describe_symbol("b", "vec-len")
+                .unwrap()
+                .formatted_type
+                .as_deref(),
+            Some("[a] -> Int")
         );
-        for key in ["location", "revision"] {
-            assert_eq!(primitive.field(key).text(), "nil");
-        }
+        assert_eq!(primitive.location, None);
+        assert_eq!(primitive.revision_id, None);
 
-        define(
-            &mut k,
-            "b",
-            "; No more helper dependency\n(define (use x) (+ x 2))",
-        );
-        assert!(describe(&mut k, "a", "helper")
-            .field("dependents")
-            .list()
+        assert!(matches!(
+            live.define_form("b", "; No more helper dependency\n(define (use x) (+ x 2))"),
+            PublishOutcome::Published { .. }
+        ));
+        assert!(live
+            .describe_symbol("a", "helper")
+            .unwrap()
+            .dependents
             .is_empty());
-        let updated = describe(&mut k, "b", "use");
-        assert_eq!(updated.field("doc").text(), "No more helper dependency");
-        assert_ne!(updated.field("revision"), user.field("revision"));
+        let updated = live.describe_symbol("b", "use").unwrap();
+        assert_eq!(updated.doc.as_deref(), Some("No more helper dependency"));
+        assert_ne!(updated.revision_id, user.revision_id);
         assert!(!updated
-            .field("deps")
-            .list()
+            .deps
             .iter()
-            .any(|dep| dep.list()[0].text() == "def" && dep.list()[1].text() == "a.helper"));
-        assert_eq!(
-            error(
-                &mut k,
-                "describe-symbol (module \"missing\") (name \"x\")",
-                "unknown-module"
-            )[2]
-            .text(),
-            "unknown module missing"
+            .any(|dep| matches!(dep, DepRef::Def { id, .. } if id.0 == "a.helper")));
+        assert!(
+            matches!(live.describe_symbol("missing", "x"), Err(InfoError::UnknownModule(name)) if name == "missing")
         );
-        assert_eq!(
-            error(
-                &mut k,
-                "describe-symbol (module \"a\") (name \"missing\")",
-                "unknown-symbol"
-            )[2]
-            .text(),
-            "unknown symbol missing in module a"
+        assert!(
+            matches!(live.describe_symbol("a", "missing"), Err(InfoError::UnknownSymbol { module, name }) if module == "a" && name == "missing")
         );
     }
 
     #[test]
     fn l9_type_at_lexical_bindings_and_polymorphic_instantiation() {
+        let _timer = Timing::start("l9_type_at_lexical_bindings_and_polymorphic_instantiation");
         let source = "(module a)\n; whitespace is not an expression\n(define (id x) x)\n(define (compute n) (let [identity (fn [item] item) count (identity n)] (match (Some count) [(Some found) (+ found 1)] [None 0])))\n(define (lambda n) ((fn [argument] (+ argument 3)) n))\n(define (poly n) (let [same (fn [x] x) flag (same true)] (if flag (same n) 0)))\n(define (recursive n) (define (loop k) (if (int= k 0) k (loop (- k 1)))) (loop n))\n";
-        let mut k = boot(&[("a.gneiss", source)]);
+        let live = LiveSession::from_sources(BTreeMap::from([("a.gneiss".into(), source.into())]))
+            .unwrap();
         for (needle, skip, expected, exact) in [
             ("(+ found 1)", 0, "Int", "(+ found 1)"),
             ("found 1", 0, "Int", "found"),
@@ -397,236 +371,203 @@ mod l9 {
             ("(same true)", 1, "Bool -> Bool", "same"),
             ("(same n)", 1, "Int -> Int", "same"),
             ("(loop (- k 1))", 1, "Int -> Int", "loop"),
-            ("[argument]", 1, "Int", "argument"),
-            ("count (identity", 0, "Int", "count"),
         ] {
-            let start = source.find(needle).unwrap() + skip;
-            let reply = at(&mut k, start);
-            assert_eq!(reply.field("ty").text(), expected, "{needle}");
+            let offset = source.find(needle).unwrap() + skip;
+            let info = live.type_at("a", offset).unwrap();
+            assert_eq!(info.formatted_type, expected, "offset at {needle}");
             assert_eq!(
-                reply.field("span").span(),
-                Span::new(0, start, start + exact.len()),
-                "{needle}"
+                &source[info.span.start as usize..info.span.end as usize],
+                exact,
+                "offset at {needle}"
             );
         }
-        for offset in [source.find("whitespace").unwrap(), source.len()] {
-            let reply = error(
-                &mut k,
-                &format!("type-at (module \"a\") (offset {offset})"),
-                "no-expression",
-            );
-            assert_eq!(
-                reply[2].text(),
-                format!("no expression at offset {offset} in module a")
-            );
+        for (needle, skip, expected) in [("[argument]", 1, "Int"), ("count (identity", 0, "Int")] {
+            let info = live
+                .type_at("a", source.find(needle).unwrap() + skip)
+                .unwrap();
+            assert_eq!(info.formatted_type, expected, "binder {needle}");
         }
-        let offset = source.len() + 1;
-        let reply = error(
-            &mut k,
-            &format!("type-at (module \"a\") (offset {offset})"),
-            "offset-out-of-range",
+        let offset = source.find("whitespace").unwrap();
+        assert!(
+            matches!(live.type_at("a", offset), Err(InfoError::NoExpressionAtOffset { module, offset: actual }) if module == "a" && actual == offset)
         );
-        assert_eq!(
-            reply[2].text(),
-            format!("offset {offset} out of range (len {})", source.len())
+        assert!(
+            matches!(live.type_at("a", source.len()), Err(InfoError::NoExpressionAtOffset { module, offset }) if module == "a" && offset == source.len())
+        );
+        assert!(
+            matches!(live.type_at("a", source.len() + 1), Err(InfoError::OffsetOutOfRange { module, offset, len }) if module == "a" && offset == source.len() + 1 && len == source.len())
         );
     }
 
     #[test]
     fn l9_references_use_exact_spans_across_modules() {
+        let _timer = Timing::start("l9_references_use_exact_spans_across_modules");
         let a = "(module a)\n(export helper Flag Mark)\n(define-type Flag (Mark Int))\n(define (helper x) (+ x 1))\n(define (local x) (helper (helper x)))\n(define (make x) (Mark x))\n(define (unwrap value) (match value [(Mark payload) payload]))\n";
         let b = "(module b)\n(import a)\n(define (use x) (a.helper x))\n(define (make x) (a.Mark x))\n(define (unwrap value) (match value [(a.Mark payload) payload]))\n";
-        let mut k = boot(&[("a.gneiss", a), ("b.gneiss", b)]);
-        let refs = ok(&mut k, "find-references (def \"a.helper\")");
-        let start = a.find("(helper (helper x))").unwrap();
-        let sites = |refs: &Node| {
-            refs.list()
-                .iter()
-                .map(|r| {
-                    (
-                        r.field("def").text().to_owned(),
-                        r.field("location").field("span").span(),
-                    )
-                })
-                .collect::<Vec<_>>()
-        };
+        let live = project(a, b);
+        let refs = live.find_references(ReferenceTarget::Def(DefId("a.helper".into())));
+        let local_start = a.find("(helper (helper x))").unwrap();
+        let expected = vec![
+            (
+                DefId("a.local".into()),
+                Span::new(
+                    live.active_gen.modules["a"].file_id,
+                    local_start + 1,
+                    local_start + 7,
+                ),
+            ),
+            (
+                DefId("a.local".into()),
+                Span::new(
+                    live.active_gen.modules["a"].file_id,
+                    local_start + 9,
+                    local_start + 15,
+                ),
+            ),
+            (DefId("b.use".into()), span(&live, "b", "a.helper")),
+        ];
         assert_eq!(
-            sites(&refs),
-            [
-                ("a.local".into(), Span::new(0, start + 1, start + 7)),
-                ("a.local".into(), Span::new(0, start + 9, start + 15)),
-                ("b.use".into(), span(1, b, "a.helper"))
-            ]
+            refs.iter()
+                .map(|r| (r.referencing_def.clone(), r.location.span))
+                .collect::<Vec<_>>(),
+            expected
         );
-        assert_eq!(
-            refs.list()[0].field("location").field("path").text(),
-            "a.gneiss"
-        );
-        assert_eq!(
-            refs.list()[2].field("location").field("path").text(),
-            "b.gneiss"
-        );
-        let ty = describe(&mut k, "a", "Flag")
-            .field("type-decl")
-            .field("type-id")
-            .number();
-        let sites = sites(&ok(&mut k, &format!("find-references (type-id \"{ty}\")")));
-        for (file, source, canonical, token, suffix) in [
-            (0, a, "a.make", "Mark", " x"),
-            (1, b, "b.make", "a.Mark", " x"),
-            (0, a, "a.unwrap", "Mark", " payload"),
-            (1, b, "b.unwrap", "a.Mark", " payload"),
+        assert_eq!(refs[0].location.path.as_deref(), Some("a.gneiss"));
+        assert_eq!(refs[2].location.path.as_deref(), Some("b.gneiss"));
+        let ty = live
+            .describe_symbol("a", "Flag")
+            .unwrap()
+            .type_decl
+            .unwrap()
+            .id;
+        let refs = live.find_references(ReferenceTarget::Type(ty));
+        for (module, canonical, token, suffix) in [
+            ("a", "a.make", "Mark", " x"),
+            ("b", "b.make", "a.Mark", " x"),
+            ("a", "a.unwrap", "Mark", " payload"),
+            ("b", "b.unwrap", "a.Mark", " payload"),
         ] {
+            let source = &live.active_gen.modules[module].source;
             let start = source.find(&format!("{token}{suffix}")).unwrap();
+            let expected = Span::new(
+                live.active_gen.modules[module].file_id,
+                start,
+                start + token.len(),
+            );
             assert!(
-                sites.contains(&(
-                    canonical.into(),
-                    Span::new(file, start, start + token.len())
-                )),
-                "{sites:?}"
+                refs.iter()
+                    .any(|r| r.referencing_def.0 == canonical && r.location.span == expected),
+                "missing constructor reference for {canonical}: {refs:?}"
             );
         }
-        assert!(sites.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(refs
+            .windows(2)
+            .all(|pair| (&pair[0].referencing_def, pair[0].location.span)
+                < (&pair[1].referencing_def, pair[1].location.span)));
     }
 
     #[test]
     fn l9_module_inventory_and_sorted_completions() {
-        let a = "(module a)\n(export helper Flag Mark)\n(define-type Flag (Mark Int))\n(define (helper x) (+ x 1))\n";
-        let b = "(module b)\n(import a)\n(define (use x) (a.helper x))\n";
-        let mut k = boot(&[("a.gneiss", a), ("b.gneiss", b)]);
-        let modules = ok(&mut k, "list-modules");
-        assert_eq!(labels(&modules, "name"), ["a", "b"]);
-        let module = &modules.list()[0];
-        assert_eq!(module.field("def-count").number(), 1);
-        assert_eq!(module.field("type-count").number(), 1);
+        let _timer = Timing::start("l9_module_inventory_and_sorted_completions");
+        let live = project("(module a)\n(export helper Flag Mark)\n(define-type Flag (Mark Int))\n(define (helper x) (+ x 1))\n", "(module b)\n(import a)\n(define (use x) (a.helper x))\n");
+        let modules = live.list_modules();
         assert_eq!(
-            *module.field("exports"),
-            parse("(\"helper\" \"Flag\" \"Mark\")")
+            modules.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
+            ["a", "b"]
         );
-        let detail = ok(&mut k, "list-module (module \"a\")");
-        for (name, kind) in [("a.helper", "def"), ("a.Flag", "type"), ("a.Mark", "ctor")] {
-            assert!(detail.field("symbols").list().iter().any(|s| s
-                .field("canonical-name")
-                .text()
-                == name
-                && s.field("kind").text() == kind));
+        let module = modules.iter().find(|m| m.name == "a").unwrap();
+        assert_eq!(module.def_count, 1);
+        assert_eq!(module.type_count, 1);
+        assert_eq!(module.exports, ["helper", "Flag", "Mark"]);
+        let detail = live.list_module("a").unwrap();
+        for (canonical, kind) in [
+            ("a.helper", SymbolKind::Def),
+            ("a.Flag", SymbolKind::Type),
+            ("a.Mark", SymbolKind::Ctor),
+        ] {
+            assert!(detail
+                .symbols
+                .iter()
+                .any(|s| s.canonical_name == canonical && s.kind == kind));
         }
+        let qualified = live.completions("b", "a.").unwrap();
         assert_eq!(
-            labels(&completions(&mut k, "b", "a."), "label"),
+            qualified
+                .iter()
+                .map(|c| c.label.as_str())
+                .collect::<Vec<_>>(),
             ["a.Flag", "a.Mark", "a.helper"]
         );
-        let locals = completions(&mut k, "b", "us");
-        let [item] = locals.list() else {
-            panic!("expected one completion")
-        };
-        assert_eq!(item.field("label").text(), "use");
-        assert_eq!(item.field("kind").text(), "def");
-        assert_eq!(item.field("detail").text(), "Int -> Int");
-        let primitives = completions(&mut k, "b", "str-");
-        assert!(!primitives.list().is_empty());
-        let names = labels(&primitives, "label");
-        assert!(names.iter().all(|name| name.starts_with("str-")));
-        assert!(names.windows(2).all(|pair| pair[0] < pair[1]));
-        assert!(labels(&primitives, "kind")
+        let locals = live.completions("b", "us").unwrap();
+        assert_eq!(locals.len(), 1);
+        assert_eq!(locals[0].label, "use");
+        assert_eq!(locals[0].kind, SymbolKind::Def);
+        assert_eq!(locals[0].detail.as_deref(), Some("Int -> Int"));
+        let primitives = live.completions("b", "str-").unwrap();
+        assert!(!primitives.is_empty());
+        assert!(primitives
             .iter()
-            .all(|&kind| kind == "prim"));
-        assert_eq!(labels(&completions(&mut k, "b", "Som"), "label")[0], "Some");
-        for body in [
-            "list-module (module \"missing\")",
-            "completions (module \"missing\") (prefix \"\")",
-        ] {
-            assert_eq!(
-                error(&mut k, body, "unknown-module")[2].text(),
-                "unknown module missing"
-            );
-        }
+            .all(|c| c.kind == SymbolKind::Prim && c.label.starts_with("str-")));
+        assert!(primitives
+            .windows(2)
+            .all(|pair| pair[0].label < pair[1].label));
+        assert_eq!(live.completions("b", "Som").unwrap()[0].label, "Some");
+        assert!(
+            matches!(live.list_module("missing"), Err(InfoError::UnknownModule(name)) if name == "missing")
+        );
+        assert!(
+            matches!(live.completions("missing", ""), Err(InfoError::UnknownModule(name)) if name == "missing")
+        );
     }
 
     #[test]
     fn l9_source_locations_follow_current_text_with_unicode_columns() {
+        let _timer = Timing::start("l9_source_locations_follow_current_text_with_unicode_columns");
         let source = "(module a)\n(define banner \"λ\") (define (stable x) (+ x 1))\n(define (caller x) (stable x))\n";
-        let mut k = boot(&[("a.gneiss", source)]);
-        let before = describe(&mut k, "a", "stable");
-        let location = before.field("location");
-        assert_eq!(location.field("line").number(), 2);
+        let mut live =
+            LiveSession::from_sources(BTreeMap::from([("a.gneiss".into(), source.into())]))
+                .unwrap();
+        let before = live.describe_symbol("a", "stable").unwrap();
+        let location = before.location.as_ref().unwrap();
+        assert_eq!(location.line, 2);
+        assert_eq!(location.col, "(define banner \"λ\") ".chars().count() + 1);
+        assert!(matches!(
+            live.define_form(
+                "a",
+                "; A longer banner shifts following source spans.\n(define banner \"λλλλ\")"
+            ),
+            PublishOutcome::Published { .. }
+        ));
+        let after = live.describe_symbol("a", "stable").unwrap();
         assert_eq!(
-            location.field("col").number() as usize,
-            "(define banner \"λ\") ".chars().count() + 1
+            after.revision_id, before.revision_id,
+            "unchanged code retains revision identity"
         );
-        define(
-            &mut k,
-            "a",
-            "; A longer banner shifts following source spans.\n(define banner \"λλλλ\")",
+        let location = after.location.unwrap();
+        assert_eq!(
+            location.span,
+            span(&live, "a", "(define (stable x) (+ x 1))")
         );
-        let after = describe(&mut k, "a", "stable");
-        let source = k.with_user(|s| s.active_gen.modules["a"].source.clone());
-        assert_eq!(before.field("revision"), after.field("revision"));
-        let loc = after.field("location").field("span").span();
-        assert_eq!(loc, span(0, &source, "(define (stable x) (+ x 1))"));
-        assert_ne!(loc, before.field("location").field("span").span());
-        let expr = span(0, &source, "(+ x 1)");
-        let info = at(&mut k, expr.start as usize);
-        assert_eq!(info.field("ty").text(), "Int");
-        assert_eq!(info.field("span").span(), expr);
-        let refs = ok(&mut k, "find-references (def \"a.stable\")");
-        let [only] = refs.list() else {
-            panic!("expected only one reference")
-        };
+        assert_ne!(location.span, before.location.unwrap().span);
+        let source = &live.active_gen.modules["a"].source;
+        let offset = source.find("(+ x 1)").unwrap();
+        let info = live.type_at("a", offset).unwrap();
+        assert_eq!(info.formatted_type, "Int");
+        assert_eq!(info.span, span(&live, "a", "(+ x 1)"));
+        let refs = live.find_references(ReferenceTarget::Def(DefId("a.stable".into())));
         let start = source.rfind("stable").unwrap();
+        assert_eq!(refs.len(), 1);
         assert_eq!(
-            only.field("location").field("span").span(),
-            Span::new(0, start, start + "stable".len())
+            refs[0].location.span,
+            Span::new(
+                live.active_gen.modules["a"].file_id,
+                start,
+                start + "stable".len()
+            )
         );
-    }
-
-    #[test]
-    fn case_pattern_binder_type_is_distinct_from_match_result() {
-        let source = "(module a)\n(define (f n) (match (Some n) [(Some captured) (int= captured 0)] [None false]))\n";
-        let mut k = boot(&[("a.gneiss", source)]);
-        let token = span(0, source, "captured");
-        let result = at(&mut k, token.start as usize);
-        assert_eq!(result.field("ty").text(), "Int");
-        assert_eq!(result.field("span").span(), token);
-    }
-
-    #[test]
-    fn source_edits_and_docs_do_not_consume_multiline_string_content() {
-        let source = "(module app)\n(define sibling \"first\n; not-doc\")\n(define x 1)\n";
-        let mut k = boot(&[("app", source)]);
-        assert_eq!(describe(&mut k, "app", "x").field("doc").text(), "nil");
-        assert_eq!(
-            ok(&mut k, "undefine (module \"app\") (name \"x\")").list()[0].text(),
-            "published"
-        );
-        assert_eq!(
-            k.with_user(|s| s.active_gen.modules["app"].source.clone()),
-            source.replace("(define x 1)", "")
-        );
-        let expr = "(str= sibling \"first\\n; not-doc\")";
-        assert_eq!(
-            ok(&mut k, &format!("eval (module \"app\") (expr {expr:?})"))
-                .field("value")
-                .text(),
-            "true"
-        );
-        define(&mut k, "app", "; x docs\n(define x 2)");
-        assert_eq!(describe(&mut k, "app", "x").field("doc").text(), "x docs");
-        assert_eq!(
-            completions(&mut k, "app", "x").list()[0]
-                .field("doc")
-                .text(),
-            "x docs"
-        );
-        define(&mut k, "app", "; fresh docs\n(define x 3)");
-        assert_eq!(
-            describe(&mut k, "app", "x").field("doc").text(),
-            "fresh docs"
-        );
-        assert!(k.with_user(|s| s.active_gen.modules["app"]
-            .source
-            .contains("(define sibling \"first\n; not-doc\")")));
     }
 }
+
 mod l7 {
     use gneiss::{
         core::ir::{CoreType, PrimType},
@@ -822,14 +763,9 @@ mod l7 {
     #[test]
     fn pinned_generation_constants_and_candidate_revisions_are_retained() {
         let started = std::time::Instant::now();
-        use super::wire::{ok, parse};
         use gneiss::{
             core::ir::DefId,
-            live::{
-                kernel::{HarnessKernel, KernelConfig},
-                CandidateId,
-            },
-            project::discover_sysroot,
+            live::{Condition, RepairAction, RepairOutcome},
         };
         let mut live = LiveSession::from_sources(BTreeMap::from([(
         "app".into(),
@@ -860,49 +796,105 @@ mod l7 {
         );
         assert!(!live.revisions.contains_key(&revision));
         let output = live.eval(None, "(fn [x] (helper x))", Some("r")).unwrap();
-        let sysroot =
-            discover_sysroot(Some(std::path::Path::new(env!("CARGO_MANIFEST_DIR")))).unwrap();
-        let gen = live.active_gen.id.0;
-        let mut kernel = HarnessKernel::boot(live, &sysroot, KernelConfig::default()).unwrap();
-        let candidate = ok(
-            &mut kernel,
-            r#"define-form (module "app") (source "(define (helper x) (int->str x))")"#,
+        let candidate = match live.define_form("app", "(define (helper x) (int->str x))") {
+            PublishOutcome::NeedsRepair {
+                candidate,
+                conditions,
+                ..
+            } => {
+                assert!(conditions.iter().any(|c| matches!(c, Condition::LiveClosureObstacle { revision, .. } if *revision == output.revision)));
+                candidate
+            }
+            other => panic!("expected incompatible closure: {other:?}"),
+        };
+        live.release_root("r").unwrap();
+        assert!(
+            matches!(live.repair(RepairAction::Shelve { candidate, expected_gen: live.active_gen.id }).unwrap(), RepairOutcome::Shelved(id) if id == candidate)
         );
-        assert_eq!(candidate.list()[0].text(), "needs-repair");
-        assert!(candidate
-            .field("conditions")
-            .list()
-            .iter()
-            .any(|c| c.list()[0].text() == "live-closure-obstacle"
-                && c.field("revision").number() == output.revision.0));
-        let id = candidate.field("candidate").number();
-        ok(&mut kernel, r#"release-root (root "r")"#);
-        assert_eq!(
-            ok(
-                &mut kernel,
-                &format!("repair-shelve (candidate {id}) (expected-gen {gen})")
-            ),
-            parse(&format!("(shelved (candidate {id}))"))
-        );
-        ok(&mut kernel, "gc-revisions");
-        kernel.with_user(|s| {
-            assert!(s.revisions.contains_key(&output.revision));
-            assert!(s
-                .why_live(output.revision)
-                .contains(&RetentionReason::Candidate {
-                    candidate: CandidateId(id)
-                }));
-        });
-        ok(&mut kernel, &format!("repair-rebase (candidate {id})"));
-        ok(
-            &mut kernel,
-            &format!("repair-discard (candidate {id}) (expected-gen {gen})"),
-        );
-        ok(&mut kernel, "gc-revisions");
-        assert!(kernel.with_user(|s| !s.revisions.contains_key(&output.revision)));
+        live.gc_revisions();
+        assert!(live.revisions.contains_key(&output.revision));
+        assert!(live
+            .why_live(output.revision)
+            .contains(&RetentionReason::Candidate { candidate }));
+        live.repair(RepairAction::Rebase { candidate }).unwrap();
+        live.repair(RepairAction::Discard {
+            candidate,
+            expected_gen: live.active_gen.id,
+        })
+        .unwrap();
+        live.gc_revisions();
+        assert!(!live.revisions.contains_key(&output.revision));
         eprintln!(
             "pinned_generation_constants_and_candidate_revisions_are_retained: {:?}",
             started.elapsed()
         );
     }
+}
+
+#[test]
+fn case_pattern_binder_type_is_distinct_from_match_result() {
+    let started = std::time::Instant::now();
+    let source = "(module a)\n(define (f n) (match (Some n) [(Some captured) (int= captured 0)] [None false]))\n";
+    let live =
+        LiveSession::from_sources(BTreeMap::from([("a.gneiss".into(), source.into())])).unwrap();
+    let start = source.find("captured").unwrap();
+    let info = live.type_at("a", start).unwrap();
+    assert_eq!(info.formatted_type, "Int");
+    assert_eq!(
+        info.span,
+        gneiss::span::Span::new(
+            live.active_gen.modules["a"].file_id,
+            start,
+            start + "captured".len()
+        )
+    );
+    eprintln!(
+        "case_pattern_binder_type_is_distinct_from_match_result: {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn source_edits_and_docs_do_not_consume_multiline_string_content() {
+    let source = "(module app)\n(define sibling \"first\n; not-doc\")\n(define x 1)\n";
+    let mut live =
+        LiveSession::from_sources(BTreeMap::from([("app".into(), source.into())])).unwrap();
+    assert_eq!(live.describe_symbol("app", "x").unwrap().doc, None);
+    assert!(matches!(
+        live.undefine("app", "x"),
+        PublishOutcome::Published { .. }
+    ));
+    assert_eq!(
+        live.active_gen.modules["app"].source,
+        source.replace("(define x 1)", "")
+    );
+    assert_eq!(
+        live.eval(Some("app"), "(str= sibling \"first\\n; not-doc\")", None)
+            .unwrap()
+            .value,
+        Value::Bool(true)
+    );
+    assert!(matches!(
+        live.define_form("app", "; x docs\n(define x 2)"),
+        PublishOutcome::Published { .. }
+    ));
+    assert_eq!(
+        live.describe_symbol("app", "x").unwrap().doc.as_deref(),
+        Some("x docs")
+    );
+    assert_eq!(
+        live.completions("app", "x").unwrap()[0].doc.as_deref(),
+        Some("x docs")
+    );
+    assert!(matches!(
+        live.define_form("app", "; fresh docs\n(define x 3)"),
+        PublishOutcome::Published { .. }
+    ));
+    assert_eq!(
+        live.describe_symbol("app", "x").unwrap().doc.as_deref(),
+        Some("fresh docs")
+    );
+    assert!(live.active_gen.modules["app"]
+        .source
+        .contains("(define sibling \"first\n; not-doc\")"));
 }

@@ -11,9 +11,7 @@ Read these before making architectural or language changes:
 - [docs/stage2-contract.md](docs/stage2-contract.md) — Stage 2 specification: canonical S-expr Core IR interchange (`emit-core`/`verify-core`/`run-core`), `stdlib/gneiss/*` stdlib contracts, Gneiss reader/CST, and deterministic formatter.
 - [docs/stage3-contract.md](docs/stage3-contract.md) — Stage 3–4 specification: self-hosted `compiler/gneiss/compiler/*` front end, bit-exact `TypeId` hashing, purely functional Union-Find, differential parity, and Stage 1 → 2 → 3 fixed-point bootstrap.
 - [docs/stage5-contract.md](docs/stage5-contract.md) — Stage 5–6 specification: Slynk/nREPL-style live server, reclaimable `CodeStore`, multi-granularity updates (`eval`, `define-form`, `load-module`, `load-project`), incompatible-change repair protocol, editor/agent info layer, closure inspection, revision GC, and S-expr wire protocol.
-
-- [docs/stage7-contract.md](docs/stage7-contract.md) — programmable harness, two-VM kernel boundary, graph layers, snapshots, and wire acceptance cases.
-- [docs/projects-contract.md](docs/projects-contract.md) — external project manifests, four-tier sysroots, launcher discovery, formatter command, and Emacs project UX.
+- [docs/projects-contract.md](docs/projects-contract.md) — external project manifests, three-tier sysroots, launcher discovery, formatter command, and Emacs project UX.
 
 ### Bootstrap Roadmap
 | Stage | Deliverable | Status |
@@ -23,7 +21,6 @@ Read these before making architectural or language changes:
 | **Stage 2** | Early Gneiss tooling: stdlib, Gneiss reader/formatter running on the seed, canonical S-expr Core IR interchange | Done |
 | **Stage 3–4** | Self-hosted front end in Gneiss (Stage 1 builds Stage 2 identically; differential tests against Stage 0) | Done |
 | **Stage 5–6** | Live environment: compatible `GenTable` updates, incompatible-change repair protocol, closure inspection, revision GC | Done |
-| **Stage 7** | Programmable harness: REPL/inspection/update policy in Gneiss with Rust interrupt/rollback escape hatch | Done |
 
 ---
 

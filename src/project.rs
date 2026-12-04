@@ -18,7 +18,6 @@ pub struct Sysroot {
     pub stdlib: PathBuf,
     pub tools: Option<PathBuf>,
     pub compiler: Option<PathBuf>,
-    pub harness: Option<PathBuf>,
 }
 fn full_sysroot(dir: &Path) -> Result<Sysroot, String> {
     let stdlib = dir.join("stdlib");
@@ -40,10 +39,6 @@ fn full_sysroot(dir: &Path) -> Result<Sysroot, String> {
             .join("gneiss/compiler")
             .is_dir()
             .then(|| dir.join("compiler")),
-        harness: dir
-            .join("harness/gneiss/harness")
-            .is_dir()
-            .then(|| dir.join("harness")),
     })
 }
 fn default_sysroot() -> Option<Sysroot> {
@@ -71,8 +66,7 @@ pub fn discover_sysroot(explicit: Option<&Path>) -> Result<Sysroot, String> {
         return Ok(Sysroot {
             stdlib,
             tools: fallback.as_ref().and_then(|s| s.tools.clone()),
-            compiler: fallback.as_ref().and_then(|s| s.compiler.clone()),
-            harness: fallback.and_then(|s| s.harness),
+            compiler: fallback.and_then(|s| s.compiler),
         });
     }
     fallback.ok_or_else(|| "cannot discover Gneiss sysroot; use --sysroot or GNEISS_HOME".into())
@@ -81,7 +75,6 @@ pub fn discover_sysroot(explicit: Option<&Path>) -> Result<Sysroot, String> {
 pub enum SysrootPkg {
     Tools,
     Compiler,
-    Harness,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProjectDep {
@@ -221,8 +214,7 @@ pub fn parse_manifest(file_id: FileId, dir: &Path, source: &str) -> diag::Result
                         Some("sysroot") => ProjectDep::Sysroot(match string(&spec[1])? {
                             "tools" => SysrootPkg::Tools,
                             "compiler" => SysrootPkg::Compiler,
-                            "harness" => SysrootPkg::Harness,
-                            other => return Err(error(spec[1].span, format!("unknown sysroot package {other:?}; expected \"tools\", \"compiler\" or \"harness\""))),
+                            other => return Err(error(spec[1].span, format!("unknown sysroot package {other:?}; expected \"tools\" or \"compiler\""))),
                         }),
                         _ => return Err(error(spec[0].span, "expected path or sysroot dependency spec")),
                     };
@@ -360,15 +352,7 @@ pub fn resolve_roots(
     }
     for pkg in std::mem::take(&mut roots.packages) {
         let sysroot = sysroot.ok_or("sysroot package requested but no sysroot is available")?;
-        if pkg == SysrootPkg::Harness {
-            roots.add(
-                sysroot
-                    .harness
-                    .clone()
-                    .ok_or("sysroot package \"harness\" is unavailable")?,
-            );
-        }
-        if matches!(pkg, SysrootPkg::Compiler | SysrootPkg::Harness) {
+        if pkg == SysrootPkg::Compiler {
             roots.add(
                 sysroot
                     .compiler

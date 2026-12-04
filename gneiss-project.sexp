@@ -1,3 +1,3 @@
 (project
   (name "gneiss")
-  (roots ["stdlib" "tools" "compiler" "harness"]))
+  (roots ["stdlib" "tools" "compiler"]))

@@ -265,7 +265,7 @@ fn prj_n1_n2_n3_schema_errors_have_exact_spans() {
         ),
         (
             "(project (name \"x\") (deps [\"d\" (sysroot \"bogus\")]))",
-            "expected \"tools\", \"compiler\" or \"harness\"",
+            "expected \"tools\" or \"compiler\"",
             "\"bogus\"",
         ),
         (
@@ -362,11 +362,10 @@ fn root_precedence_deduplication_defaults_and_package_errors() {
         "sys/stdlib/gneiss",
         "sys/tools/gneiss",
         "sys/compiler/gneiss/compiler",
-        "sys/harness/gneiss/harness",
     ] {
         fs::create_dir_all(dir.0.join(path)).unwrap();
     }
-    dir.write("app/gneiss-project.sexp", "(project (name \"app\") (roots [\"src\" \"other\"]) (deps [\"dep\" (path \"../dep\")] [\"leaf\" (path \"../leaf\")] [\"harness\" (sysroot \"harness\")]))");
+    dir.write("app/gneiss-project.sexp", "(project (name \"app\") (roots [\"src\" \"other\"]) (deps [\"dep\" (path \"../dep\")] [\"leaf\" (path \"../leaf\")] [\"compiler\" (sysroot \"compiler\")]))");
     dir.write(
         "dep/gneiss-project.sexp",
         "(project (name \"dep\") (deps [\"leaf\" (path \"../leaf\")]))",
@@ -390,7 +389,6 @@ fn root_precedence_deduplication_defaults_and_package_errors() {
         "app/src",
         "dep/src",
         "leaf",
-        "sys/harness",
         "sys/compiler",
         "sys/tools",
         "sys/stdlib",
@@ -404,12 +402,11 @@ fn root_precedence_deduplication_defaults_and_package_errors() {
         stdlib: sysroot.stdlib,
         tools: None,
         compiler: None,
-        harness: None,
     };
     let error =
         project::resolve_roots(None, &dir.0.join("app"), &[], Some(&minimal), false).unwrap_err();
     assert!(
-        error.contains("package \"harness\" is unavailable"),
+        error.contains("package \"compiler\" is unavailable"),
         "{error}"
     );
     let manifest = project::parse_manifest(
