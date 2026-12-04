@@ -166,6 +166,8 @@ def verifyProgram (program : CoreProgram) : Except String Unit := do
   for defn in program.defs do
     let declared ← declaredDependencies T G defn.deps
     let vars ← extendVars [] defn.scheme.vars
+    require (valueRestricted defn.scheme.vars defn.body)
+      "polymorphic binding requires a non-expansive value"
     require (typeDepth defn.scheme.body ≤ MAX_CORE_DEPTH) "Core nesting depth limit exceeded"
     checkTy T vars defn.scheme.body
     let ty ← inferExpr T G [] vars defn.body

@@ -140,4 +140,106 @@ termination_by sizeOf binding
 termination_by sizeOf arm
 end
 
+mutual
+def erasedCtorAppSpine : ErasedExpr → Bool
+  | .ctor _ => true
+  | .app func arg => erasedNonExpansive arg && erasedCtorAppSpine func
+  | _ => false
+
+def erasedNonExpansive : ErasedExpr → Bool
+  | .lit _ | .localVar _ | .globalVar _ | .ctor _ | .prim _ | .lam _ _ => true
+  | .vecLit elems => erasedNonExpansiveList elems
+  | .app func arg => erasedNonExpansive arg && erasedCtorAppSpine func
+  | .letExpr _ rhs body => erasedNonExpansive rhs && erasedNonExpansive body
+  | .letRec _ body => erasedNonExpansive body
+  | .ifExpr cond thenBr elseBr =>
+      erasedNonExpansive cond && erasedNonExpansive thenBr && erasedNonExpansive elseBr
+  | .caseExpr scrutinee arms default =>
+      erasedNonExpansive scrutinee && erasedNonExpansiveArms arms &&
+      match default with | none => true | some body => erasedNonExpansive body
+
+def erasedNonExpansiveList : List ErasedExpr → Bool
+  | [] => true
+  | e :: es => erasedNonExpansive e && erasedNonExpansiveList es
+
+def erasedNonExpansiveArms : List ErasedCaseArm → Bool
+  | [] => true
+  | .ctor _ _ body :: rest => erasedNonExpansive body && erasedNonExpansiveArms rest
+  | .lit _ body :: rest => erasedNonExpansive body && erasedNonExpansiveArms rest
+end
+
+mutual
+theorem isCtorAppSpine_eq_erased (e : CoreExpr) :
+    isCtorAppSpine e = erasedCtorAppSpine (erase e) := by
+  cases e with
+  | app func arg =>
+    simp [isCtorAppSpine, erase, erasedCtorAppSpine,
+      isNonExpansive_eq_erased arg, isCtorAppSpine_eq_erased func]
+  | caseExpr _ _ _ _ default =>
+    cases default <;> simp [isCtorAppSpine, erase, erasedCtorAppSpine]
+  | _ => simp [isCtorAppSpine, erase, erasedCtorAppSpine]
+termination_by sizeOf e
+
+theorem isNonExpansive_eq_erased (e : CoreExpr) :
+    isNonExpansive e = erasedNonExpansive (erase e) := by
+  cases e with
+  | lit | localVar | globalVar | ctor | prim | lam =>
+    simp [isNonExpansive, erase, erasedNonExpansive]
+  | vecLit _ elems =>
+    simp [isNonExpansive, erase, erasedNonExpansive, isNonExpansiveList_eq_erased elems]
+  | app func arg =>
+    simp [isNonExpansive, erase, erasedNonExpansive,
+      isNonExpansive_eq_erased arg, isCtorAppSpine_eq_erased func]
+  | letExpr _ _ _ rhs body =>
+    simp [isNonExpansive, erase, erasedNonExpansive,
+      isNonExpansive_eq_erased rhs, isNonExpansive_eq_erased body]
+  | letRec _ _ body =>
+    simp [isNonExpansive, erase, erasedNonExpansive, isNonExpansive_eq_erased body]
+  | ifExpr cond thenBr elseBr =>
+    simp [isNonExpansive, erase, erasedNonExpansive,
+      isNonExpansive_eq_erased cond, isNonExpansive_eq_erased thenBr, isNonExpansive_eq_erased elseBr]
+  | caseExpr scrutinee _ _ arms default =>
+    cases default with
+    | none =>
+      simp [isNonExpansive, erase, erasedNonExpansive,
+        isNonExpansive_eq_erased scrutinee, isNonExpansiveArms_eq_erased arms]
+    | some body =>
+      simp [isNonExpansive, erase, erasedNonExpansive,
+        isNonExpansive_eq_erased scrutinee, isNonExpansiveArms_eq_erased arms,
+        isNonExpansive_eq_erased body]
+termination_by sizeOf e
+
+theorem isNonExpansiveList_eq_erased (es : List CoreExpr) :
+    isNonExpansiveList es = erasedNonExpansiveList (es.map erase) := by
+  cases es with
+  | nil => rfl
+  | cons e es =>
+    simp [isNonExpansiveList, erasedNonExpansiveList,
+      isNonExpansive_eq_erased e, isNonExpansiveList_eq_erased es]
+termination_by sizeOf es
+
+theorem isNonExpansiveArms_eq_erased (arms : List CoreCaseArm) :
+    isNonExpansiveArms arms = erasedNonExpansiveArms (arms.map eraseArm) := by
+  cases arms with
+  | nil => rfl
+  | cons arm rest =>
+    cases arm with
+    | ctor _ _ body | lit _ body =>
+      simp [isNonExpansiveArms, eraseArm, erasedNonExpansiveArms,
+        isNonExpansive_eq_erased body, isNonExpansiveArms_eq_erased rest]
+termination_by sizeOf arms
+end
+
+theorem isNonExpansive_of_erase_eq {e₁ e₂ : CoreExpr} (h : erase e₁ = erase e₂) :
+    isNonExpansive e₁ = isNonExpansive e₂ := by
+  rw [isNonExpansive_eq_erased e₁, isNonExpansive_eq_erased e₂, h]
+
+@[simp] theorem isNonExpansive_substExpr (σ : TyVarId → CoreType) (e : CoreExpr) :
+    isNonExpansive (substExpr σ e) = isNonExpansive e :=
+  isNonExpansive_of_erase_eq (erase_substExpr σ e)
+
+@[simp] theorem valueRestricted_substExpr (params : List TyVarId) (σ : TyVarId → CoreType) (e : CoreExpr) :
+    valueRestricted params (substExpr σ e) = valueRestricted params e := by
+  simp [valueRestricted]
+
 end GneissCore

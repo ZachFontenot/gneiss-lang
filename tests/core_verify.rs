@@ -692,3 +692,111 @@ fn rejects_generated_types_exceeding_depth_limit() {
     p.defs.push(target);
     reject(p, "nesting depth limit exceeded");
 }
+
+#[test]
+fn rejects_polymorphic_expansive_let_and_def_and_accepts_non_expansive_values() {
+    let var = TyVarId(0);
+    let vec_a = CoreType::vec(CoreType::Var(var));
+    let id_scheme = TypeScheme {
+        vars: vec![var],
+        body: CoreType::fun(CoreType::Var(var), CoreType::Var(var)),
+    };
+    let id_def = CoreDef {
+        id: DefId("test.id".into()),
+        scheme: id_scheme.clone(),
+        body: identity(1, CoreType::Var(var)),
+        deps: vec![],
+        span: span(),
+    };
+    let expansive_rhs = CoreExpr::App {
+        func: Box::new(CoreExpr::Global {
+            id: id_def.id.clone(),
+            ty_args: vec![vec_a.clone()],
+            span: span(),
+        }),
+        arg: Box::new(CoreExpr::VecLit {
+            elem_ty: CoreType::Var(var),
+            elems: vec![],
+            span: span(),
+        }),
+        span: span(),
+    };
+
+    // Hostile polymorphic Let with expansive RHS.
+    let mut bad_let = program(
+        CoreExpr::Let {
+            id: LocalId(2),
+            ty_params: vec![var],
+            val_ty: vec_a.clone(),
+            rhs: Box::new(expansive_rhs.clone()),
+            body: Box::new(lit(0)),
+            span: span(),
+        },
+        int(),
+    );
+    bad_let.defs[0].deps.push(DepRef::Def {
+        id: id_def.id.clone(),
+        expected_scheme: id_scheme.clone(),
+    });
+    bad_let.defs.push(id_def.clone());
+    reject(bad_let, "polymorphic binding requires a non-expansive value");
+
+    // Hostile polymorphic top-level CoreDef with expansive RHS.
+    let bad_def = CoreProgram {
+        types: prims::prelude_types(),
+        defs: vec![
+            id_def.clone(),
+            CoreDef {
+                id: DefId("test.bad".into()),
+                scheme: TypeScheme {
+                    vars: vec![var],
+                    body: vec_a.clone(),
+                },
+                body: expansive_rhs,
+                deps: vec![DepRef::Def {
+                    id: id_def.id.clone(),
+                    expected_scheme: id_scheme,
+                }],
+                span: span(),
+            },
+        ],
+    };
+    reject(bad_def, "polymorphic binding requires a non-expansive value");
+
+    // Positive: constructor application of non-expansive values stays polymorphic.
+    let some_ctor = CtorId {
+        ty: prims::OPTION,
+        tag: 1,
+    };
+    let opt_vec = CoreType::Adt(prims::OPTION, vec![vec_a.clone()]);
+    let good_let = CoreProgram {
+        types: prims::prelude_types(),
+        defs: vec![CoreDef {
+            id: DefId("test.good".into()),
+            scheme: TypeScheme::mono(int()),
+            body: CoreExpr::Let {
+                id: LocalId(2),
+                ty_params: vec![var],
+                val_ty: opt_vec,
+                rhs: Box::new(CoreExpr::App {
+                    func: Box::new(CoreExpr::Ctor {
+                        id: some_ctor,
+                        ty_args: vec![vec_a],
+                        span: span(),
+                    }),
+                    arg: Box::new(CoreExpr::VecLit {
+                        elem_ty: CoreType::Var(var),
+                        elems: vec![],
+                        span: span(),
+                    }),
+                    span: span(),
+                }),
+                body: Box::new(lit(0)),
+                span: span(),
+            },
+            deps: vec![DepRef::Type { id: prims::OPTION }],
+            span: span(),
+        }],
+    };
+    verify(&good_let).expect("constructor application of values is non-expansive");
+}

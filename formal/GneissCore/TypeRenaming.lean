@@ -386,10 +386,11 @@ theorem HasType_rename (valid : WellScopedTypeEnv T)
   | app func arg ihFunc ihArg =>
     simp only [renameExpr]
     exact .app (by simpa only [renameTy, substTy] using ihFunc) ihArg
-  | letExpr extended checked rhsTyped bound bodyTyped resultChecked ihRhs ihBody =>
+  | letExpr extended checked rhsTyped bound bodyTyped resultChecked vr ihRhs ihBody =>
     simp only [renameExpr]
     exact .letExpr (extendVars_rename ρ injective extended) (checkTy_rename ρ checked)
       ihRhs (bindLocal_rename ρ bound) ihBody (checkTy_rename ρ resultChecked)
+      (by simpa [valueRestricted, List.isEmpty_map, isNonExpansive_of_erase_eq (erase_renameExpr ρ _)] using vr)
   | letRec grouped bindingsTyped bodyTyped checked ihBindings ihBody =>
     simp only [renameExpr]
     apply HasType.letRec (recLocals_rename ρ injective grouped)

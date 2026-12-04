@@ -10,7 +10,7 @@ This contract specifies **Phase B** — adding multi-core, isolated-heap lightwe
 2. **Formal Verification Discipline (`formal/`):**
    - **Slice B1 (`B1-Lean`)** lands and passes `lake build` (**0 warnings, 0 `sorry`, standard axioms only**) before any Rust concurrency implementation begins.
    - `formal/GneissCore/Audit.lean` remains clean with zero custom axioms; `GNEISS_REQUIRE_FORMAL=1 cargo test --test formal_parity` passes after every slice.
-3. **Zero new `CoreExpr` forms:** Every concurrency operation is a typed `PrimOp`. Only `CoreType` (`Chan`, `Task`, `SelectArm`), `PrimType` (`Scope`), and `prelude_types` (`TaskError`) are extended at the Core IR trust boundary.
+3. **Zero new `CoreExpr` forms & Value Restriction:** Every concurrency operation is a typed `PrimOp`. Only `CoreType` (`Chan`, `Task`, `SelectArm`), `PrimType` (`Scope`), and `prelude_types` (`TaskError`) are extended at the Core IR trust boundary. Wright's Value Restriction (`is_non_expansive`) is enforced at both the Core trust boundary (Lean 4 & Rust verifiers) and both HM front ends (`src/types/infer.rs` & `compiler/gneiss/compiler/infer.gneiss`) so allocated channels (`chan-new`) cannot be polymorphically generalized.
 4. **Stage 0 Bootstrap & Harness Isolation:**
    - `compiler/gneiss/compiler/*.gneiss`, `tools/gneiss/*.gneiss`, and `stdlib/gneiss/*.gneiss` (except macro-using Box-1 stdlib files where permitted) stay cleanly verifiable and byte-identical in `tests/bootstrap.rs`.
    - The **Harness VM** and **`eval-sandbox`** remain single-task (concurrency primitives trap with `"concurrency disabled in sandbox/harness"`), preserving $O(1)$ `HarnessCheckpoint` rollback and deterministic sandbox fuel.

@@ -1607,7 +1607,7 @@
         (zonk (core.type-scheme-body (item-scheme item)))
         (fn [ty] (pure (item-with-scheme (core.TypeScheme vars ty) item)))))
     items))
-(define (finalize-items items state)
+(define (finalize-items-keep items state)
   (let [schemes (vec-fold
                   (fn [schemes item]
                     (match (item-target item)
@@ -1645,10 +1645,116 @@
                                    [_ (panic "local top-level item")])))
                              (Pair vec.builder-empty (state-store state))
                              items)]
-    (pure
-      (vec.builder-finish items)
-      (state-with-rigid int-map-empty (state-with-store (uf.reset store) state)))))
-(define (infer-group defs indices before scope module-name entry)
+    (pure (vec.builder-finish items) (state-with-store store state))))
+(define (finalize-items items state)
+  (match (finalize-items-keep items state)
+    [(Err error) (Err error)]
+    [(Ok (Pair finalized state))
+      (pure
+        finalized
+        (state-with-rigid
+          int-map-empty
+          (state-with-store (uf.reset (state-store state)) state)))]))
+(define (resolve-weak-item item state)
+  (let [scheme (item-scheme item)
+        vars (core.type-scheme-vars scheme)
+        bound (vec-fold
+                (fn [set v] (int-map-insert v true set))
+                int-map-empty
+                vars)
+        (Pair ty store) (uf.apply-type
+                          (state-store state)
+                          (core.type-scheme-body scheme))
+        state (state-with-store store state)
+        unresolved (vec-fold
+                     (fn [sub entry]
+                       (let [(Pair v _) entry]
+                         (if (ihas v bound)
+                           sub
+                           (int-map-insert v (core.TyPrim core.PrimUnit) sub))))
+                     int-map-empty
+                     (int-map-entries (core.free-ty-vars ty int-map-empty)))]
+    (if (int= (int-map-len unresolved) 0)
+      (pure (item-with-scheme (core.TypeScheme vars ty) item) state)
+      (if (str= (item-name item) "$eval")
+        (pure
+          (item-with-scheme
+            (core.TypeScheme vars (core.substitute unresolved ty))
+            item)
+          state)
+        (fail
+          (item-span item)
+          "polymorphic binding requires a non-expansive value"
+          state)))))
+(define (finalize-deferred-groups groups from state)
+  (define (loop index output state)
+    (if (int= index (vec-len groups))
+      (pure
+        (vec.builder-finish output)
+        (state-with-rigid
+          int-map-empty
+          (state-with-store (uf.reset (state-store state)) state)))
+      (let [group (vec-get index groups)]
+        (if (int< index from)
+          (loop (+ index 1) (vec.builder-push group output) state)
+          (match (each resolve-weak-item (group-items group) state)
+            [(Err error) (Err error)]
+            [(Ok (Pair items state))
+              (match (finalize-items-keep items state)
+                [(Err error) (Err error)]
+                [(Ok (Pair finalized state))
+                  (loop
+                    (+ index 1)
+                    (vec.builder-push
+                      (Group
+                        (group-vars group)
+                        finalized
+                        (group-recursive group)
+                        (group-span group))
+                      output)
+                    state)])])))))
+  (loop 0 vec.builder-empty state))
+(define (check-expansive-introduced checking candidate-set)
+  (define (check-vars vars sp index state)
+    (if (int= index (vec-len vars))
+      (pure () state)
+      (then
+        (zonk (core.TyVar (vec-get index vars)))
+        (fn [ty]
+          (match ty
+            [(core.TyVar rep)
+              (if (ihas rep candidate-set)
+                (fail sp "polymorphic binding requires a non-expansive value")
+                (fn [state] (check-vars vars sp (+ index 1) state)))]
+            [_ (fn [state] (check-vars vars sp (+ index 1) state))]))
+        state)))
+  (define (loop index state)
+    (if (int= index (vec-len checking))
+      (pure () state)
+      (let [entry (vec-get index checking)]
+        (then
+          (check-vars
+            (checking-introduced entry)
+            (ast.definition-span (checking-definition entry))
+            0)
+          (fn [_]
+            (fn [state] (loop (+ index 1) state)))
+          state))))
+  (loop 0))
+(define (resolve-group-vars items checking candidate-vars)
+  (let [generalizable (vec.all?
+                        (fn [item] (core.is-non-expansive? (item-body item)))
+                        items)]
+    (if generalizable
+      (pure (Pair candidate-vars false))
+      (let [candidate-set (vec-fold
+                            (fn [set v] (int-map-insert v true set))
+                            int-map-empty
+                            candidate-vars)]
+        (then
+          (check-expansive-introduced checking candidate-set)
+          (fn [_] (pure (Pair [] (int> (vec-len candidate-vars) 0)))))))))
+(define (infer-group defs indices before scope module-name entry defer)
   (then
     (prepare-group defs indices before scope module-name)
     (fn [prepared]
@@ -1679,48 +1785,66 @@
                               items)
                             before
                             scope)
-                          (fn [vars]
+                          (fn [candidate-vars]
                             (then
-                              (finish-items items vars)
-                              (fn [items]
-                                (then
-                                  (match module-name
-                                    [None (pure items)]
-                                    [(Some _) (finalize-items items)])
-                                  (fn [items]
-                                    (let [env (vec-fold
-                                                (fn [bindings item]
-                                                  (insert
-                                                    (item-name item)
-                                                    (Binding
-                                                      (item-target item)
-                                                      (item-scheme item)
-                                                      (binding-declaration
-                                                        (option.unwrap-or-else
-                                                          (fn [_]
-                                                            (panic
-                                                              "missing prepared binding"))
-                                                          (lookup
-                                                            (item-name item)
-                                                            env))))
-                                                    bindings))
-                                                before
-                                                items)
-                                          first (vec-get 0 items)
-                                          recursive (or
-                                                      (int> (vec-len items) 1)
-                                                      (match (item-body first)
-                                                        [(core.Lam _ _ _ _)
-                                                          true]
-                                                        [_ false]))]
-                                      (pure
-                                        (Pair
-                                          env
-                                          (Group
-                                            vars
-                                            items
-                                            recursive
-                                            (item-span first)))))))))))))))))))))))
+                              (resolve-group-vars items checking candidate-vars)
+                              (fn [resolved]
+                                (let [(Pair vars has-weak) resolved
+                                      defer-now (or defer has-weak)]
+                                  (then
+                                    (finish-items items vars)
+                                    (fn [items]
+                                      (then
+                                        (match module-name
+                                          [None (pure items)]
+                                          [(Some _)
+                                            (if defer-now
+                                              (pure items)
+                                              (finalize-items items))])
+                                        (fn [items]
+                                          (let [env (vec-fold
+                                                      (fn [bindings item]
+                                                        (insert
+                                                          (item-name item)
+                                                          (Binding
+                                                            (item-target item)
+                                                            (item-scheme item)
+                                                            (binding-declaration
+                                                              (option.unwrap-or-else
+                                                                (fn [_]
+                                                                  (panic
+                                                                    "missing prepared binding"))
+                                                                (lookup
+                                                                  (item-name
+                                                                    item)
+                                                                  env))))
+                                                          bindings))
+                                                      before
+                                                      items)
+                                                first (vec-get 0 items)
+                                                recursive (or
+                                                            (int>
+                                                              (vec-len items)
+                                                              1)
+                                                            (match (item-body
+                                                                     first)
+                                                              [(core.Lam
+                                                                 _
+                                                                 _
+                                                                 _
+                                                                 _)
+                                                                true]
+                                                              [_ false]))]
+                                            (pure
+                                              (Pair
+                                                (Pair
+                                                  env
+                                                  (Group
+                                                    vars
+                                                    items
+                                                    recursive
+                                                    (item-span first)))
+                                                defer-now))))))))))))))))))))))))
 (define (definitions defs outer scope module-name entry)
   (then
     (lift
@@ -1730,9 +1854,14 @@
           [(Some name) name])
         defs))
     (fn [groups]
-      (define (loop index env output state)
+      (define (loop index env output deferred-from state)
         (if (int= index (vec-len groups))
-          (pure (Pair env (vec.builder-finish output)) state)
+          (let [finished (vec.builder-finish output)]
+            (if (and (option.is-some? module-name) (int>= deferred-from 0))
+              (match (finalize-deferred-groups finished deferred-from state)
+                [(Err error) (Err error)]
+                [(Ok (Pair finalized state)) (pure (Pair env finalized) state)])
+              (pure (Pair env finished) state)))
           (match (infer-group
                    defs
                    (vec-get index groups)
@@ -1740,11 +1869,20 @@
                    scope
                    module-name
                    entry
+                   (int>= deferred-from 0)
                    state)
             [(Err error) (Err error)]
-            [(Ok (Pair (Pair env group) state))
-              (loop (+ index 1) env (vec.builder-push group output) state)])))
-      (loop 0 outer vec.builder-empty))))
+            [(Ok (Pair (Pair (Pair env group) defer-now) state))
+              (let [next-deferred (if (and defer-now (int< deferred-from 0))
+                                    index
+                                    deferred-from)]
+                (loop
+                  (+ index 1)
+                  env
+                  (vec.builder-push group output)
+                  next-deferred
+                  state))])))
+      (loop 0 outer vec.builder-empty -1))))
 (define (wrap-group group body)
   (if (group-recursive group)
     (core.LetRec
@@ -2919,7 +3057,9 @@
             "annotation type variable escapes into its environment")
           (fn [_]
             (then
-              (generalize [ty] env scope)
+              (if (core.is-non-expansive? rhs)
+                (generalize [ty] env scope)
+                (pure []))
               (fn [vars]
                 (then
                   (zonk ty)
@@ -3040,7 +3180,9 @@
                               sp)]
                           [_
                             (then
-                              (generalize [ty] env scope)
+                              (if (core.is-non-expansive? rhs)
+                                (generalize [ty] env scope)
+                                (pure []))
                               (fn [vars]
                                 (then
                                   (zonk ty)

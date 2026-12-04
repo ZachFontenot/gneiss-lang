@@ -436,6 +436,26 @@ fn s3_n3_n4_diagnostic_reasons_and_exact_spans() {
             "annotation type variable escapes",
         ),
         (
+            "(define (id x) x) (define bad (id []))",
+            "polymorphic binding requires a non-expansive value",
+        ),
+        (
+            "(define (id x) x) (decl bad : [a]) (define bad (id []))",
+            "polymorphic binding requires a non-expansive value",
+        ),
+        (
+            "(define (id x) x) (define (f _) (decl xs : [a]) (define xs (id [])) 0)",
+            "polymorphic binding requires a non-expansive value",
+        ),
+        (
+            "(define (id x) x) (define (f _) (let [xs (id []) a (vec-concat [1] xs) b (vec-concat [true] xs)] a))",
+            "Bool",
+        ),
+        (
+            "(define (id x) x) (define xs (id [])) (define a (vec-concat [1] xs)) (define b (vec-concat [true] xs))",
+            "Bool",
+        ),
+        (
             "(define (f x) (let [(Pair [id : a -> a] n) (Pair (fn [y] 42) 1)] id))",
             "rigid type variable",
         ),

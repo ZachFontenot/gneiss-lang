@@ -116,7 +116,7 @@ theorem preservation_letExpr (wellTyped : WellTypedGeneration T generation)
     case letExpr sourceId params a sourceRhs sourceBody =>
       obtain ⟨rfl, rfl, rfl⟩ := erased
       cases sourceTyped with
-      | letExpr extended checked rhsTyped bound bodyTyped resultChecked =>
+      | letExpr extended checked rhsTyped bound bodyTyped resultChecked _ =>
         have subset := extendVars_outer_subset extended
         have innerEnvironment := HasTypeEnv_weaken wellTyped.1.wellScoped
           (fun _ _ found => wellTyped.globals_closed found) environmentTyped subset

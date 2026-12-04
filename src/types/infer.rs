@@ -895,7 +895,11 @@ impl Infer {
             ));
         }
         if let PatternKind::Bind(n, _) = &p.kind {
-            let vars = self.generalize(std::slice::from_ref(&t), env, scope);
+            let vars = if is_non_expansive(&rhs) {
+                self.generalize(std::slice::from_ref(&t), env, scope)
+            } else {
+                vec![]
+            };
             let t = self.zonk(&t);
             let id = self.local();
             let mut env = env.clone();
@@ -925,7 +929,11 @@ impl Infer {
         }
         if matches!(p.kind, PatternKind::Wild) {
             let id = self.local();
-            let vars = self.generalize(std::slice::from_ref(&t), env, scope);
+            let vars = if is_non_expansive(&rhs) {
+                self.generalize(std::slice::from_ref(&t), env, scope)
+            } else {
+                vec![]
+            };
             let (c, result) = self.let_bindings(&bs[1..], body, env, scope)?;
             return Ok((
                 CoreExpr::Let {
@@ -955,7 +963,11 @@ impl Infer {
                 "annotation type variable escapes into its environment",
             ));
         }
-        let vars = self.generalize(std::slice::from_ref(&t), env, scope);
+        let vars = if is_non_expansive(&rhs) {
+            self.generalize(std::slice::from_ref(&t), env, scope)
+        } else {
+            vec![]
+        };
         let t = self.zonk(&t);
         self.zonk_pat(&mut pat);
         let tmp = self.local();
@@ -1209,6 +1221,7 @@ impl Infer {
                 checking.push((i, target, t, scoped));
             }
             let mut items = vec![];
+            let mut group_introduced = vec![];
             for (i, target, t, scoped) in checking {
                 let d = &defs[i];
                 let (c, inferred) = self.expr(&d.value, &env, &scoped)?;
@@ -1241,6 +1254,7 @@ impl Infer {
                                     "rigid annotation type variable escapes into environment",
                                 ));
                             }
+                            group_introduced.push((d.span, *v));
                         }
                     }
                 }
@@ -1277,7 +1291,8 @@ impl Infer {
                     self.rigid.insert(representative);
                 }
             }
-            let vars = self.generalize(
+            let generalizable = items.iter().all(|i| is_non_expansive(&i.body));
+            let candidate_vars = self.generalize(
                 &items
                     .iter()
                     .map(|i| i.scheme.body.clone())
@@ -1285,6 +1300,21 @@ impl Infer {
                 &before,
                 scope,
             );
+            let vars = if generalizable {
+                candidate_vars
+            } else {
+                for (span, v) in group_introduced {
+                    if let CoreType::Var(rep) = self.zonk(&CoreType::Var(v)) {
+                        if candidate_vars.contains(&rep) {
+                            return Err(Diagnostic::new(
+                                span,
+                                "polymorphic binding requires a non-expansive value",
+                            ));
+                        }
+                    }
+                }
+                vec![]
+            };
             for item in &mut items {
                 item.scheme = TypeScheme {
                     vars: vars.clone(),
@@ -1441,12 +1471,12 @@ pub fn infer_with_globals(
             &Scope::new(),
             Some((&module.name, module.name == program.entry)),
         )?;
+        let module_start = defs.len();
         for group in groups {
             for item in group.items {
                 let Target::Global(id) = item.target else {
                     unreachable!()
                 };
-                known.insert(id.clone(), item.scheme.clone());
                 defs.push(CoreDef {
                     id,
                     scheme: item.scheme,
@@ -1455,6 +1485,27 @@ pub fn infer_with_globals(
                     span: item.span,
                 })
             }
+        }
+        for d in &mut defs[module_start..] {
+            d.scheme.body = inference.zonk(&d.scheme.body);
+            let mut free = BTreeSet::new();
+            lower::free(&d.scheme.body, &mut free);
+            let bound: BTreeSet<_> = d.scheme.vars.iter().copied().collect();
+            let unresolved: BTreeMap<_, _> = free
+                .difference(&bound)
+                .map(|v| (*v, CoreType::Prim(PrimType::Unit)))
+                .collect();
+            if !unresolved.is_empty() {
+                if d.id.0.ends_with(".$eval") {
+                    d.scheme.body = lower::substitute(&d.scheme.body, &unresolved);
+                } else {
+                    return Err(Diagnostic::new(
+                        d.span,
+                        "polymorphic binding requires a non-expansive value",
+                    ));
+                }
+            }
+            known.insert(d.id.clone(), d.scheme.clone());
         }
     }
     // Meta variables that occur only in an erased intermediate type have no

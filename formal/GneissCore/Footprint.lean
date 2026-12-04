@@ -132,9 +132,9 @@ theorem HasType_def_footprint_transport {T : TypeEnv} {G₁ G₂ : GlobalEnv}
   case lam check bind body ih => exact .lam check bind (ih same)
   case app f x ihf ihx =>
     exact .app (ihf (fun id h => same id (.inl h))) (ihx (fun id h => same id (.inr h)))
-  case letExpr extend check rhs bind body result ihr ihb =>
+  case letExpr extend check rhs bind body result vr ihr ihb =>
     exact .letExpr extend check (ihr (fun id h => same id (.inl h))) bind
-      (ihb (fun id h => same id (.inr h))) result
+      (ihb (fun id h => same id (.inr h))) result vr
   case letRec locals bindings body result ihs ihb =>
     exact .letRec locals
       (fun b hb => ihs b hb (fun id h => same id (.inl ⟨⟨b, hb⟩, h⟩)))
@@ -557,7 +557,7 @@ theorem HasType_resultWithin {T : TypeEnv} {G : GlobalEnv} {P : TypeId → Prop}
     have function := ihf locals (fun id h => source id (.inl h))
       (fun target h => globals target (.inl h))
     exact fun id h => function id (by simp only [CoreType.UsesType]; exact .inr h)
-  case letExpr extend check rhs bind body result ihr ihb =>
+  case letExpr extend check rhs bind body result _ ihr ihb =>
     exact ihb (bindLocal_within locals (fun id h => source id (.inl h)) bind)
       (fun id h => source id (.inr (.inr h)))
       (fun target h => globals target (.inr h))
@@ -650,7 +650,7 @@ theorem HasType_type_footprint_transport {T₁ T₂ : TypeEnv} {G : GlobalEnv}
     exact .app
       (ihf locals (fun id h => source id (.inl h)) (fun target h => globals target (.inl h)))
       (ihx locals (fun id h => source id (.inr h)) (fun target h => globals target (.inr h)))
-  case letExpr extend check rhs bind body result ihr ihb =>
+  case letExpr extend check rhs bind body result vr ihr ihb =>
     have input : TypesWithin P _ := fun id h => source id (.inl h)
     have bodyLocals := bindLocal_within locals input bind
     have bodySource : ExprWithin P _ := fun id h => source id (.inr (.inr h))
@@ -658,7 +658,7 @@ theorem HasType_type_footprint_transport {T₁ T₂ : TypeEnv} {G : GlobalEnv}
     have output := HasType_resultWithin closed body bodyLocals bodySource bodyGlobals
     exact .letExpr extend ((moveTy _ _ input).symm.trans check)
       (ihr locals (fun id h => source id (.inr (.inl h))) (fun target h => globals target (.inl h)))
-      bind (ihb bodyLocals bodySource bodyGlobals) ((moveTy _ _ output).symm.trans result)
+      bind (ihb bodyLocals bodySource bodyGlobals) ((moveTy _ _ output).symm.trans result) vr
   case letRec env bindings body result ihs ihb =>
     rename_i currentVs currentLocals params recs iv mono poly bodyExpr resultTy
     have types : ∀ (b : CoreRecBinding), b ∈ _ → TypesWithin P b.ty :=

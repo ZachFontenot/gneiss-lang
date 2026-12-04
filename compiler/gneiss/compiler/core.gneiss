@@ -25,6 +25,7 @@
   substitute
   free-ty-vars
   map-expr-types
+  is-non-expansive?
   empty-span)
 
 (define-type Literal
@@ -309,6 +310,45 @@
                                               list.Nil)]
               (loop rest (list.Cons (rebuild-expr f node children) remaining)))])]))
   (loop (list.Cons (ExprVisit expr) list.Nil) list.Nil))
+
+(decl is-non-expansive? : CoreExpr -> Bool)
+(define (is-non-expansive? root)
+  (define (push-vec xs stack)
+    (vec-fold (fn [s x] (list.Cons x s)) stack xs))
+  (define (push-arms arms stack)
+    (vec-fold (fn [s arm] (list.Cons (arm-body arm) s)) stack arms))
+  (define (ctor-spine func stack)
+    (match func
+      [(Ctor _ _ _) (Some stack)]
+      [(App inner arg _) (ctor-spine inner (list.Cons arg stack))]
+      [_ None]))
+  (define (loop work)
+    (match work
+      [list.Nil true]
+      [(list.Cons node rest)
+        (match node
+          [(Lit _ _) (loop rest)]
+          [(Local _ _ _) (loop rest)]
+          [(Global _ _ _) (loop rest)]
+          [(Ctor _ _ _) (loop rest)]
+          [(Prim _ _ _) (loop rest)]
+          [(Lam _ _ _ _) (loop rest)]
+          [(VecLit _ elems _) (loop (push-vec elems rest))]
+          [(App func arg _)
+            (match (ctor-spine func (list.Cons arg rest))
+              [(Some next) (loop next)]
+              [None false])]
+          [(Let _ _ _ rhs body _) (loop (list.Cons rhs (list.Cons body rest)))]
+          [(LetRec _ _ body _) (loop (list.Cons body rest))]
+          [(If cond then-br else-br _)
+            (loop (list.Cons cond (list.Cons then-br (list.Cons else-br rest))))]
+          [(Case scrutinee _ _ arms default _)
+            (let [next (push-arms arms (list.Cons scrutinee rest))]
+              (loop
+                (match default
+                  [None next]
+                  [(Some body) (list.Cons body next)])))])]))
+  (loop (list.Cons root list.Nil)))
 
 (decl empty-span : span.Span)
 (define empty-span (span.Span 0 0 0))

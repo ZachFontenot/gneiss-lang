@@ -440,6 +440,9 @@ impl Checker<'_> {
                 body,
                 span,
             } => {
+                if !ty_params.is_empty() && !is_non_expansive(rhs) {
+                    return error(*span, "polymorphic binding requires a non-expansive value");
+                }
                 let inner_vars = self.extend_vars(vars, ty_params, *span)?;
                 self.ty(val_ty, &inner_vars, *span)?;
                 equal(&self.expr(rhs, locals, &inner_vars)?, val_ty, *span)?;
@@ -708,6 +711,12 @@ pub fn verify(program: &CoreProgram) -> Result<()> {
         checker.used_types.borrow_mut().clear();
         checker.used_defs.borrow_mut().clear();
         let vars = checker.extend_vars(&Vars::new(), &def.scheme.vars, def.span)?;
+        if !def.scheme.vars.is_empty() && !is_non_expansive(&def.body) {
+            return error(
+                def.span,
+                "polymorphic binding requires a non-expansive value",
+            );
+        }
         checker.ty(&def.scheme.body, &vars, def.span)?;
         equal(
             &checker.expr(&def.body, &Locals::new(), &vars)?,

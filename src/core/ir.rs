@@ -249,3 +249,49 @@ pub struct CoreProgram {
     pub types: Vec<CoreTypeDecl>,
     pub defs: Vec<CoreDef>,
 }
+
+/// Wright's syntactic value restriction: expressions guaranteed to evaluate
+/// without invoking user functions or effectful/allocating primitives.
+pub fn is_non_expansive(expr: &CoreExpr) -> bool {
+    use CoreExpr::*;
+    match expr {
+        Lit { .. }
+        | Local { .. }
+        | Global { .. }
+        | Ctor { .. }
+        | Prim { .. }
+        | Lam { .. } => true,
+        VecLit { elems, .. } => elems.iter().all(is_non_expansive),
+        App { func, arg, .. } => is_non_expansive(arg) && is_ctor_app_spine(func),
+        Let { rhs, body, .. } => is_non_expansive(rhs) && is_non_expansive(body),
+        LetRec { body, .. } => is_non_expansive(body),
+        If {
+            cond,
+            then_br,
+            else_br,
+            ..
+        } => is_non_expansive(cond) && is_non_expansive(then_br) && is_non_expansive(else_br),
+        Case {
+            scrutinee,
+            arms,
+            default,
+            ..
+        } => {
+            is_non_expansive(scrutinee)
+                && arms.iter().all(|arm| match arm {
+                    CoreCaseArm::Ctor { body, .. } | CoreCaseArm::Lit { body, .. } => {
+                        is_non_expansive(body)
+                    }
+                })
+                && default.as_deref().is_none_or(is_non_expansive)
+        }
+    }
+}
+
+fn is_ctor_app_spine(expr: &CoreExpr) -> bool {
+    match expr {
+        CoreExpr::Ctor { .. } => true,
+        CoreExpr::App { func, arg, .. } => is_non_expansive(arg) && is_ctor_app_spine(func),
+        _ => false,
+    }
+}

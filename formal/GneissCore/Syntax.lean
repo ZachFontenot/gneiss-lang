@@ -160,6 +160,41 @@ structure CoreProgram where
   defs : List CoreDef := []
   deriving Repr
 
+mutual
+/-- Constructor-application spine: applying a constructor to non-expansive arguments
+    never invokes user functions or allocating primitives. -/
+def isCtorAppSpine : CoreExpr → Bool
+  | .ctor _ _ => true
+  | .app func arg => isNonExpansive arg && isCtorAppSpine func
+  | _ => false
+
+/-- Wright's syntactic value restriction: expressions guaranteed not to invoke
+    user functions or effectful/allocating primitives when evaluated. -/
+def isNonExpansive : CoreExpr → Bool
+  | .lit _ | .localVar _ _ | .globalVar _ _ | .ctor _ _ | .prim _ _ | .lam _ _ _ => true
+  | .vecLit _ elems => isNonExpansiveList elems
+  | .app func arg => isNonExpansive arg && isCtorAppSpine func
+  | .letExpr _ _ _ rhs body => isNonExpansive rhs && isNonExpansive body
+  | .letRec _ _ body => isNonExpansive body
+  | .ifExpr cond thenBr elseBr =>
+      isNonExpansive cond && isNonExpansive thenBr && isNonExpansive elseBr
+  | .caseExpr scrutinee _ _ arms default =>
+      isNonExpansive scrutinee && isNonExpansiveArms arms &&
+      match default with | none => true | some body => isNonExpansive body
+
+def isNonExpansiveList : List CoreExpr → Bool
+  | [] => true
+  | e :: es => isNonExpansive e && isNonExpansiveList es
+
+def isNonExpansiveArms : List CoreCaseArm → Bool
+  | [] => true
+  | .ctor _ _ body :: rest => isNonExpansive body && isNonExpansiveArms rest
+  | .lit _ body :: rest => isNonExpansive body && isNonExpansiveArms rest
+end
+
+def valueRestricted (params : List TyVarId) (rhs : CoreExpr) : Bool :=
+  params.isEmpty || isNonExpansive rhs
+
 /-- Simultaneous substitution; replacement types are not substituted again. -/
 def substTy (σ : Nat → CoreType) : CoreType → CoreType
   | .prim p => .prim p

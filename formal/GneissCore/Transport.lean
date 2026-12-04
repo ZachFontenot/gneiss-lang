@@ -17,8 +17,8 @@ theorem HasType_global_transport {T : TypeEnv} {G₁ G₂ : GlobalEnv}
   | prim schemeEq inst => exact .prim schemeEq inst
   | lam checkEq bindEq _ ih => exact .lam checkEq bindEq ih
   | app _ _ ihFunc ihArg => exact .app ihFunc ihArg
-  | letExpr extendEq checkEq _ bindEq _ resultEq ihRhs ihBody =>
-    exact .letExpr extendEq checkEq ihRhs bindEq ihBody resultEq
+  | letExpr extendEq checkEq _ bindEq _ resultEq vr ihRhs ihBody =>
+    exact .letExpr extendEq checkEq ihRhs bindEq ihBody resultEq vr
   | letRec localsEq _ _ resultEq ihBindings ihBody =>
     exact .letRec localsEq ihBindings ihBody resultEq
   | ifExpr _ _ _ ihCond ihThen ihElse => exact .ifExpr ihCond ihThen ihElse

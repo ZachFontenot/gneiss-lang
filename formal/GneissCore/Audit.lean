@@ -471,3 +471,6 @@ import GneissCore.OperationalExamples
 #print axioms GneissCore.Concurrency.State.Certificate.transport
 #print axioms GneissCore.Concurrency.State.certificate_complete
 #print axioms GneissCore.Concurrency.State.conditional_empty_footprint
+#print axioms GneissCore.isNonExpansive_substExpr
+#print axioms GneissCore.Concurrency.polymorphic_chan_new_rejected
+#print axioms GneissCore.Concurrency.eta_expanded_chan_new_non_expansive

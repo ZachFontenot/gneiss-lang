@@ -32,6 +32,7 @@ theorem identity_source_typed :
       · rfl
       · simp [semInstantiate, TypeScheme.mono, require, substOfList, checkTy] <;> rfl
     · simp [checkTy, require]
+    · rfl
 
 theorem identity_value_generic :
     HasTypeVal [] [] [0] retainedIdentity (.fun (.var 0) (.var 0)) := by

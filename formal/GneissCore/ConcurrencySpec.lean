@@ -7,16 +7,33 @@ receiver owns a copy of its reachable graph, a channel owns its FIFO, and one
 generation publication covers every quiescent task and every live channel.
 
 The typed host interface requires each channel ID to keep a single payload
-type. The existing Core let rule generalizes arbitrary right-hand sides. For
-example, a let-bound `chan-new[a] 1 : ∀a. Chan a` can be used to send an Int
-and then receive a Bool from the same ID. B1 proves preservation for typed
-channel stores and typed host replies. Before implementing shared mutable
-channels, the language and verifier must establish how an allocated channel
-keeps its payload type under polymorphic binding and instantiation. -/
+type. Wright's value restriction (`valueRestricted`) is enforced in `Verify`
+and `Program`: polymorphic `let` and top-level `CoreDef` bindings require a
+non-expansive RHS, rejecting polymorphic `chan-new[a] 1 : ∀a. Chan a` while
+permitting eta-expanded channel factories `(fn [_] (chan-new 1))`. -/
 
 namespace GneissCore.Concurrency
 
 open HeapSpec Transfer
+
+/-- Applying `chan-new` is expansive, so polymorphic bindings of an allocated
+    channel cannot be typed under Core `HasType`. -/
+theorem polymorphic_chan_new_rejected {T : TypeEnv} {G : GlobalEnv} {L : Locals}
+    {vs : List Nat} {id : LocalId} {p : TyVarId} {ps : List TyVarId}
+    {valTy resultTy : CoreType} {tyArgs : List CoreType} {cap body : CoreExpr} :
+    ¬ HasType T G L vs
+        (.letExpr id (p :: ps) valTy (.app (.prim "chan-new" tyArgs) cap) body)
+        resultTy := by
+  intro typed
+  cases typed with
+  | letExpr _ _ _ _ _ _ vr =>
+    simp [valueRestricted, isNonExpansive, isCtorAppSpine] at vr
+
+/-- Eta-expanding `chan-new` under a lambda yields a non-expansive factory. -/
+theorem eta_expanded_chan_new_non_expansive (param : LocalId) (paramTy : CoreType)
+    (tyArgs : List CoreType) (cap : CoreExpr) :
+    isNonExpansive (.lam param paramTy (.app (.prim "chan-new" tyArgs) cap)) = true :=
+  rfl
 
 /-- The copied root resolves in the receiver. Every cycle based at that root
 survives, the exact slab charge holds, and every object targets receiver slots.

@@ -233,7 +233,7 @@ fn l8_cross_module_signature_refactor_is_atomic() {
 fn ln2_effectful_initializers_never_execute_or_change_state() {
     for (form, op) in [
         ("(define side (io-println \"hi\"))", "io-println"),
-        ("(define boom (panic \"no\"))", "panic"),
+        ("(define boom (: (panic \"no\") Int))", "panic"),
     ] {
         let mut live = session("(define (inc x) (+ x 1))");
         live.eval(None, "inc", Some("cb")).unwrap();

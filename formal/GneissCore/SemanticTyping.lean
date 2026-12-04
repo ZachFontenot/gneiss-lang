@@ -910,7 +910,7 @@ theorem HasType_subst (valid : WellScopedTypeEnv T)
     simp only [substExpr]
     exact .app (by simpa only [substTy] using ihFunc safe locals subset images)
       (ihArg safe locals subset images)
-  | @letExpr vs params innerVars a L rhs inner body b localId extended checked rhsTyped bound bodyTyped resultChecked ihRhs ihBody =>
+  | @letExpr vs params innerVars a L rhs inner body b localId extended checked rhsTyped bound bodyTyped resultChecked vr ihRhs ihBody =>
     simp only [substExpr]
     have scope := extendVars_scope extended
     have images' := shadowTySubst_images extended images
@@ -928,6 +928,7 @@ theorem HasType_subst (valid : WellScopedTypeEnv T)
       apply locals.bind (h := bound)
       exact TyClosedIn_weaken (by intro v hv; simpa [scope] using hv) (checkTy_closed a checked)
     · exact checkTy_subst σ _ _ images b resultChecked
+    · simpa using vr
   | @letRec vs L params bindings innerVars mono poly body b grouped bindingsTyped bodyTyped checked ihBindings ihBody =>
     simp only [substExpr]
     have extended := (recLocals_spec.mp grouped).2.1

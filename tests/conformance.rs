@@ -460,3 +460,77 @@ fn primitive_type_names_are_reserved_at_the_name_span() {
         }
     }
 }
+
+#[test]
+fn value_restriction_allows_non_expansive_and_rejects_expansive_polymorphism() {
+    // Non-expansive values (vectors, constructors, maps, lambdas, eta-expanded factories)
+    // generalize cleanly; monomorphic expansive let/module bindings unify with their sole use.
+    let ok = "(module vr_ok)
+(define (id x) x)
+(define empty-vec [])
+(define empty-opt (Some []))
+(define weak-top (id []))
+(define (make-empty _) (let [xs (id [])] xs))
+(define (main _)
+  (let [a (vec-concat [1] empty-vec)
+        b (vec-concat [true] empty-vec)
+        (Pair c d) (Pair None [])
+        mono (id [])
+        e (vec-concat [2] mono)
+        w (vec-concat [4] weak-top)
+        f (vec-concat [3] (make-empty ()))
+        g (vec-concat [false] (make-empty ()))]
+    (+ (vec-len a)
+       (+ (vec-len b)
+          (+ (vec-len e)
+             (+ (vec-len w)
+                (+ (vec-len f)
+                   (+ (vec-len g)
+                      (+ (vec-len (vec-concat [9] d))
+                         (match c [None 0] [(Some n) (+ n 1)]))))))))))";
+    assert_eq!(run(ok).0, 7);
+
+    // Expansive local let binding cannot be instantiated at two incompatible types.
+    let bad_let = "(module vr_bad_let)
+(define (id x) x)
+(define (main _)
+  (let [xs (id [])
+        a (vec-concat [1] xs)
+        b (vec-concat [true] xs)]
+    (+ (vec-len a) (vec-len b))))";
+    let err = checked(bad_let).expect_err("expansive let must stay monomorphic");
+    assert!(
+        err.message.contains("Int") && err.message.contains("Bool"),
+        "{err}"
+    );
+    assert_eq!(
+        &bad_let[err.span.start as usize..err.span.end as usize],
+        "xs"
+    );
+
+    // Expansive top-level define with unquantifiable type variable is rejected at the define span.
+    let bad_top = "(module vr_bad_top)\n(define (id x) x)\n(define bad (id []))\n(define (main _) 0)";
+    let err = checked(bad_top).expect_err("expansive polymorphic top-level define");
+    assert!(
+        err.message
+            .contains("polymorphic binding requires a non-expansive value"),
+        "{err}"
+    );
+    assert_eq!(
+        &bad_top[err.span.start as usize..err.span.end as usize],
+        "(define bad (id []))"
+    );
+
+    // Explicit polymorphic decl on an expansive local define is also rejected at the define span.
+    let bad_local_decl = "(module vr_bad_local)\n(define (id x) x)\n(define (main _)\n  (decl xs : [a])\n  (define xs (id []))\n  0)";
+    let err = checked(bad_local_decl).expect_err("expansive polymorphic local decl");
+    assert!(
+        err.message
+            .contains("polymorphic binding requires a non-expansive value"),
+        "{err}"
+    );
+    assert_eq!(
+        &bad_local_decl[err.span.start as usize..err.span.end as usize],
+        "(define xs (id []))"
+    );
+}

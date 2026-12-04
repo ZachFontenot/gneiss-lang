@@ -232,6 +232,7 @@ inductive HasType (T : TypeEnv) (G : GlobalEnv) : Locals → List Nat → CoreEx
   | letExpr {id : Nat} : extendVars vs params = .ok innerVars → checkTy T innerVars a = .ok () →
       HasType T G L innerVars rhs a → bindLocal L id ⟨params, a⟩ = .ok inner →
       HasType T G inner vs body b → checkTy T vs b = .ok () →
+      valueRestricted params rhs = true →
       HasType T G L vs (.letExpr id params a rhs body) b
   | letRec : recLocals T vs L params bindings = .ok (innerVars, mono, poly) →
       (∀ binding ∈ bindings, HasType T G mono innerVars binding.rhs binding.ty) →
@@ -306,6 +307,7 @@ def inferCertified (fuel : Nat) (T : TypeEnv) (G : GlobalEnv) (L : Locals) (vs :
         pure ⟨b, .app (h ▸ ft.property) (eq.down ▸ xt.property)⟩
       | _ => throw "Core application of non-function"
     | .letExpr id params a rhs body =>
+      let vr ← check (valueRestricted params rhs = true) "polymorphic binding requires a non-expansive value"
       let iv ← witnessed (extendVars vs params)
       let ha ← witnessed (checkTy T iv.val a)
       let rt ← inferCertified fuel T G L iv.val rhs
@@ -314,7 +316,7 @@ def inferCertified (fuel : Nat) (T : TypeEnv) (G : GlobalEnv) (L : Locals) (vs :
       let bt ← inferCertified fuel T G inner.val vs body
       let hb ← witnessed (checkTy T vs bt.val)
       pure ⟨bt.val, .letExpr iv.property (by simpa using ha.property) (eq.down ▸ rt.property)
-        inner.property bt.property (by simpa using hb.property)⟩
+        inner.property bt.property (by simpa using hb.property) vr.down⟩
     | .letRec params bindings body =>
       let env ← witnessed (recLocals T vs L params bindings)
       let hs ← allCertified bindings (fun binding => HasType T G env.val.2.1 env.val.1 binding.rhs binding.ty)
