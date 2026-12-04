@@ -17,13 +17,6 @@ inductive HasTypeVal (T : TypeEnv) (G : GlobalEnv) :
     List Nat → RuntimeValue → CoreType → Prop where
   | lit : HasTypeVal T G vs (.lit literal) literal.ty
   | bytes : HasTypeVal T G vs (.bytes contents) (.prim .bytes)
-  | scope {id : Nat} : HasTypeVal T G vs (.scope id) (.prim .scope)
-  | chan {id : Nat} : checkTy T vs a = .ok () →
-      HasTypeVal T G vs (.chan id) (.chan a)
-  | task {id : Nat} : checkTy T vs a = .ok () →
-      HasTypeVal T G vs (.task id) (.task a)
-  | selectArm {id : Nat} : checkTy T vs a = .ok () →
-      HasTypeVal T G vs (.selectArm id) (.selectArm a)
   | globalVal {id : DefId} : lookup id G = some scheme →
       semInstantiate T vs scheme args = .ok (.fun a b) →
       HasTypeVal T G vs (.globalVal id) (.fun a b)
@@ -115,10 +108,6 @@ theorem HasTypeVal_global_transport {T : TypeEnv} {G₁ G₂ : GlobalEnv}
   induction typed with
   | lit => exact .lit
   | bytes => exact .bytes
-  | scope => exact .scope
-  | chan checked => exact .chan checked
-  | task checked => exact .task checked
-  | selectArm checked => exact .selectArm checked
   | globalVal found inst => exact .globalVal ((compatible _).symm.trans found) inst
   | closure localsClosed code total captures ih =>
     exact .closure localsClosed (HasType_global_transport compatible code) total ih

@@ -456,6 +456,18 @@ fn s3_n3_n4_diagnostic_reasons_and_exact_spans() {
             "Bool",
         ),
         (
+            "(define (id x) x) (define weak (id [])) (define alias weak) (define a (vec-concat [1] alias)) (define b (vec-concat [true] alias))",
+            "Bool",
+        ),
+        (
+            "(define (id x) x) (define weak (id [])) (define (get _) weak) (define a (vec-concat [1] (get ()))) (define b (vec-concat [true] (get ())))",
+            "Bool",
+        ),
+        (
+            "(define (id x) x) (define weak (id [])) (define (f _) (let [y weak weak 1 a (vec-concat [1] y) b (vec-concat [true] y)] a))",
+            "Bool",
+        ),
+        (
             "(define (f x) (let [(Pair [id : a -> a] n) (Pair (fn [y] 42) 1)] id))",
             "rigid type variable",
         ),

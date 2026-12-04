@@ -130,7 +130,7 @@ theorem apply_progress (wellTyped : WellTypedGeneration T generation)
       by_cases full : arrowArity scheme.body = args.length + 1
       · exact ⟨_, .applyPrimitiveFull (full ▸ found)⟩
       · exact ⟨_, .applyPrimitivePartial found (by omega)⟩
-  | scope _ | chan _ | task _ | selectArm _ | bytes _ | adt _ _ | vec _ | intMap _ | strMap _ => cases typed
+  | bytes _ | adt _ _ | vec _ | intMap _ | strMap _ => cases typed
 
 theorem eval_progress (wellTyped : WellTypedGeneration T generation)
     (typed : HasTypeCode T generation.schemes vs environment expression ty) :

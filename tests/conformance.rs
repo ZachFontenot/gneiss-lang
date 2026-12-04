@@ -533,4 +533,42 @@ fn value_restriction_allows_non_expansive_and_rejects_expansive_polymorphism() {
         &bad_local_decl[err.span.start as usize..err.span.end as usize],
         "(define xs (id []))"
     );
+
+    // Weak module globals cannot be polymorphically re-generalized through aliases,
+    // wrapper lambdas, or name-shadowed inner bindings.
+    let bad_alias = "(module vr_weak_alias)\n(define (id x) x)\n(define weak (id []))\n(define alias weak)\n(define a (vec-concat [1] alias))\n(define b (vec-concat [true] alias))\n(define (main _) 0)";
+    let err = checked(bad_alias).expect_err("alias of weak global must stay monomorphic");
+    assert!(
+        err.message.contains("Int") && err.message.contains("Bool"),
+        "{err}"
+    );
+    assert_eq!(
+        &bad_alias[err.span.start as usize..err.span.end as usize],
+        "alias"
+    );
+
+    let bad_getter = "(module vr_weak_getter)\n(define (id x) x)\n(define weak (id []))\n(define (get _) weak)\n(define a (vec-concat [1] (get ())))\n(define b (vec-concat [true] (get ())))\n(define (main _) 0)";
+    let err = checked(bad_getter).expect_err("getter of weak global must stay monomorphic");
+    assert!(
+        err.message.contains("Int") && err.message.contains("Bool"),
+        "{err}"
+    );
+    assert_eq!(
+        &bad_getter[err.span.start as usize..err.span.end as usize],
+        "(get ())"
+    );
+
+    let bad_shadow = "(module vr_weak_shadow)\n(define (id x) x)\n(define weak (id []))\n(define (main _)\n  (let [y weak\n        weak 1\n        a (vec-concat [1] y)\n        b (vec-concat [true] y)]\n    (+ weak (+ (vec-len a) (vec-len b)))))";
+    let err = checked(bad_shadow).expect_err("shadowing weak global name must not generalize it");
+    assert!(
+        err.message.contains("Int") && err.message.contains("Bool"),
+        "{err}"
+    );
+    assert_eq!(
+        &bad_shadow[err.span.start as usize..err.span.end as usize],
+        "y"
+    );
+
+    let ok_alias = "(module vr_weak_alias_ok)\n(define (id x) x)\n(define weak (id []))\n(define alias weak)\n(define (get _) alias)\n(define (main _) (vec-len (vec-concat [1] (get ()))))";
+    assert_eq!(run(ok_alias).0, 1);
 }

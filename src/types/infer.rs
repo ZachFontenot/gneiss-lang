@@ -121,6 +121,7 @@ struct Infer {
     next_local: u32,
     sub: BTreeMap<TyVarId, CoreType>,
     rigid: BTreeSet<TyVarId>,
+    weak_globals: Vec<TyVarId>,
     annotation_names: BTreeMap<TyVarId, String>,
     types: BTreeMap<TypeId, CoreTypeDecl>,
     names: BTreeMap<String, (TypeId, usize)>,
@@ -262,6 +263,9 @@ impl Infer {
             for v in fv {
                 lower::free(&self.zonk(&CoreType::Var(v)), &mut all);
             }
+        }
+        for v in &self.weak_globals {
+            lower::free(&self.zonk(&CoreType::Var(*v)), &mut all);
         }
         all
     }
@@ -1313,6 +1317,9 @@ impl Infer {
                         }
                     }
                 }
+                if module.is_some() {
+                    self.weak_globals.extend(candidate_vars.iter().copied());
+                }
                 vec![]
             };
             for item in &mut items {
@@ -1410,6 +1417,7 @@ pub fn infer_with_globals(
         next_local: 0,
         sub: BTreeMap::new(),
         rigid: BTreeSet::new(),
+        weak_globals: vec![],
         annotation_names: BTreeMap::new(),
         types: program.types.iter().map(|d| (d.id, d.clone())).collect(),
         names: BTreeMap::new(),
@@ -1507,6 +1515,7 @@ pub fn infer_with_globals(
             }
             known.insert(d.id.clone(), d.scheme.clone());
         }
+        inference.weak_globals.clear();
     }
     // Meta variables that occur only in an erased intermediate type have no
     // observable type constraint; select Unit to close the explicit artifact.

@@ -172,15 +172,11 @@ private def parseTy (fuel : Nat) (node : Node) : Except String CoreType := do
       | "Char" => return .prim .char
       | "String" => return .prim .string
       | "Bytes" => return .prim .bytes
-      | "Scope" => return .prim .scope
       | _ => throw "unknown primitive type"
     | .list false [.atom "fun", a, b] => return .fun (← parseTy fuel a) (← parseTy fuel b)
     | .list false [.atom "vec", a] => return .vec (← parseTy fuel a)
     | .list false [.atom "int-map", a] => return .intMap (← parseTy fuel a)
     | .list false [.atom "str-map", a] => return .strMap (← parseTy fuel a)
-    | .list false [.atom "chan", a] => return .chan (← parseTy fuel a)
-    | .list false [.atom "task", a] => return .task (← parseTy fuel a)
-    | .list false [.atom "select-arm", a] => return .selectArm (← parseTy fuel a)
     | .list false [.atom "adt", id, args] => return .adt (← typeId id) (← vector (parseTy fuel) args)
     | _ => throw "invalid Core type form"
 

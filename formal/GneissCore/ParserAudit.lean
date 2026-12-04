@@ -1,5 +1,4 @@
 import GneissCore.Sexp
-import GneissCore.Program
 
 namespace GneissCore.ParserAudit
 
@@ -33,9 +32,6 @@ private def nestedVec (depth : Nat) : String :=
   assertAccepted (program "(prim \"String\")" "\"\\\"\\\\\\n\\r\\t\\0λ😀\\u{3bb}\"")
   assertAccepted (program "(prim \"Bool\")" "true")
   assertAccepted (program "(prim \"Unit\")" "()")
-  assertAccepted (program "(chan (task (select-arm (prim \"Scope\"))))" "0")
-  for form in ["(chan)", "(task (prim \"Scope\") (prim \"Int\"))", "(select-arm)"] do
-    assertRejected (program form "0") "invalid Core type form"
   assertAccepted (program (nestedVec 1023) "0")
   assertRejected (program (nestedVec 1024) "0") "Core nesting depth limit exceeded"
   assertRejected (String.join (List.replicate 4105 "(")) "Core nesting depth limit exceeded"
@@ -47,28 +43,5 @@ private def nestedVec (depth : Nat) : String :=
       else "invalid Unicode scalar")
   assertRejected "(core-program (version 1) (types) (defs)) ()" "trailing top-level form"
   assertRejected "(core-program (version 1) (types) (defs]" "unexpected closing delimiter"
-
--- Instantiating chan-new exercises parsing, type application and exact dependency
--- collection through Chan (Task (SelectArm TaskError)).
-private def channelProgram (trappedField deps : String) : String :=
-  let taskError := "(adt \"0000000000000004\" [])"
-  let element := "(task (select-arm " ++ taskError ++ "))"
-  "(core-program (version 1) (types (type \"0000000000000004\" \"TaskError\" [] [0 0 0] " ++
-    "(ctor 0 \"TaskTrapped\" [" ++ trappedField ++ "]) (ctor 1 \"TaskCancelled\" []))) " ++
-    "(defs (def \"new\" (scheme [] (fun (prim \"Int\") (chan " ++ element ++ "))) " ++
-    "(deps " ++ deps ++ ") [0 0 0] (prim [0 0 0] \"chan-new\" [" ++ element ++ "]))))"
-
-#eval do
-  let verify := fun field deps => (parseCore (channelProgram field deps)).bind verifyProgram
-  let dependency := "(type-dep \"0000000000000004\")"
-  match verify "(prim \"String\")" dependency with
-  | .ok () => pure ()
-  | .error message => throw (IO.userError message)
-  for (field, deps, expected) in [
-      ("(prim \"Scope\")", dependency, "invalid canonical prelude type layout"),
-      ("(prim \"String\")", "", "undeclared Core type dependency")] do
-    match verify field deps with
-    | .error message => unless message == expected do throw (IO.userError message)
-    | .ok () => throw (IO.userError ("expected verifier error: " ++ expected))
 
 end GneissCore.ParserAudit

@@ -32,6 +32,7 @@
   [store : uf.Uf]
   [next-local : Int]
   [rigid : IntMap Bool]
+  [weak-globals : list.List Int]
   [types : StrMap core.CoreTypeDecl]
   [names : StrMap resolve.TypeEntry]
   [annotation-names : IntMap String])
@@ -760,9 +761,17 @@
     into
     (int-map-entries from)))
 (define (env-free env state)
+  (define (loop-weak weak found state)
+    (match weak
+      [list.Nil (pure found state)]
+      [(list.Cons id rest)
+        (match (zonk (core.TyVar id) state)
+          [(Err error) (Err error)]
+          [(Ok (Pair ty state))
+            (loop-weak rest (core.free-ty-vars ty found) state)])]))
   (define (loop entries index found state)
     (if (int= index (vec-len entries))
-      (pure found state)
+      (loop-weak (state-weak-globals state) found state)
       (let [(Pair _ binding) (vec-get index entries)
             scheme (binding-scheme binding)]
         (match (zonk (core.type-scheme-body scheme) state)
@@ -1691,9 +1700,11 @@
     (if (int= index (vec-len groups))
       (pure
         (vec.builder-finish output)
-        (state-with-rigid
-          int-map-empty
-          (state-with-store (uf.reset (state-store state)) state)))
+        (state-with-weak-globals
+          list.Nil
+          (state-with-rigid
+            int-map-empty
+            (state-with-store (uf.reset (state-store state)) state))))
       (let [group (vec-get index groups)]
         (if (int< index from)
           (loop (+ index 1) (vec.builder-push group output) state)
@@ -1741,7 +1752,13 @@
             (fn [state] (loop (+ index 1) state)))
           state))))
   (loop 0))
-(define (resolve-group-vars items checking candidate-vars)
+(define (record-weak-globals vars state)
+  (pure
+    ()
+    (state-with-weak-globals
+      (vec-fold (fn [xs v] (list.Cons v xs)) (state-weak-globals state) vars)
+      state)))
+(define (resolve-group-vars items checking module-name candidate-vars)
   (let [generalizable (vec.all?
                         (fn [item] (core.is-non-expansive? (item-body item)))
                         items)]
@@ -1753,7 +1770,14 @@
                             candidate-vars)]
         (then
           (check-expansive-introduced checking candidate-set)
-          (fn [_] (pure (Pair [] (int> (vec-len candidate-vars) 0)))))))))
+          (fn [_]
+            (then
+              (if (and
+                    (option.is-some? module-name)
+                    (int> (vec-len candidate-vars) 0))
+                (record-weak-globals candidate-vars)
+                (pure ()))
+              (fn [_] (pure (Pair [] (int> (vec-len candidate-vars) 0)))))))))))
 (define (infer-group defs indices before scope module-name entry defer)
   (then
     (prepare-group defs indices before scope module-name)
@@ -1787,7 +1811,11 @@
                             scope)
                           (fn [candidate-vars]
                             (then
-                              (resolve-group-vars items checking candidate-vars)
+                              (resolve-group-vars
+                                items
+                                checking
+                                module-name
+                                candidate-vars)
                               (fn [resolved]
                                 (let [(Pair vars has-weak) resolved
                                       defer-now (or defer has-weak)]
@@ -2116,6 +2144,7 @@
           int-map-empty)
         0
         int-map-empty
+        list.Nil
         types
         str-map-empty
         int-map-empty))))

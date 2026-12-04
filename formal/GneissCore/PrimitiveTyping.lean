@@ -30,8 +30,7 @@ theorem HasType_result_checked (h : HasType T G L vs expr ty) : checkTy T vs ty 
 theorem HasTypeVal_result_checked (h : HasTypeVal T G vs value ty) : checkTy T vs ty = .ok () := by
   induction h with
   | lit => cases ‹Literal› <;> simp [checkTy, Literal.ty]
-  | bytes | scope => simp [checkTy]
-  | chan checked | task checked | selectArm checked => simpa only [checkTy] using checked
+  | bytes => simp [checkTy]
   | globalVal _ inst => exact (semInstantiate_spec.mp inst).2.2.1
   | closure _ code _ _ _ => exact HasType_result_checked code
   | recClosure _ code _ _ _ _ _ member _ eq _ =>
@@ -307,53 +306,5 @@ theorem TypedPrimitiveCall_signature
   refine ⟨args, spec.1, spec.2.1, resultEq, checkTy_arrows_result actualInputs spec.2.2.1, ?_⟩
   rw [← inputEq]
   exact HasTypeValues_of_zip count typed
-
-theorem abiShape (ty : CoreType) : arrows (abiInputs ty) (abiOutput ty) = ty := by
-  cases ty with
-  | «fun» a b => simpa [arrows, abiInputs, abiOutput] using congrArg (CoreType.fun a) (abiShape b)
-  | _ => rfl
-
-theorem abiLength (ty : CoreType) : arrowArity ty = (abiInputs ty).length := by
-  cases ty with
-  | «fun» a b => simp [arrowArity, abiInputs, abiLength b, Nat.add_comm]
-  | _ => rfl
-
-theorem HasTypeVal_abiTag (typed : HasTypeVal T G vs value ty) :
-    ty.abiTag = some value.abiTag := by
-  cases typed <;> first | rfl | cases ‹Literal› <;> rfl
-
-private theorem abiArg_of_instance (ty : CoreType) (σ : Nat → CoreType)
-    (typed : HasTypeVal T G vs v (substTy σ ty)) : AbiArg ty v := by
-  cases ty with
-  | vec a =>
-    obtain ⟨elems, rfl, each⟩ := HasTypeVal_vec_canonical (by simpa only [substTy] using typed)
-    exact ⟨elems, rfl, fun elem mem => abiArg_of_instance a σ (each elem mem)⟩
-  | _ =>
-    intro tag known
-    have actual := HasTypeVal_abiTag typed
-    simp_all [CoreType.abiTag, substTy]
-termination_by sizeOf ty
-
-private theorem abiArgs_from_call (inputs : List CoreType) (σ : Nat → CoreType)
-    (typed : HasTypeValues T G vs values (inputs.map (substTy σ))) : AbiArgsMatch values inputs := by
-  induction inputs generalizing values with
-  | nil => cases typed; exact .nil
-  | cons t ts ih =>
-    cases typed with
-    | cons head rest =>
-      exact .cons (abiArg_of_instance t σ head) (ih rest)
-
-/-- The saturated call carries the scheduler's exact runtime argument tags
-    even when its result type instantiates to another function. -/
-theorem schedulerArgs_of_typed (member : op ∈ concurrencyOps)
-    (call : TypedPrimitiveCall T G vs op values result) : SchedulerArgs op values := by
-  have witness := call
-  obtain ⟨scheme, _, _, found, _⟩ := witness
-  have signature : primSignature op = some ⟨scheme.vars, arrows (abiInputs scheme.body)
-      (abiOutput scheme.body)⟩ := by simpa only [abiShape] using found
-  have arity : primitiveArity op = some (abiInputs scheme.body).length := by
-    simp [primitiveArity, found, abiLength]
-  obtain ⟨args, _, _, _, _, typed⟩ := TypedPrimitiveCall_signature signature arity call
-  exact ⟨member, scheme, found, abiArgs_from_call _ _ typed⟩
 
 end GneissCore

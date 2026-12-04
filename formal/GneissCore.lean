@@ -1,4 +1,3 @@
-import GneissCore.ConcurrencySpec
 import GneissCore.BytesView
 import GneissCore.HeapSpec
 import GneissCore.Syntax

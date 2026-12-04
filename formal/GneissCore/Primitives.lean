@@ -199,98 +199,6 @@ inductive HostIoArgs : String → List RuntimeValue → Prop where
       HostIoArgs op [.lit (.string text)]
   | readLine : HostIoArgs "io-read-line" [.lit .unit]
 
-/-- Runtime tags visible to the scheduler at the erased primitive boundary. A
-    quantified input has no required tag. Payload types remain on the typed
-    scheduler side, including the result of a select handler. -/
-inductive AbiTag where
-  | scalar (p : PrimType)
-  | nominal (n : TypeId)
-  | function | vector | intMap | strMap | channel | task | arm
-  deriving DecidableEq
-
-def CoreType.abiTag : CoreType → Option AbiTag
-  | .prim p => some (.scalar p)
-  | .adt n _ => some (.nominal n)
-  | .var _ => none
-  | .fun _ _ => some .function
-  | .vec _ => some .vector
-  | .intMap _ => some .intMap
-  | .strMap _ => some .strMap
-  | .chan _ => some .channel
-  | .task _ => some .task
-  | .selectArm _ => some .arm
-
-def RuntimeValue.abiTag : RuntimeValue → AbiTag
-  | .lit (.int _) => .scalar .int
-  | .lit (.bool _) => .scalar .bool
-  | .lit (.string _) => .scalar .string
-  | .lit (.char _) => .scalar .char
-  | .lit .unit => .scalar .unit
-  | .bytes _ => .scalar .bytes
-  | .scope _ => .scalar .scope
-  | .chan _ => .channel
-  | .task _ => .task
-  | .selectArm _ => .arm
-  | .globalVal _ | .closure .. | .recClosure .. | .ctor .. | .prim .. => .function
-  | .adt tag _ => .nominal tag.ty
-  | .vec _ => .vector
-  | .intMap _ => .intMap
-  | .strMap _ => .strMap
-
-def abiInputs : CoreType → List CoreType
-  | .fun a b => a :: abiInputs b
-  | _ => []
-
-def abiOutput : CoreType → CoreType
-  | .fun _ b => abiOutput b
-  | ty => ty
-
-def concurrencyOps : List String :=
-  ["task-spawn", "task-await", "task-cancel", "task-done", "with-scope", "scope-spawn",
-   "sleep", "chan-new", "chan-send", "chan-recv", "chan-try-send", "chan-try-recv",
-   "chan-close", "select-recv", "select-send", "select-after", "select", "try-select"]
-
-/-- A vector of select arms must contain arm handles, including when several
-    occurrences refer to the same handle. A quantified input remains opaque. -/
-def AbiArg : CoreType → RuntimeValue → Prop
-  | .vec a, value => ∃ elems, value = .vec elems ∧ ∀ elem ∈ elems, AbiArg a elem
-  | t, value => ∀ tag, t.abiTag = some tag → value.abiTag = tag
-
-inductive AbiArgsMatch : List RuntimeValue → List CoreType → Prop where
-  | nil : AbiArgsMatch [] []
-  | cons : AbiArg t v →
-      AbiArgsMatch rest inputs → AbiArgsMatch (v :: rest) (t :: inputs)
-
-/-- As for HostIoArgs, neither a wrong arity nor a malformed handle acquires a
-    host transition. Inspect the uninstantiated ABI so a function-valued result
-    is never mistaken for an extra input. -/
-def SchedulerArgs (op : String) (args : List RuntimeValue) : Prop :=
-  op ∈ concurrencyOps ∧ ∃ scheme, primSignature op = some scheme ∧
-    AbiArgsMatch args (abiInputs scheme.body)
-
-/-- Replies independent of an external Gneiss payload. The host owns handle
-    allocation, readiness, and scope lifetime. Payload-bearing replies use the
-    typed scheduler boundary in ConcurrencyHost. -/
-inductive SchedulerReply : String → List RuntimeValue → PrimOutcome → Prop where
-  | spawn : SchedulerReply "task-spawn" [thunk] (.val (.task handle))
-  | cancel : SchedulerReply "task-cancel" [.task handle] (.val (.lit .unit))
-  | doneChannel : SchedulerReply "task-done" [.task handle] (.val (.chan channel))
-  | scopedSpawn : SchedulerReply "scope-spawn" [.scope scope, thunk] (.val (.task handle))
-  | closedScope : SchedulerReply "scope-spawn" [.scope scope, thunk] (.trap .closedScope)
-  | sleep : 0 ≤ n → SchedulerReply "sleep" [.lit (.int n)] (.val (.lit .unit))
-  | invalidSleep : n < 0 → SchedulerReply "sleep" [.lit (.int n)] (.trap .negativeDuration)
-  | newChannel : 0 ≤ n → SchedulerReply "chan-new" [.lit (.int n)] (.val (.chan handle))
-  | invalidCapacity : n < 0 → SchedulerReply "chan-new" [.lit (.int n)] (.trap .negativeCapacity)
-  | send : SchedulerReply "chan-send" [msg, .chan channel] (.val (.lit (.bool sent)))
-  | trySend (answer : Option Bool) : SchedulerReply "chan-try-send" [msg, .chan channel]
-      (.val (optionValue (answer.map fun b => .lit (.bool b))))
-  | close : SchedulerReply "chan-close" [.chan channel] (.val (.lit .unit))
-  | recvArm : SchedulerReply "select-recv" [handler, .chan channel] (.val (.selectArm handle))
-  | sendArm : SchedulerReply "select-send" [msg, handler, .chan channel] (.val (.selectArm handle))
-  | timerArm : 0 ≤ n → SchedulerReply "select-after" [.lit (.int n), handler] (.val (.selectArm handle))
-  | invalidTimer : n < 0 → SchedulerReply "select-after" [.lit (.int n), handler] (.trap .negativeDuration)
-  | emptySelect : SchedulerReply "select" [.vec []] (.trap .emptySelect)
-
 /-- Host I/O is nondeterministic only in its externally supplied result. Every
     successful result has the exact ABI shape; errors are explicit language
     Result values or host-I/O traps. -/
@@ -317,8 +225,6 @@ inductive PrimStep : String → List RuntimeValue → PrimOutcome → Prop where
       PrimStep op [.lit (.string text)] (.val (.lit .unit))
   | readLine {line : Option String} : PrimStep "io-read-line" [.lit .unit]
       (.val (optionValue (line.map (fun s => .lit (.string s)))))
-  | scheduler : SchedulerArgs op args → SchedulerReply op args outcome → PrimStep op args outcome
-  | sandbox : SchedulerArgs op args → PrimStep op args (.trap .concurrencyDisabled)
   | hostTrap : HostIoArgs op args → PrimStep op args (.trap (.hostIo message))
 
 end GneissCore

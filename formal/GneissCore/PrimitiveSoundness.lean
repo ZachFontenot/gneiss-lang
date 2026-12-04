@@ -1447,10 +1447,7 @@ private theorem primitive_ready {T : TypeEnv} {G : GlobalEnv} {vs : List Nat}
     obtain ⟨path, rfl⟩ := HasTypeVal_string_canonical hx
     obtain ⟨bytes, rfl⟩ := HasTypeVal_bytes_canonical hy
     exact Or.inr ⟨rfl, _, .primitiveTrap (.hostTrap (message := "") .writeBytes)⟩
-  -- Each scheduler operation has a defined harness transition at its ABI.
-  all_goals first
-    | exact Or.inr ⟨rfl, _, .primitiveTrap (.sandbox (schedulerArgs_of_typed (by decide) call))⟩
-    | cases signature
+  · cases signature
 
 private theorem mono_call_result {T : TypeEnv} {G : GlobalEnv} {vs : List Nat}
     {op : String} {values : List RuntimeValue} {result output : CoreType} {inputs : List CoreType}
@@ -1460,32 +1457,6 @@ private theorem mono_call_result {T : TypeEnv} {G : GlobalEnv} {vs : List Nat}
     result = output ∧ checkTy T vs result = .ok () := by
   obtain ⟨equal, checked, _⟩ := mono_call_signature signature arity call
   exact ⟨equal, checked⟩
-
-private theorem scheduler_result (call : TypedPrimitiveCall T G vs op values result)
-    (sig : primSignature op = some scheme) :
-    ∃ σ, result = substTy σ (abiOutput scheme.body) ∧ checkTy T vs result = .ok () := by
-  have signature : primSignature op = some ⟨scheme.vars, arrows (abiInputs scheme.body)
-      (abiOutput scheme.body)⟩ := by simpa only [abiShape] using sig
-  obtain ⟨_, _, _, output, checked, _⟩ := TypedPrimitiveCall_signature signature
-    (by simp [primitiveArity, sig, abiLength]) call
-  exact ⟨_, output, checked⟩
-
-private theorem schedulerReply_typed (wf : WellFormedTypes T)
-    (call : TypedPrimitiveCall T G vs op values result)
-    (reply : SchedulerReply op values outcome) : HasTypeOutcome T G vs result outcome := by
-  cases reply <;> try exact True.intro
-  all_goals
-    obtain ⟨σ, rfl, checked⟩ := scheduler_result call (by rfl)
-    simp [arrows, abiOutput, substTy, HasTypeOutcome] at checked ⊢
-    first
-      | exact HasTypeVal.lit
-      | exact HasTypeVal.chan (by simpa only [checkTy] using checked)
-      | exact HasTypeVal.task (by simpa only [checkTy] using checked)
-      | exact HasTypeVal.selectArm (by simpa only [checkTy] using checked)
-      | apply optionValue_typed wf checked
-        intro value found
-        obtain ⟨_, _, rfl⟩ := Option.map_eq_some_iff.mp found
-        exact .lit
 
 /-- Every leaf primitive transition preserves its declared ABI result type;
     the only alternative outcome is an explicitly defined runtime trap. -/
@@ -1540,8 +1511,7 @@ theorem primStep_preservation {T : TypeEnv} {G : GlobalEnv} {vs : List Nat}
       obtain ⟨rfl, _⟩ := mono_call_result
         (inputs := [.prim .string]) (output := .prim .unit) (by rfl) (by rfl) call
       exact HasTypeVal.lit
-  | scheduler _ reply => exact schedulerReply_typed wf call reply
-  | sandbox _ | hostTrap _ => trivial
+  | hostTrap _ => trivial
 
 /-- Every saturated well-typed primitive has a CEK transition, including the
     three callback primitives whose evaluation continues in explicit frames. -/

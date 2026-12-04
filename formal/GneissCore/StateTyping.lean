@@ -99,15 +99,6 @@ inductive HasTypeState (T : TypeEnv) (generation : GenTable) :
       HasTypeState T generation (.generateValues function next count done k) result
   | trap : HasTypeState T generation (.trap reason) result
 
-/-- Parking a saturated primitive retains its lexical type instance and
-    the continuation which consumes that instance's result. -/
-theorem HasTypeState.primitive_call
-    (typed : HasTypeState T g (.primitive op values k) final) :
-    ∃ vs result, TypedPrimitiveCall T g.schemes vs op values result ∧
-      HasTypeCont T g.schemes k vs result final := by
-  cases typed with
-  | primitive call cont => exact ⟨_, _, call, cont⟩
-
 def IsTerminalState (state : MachineState) : Prop :=
   (∃ value, state = .returnValue value []) ∨ (∃ reason, state = .trap reason)
 

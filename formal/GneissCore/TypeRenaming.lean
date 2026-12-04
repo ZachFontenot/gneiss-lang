@@ -347,8 +347,7 @@ theorem exhaustive_rename {default : Option CoreExpr} (ρ : Nat → Nat)
   cases a with
   | prim p => simpa only [exhaustive, substTy, Option.isSome_map] using h
   | adt id args => simpa only [exhaustive, substTy, Option.isSome_map] using h
-  | var v | «fun» input output | vec elem | intMap elem | strMap elem
-  | chan elem | task elem | selectArm elem =>
+  | var v | «fun» input output | vec elem | intMap elem | strMap elem =>
     simp only [exhaustive, bind, Except.bind] at h
     split at h <;> contradiction
 

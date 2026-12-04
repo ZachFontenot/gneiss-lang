@@ -169,22 +169,4 @@ inductive MachineStep (generation : GenTable) : MachineState → MachineState �
   | generateReady : MachineStep generation (.returnValue value (.generatedElement f next count done :: k))
       (.generateValues f next count (value :: done) k)
 
-/-- The sequential step relation is shared by the two hosts. At a saturated
-    scheduler call the recovery/harness VM can only take its specified trap.
-    The user VM may instead be parked while waiting for an external completion. -/
-inductive HostMode where
-  | user | sandbox
-
-def HostMode.allows (mode : HostMode) (next : MachineState) : Prop :=
-  match mode with
-  | .user => next ≠ .trap .concurrencyDisabled
-  | .sandbox => next = .trap .concurrencyDisabled
-
-def ModeStep (mode : HostMode) (g : GenTable) (state next : MachineState) : Prop :=
-  MachineStep g state next ∧
-  ∀ op args k, state = .primitive op args k → op ∈ concurrencyOps → mode.allows next
-
-def SchedulerRequest (state : MachineState) : Prop :=
-  ∃ op args k, state = .primitive op args k ∧ SchedulerArgs op args
-
 end GneissCore
