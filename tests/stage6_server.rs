@@ -1035,3 +1035,70 @@ fn p2_8_self_hosted_in_process_and_stdio_workflow() {
         process.finish();
     }
 }
+
+#[test]
+fn repl_eval_fuel_defaults_to_unlimited_and_honors_config_cap() {
+    use gneiss::{
+        live::{
+            frontend::SeedFrontend,
+            kernel::{HarnessKernel, KernelConfig},
+            LiveSession,
+        },
+        project::discover_sysroot,
+    };
+    use std::{collections::BTreeMap, rc::Rc};
+
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let sysroot = discover_sysroot(Some(&root)).unwrap();
+    let module_src = "(module user)\n\
+                      (define (spin n acc)\n\
+                        (if (int= n 0) acc (spin (- n 1) (+ acc 1))))\n";
+
+    let boot = |eval_fuel| {
+        let session = LiveSession::from_sources_with_frontend(
+            BTreeMap::from([("user".into(), module_src.into())]),
+            Rc::new(SeedFrontend),
+        )
+        .unwrap();
+        HarnessKernel::boot(
+            session,
+            &sysroot,
+            KernelConfig {
+                eval_fuel,
+                ..KernelConfig::default()
+            },
+        )
+        .unwrap()
+    };
+
+    let send = |kernel: &mut HarnessKernel, id: u64, body: &str| {
+        let [reply]: [String; 1] = kernel
+            .handle_wire_request(&format!("(req {id} {body})"))
+            .try_into()
+            .unwrap();
+        Response::parse(format!("{}\n", reply.trim_end_matches('\n')))
+    };
+
+    // 2_000_000 iterations exceeds the previous 10_000_000 instruction cap.
+    let mut unlimited = boot(None);
+    let ok = send(&mut unlimited, 1, r#"eval (expr "(spin 2000000 0)")"#);
+    assert_eq!(string(ok.field("value")), "2000000");
+
+    // Explicit eval_fuel cap traps cleanly with a span and leaves the session usable.
+    let mut capped = boot(Some(1_000));
+    let trapped = send(&mut capped, 1, r#"eval (expr "(spin 2000000 0)")"#);
+    let message = trapped.error("runtime-trap");
+    assert!(
+        message.contains("execution fuel exhausted"),
+        "unexpected error: {message}"
+    );
+    let span = trapped.field("span");
+    assert!(
+        number(find(span, "end").expect("span end"))
+            > number(find(span, "start").expect("span start")),
+        "expected non-empty trap span: {}",
+        trapped.text
+    );
+    let recovered = send(&mut capped, 2, r#"eval (expr "(spin 10 0)")"#);
+    assert_eq!(string(recovered.field("value")), "10");
+}

@@ -270,6 +270,7 @@ fn check_abi(core: &CoreProgram) -> KResult<CoreType> {
 pub struct KernelConfig {
     pub harness_fuel: u64,
     pub probation_fuel: u64,
+    pub eval_fuel: Option<u64>,
     pub manifest: Option<ManifestStore>,
     pub project_dir: Option<PathBuf>,
 }
@@ -278,6 +279,7 @@ impl Default for KernelConfig {
         Self {
             harness_fuel: 32_000_000_000,
             probation_fuel: 10_000_000,
+            eval_fuel: None,
             manifest: None,
             project_dir: None,
         }
@@ -501,7 +503,7 @@ impl Control {
             return Err(invalid("expected generation, Core, metadata and root plan"));
         };
         self.stage_harness_with(number(gen)?, |candidate| {
-            ops::run(candidate, None, "stage-and-commit", args, true)?;
+            ops::run(candidate, None, "stage-and-commit", args, true, None)?;
             // A public raw Core submission can supply independent source metadata.
             // Check it against the compiler before publishing the staged image.
             if !compiled_here && !list(ops::sexp_arg(&args[2])?.as_ref())?.is_empty() {
@@ -628,7 +630,7 @@ impl Control {
                     },
                 );
             }
-            let result = ops::run(session, None, op, args, true);
+            let result = ops::run(session, None, op, args, true, None);
             for p in checkpoints.iter() {
                 session.roots.remove(&format!("snapshot/{}/state", p.id.0));
             }
@@ -740,13 +742,14 @@ impl Control {
             ("journal-read" | "journal-append" | "journal-compact", _) => {
                 journal(op, args, &self.config)
             }
-            _ if harness => ops::run(&mut self.harness, None, op, args, true),
+            _ if harness => ops::run(&mut self.harness, None, op, args, true, None),
             _ => ops::run(
                 &mut self.user,
                 self.config.manifest.as_ref(),
                 op,
                 args,
                 false,
+                self.config.eval_fuel,
             ),
         }
     }
@@ -1534,15 +1537,24 @@ mod ops {
             _ => unreachable!("heap scan only returns live obstacles"),
         }
     }
+    struct StageOptions {
+        harness: bool,
+        seed_sources: bool,
+        eval_fuel: Option<u64>,
+    }
     fn stage(
         s: &mut LiveSession,
         persist: Option<&ManifestStore>,
         core: &Sexp,
         metadata: &Sexp,
         plan: &Sexp,
-        harness: bool,
-        seed_sources: bool,
+        opts: StageOptions,
     ) -> Result<String> {
+        let StageOptions {
+            harness,
+            seed_sources,
+            eval_fuel,
+        } = opts;
         let core = sexp::parse_core(0, string(core)?).map_err(diagnostic)?;
         if harness {
             super::check_abi(&core)?;
@@ -1600,11 +1612,15 @@ mod ops {
         if let Some(c) = live::obstacles::scan(s, &schemes, &types, &changed_roots).first() {
             return Err(("live-obstacle", condition(c)));
         }
-        // Stage initializers in a fuel-limited VM, even when a User Session was
-        // opened with the Stage 6 default (unlimited). Save and restore the outer budget.
+        // Harness initializers stay fuel-bounded for rollback safety; user module
+        // initializers honor the configured REPL eval budget (default unlimited).
         let publish = |session: &mut LiveSession| -> Result<String> {
             let old_fuel = session.vm.fuel;
-            session.vm.fuel.get_or_insert(10_000_000);
+            if harness {
+                session.vm.fuel.get_or_insert(10_000_000);
+            } else {
+                session.vm.fuel = eval_fuel;
+            }
             let result = session.stage_publication(sources, project);
             session.vm.fuel = old_fuel;
             let PublishOutcome::Published {
@@ -2094,6 +2110,7 @@ mod ops {
         op: &str,
         args: &[Sexp],
         harness: bool,
+        eval_fuel: Option<u64>,
     ) -> Result<String> {
         match (op, args) {
             ("user-summary", []) => Ok(summary(s)),
@@ -2115,7 +2132,18 @@ mod ops {
                     ));
                 }
                 guard(s, expected)?;
-                stage(s, manifest, core, metadata, plan, harness, seed_sources)
+                stage(
+                    s,
+                    manifest,
+                    core,
+                    metadata,
+                    plan,
+                    StageOptions {
+                        harness,
+                        seed_sources,
+                        eval_fuel,
+                    },
+                )
             }
             ("list-roots", []) => Ok(format!("(gen {}) {}", s.active_gen.id.0, roots(s))),
             ("release-root", [expected, name]) => {
@@ -2189,7 +2217,7 @@ mod ops {
                         .map(obstacle),
                 ))
             }
-            _ if !harness => run_session_op(s, op, args),
+            _ if !harness => run_session_op(s, op, args, eval_fuel),
             _ => Err(invalid(format!(
                 "unknown kernel operation or wrong arguments for {op}"
             ))),

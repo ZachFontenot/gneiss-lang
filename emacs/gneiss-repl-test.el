@@ -1175,5 +1175,106 @@
               (should (equal shown "app.app-val : Int — Doc line")))))
       (delete-process process))))
 
+(ert-deftest gneiss-repair-buffer-focuses-window-and-first-item ()
+  (unwind-protect
+      (save-window-excursion
+        (let ((s (gneiss-repl--make-session :candidate 1 :base-gen 1))
+              (origin (generate-new-buffer "*gneiss-origin*")))
+          (unwind-protect
+              (progn
+                (switch-to-buffer origin)
+                (gneiss-repl--repair-buffer
+                 s '((conditions ((compile-error (location ((path "day03.gneiss") (line 2) (col 1)))
+                                                 (message "broken"))))))
+                (should (equal (buffer-name (window-buffer (selected-window))) "*gneiss-repair*"))
+                (should (equal (buffer-name (current-buffer)) "*gneiss-repair*"))
+                (should (get-text-property (point) 'gneiss-repair-item)))
+            (when (buffer-live-p origin) (kill-buffer origin)))))
+    (gneiss-repl-test--cleanup)))
+
+(ert-deftest gneiss-repair-ignores-unrelated-project-modules ()
+  (let* ((root "/tmp/aoc-project/")
+         (util-path "/tmp/aoc-project/util.gneiss")
+         (day02-path "/tmp/aoc-project/day02.gneiss")
+         (day03-path "/tmp/aoc-project/day03.gneiss")
+         (consumer-path "/tmp/aoc-project/consumer.gneiss")
+         (s (gneiss-repl--make-session
+             :root root :candidate 1 :base-gen 4 :generation 4
+             :module-list `(("util" . ,util-path)
+                            ("day02" . ,day02-path)
+                            ("day03" . ,day03-path)
+                            ("consumer" . ,consumer-path))
+             :repair-sources-candidate 1
+             :repair-sources `((,day03-path . ,day03-path))))
+         (util-buf (generate-new-buffer "util.gneiss"))
+         (day02-buf (generate-new-buffer "day02.gneiss"))
+         (day03-buf (generate-new-buffer "day03.gneiss"))
+         (consumer-buf (generate-new-buffer "consumer.gneiss"))
+         requests)
+    (unwind-protect
+        (progn
+          (with-current-buffer util-buf
+            (gneiss-mode)
+            (setq buffer-file-name util-path)
+            (insert "(module util)\n(define helper 1)\n"))
+          (with-current-buffer day02-buf
+            (gneiss-mode)
+            (setq buffer-file-name day02-path)
+            (insert "(module day02)\n(import util)\n(define x broken)\n"))
+          (with-current-buffer day03-buf
+            (gneiss-mode)
+            (setq buffer-file-name day03-path)
+            (insert "(module day03)\n(import util)\n(define y util.helper)\n"))
+          (with-current-buffer consumer-buf
+            (gneiss-mode)
+            (setq buffer-file-name consumer-path)
+            (insert "(module consumer)\n(import day03)\n(define z day03.y)\n"))
+          ;; Unrelated dirty day02 must NOT be pulled into day03's candidate sync,
+          ;; while day03, its dependency util, and its dependent consumer ARE synced.
+          (let ((synced (mapcar #'car (gneiss-repair--open-sources s nil))))
+            (should (memq util-buf synced))
+            (should (memq day03-buf synced))
+            (should (memq consumer-buf synced))
+            (should-not (memq day02-buf synced)))
+          ;; Loading unrelated day02 publishes directly; util/day03/consumer stage in candidate.
+          (cl-letf (((symbol-function 'gneiss-repl--current) (lambda () s))
+                    ((symbol-function 'gneiss-repl--publish)
+                     (lambda (_session op _fields)
+                       (push op requests)
+                       '(published (gen 5))))
+                    ((symbol-function 'gneiss-repair--request)
+                     (lambda (op _fields)
+                       (push op requests)
+                       '(updated (candidate 1)))))
+            (with-current-buffer day02-buf (gneiss-live-load-module))
+            (with-current-buffer util-buf (gneiss-live-load-module))
+            (with-current-buffer day03-buf (gneiss-live-load-module))
+            (with-current-buffer consumer-buf (gneiss-live-load-module))
+            (should (equal (reverse requests)
+                           '(load-module repair-edit repair-edit repair-edit)))))
+      (dolist (b (list util-buf day02-buf day03-buf consumer-buf))
+        (when (buffer-live-p b)
+          (with-current-buffer b (set-buffer-modified-p nil))
+          (kill-buffer b))))))
+
+(ert-deftest gneiss-repl-eval-timeout-is-separate-from-request-timeout ()
+  (let ((session (gneiss-repl--make-session))
+        (gneiss-repl-request-timeout 0)
+        (gneiss-repl-eval-timeout nil))
+    (cl-letf (((symbol-function 'gneiss-repl-request)
+               (lambda (_op _fields callback &optional _session)
+                 (funcall callback '(ok ((value "42") (ty "Int"))))
+                 1)))
+      (should (equal (gneiss-repl-request-sync 'eval '((expr . "42")) session)
+                     '((value "42") (ty "Int")))))
+    (let ((gneiss-repl-eval-timeout 0))
+      (cl-letf (((symbol-function 'gneiss-repl-request)
+                 (lambda (_op _fields callback &optional _session)
+                   (puthash 1 callback (gneiss-repl--session-pending session))
+                   1)))
+        (let ((error (should-error (gneiss-repl-request-sync 'eval '((expr . "42")) session)
+                                   :type 'gneiss-repl-error)))
+          (should (eq (cadr error) 'timeout)))))))
+
 (provide 'gneiss-repl-test)
 ;;; gneiss-repl-test.el ends here

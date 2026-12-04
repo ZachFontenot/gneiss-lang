@@ -19,7 +19,12 @@ fn diagnostic_node(code: &str, diagnostic: &Diagnostic) -> String {
     )
 }
 
-fn run_session_op(s: &mut LiveSession, op: &str, args: &[Sexp]) -> Result<String> {
+fn run_session_op(
+    s: &mut LiveSession,
+    op: &str,
+    args: &[Sexp],
+    eval_fuel: Option<u64>,
+) -> Result<String> {
     match (op, args) {
         ("read-module-source", [path]) => {
             let path = std::path::Path::new(string(path)?);
@@ -70,7 +75,8 @@ fn run_session_op(s: &mut LiveSession, op: &str, args: &[Sexp]) -> Result<String
                     "eval requires verified Core from the selected frontend",
                 ));
             }
-            let old_fuel = s.vm.fuel.replace(10_000_000);
+            let old_fuel = s.vm.fuel;
+            s.vm.fuel = eval_fuel;
             let evaluated = match core {
                 None => {
                     // Explicit seed recovery keeps exactly the seed's diagnostics and spans.

@@ -243,6 +243,19 @@ fn execute_serve(mut args: impl Iterator<Item = String>) -> Result<i64, String> 
                 .ok_or_else(|| format!("{name} requires an unsigned integer"))?;
         }
     }
+    if let Some(value) = env::var_os("GNEISS_EVAL_FUEL") {
+        let text = value.to_str().ok_or_else(|| {
+            "GNEISS_EVAL_FUEL requires an unsigned integer or \"unlimited\"".to_string()
+        })?;
+        config.eval_fuel =
+            if text.eq_ignore_ascii_case("unlimited") || text.eq_ignore_ascii_case("none") {
+                None
+            } else {
+                Some(text.parse().map_err(|_| {
+                    "GNEISS_EVAL_FUEL requires an unsigned integer or \"unlimited\"".to_string()
+                })?)
+            };
+    }
     let mut kernel = HarnessKernel::boot(session, &sysroot, config).map_err(|e| e.to_string())?;
     if let Some(sources) = initial_sources {
         kernel.load_initial_project(&sources)?;

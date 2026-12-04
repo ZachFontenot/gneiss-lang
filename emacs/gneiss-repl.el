@@ -16,6 +16,9 @@
 (defcustom gneiss-repl-request-timeout 10
   "Maximum seconds to wait for a synchronous server response."
   :type 'number :group 'gneiss)
+(defcustom gneiss-repl-eval-timeout nil
+  "Seconds to wait for an interactive `eval' response, or nil for no timeout."
+  :type '(choice (const :tag "No timeout" nil) number) :group 'gneiss)
 (cl-defstruct (gneiss-repl--session (:constructor gneiss-repl--make-session))
   process root (module "user") (generation 0) candidate base-gen shelved-candidates conditions repair-index
   module-list module-list-generation repair-sources repair-sources-candidate
@@ -246,12 +249,13 @@ Never save the buffer.  Server diagnostics leave its contents untouched."
 (defun gneiss-repl-request-sync (op &optional fields session)
   "Send OP with FIELDS to SESSION and return its payload, with a timeout."
   (let* ((s (or session (gneiss-repl--current))) response done
-         (deadline (+ (float-time) gneiss-repl-request-timeout))
+         (timeout (if (eq op 'eval) gneiss-repl-eval-timeout gneiss-repl-request-timeout))
+         (deadline (when timeout (+ (float-time) timeout)))
          (id (gneiss-repl-request op fields
                                   (lambda (r) (setq response r done t)) s)))
     (unwind-protect
         (progn
-          (while (and (not done) (< (float-time) deadline))
+          (while (and (not done) (or (null deadline) (< (float-time) deadline)))
             (accept-process-output (gneiss-repl--session-process s) 0.05))
           (unless done (signal 'gneiss-repl-error '(timeout "Request timed out")))
           (if (eq (car response) 'ok)
@@ -442,7 +446,7 @@ With prefix argument FORCE, select the module even if it is not loaded."
   (format "%s[g%s]> " (gneiss-repl--session-module s) (gneiss-repl--session-generation s)))
 (defun gneiss-repl--refresh-prompt (s)
   (let ((p (gneiss-repl--session-process s)))
-    (when (buffer-live-p (process-buffer p))
+    (when (and p (buffer-live-p (process-buffer p)))
       (with-current-buffer (process-buffer p)
         (let ((inhibit-read-only t)
               (inhibit-field-text-motion t))
@@ -656,10 +660,13 @@ With prefix argument FORCE, select the module even if it is not loaded."
 
 (defun gneiss-live--send-definition (source repair)
   (let* ((s (gneiss-repl--current))
-         (fields `((module . ,(gneiss-live--module)) (source . ,source)))
-         (result (if (or repair (gneiss-repl--session-candidate s))
+         (module (gneiss-live--module))
+         (fields `((module . ,module) (source . ,source)))
+         (result (if (or repair (gneiss-repair--buffer-in-candidate-p s))
                      (gneiss-repair--request 'repair-define-form fields)
                    (gneiss-repl--publish s 'define-form fields))))
+    (when (eq (car result) 'needs-repair)
+      (gneiss-repair--record-source s module buffer-file-name))
     (message "%s" (gneiss-repl--publish-text result))
     result))
 (gneiss-repl--defcommand gneiss-live-eval-region (start end)
@@ -678,11 +685,13 @@ With prefix argument FORCE, select the module even if it is not loaded."
          (tick (buffer-chars-modified-tick))
          (source (save-restriction (widen) (buffer-substring-no-properties (point-min) (point-max))))
          (key (or buffer-file-name (gneiss-live--module)))
-         (result (if (gneiss-repl--session-candidate s)
+         (result (if (gneiss-repair--buffer-in-candidate-p s)
                      (gneiss-repair--request 'repair-edit `((edits . ((,key ,source)))))
                    (gneiss-repl--publish s 'load-module
                     (append (and buffer-file-name `((path . ,buffer-file-name)))
                             `((source . ,source)))))))
+    (when (eq (car result) 'needs-repair)
+      (gneiss-repair--record-source s (gneiss-live--module t) buffer-file-name))
     (when (eq (car result) 'updated)
       (setq gneiss-repl--staged-session s
             gneiss-repl--staged-sync (cons (gneiss-repl--session-candidate s) tick)))
@@ -1064,9 +1073,12 @@ Top-level definitions route to `define-form' (or the active repair candidate)."
                                     "g recheck   R reload buffers   c commit   b rebase   s shelve   k discard\n")
                             'face 'shadow))
         (goto-char (min old-point (point-max)))
+        (unless (get-text-property (point) 'gneiss-repair-item)
+          (when-let* ((first (next-single-property-change (point-min) 'gneiss-repair-item)))
+            (goto-char first)))
         (set-buffer-modified-p nil))))
   (force-mode-line-update t)
-  (display-buffer "*gneiss-repair*"))
+  (pop-to-buffer "*gneiss-repair*"))
 (defun gneiss-repair-next-item (&optional backward)
   "Move to the next checklist item, or previous if BACKWARD."
   (interactive)
@@ -1157,6 +1169,16 @@ Top-level definitions route to `define-form' (or the active repair candidate)."
             (gneiss-repl--session-module-list-generation s)
             (gneiss-repl--session-generation s)))))
 
+(defun gneiss-repair--record-source (s module &optional path)
+  "Associate MODULE and/or PATH with S's currently open repair candidate."
+  (when-let* ((id (gneiss-repl--session-candidate s)))
+    (let ((sources (and (equal id (gneiss-repl--session-repair-sources-candidate s))
+                        (gneiss-repl--session-repair-sources s))))
+      (when path (cl-pushnew (cons path path) sources :test #'equal))
+      (when module (cl-pushnew (cons module path) sources :test #'equal))
+      (setf (gneiss-repl--session-repair-sources-candidate s) id
+            (gneiss-repl--session-repair-sources s) sources))))
+
 (defun gneiss-repair--remember-sources (s conditions)
   "Remember source keys from CONDITIONS while S's candidate remains open.
 A broken startup module may lose its last condition before it is published."
@@ -1167,7 +1189,7 @@ A broken startup module may lose its last condition before it is published."
       (let* ((fields (cdr condition))
              (path (gneiss-repl--field 'path (gneiss-repl--field 'location fields))))
         (when path (cl-pushnew (cons path path) sources :test #'equal))
-        (dolist (field '(def changed-target))
+        (dolist (field '(def changed-target type-name))
           (when-let* ((name (gneiss-repl--field field fields))
                       ((string-match "\\`\\(.+\\)\\.[^.]+\\'" name)))
             (cl-pushnew (cons (match-string 1 name) nil) sources :test #'equal)))))
@@ -1176,7 +1198,7 @@ A broken startup module may lose its last condition before it is published."
 
 (defun gneiss-repair--buffer-key (root sources)
   "Return this project buffer's wire source key in ROOT, using SOURCES."
-  (when (derived-mode-p 'gneiss-mode)
+  (when (and root sources (derived-mode-p 'gneiss-mode))
     (save-restriction
       (widen)
       (or (and buffer-file-name
@@ -1188,11 +1210,96 @@ A broken startup module may lose its last condition before it is published."
                       (module (gneiss-live--module t)))
             (car (assoc module sources)))))))
 
+(defun gneiss-repair--candidate-sources (s)
+  "Return source entries belonging to S's open repair candidate."
+  (let ((modules (gneiss-repl--session-module-list s)))
+    (mapcar (lambda (entry)
+              (if (cdr entry)
+                  entry
+                (or (assoc (car entry) modules) entry)))
+            (gneiss-repl--session-repair-sources s))))
+
+(defun gneiss-repair--candidate-module-names (s)
+  "Return module names known to belong to S's open repair candidate."
+  (let ((root (gneiss-repl--session-root s))
+        (modules (gneiss-repl--session-module-list s))
+        names)
+    (dolist (entry (gneiss-repair--candidate-sources s))
+      (let ((key (car entry))
+            (path (cdr entry)))
+        (when (and key (not (string-match-p "[/\\]" key)))
+          (cl-pushnew key names :test #'equal))
+        (when path
+          (let ((tru (file-truename (expand-file-name path root))))
+            (dolist (m modules)
+              (when (and (cdr m)
+                         (equal (file-truename (expand-file-name (cdr m) root)) tru))
+                (cl-pushnew (car m) names :test #'equal)))))))
+    names))
+
+(defun gneiss-repair--buffer-imports ()
+  "Return module names imported by the current Gneiss buffer."
+  (when (derived-mode-p 'gneiss-mode)
+    (save-excursion
+      (save-restriction
+        (widen)
+        (goto-char (point-min))
+        (let (imports)
+          (while (re-search-forward
+                  "([ \t\n]*import[ \t\n]+\\([a-z][a-zA-Z0-9_.?!'-]*\\)" nil t)
+            (let ((start (match-beginning 0))
+                  (name (match-string-no-properties 1)))
+              (unless (save-excursion (nth 4 (syntax-ppss start)))
+                (cl-pushnew name imports :test #'equal))))
+          imports)))))
+
+(defun gneiss-repair--buffer-depends-on-p (target-modules)
+  "Return non-nil when the current buffer imports any module in TARGET-MODULES."
+  (and target-modules
+       (cl-some (lambda (imp) (member imp target-modules))
+                (gneiss-repair--buffer-imports))))
+
+(defun gneiss-repair--candidate-imports (s cand-sources)
+  "Return module names imported by open buffers belonging to CAND-SOURCES."
+  (when cand-sources
+    (let ((root (gneiss-repl--session-root s))
+          (id (gneiss-repl--session-candidate s))
+          imports)
+      (dolist (buffer (buffer-list))
+        (with-current-buffer buffer
+          (when (and (derived-mode-p 'gneiss-mode)
+                     (or (and (eq gneiss-repl--staged-session s)
+                              (equal (car gneiss-repl--staged-sync) id))
+                         (gneiss-repair--buffer-key root cand-sources)))
+            (dolist (imp (gneiss-repair--buffer-imports))
+              (cl-pushnew imp imports :test #'equal)))))
+      imports)))
+
+(defun gneiss-repair--buffer-related-p (s cand-sources cand-modules cand-imports)
+  "Return non-nil when the current buffer is related to S's repair candidate."
+  (let ((id (gneiss-repl--session-candidate s)))
+    (or (null cand-sources)
+        (and (eq gneiss-repl--staged-session s)
+             (equal (car gneiss-repl--staged-sync) id))
+        (and (gneiss-repair--buffer-key (gneiss-repl--session-root s) cand-sources) t)
+        (and cand-imports (member (gneiss-live--module t) cand-imports) t)
+        (gneiss-repair--buffer-depends-on-p cand-modules))))
+
+(defun gneiss-repair--buffer-in-candidate-p (s)
+  "Return non-nil when the current buffer belongs to S's open repair candidate."
+  (when (gneiss-repl--session-candidate s)
+    (let* ((cand-sources (gneiss-repair--candidate-sources s))
+           (cand-modules (gneiss-repair--candidate-module-names s))
+           (cand-imports (gneiss-repair--candidate-imports s cand-sources)))
+      (gneiss-repair--buffer-related-p s cand-sources cand-modules cand-imports))))
+
 (defun gneiss-repair--open-sources (s force)
   "Find (BUFFER . KEY) pairs with edits for S, or all matches when FORCE."
-  (let ((root (gneiss-repl--session-root s))
-        (sources (append (gneiss-repl--session-repair-sources s)
-                         (gneiss-repl--session-module-list s))))
+  (let* ((root (gneiss-repl--session-root s))
+         (cand-sources (gneiss-repair--candidate-sources s))
+         (cand-modules (gneiss-repair--candidate-module-names s))
+         (cand-imports (gneiss-repair--candidate-imports s cand-sources))
+         (all-sources (append cand-sources (gneiss-repl--session-module-list s))))
     (cl-loop for buffer in (buffer-list)
              for key = (with-current-buffer buffer
                          (when (or force
@@ -1205,7 +1312,10 @@ A broken startup module may lose its last condition before it is published."
                                                  gneiss-repl--last-synced-tick)))
                                      (if tick (/= tick (buffer-chars-modified-tick))
                                        (buffer-modified-p))))
-                           (gneiss-repair--buffer-key root sources)))
+                           (when (or force
+                                     (gneiss-repair--buffer-related-p
+                                      s cand-sources cand-modules cand-imports))
+                             (gneiss-repair--buffer-key root all-sources))))
              when key collect (cons buffer key))))
 
 (defun gneiss-repair--open-buffers (s)
