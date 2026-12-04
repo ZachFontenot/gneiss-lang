@@ -23,6 +23,12 @@ local instance : Repr ByteArray where
 inductive RuntimeValue where
   | lit (literal : Literal)
   | bytes (contents : ByteArray)
+  /-- Scheduler-owned capabilities. Their payloads and handlers live in the
+      scheduler and are scanned independently at publication. -/
+  | scope (id : Nat)
+  | chan (id : Nat)
+  | task (id : Nat)
+  | selectArm (id : Nat)
   | globalVal (id : DefId)
   | closure (param : LocalId) (body : ErasedExpr) (captures : List (LocalId × RuntimeValue))
   | recClosure (selected : LocalId) (group : List ErasedRecBinding)
@@ -45,6 +51,16 @@ inductive RuntimeTrap where
   | invalidByte
   | invalidShift
   | invalidUtf8Boundary
+  /-- `concurrency disabled in sandbox/harness` -/
+  | concurrencyDisabled
+  /-- `channel capacity must be non-negative` -/
+  | negativeCapacity
+  /-- `sleep duration must be non-negative` -/
+  | negativeDuration
+  /-- `task scope is closed` -/
+  | closedScope
+  /-- `select requires at least one arm` -/
+  | emptySelect
   | hostIo (message : String)
   deriving DecidableEq, Repr
 

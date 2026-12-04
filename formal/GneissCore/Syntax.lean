@@ -11,9 +11,10 @@ def MAX_CORE_DEPTH : Nat := 1024
 def OPTION : TypeId := 1
 def RESULT : TypeId := 2
 def PAIR : TypeId := 3
+def TASK_ERROR : TypeId := 4
 
 inductive PrimType where
-  | int | bool | unit | char | string | bytes
+  | int | bool | unit | char | string | bytes | scope
   deriving DecidableEq, BEq, Repr, Inhabited
 
 inductive CoreType where
@@ -23,72 +24,31 @@ inductive CoreType where
   | vec (element : CoreType)
   | intMap (element : CoreType)
   | strMap (element : CoreType)
+  | chan (element : CoreType)
+  | task (result : CoreType)
+  | selectArm (result : CoreType)
   | adt (id : TypeId) (args : List CoreType)
   deriving Repr, Inhabited
 
 mutual
-private def coreTypeDecEq : (a b : CoreType) → Decidable (a = b)
-  | .prim a, .prim b => decidable_of_iff (a = b) (by simp)
-  | .var a, .var b => decidable_of_iff (a = b) (by simp)
-  | .fun a b, .fun c d => by
-    letI := coreTypeDecEq a c
-    letI := coreTypeDecEq b d
-    exact decidable_of_iff (a = c ∧ b = d) (by simp)
-  | .vec a, .vec b => by
-    letI := coreTypeDecEq a b
-    exact decidable_of_iff (a = b) (by simp)
-  | .intMap a, .intMap b => by
-    letI := coreTypeDecEq a b
-    exact decidable_of_iff (a = b) (by simp)
-  | .strMap a, .strMap b => by
-    letI := coreTypeDecEq a b
-    exact decidable_of_iff (a = b) (by simp)
-  | .adt id args, .adt id' args' => by
-    letI := coreTypesDecEq args args'
-    exact decidable_of_iff (id = id' ∧ args = args') (by simp)
-  | .prim _, .var _
-  | .prim _, .fun _ _
-  | .prim _, .vec _
-  | .prim _, .intMap _
-  | .prim _, .strMap _
-  | .prim _, .adt _ _
-  | .var _, .prim _
-  | .var _, .fun _ _
-  | .var _, .vec _
-  | .var _, .intMap _
-  | .var _, .strMap _
-  | .var _, .adt _ _
-  | .fun _ _, .prim _
-  | .fun _ _, .var _
-  | .fun _ _, .vec _
-  | .fun _ _, .intMap _
-  | .fun _ _, .strMap _
-  | .fun _ _, .adt _ _
-  | .vec _, .prim _
-  | .vec _, .var _
-  | .vec _, .fun _ _
-  | .vec _, .intMap _
-  | .vec _, .strMap _
-  | .vec _, .adt _ _
-  | .intMap _, .prim _
-  | .intMap _, .var _
-  | .intMap _, .fun _ _
-  | .intMap _, .vec _
-  | .intMap _, .strMap _
-  | .intMap _, .adt _ _
-  | .strMap _, .prim _
-  | .strMap _, .var _
-  | .strMap _, .fun _ _
-  | .strMap _, .vec _
-  | .strMap _, .intMap _
-  | .strMap _, .adt _ _
-  | .adt _ _, .prim _
-  | .adt _ _, .var _
-  | .adt _ _, .fun _ _
-  | .adt _ _, .vec _
-  | .adt _ _, .intMap _
-  | .adt _ _, .strMap _ => isFalse (by intro h; cases h)
-termination_by a b => sizeOf a + sizeOf b
+private def coreTypeDecEq (a b : CoreType) : Decidable (a = b) :=
+  if h : a.ctorIdx = b.ctorIdx then
+    match a, b, h with
+    | .prim x, .prim y, _ => decidable_of_iff (x = y) (by simp)
+    | .var x, .var y, _ => decidable_of_iff (x = y) (by simp)
+    | .fun x y, .fun x' y', _ => by
+      letI := coreTypeDecEq x x'
+      letI := coreTypeDecEq y y'
+      exact decidable_of_iff (x = x' ∧ y = y') (by simp)
+    | .vec x, .vec y, _ | .intMap x, .intMap y, _ | .strMap x, .strMap y, _
+    | .chan x, .chan y, _ | .task x, .task y, _ | .selectArm x, .selectArm y, _ => by
+      letI := coreTypeDecEq x y
+      exact decidable_of_iff (x = y) (by simp)
+    | .adt id args, .adt id' args', _ => by
+      letI := coreTypesDecEq args args'
+      exact decidable_of_iff (id = id' ∧ args = args') (by simp)
+  else isFalse (fun equal => h (congrArg CoreType.ctorIdx equal))
+termination_by sizeOf a + sizeOf b
 private def coreTypesDecEq : (a b : List CoreType) → Decidable (a = b)
   | [], [] => isTrue rfl
   | a :: as, b :: bs =>
@@ -208,6 +168,9 @@ def substTy (σ : Nat → CoreType) : CoreType → CoreType
   | .vec a => .vec (substTy σ a)
   | .intMap a => .intMap (substTy σ a)
   | .strMap a => .strMap (substTy σ a)
+  | .chan a => .chan (substTy σ a)
+  | .task a => .task (substTy σ a)
+  | .selectArm a => .selectArm (substTy σ a)
   | .adt id args => .adt id (args.map (substTy σ))
 
 def substOfList (bindings : List (Nat × CoreType)) (v : Nat) : CoreType :=
@@ -220,7 +183,7 @@ def TyClosedIn (vs : List Nat) : CoreType → Prop
   | .prim _ => True
   | .var v => v ∈ vs
   | .fun a b => TyClosedIn vs a ∧ TyClosedIn vs b
-  | .vec a | .intMap a | .strMap a => TyClosedIn vs a
+  | .vec a | .intMap a | .strMap a | .chan a | .task a | .selectArm a => TyClosedIn vs a
   | .adt _ args => ∀ t ∈ args, TyClosedIn vs t
 
 @[simp] theorem substTy_var (σ : Nat → CoreType) (v : Nat) :
@@ -234,9 +197,7 @@ def TyClosedIn (vs : List Nat) : CoreType → Prop
   | prim p => simp
   | var v => simp
   | «fun» a b => simp [substTy, substTy_id a, substTy_id b]
-  | vec a => simp [substTy, substTy_id a]
-  | intMap a => simp [substTy, substTy_id a]
-  | strMap a => simp [substTy, substTy_id a]
+  | vec a | intMap a | strMap a | chan a | task a | selectArm a => simp [substTy, substTy_id a]
   | adt id args =>
     simp only [substTy, CoreType.adt.injEq, true_and]
     have h : args.map (substTy CoreType.var) = args.map (fun a => a) :=
@@ -256,13 +217,7 @@ theorem substTy_closed (σ : Nat → CoreType) (src dst : List Nat)
     simp only [TyClosedIn] at ht
     simp only [substTy, TyClosedIn]
     exact ⟨substTy_closed σ src dst hσ a ht.1, substTy_closed σ src dst hσ b ht.2⟩
-  | vec a =>
-    simp only [substTy, TyClosedIn]
-    exact substTy_closed σ src dst hσ a (by simpa [TyClosedIn] using ht)
-  | intMap a =>
-    simp only [substTy, TyClosedIn]
-    exact substTy_closed σ src dst hσ a (by simpa [TyClosedIn] using ht)
-  | strMap a =>
+  | vec a | intMap a | strMap a | chan a | task a | selectArm a =>
     simp only [substTy, TyClosedIn]
     exact substTy_closed σ src dst hσ a (by simpa [TyClosedIn] using ht)
   | adt id args =>
@@ -280,7 +235,7 @@ def arrows (inputs : List CoreType) (result : CoreType) : CoreType :=
 private def signature (vars : Nat) (inputs : List CoreType) (result : CoreType) :
     Option TypeScheme := some ⟨List.range vars, arrows inputs result⟩
 
-/-- Primitive ABI, matching src/vm/prims.rs including Phase 1 map sizes and bits. -/
+/-- Core primitive ABI, including the Phase B concurrency operations. -/
 def primSignature (op : String) : Option TypeScheme :=
   let i := CoreType.prim .int
   let b := CoreType.prim .bool
@@ -295,6 +250,8 @@ def primSignature (op : String) : Option TypeScheme :=
   let res := fun t => CoreType.adt RESULT [s, t]
   let im := CoreType.intMap a
   let sm := CoreType.strMap a
+  let scope := CoreType.prim .scope
+  let taskResult := CoreType.adt RESULT [.adt TASK_ERROR [], a]
   match op with
   | "+" | "-" | "*" | "/" | "mod" | "bit-and" | "bit-or" | "bit-xor"
       | "bit-shl" | "bit-shr" | "bit-ushr" => signature 0 [i, i] i
@@ -356,6 +313,24 @@ def primSignature (op : String) : Option TypeScheme :=
   | "str-index-of-byte" => signature 0 [i, i, s] (opt i)
   | "io-read-bytes" => signature 0 [s] (res bytes)
   | "io-write-bytes" => signature 0 [s, bytes] (res u)
+  | "task-spawn" => signature 1 [.fun u a] (.task a)
+  | "task-await" => signature 1 [.task a] taskResult
+  | "task-cancel" => signature 1 [.task a] u
+  | "task-done" => signature 1 [.task a] (.chan taskResult)
+  | "with-scope" => signature 1 [.fun scope a] taskResult
+  | "scope-spawn" => signature 1 [scope, .fun u a] (.task a)
+  | "sleep" => signature 0 [i] u
+  | "chan-new" => signature 1 [i] (.chan a)
+  | "chan-send" => signature 1 [a, .chan a] b
+  | "chan-recv" => signature 1 [.chan a] (opt a)
+  | "chan-try-send" => signature 1 [a, .chan a] (opt b)
+  | "chan-try-recv" => signature 1 [.chan a] (opt (opt a))
+  | "chan-close" => signature 1 [.chan a] u
+  | "select-recv" => signature 2 [.fun (opt a) z, .chan a] (.selectArm z)
+  | "select-send" => signature 2 [a, .fun b z, .chan a] (.selectArm z)
+  | "select-after" => signature 1 [i, .fun u a] (.selectArm a)
+  | "select" => signature 1 [.vec (.selectArm a)] a
+  | "try-select" => signature 1 [.vec (.selectArm a)] (opt a)
   | _ => none
 
 def preludeTypes : List CoreTypeDecl :=
@@ -363,6 +338,9 @@ def preludeTypes : List CoreTypeDecl :=
      [⟨⟨OPTION, 0⟩, "None", []⟩, ⟨⟨OPTION, 1⟩, "Some", [.var 0]⟩]⟩,
    ⟨RESULT, "Result", [0, 1],
      [⟨⟨RESULT, 0⟩, "Err", [.var 0]⟩, ⟨⟨RESULT, 1⟩, "Ok", [.var 1]⟩]⟩,
-   ⟨PAIR, "Pair", [0, 1], [⟨⟨PAIR, 0⟩, "Pair", [.var 0, .var 1]⟩]⟩]
+   ⟨PAIR, "Pair", [0, 1], [⟨⟨PAIR, 0⟩, "Pair", [.var 0, .var 1]⟩]⟩,
+   ⟨TASK_ERROR, "TaskError", [],
+     [⟨⟨TASK_ERROR, 0⟩, "TaskTrapped", [.prim .string]⟩,
+      ⟨⟨TASK_ERROR, 1⟩, "TaskCancelled", []⟩]⟩]
 
 end GneissCore

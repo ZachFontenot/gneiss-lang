@@ -11,7 +11,7 @@ structure DependencyUses where
 def collectTypeIds (ty : CoreType) (acc : List TypeId) : List TypeId :=
   match ty with
   | .prim _ | .var _ => acc
-  | .vec a | .intMap a | .strMap a => collectTypeIds a acc
+  | .vec a | .intMap a | .strMap a | .chan a | .task a | .selectArm a => collectTypeIds a acc
   | .fun a b => collectTypeIds b (collectTypeIds a acc)
   | .adt id args => args.foldl (fun acc arg => collectTypeIds arg acc) (id :: acc)
 termination_by sizeOf ty

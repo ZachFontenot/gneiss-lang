@@ -12,7 +12,7 @@ private theorem arm_body_size (a : CoreCaseArm) : sizeOf (armBody a) < sizeOf a 
 def CoreType.UsesType (id : TypeId) : CoreType → Prop
   | .prim _ | .var _ => False
   | .fun a b => a.UsesType id ∨ b.UsesType id
-  | .vec a | .intMap a | .strMap a => a.UsesType id
+  | .vec a | .intMap a | .strMap a | .chan a | .task a | .selectArm a => a.UsesType id
   | .adt nominal args => id = nominal ∨ ∃ a : {a // a ∈ args}, a.val.UsesType id
 
 termination_by a => sizeOf a
@@ -99,9 +99,6 @@ theorem checkTy_footprint_transport (T₁ T₂ : TypeEnv) (vs : List Nat) (a : C
     simp only [checkTy]
     rw [checkTy_footprint_transport T₁ T₂ vs a (fun id h => same id (.inl h)),
         checkTy_footprint_transport T₁ T₂ vs b (fun id h => same id (.inr h))]
-  case vec a => simpa only [checkTy] using checkTy_footprint_transport T₁ T₂ vs a same
-  case intMap a => simpa only [checkTy] using checkTy_footprint_transport T₁ T₂ vs a same
-  case strMap a => simpa only [checkTy] using checkTy_footprint_transport T₁ T₂ vs a same
   case adt id args =>
     simp only [checkTy]
     rw [same id (.inl rfl)]
@@ -111,6 +108,9 @@ theorem checkTy_footprint_transport (T₁ T₂ : TypeEnv) (vs : List Nat) (a : C
       exact checkTy_footprint_transport T₁ T₂ vs a.val
         (fun ref h => same ref (.inr ⟨a, h⟩))
     rw [eq]
+  all_goals
+    rename_i a
+    simpa only [checkTy] using checkTy_footprint_transport T₁ T₂ vs a same
 termination_by sizeOf a
 decreasing_by
   all_goals simp_wf
@@ -195,13 +195,7 @@ theorem substTy_usesType (σ : Nat → CoreType) (a : CoreType) (id : TypeId)
     · rcases substTy_usesType σ b id h with h | h
       · exact .inl (.inr h)
       · exact .inr h
-  | vec a =>
-    simpa only [CoreType.UsesType] using substTy_usesType σ a id
-      (by simpa only [substTy, CoreType.UsesType] using h)
-  | intMap a =>
-    simpa only [CoreType.UsesType] using substTy_usesType σ a id
-      (by simpa only [substTy, CoreType.UsesType] using h)
-  | strMap a =>
+  | vec a | intMap a | strMap a | chan a | task a | selectArm a =>
     simpa only [CoreType.UsesType] using substTy_usesType σ a id
       (by simpa only [substTy, CoreType.UsesType] using h)
   | adt nominal args =>
@@ -305,9 +299,7 @@ theorem exhaustive_footprint_transport {T₁ T₂ : TypeEnv}
   | prim p => cases p <;> rfl
   | var _ => rfl
   | «fun» _ _ => rfl
-  | vec _ => rfl
-  | intMap _ => rfl
-  | strMap _ => rfl
+  | vec _ | intMap _ | strMap _ | chan _ | task _ | selectArm _ => rfl
   | adt id args =>
     dsimp only
     rw [same id (by simp [CoreType.UsesType])]
@@ -321,7 +313,8 @@ theorem semArmLocals_footprint_transport {T₁ T₂ : TypeEnv} (vs : List Nat)
   | lit l body => rfl
   | ctor ctorId binders body =>
     cases a with
-    | prim _ | var _ | «fun» _ _ | vec _ | intMap _ | strMap _ => rfl
+    | prim _ | var _ | «fun» _ _ | vec _ | intMap _ | strMap _
+    | chan _ | task _ | selectArm _ => rfl
     | adt id args =>
       simp only [semArmLocals]
       rw [same id (by simp [CoreType.UsesType])]

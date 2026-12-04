@@ -1,3 +1,4 @@
+import GneissCore.ConcurrencySpec
 import GneissCore.BytesView
 import GneissCore.HeapSpec
 import GneissCore.SoundnessExamples
@@ -422,3 +423,51 @@ import GneissCore.OperationalExamples
 #print axioms GneissCore.BytesView.slice_viewBytes
 #print axioms GneissCore.BytesView.slice_small_tight
 #print axioms GneissCore.BytesView.slice_shared
+
+-- Phase B1. Each host boundary, storage invariant and publication theorem is
+-- audited independently, including the footprint of empty typed buffers.
+#print axioms GneissCore.abiShape
+#print axioms GneissCore.abiLength
+#print axioms GneissCore.HasTypeVal_abiTag
+#print axioms GneissCore.schedulerArgs_of_typed
+#print axioms GneissCore.ConcurrencyHost.resume_typed
+#print axioms GneissCore.ConcurrencyHost.step_preservation
+#print axioms GneissCore.Concurrency.Transfer.transfer_wf
+#print axioms GneissCore.Concurrency.Transfer.transfer_accounted
+#print axioms GneissCore.Concurrency.Transfer.transfer_liveBytes
+#print axioms GneissCore.Concurrency.Transfer.region_nodup
+#print axioms GneissCore.Concurrency.Transfer.relocate_injective
+#print axioms GneissCore.Concurrency.Transfer.transfer_node
+#print axioms GneissCore.Concurrency.Transfer.transfer_walk
+#print axioms GneissCore.Concurrency.Transfer.transfer_old_slot
+#print axioms GneissCore.Concurrency.Transfer.transfer_localEdges
+#print axioms GneissCore.Concurrency.Transfer.transfer_disjoint
+#print axioms GneissCore.Concurrency.transfer_sound
+#print axioms GneissCore.ConcurrencyChannels.close_idempotent
+#print axioms GneissCore.ConcurrencyChannels.closed_send
+#print axioms GneissCore.ConcurrencyChannels.drained_recv
+#print axioms GneissCore.ConcurrencyChannels.rendezvous_send
+#print axioms GneissCore.ConcurrencyChannels.rendezvous_recv
+#print axioms GneissCore.ConcurrencyChannels.poll_bounded
+#print axioms GneissCore.ConcurrencyChannels.trace_fifo
+#print axioms GneissCore.ConcurrencyChannels.close_drains_fifo
+#print axioms GneissCore.ConcurrencyChannels.select_none_iff
+#print axioms GneissCore.ConcurrencyChannels.select_atomic
+#print axioms GneissCore.Concurrency.Live.concurrent_live_update_preservation
+#print axioms GneissCore.Concurrency.Live.WellTyped.task_state
+#print axioms GneissCore.Concurrency.Live.WellTyped.buffered_message
+#print axioms GneissCore.Concurrency.publication_preserves_tasks_and_messages
+#print axioms GneissCore.HasTypeState.primitive_call
+#print axioms GneissCore.ConcurrencyHost.park_call
+#print axioms GneissCore.ConcurrencyHost.empty_select_cannot_complete
+#print axioms GneissCore.scheduled_type_safety
+#print axioms GneissCore.host_progress
+#print axioms GneissCore.ConcurrencyDelivery.recv_step
+#print axioms GneissCore.ConcurrencyDelivery.try_recv_step
+#print axioms GneissCore.ConcurrencyDelivery.select_step
+#print axioms GneissCore.ConcurrencyDelivery.try_select_step
+#print axioms GneissCore.ConcurrencyChannels.poll_containsOnly
+#print axioms GneissCore.ConcurrencyDelivery.select_store
+#print axioms GneissCore.Concurrency.State.Certificate.transport
+#print axioms GneissCore.Concurrency.State.certificate_complete
+#print axioms GneissCore.Concurrency.State.conditional_empty_footprint

@@ -74,6 +74,11 @@ theorem HasTypeVal_subst_closed (valid : WellScopedTypeEnv T)
     HasTypeVal T G dst value (substTy σ ty) := by
   induction typed generalizing σ dst with
   | bytes => rw [substTy_prim]; exact .bytes
+  | scope => rw [substTy_prim]; exact .scope
+  | chan checked => simpa only [substTy] using HasTypeVal.chan (checkTy_subst σ _ _ images _ checked)
+  | task checked => simpa only [substTy] using HasTypeVal.task (checkTy_subst σ _ _ images _ checked)
+  | selectArm checked =>
+    simpa only [substTy] using HasTypeVal.selectArm (checkTy_subst σ _ _ images _ checked)
   | @lit vs literal =>
     have unchanged : substTy σ literal.ty = literal.ty := by cases literal <;> simp [Literal.ty]
     rw [unchanged]

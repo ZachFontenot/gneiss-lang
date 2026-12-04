@@ -1,3 +1,4 @@
+import GneissCore.ConcurrencyHost
 import GneissCore.GlobalPreservation
 import GneissCore.LetPreservation
 import GneissCore.CasePreservation
@@ -174,5 +175,49 @@ theorem verified_expression_type_safety (wellTyped : WellTypedGeneration T gener
     HasTypeState T generation state ty ∧
       (IsTerminalState state ∨ ∃ next, MachineStep generation state next) :=
   type_safety wellTyped (verifyExpr_sound accepted) steps
+
+/-- Progress distinguishes a request handed to the user scheduler from an
+    ordinary CEK step. The sandbox has an immediate trap for the same call. -/
+theorem host_progress (wt : WellTypedGeneration T g) (typed : HasTypeState T g state ty)
+    (mode : HostMode) :
+    IsTerminalState state ∨ (∃ next, ModeStep mode g state next) ∨
+      (mode = .user ∧ SchedulerRequest state) := by
+  classical
+  by_cases pending : ∃ op args k, state = .primitive op args k ∧ op ∈ concurrencyOps
+  · obtain ⟨op, args, k, rfl, member⟩ := pending
+    obtain ⟨_, _, call, _⟩ := typed.primitive_call
+    have tags := schedulerArgs_of_typed member call
+    cases mode with
+    | user => exact .inr (.inr ⟨rfl, op, args, k, rfl, tags⟩)
+    | sandbox => exact .inr (.inl ⟨_, .primitiveTrap (.sandbox tags), fun _ _ _ _ _ => rfl⟩)
+  · rcases progress wt typed with done | ⟨next, step⟩
+    · exact .inl done
+    · exact .inr (.inl ⟨next, step, fun op args k eq mem => (pending ⟨op, args, k, eq, mem⟩).elim⟩)
+
+/-- Executions can interleave local CEK transitions with scheduler completions.
+    The scheduler owns external payloads and must supply them at the instance
+    saved on the parked request. -/
+inductive ScheduledSteps (T : TypeEnv) (g : GenTable) (ty : CoreType) :
+    MachineState → MachineState → Prop where
+  | refl : ScheduledSteps T g ty s s
+  | localStep : ScheduledSteps T g ty first mid → ModeStep .user g mid last →
+      ScheduledSteps T g ty first last
+  | completion : ScheduledSteps T g ty first mid → ConcurrencyHost.Step T g ty mid last →
+      ScheduledSteps T g ty first last
+
+theorem scheduled_type_safety (wt : WellTypedGeneration T generation)
+    (accepted : inferExpr T generation.schemes [] [] expression = .ok ty)
+    (steps : ScheduledSteps T generation ty (.eval (erase expression) [] []) state) :
+    HasTypeState T generation state ty ∧
+      (IsTerminalState state ∨ (∃ next, ModeStep .user generation state next) ∨ SchedulerRequest state) := by
+  have preserve {first last} (path : ScheduledSteps T generation ty first last)
+      (start : HasTypeState T generation first ty) : HasTypeState T generation last ty := by
+    induction path with
+    | refl => exact start
+    | localStep _ move ih => exact preservation wt ih move.1
+    | completion _ reply _ => exact ConcurrencyHost.step_preservation wt.1 reply
+  have typed := preserve steps (init_state_typed wt (verifyExpr_sound accepted))
+  refine ⟨typed, ?_⟩
+  simpa using host_progress wt typed .user
 
 end GneissCore
