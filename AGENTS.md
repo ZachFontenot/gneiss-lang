@@ -111,9 +111,10 @@ This repository is developed with a **spec-first, coordinator/implementer workfl
      - *(If reusing an already-running Codex TUI directly instead of restarting, check `bracketed_paste` via `rex block call -b <target> modes` and wrap multi-line text in `\033[200~...\033[201~`.)*
    - **Parallel workers (avoid cluttering the tiled layout):** Launch background interactive tabs with isolated worktrees so the main split layout stays calm:
      ```sh
-     rex run -c "$PWD" --label "<slice>" --focus=false --json -- \
+     rex run --interactive -c "$PWD" --label "<slice>" --focus=false --json -- \
        codex --worktree "$(cat /path/to/prompt.txt)"
      ```
+     Pass `--interactive` to Rex whenever `rex run` launches `codex` or `codex exec`. On this machine, the interactive zsh startup files add the Codex CLI directory to `PATH`. A command sent to an existing interactive shell already inherits that setup.
 5. **Completion callback ping:** Include the coordinator pane's full block ID in worker prompts so the worker pings back once checks pass:
    ```sh
    rex send -b <COORDINATOR_BLOCK_ID> "Done: <1-line summary>. Ready for review." && \
