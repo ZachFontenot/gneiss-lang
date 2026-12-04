@@ -468,3 +468,40 @@ chunked framing, timeout cleanup, Unicode offsets and declaration extraction;
 real stdio live edits, metadata/IDE navigation, incompatible atomic repair,
 inspection/GC and graceful shutdown; and port-zero TCP connect/eval/disconnect.
 Existing major-mode tests remain the owner of editing syntax and indentation.
+
+---
+
+### Slice 6.4: Live State & Closure Intelligibility
+
+Two extensions make live dispatch semantics and nominal-type state migration transparent without changing Core IR or the Rust verifier:
+
+#### 1. Pinned vs. Following Closure Visibility (`inspect-root` / `inspect-gc`)
+`ValueDetails::Closure` retains all existing fields and adds three deterministic dispatch fields:
+- `code-status`: one of the atoms `current` (`def_id` is `Some(d)` and `active_gen.revisions[d] == revision`), `pinned-older` (`def_id` is `Some(d)` and `active_gen.revisions[d]` exists with a different `RevisionId`), `pinned-removed` (`def_id` is `Some(d)` and `d` is absent from `active_gen`), or `anonymous` (`def_id` is `None`).
+- `active-revision`: quoted decimal string of `active_gen.revisions[d]` when `def_id` is `Some(d)` and present in `active_gen`, otherwise `nil`.
+- `calls-globals`: sorted list of canonical `DefId` strings referenced via `Global` or `SelfGlobal` instructions anywhere in the closure's bytecode chunk or transitively reachable child `Closure`/`Rec` chunks in `CodeStore`. These are the live definitions whose compatible updates this closure dynamically follows via `GenTable`.
+
+Wire encoding appends `(code-status <atom>)`, `(active-revision <str|nil>)`, and `(calls-globals (<def>...))` to `Closure` inspection responses. `ValueDetails::Global` already represents direct active-generation dispatch.
+
+In Emacs `*gneiss-inspect*`, `global` values clearly note that they follow the active generation, and `closure` values display both their code status (e.g., pinned to an older revision vs. current vs. anonymous) and the live globals they follow (or explicitly note that the closure body calls no live globals / is self-contained).
+
+#### 2. Guided Two-Step Old-State Migration (`repair-replace-root`)
+When a live root holds a value of a changed or removed nominal `TypeId`, replacing it in a single candidate-generation expression cannot directly read the old root because old and new nominal layouts do not coexist in one typing scope. `RepairAction::ReplaceRoot` and wire `repair-replace-root` therefore support an optional two-step migration alongside the existing one-step form:
+- Existing fields: `root`, `expr`, optional `module` (all existing callers continue to work unchanged).
+- Optional migration fields:
+  - `extract`: expression evaluated in the **active (old) generation** (where the old root and old record/ADT accessors are in scope) to project portable intermediate data.
+  - `extract-module`: module scope for `extract` (defaults to `module`, then session entry module).
+  - `bind`: identifier bound to the extracted intermediate value when checking and evaluating `expr` in the **candidate (new) generation** (defaults to `"old"` when `extract` is present; must be a valid simple identifier).
+
+Static & commit invariants:
+1. **Portability check (before commit and at commit):** `extract` is type-checked against `active_gen` to obtain `mid_ty`. `mid_ty` must be **portable data**: it must contain no function type (`CoreType::Fun`) and every `CoreType::Adt(id, _)` in `mid_ty` must exist with identical `TypeId` in the candidate's `CoreProgram.types`. Otherwise `ReplaceRoot` / `check_replacements` rejects with `InvalidReplacement` citing the non-portable type.
+2. **Candidate construction check (before commit):** `replacement_scope` temporarily binds `bind : mid_ty` into the candidate scope (shadowing any existing root of that name for that check) and type-checks `expr` without executing it.
+3. **Atomic commit (`RetryCommit`):** On a private staged clone, every staged `extract` runs in `active_gen` first (rejecting cleanly on trap or if the resulting heap value retains any live obstacle against the candidate). Extracted values are held in `transient_roots` across `stage_publication` into `G_new`. Then each `ReplaceRoot` evaluates `expr` in `G_new` with `bind` bound to its extracted value, removes the temporary binding, and installs all new roots atomically. Any trap or error rolls back everything, leaving `active_gen` and all roots untouched.
+
+In Emacs `*gneiss-repair*`:
+- `r` (`gneiss-repair-replace-root`) remains backward compatible and displays inspected fields/summary of the old root in buffer comments.
+- `m` (`gneiss-repair-migrate-root`) opens a guided two-step `*gneiss-migrate-root: <root>*` buffer pre-populated with comments showing the old root's inspected summary, type, and ADT/record fields, separated into `; --- extract (active generation) ---` and `; --- construct (new generation; bound as: old) ---` sections, with `C-c C-p` to preview the `extract` expression in the active generation, `C-c C-c` to stage the two-step `repair-replace-root`, and `C-c C-k` to cancel.
+
+Acceptance cases:
+- **L11 (Pinned vs. following closure inspection):** Inspecting `pinned = (correct 102)`, `wrapper = (fn [x] (correct 102 x))`, and `fn_ref = correct` before and after a compatible edit to `correct` reports exact `code-status`, `active-revision`, and `calls-globals` via Rust API, wire protocol, and Emacs `*gneiss-inspect*`.
+- **L12 (Two-step old-state migration):** Changing `(define-record Box [n : Int])` to `(define-record Box [n : Int] [label : String])` with live root `b = (Box 42)` migrates `b` via `(extract "(box-n b)")` + `(expr "(Box old \"migrated\")")` into `(Box 42 "migrated")` atomically; non-portable `extract` (returning `b` itself or a closure) is rejected with `InvalidReplacement` before commit; trapping `extract` or `expr` rolls back completely.
