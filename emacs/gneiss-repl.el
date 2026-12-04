@@ -642,17 +642,21 @@ With prefix argument FORCE, select the module even if it is not loaded."
                   (save-excursion (forward-line -1) (looking-at "[ \t]*;")))
         (forward-line -1) (setq start (point)))
       (buffer-substring-no-properties start end))))
+(defun gneiss-live--eval-expression (source module)
+  "Evaluate SOURCE in active MODULE, showing output and the result."
+  (let* ((result (gneiss-repl-request-sync 'eval `((module . ,module) (expr . ,source))))
+         (output (gneiss-repl--eval-output result)))
+    (unless (string-empty-p output)
+      (gneiss-repl--insert-output (gneiss-repl--session-process (gneiss-repl--current)) output))
+    (message "%s" (gneiss-repl--eval-result result))
+    result))
+
 (defun gneiss-live--send-source (source &optional repair)
   "Send SOURCE as top-level definition(s) or an expression in this module."
   (let ((module (gneiss-live--module)))
     (if (gneiss-repl--top-level-form-p source)
         (gneiss-live--send-definition source repair)
-      (let ((result (gneiss-repl-request-sync 'eval `((module . ,module) (expr . ,source)))))
-        (let ((output (gneiss-repl--eval-output result)))
-          (unless (string-empty-p output)
-            (gneiss-repl--insert-output (gneiss-repl--session-process (gneiss-repl--current)) output)))
-        (message "%s" (gneiss-repl--eval-result result))
-        result))))
+      (gneiss-live--eval-expression source module))))
 (gneiss-repl--defcommand gneiss-live-define-form (&optional repair)
   "Publish the top-level form at point; stage it if REPAIR is non-nil."
   (interactive)
@@ -759,9 +763,31 @@ Top-level definitions route to `define-form' (or the active repair candidate)."
                           (format "%s : %s" (gneiss-repl--field 'canonical-name info) (gneiss-repl--field 'ty info)) info)
     info))
 
+(defun gneiss-repl--dispatch-summary (data)
+  "Explain the live dispatch behavior of the inspected value in DATA."
+  (let ((def (gneiss-repl--field 'def data))
+        (revision (gneiss-repl--field 'revision data))
+        (active (gneiss-repl--field 'active-revision data)))
+    (pcase (gneiss-repl--field 'kind data)
+      ('global (format "\n%s follows the active generation (revision %s)." def revision))
+      ('closure
+       (when-let* ((status (gneiss-repl--field 'code-status data)))
+         (concat "\n"
+                 (pcase status
+                   ('current (format "Current code for %s (active revision %s)." def active))
+                   ('pinned-older (format "Pinned to older revision %s of %s (active revision %s)."
+                                         revision def active))
+                   ('pinned-removed (format "Pinned to revision %s of removed definition %s." revision def))
+                   ('anonymous "Anonymous closure."))
+                 "\n"
+                 (if-let* ((globals (gneiss-repl--field 'calls-globals data)))
+                     (format "Calls through the active generation: %s." (string-join globals ", "))
+                   "The closure body calls no live globals.")))))))
+
 (defun gneiss-repl--inspect (op fields)
   (let ((data (gneiss-repl-request-sync op fields)))
-    (gneiss-repl--display "*gneiss-inspect*" "Gneiss value" data) data))
+    (gneiss-repl--display "*gneiss-inspect*" (concat "Gneiss value" (gneiss-repl--dispatch-summary data)) data)
+    data))
 (defun gneiss-repl--read-root ()
   (completing-read "Root: " (mapcar (lambda (r) (gneiss-repl--field 'name (cdr r)))
                                     (gneiss-repl-request-sync 'list-roots)) nil t))
@@ -1069,7 +1095,7 @@ Top-level definitions route to `define-form' (or the active repair candidate)."
               (insert (propertize (car section) 'face 'bold) "\n")
               (mapc #'gneiss-repair--insert-item items)
               (insert "\n"))))
-        (insert (propertize (concat "n/p move   RET visit   r replace root   x release root   q quit\n"
+        (insert (propertize (concat "n/p move   RET visit   r replace root   m migrate root   x release root   q quit\n"
                                     "g recheck   R reload buffers   c commit   b rebase   s shelve   k discard\n")
                             'face 'shadow))
         (goto-char (min old-point (point-max)))
@@ -1390,45 +1416,113 @@ Return non-nil when the server supplied an updated checklist."
         (t (gneiss-live-repair-next))))
 
 (defvar gneiss-live-mode-map)
-(defvar-local gneiss-repair--replacement nil)
-(gneiss-repl--defcommand gneiss-repair--stage-replacement ()
-  "Stage the replacement expression from this buffer."
-  (interactive)
-  (pcase-let ((`(,root ,module ,candidate) gneiss-repair--replacement))
-    (unless (equal candidate (gneiss-repl--session-candidate (gneiss-repl--current)))
+(defvar-local gneiss-repair--replacement nil
+  "The draft's original (SESSION ROOT MODULE CANDIDATE MIGRATE) context.")
+(defconst gneiss-repair--extract-heading "; --- extract (active generation) ---")
+(defconst gneiss-repair--construct-heading "; --- construct (new generation; bound as: old) ---")
+
+(defun gneiss-repair--migration-parts ()
+  "Return the extract and construction sources from the migration buffer."
+  (save-excursion
+    (goto-char (point-min))
+    (cl-flet ((find-heading (heading)
+                (unless (re-search-forward (concat "^" (regexp-quote heading) "$") nil t)
+                  (user-error "Missing migration section %s" heading))
+                (prog1 (line-beginning-position) (forward-line 1))))
+      (find-heading gneiss-repair--extract-heading)
+      (let* ((start (point)) (end (find-heading gneiss-repair--construct-heading)))
+        (cons (string-trim (buffer-substring-no-properties start end))
+              (string-trim (buffer-substring-no-properties (point) (point-max))))))))
+
+(defun gneiss-repair--replacement-context ()
+  "Ensure this draft belongs to the open candidate and return its context."
+  (let ((session (gneiss-repl--current)))
+    (unless (and (eq (car gneiss-repair--replacement) session)
+                 (equal (nth 3 gneiss-repair--replacement) (gneiss-repl--session-candidate session)))
       (user-error "This replacement belongs to a different repair candidate"))
-    (gneiss-repair-replace-root root (buffer-substring-no-properties (point-min) (point-max)) module)
-    (kill-buffer (current-buffer))))
+    (cdr gneiss-repair--replacement)))
+
+(gneiss-repl--defcommand gneiss-repair--preview-extract ()
+  "Evaluate the extract section in the active generation."
+  (interactive)
+  (let ((module (nth 1 (gneiss-repair--replacement-context))))
+    (gneiss-live--eval-expression (car (gneiss-repair--migration-parts)) module)))
+
+(gneiss-repl--defcommand gneiss-repair--stage-replacement ()
+  "Stage the replacement expression or two-step migration from this buffer."
+  (interactive)
+  (pcase-let* ((`(,root ,module ,_ ,migrate) (gneiss-repair--replacement-context))
+               (draft (current-buffer))
+               (parts (and migrate (gneiss-repair--migration-parts)))
+               (expr (if migrate (cdr parts) (buffer-substring-no-properties (point-min) (point-max)))))
+    (gneiss-repair--request 'repair-replace-root
+                            (append `((root . ,root) (module . ,module) (expr . ,expr))
+                                    (and migrate `((extract . ,(car parts)) (bind . "old")))))
+    (kill-buffer draft)))
 
 (defun gneiss-repair--cancel-replacement ()
   "Cancel the root replacement buffer."
   (interactive) (set-buffer-modified-p nil) (kill-buffer (current-buffer)))
+
+(defun gneiss-repair--insert-root-draft (root info migrate)
+  "Insert comments describing ROOT from inspection INFO and sections for MIGRATE."
+  (cl-flet ((comment (text)
+              (dolist (line (split-string text "\n")) (insert "; " line "\n"))))
+    (comment (format "%s root %S: %s : %s" (if migrate "Migrate" "Replace") root
+                     (gneiss-repl--field 'summary info) (gneiss-repl--field 'ty info)))
+    (cl-loop for field in (gneiss-repl--field 'fields info) for index from 1
+             do (comment (format "Field %d (%s): %s" index
+                                 (gneiss-repl--field 'kind field)
+                                 (gneiss-repl--field 'summary field)))))
+  (if migrate
+      (progn
+        (insert "; C-c C-p previews the extract.  C-c C-c stages both expressions.  C-c C-k cancels.\n\n"
+                gneiss-repair--extract-heading "\n")
+        (save-excursion (insert "\n" gneiss-repair--construct-heading "\n\n")))
+    (insert "; C-c C-c to stage replacement expression; C-c C-k to cancel.\n\n")))
+
+(defun gneiss-repair--edit-root (root module migrate)
+  "Open the replacement editor for ROOT in MODULE, with two sections for MIGRATE."
+  (let* ((s (gneiss-repl--current))
+         (candidate (or (gneiss-repl--session-candidate s) (user-error "No active repair candidate")))
+         (root (or root (gneiss-repair--root-at-point) (gneiss-repl--read-root)))
+         (module (or module (gneiss-repl--session-module s)))
+         (context (list root module candidate migrate))
+         (name (format "*gneiss-%s-root: %s*" (if migrate "migrate" "replace") root))
+         (buffer (get-buffer name))
+         (previous (and buffer (buffer-local-value 'gneiss-repair--replacement buffer))))
+    (unless (and (eq (car previous) s) (equal (cdr previous) context))
+      (let ((info (gneiss-repl-request-sync 'inspect-root `((root . ,root)) s)))
+        (when buffer
+          (with-current-buffer buffer (rename-buffer (concat name " (previous draft)") t)))
+        (setq buffer (get-buffer-create name))
+        (with-current-buffer buffer
+          (gneiss-mode)
+          (gneiss-repair--insert-root-draft root info migrate)
+          (setq gneiss-repl--buffer-session s
+                gneiss-repair--replacement (cons s context))
+          (let ((map (copy-keymap gneiss-live-mode-map)))
+            (define-key map (kbd "C-c C-c") #'gneiss-repair--stage-replacement)
+            (define-key map (kbd "C-c C-k") #'gneiss-repair--cancel-replacement)
+            (when migrate (define-key map (kbd "C-c C-p") #'gneiss-repair--preview-extract))
+            (setq-local minor-mode-overriding-map-alist `((gneiss-live-mode . ,map))))
+          (gneiss-live-mode 1))))
+    (pop-to-buffer buffer)))
+
 (gneiss-repl--defcommand gneiss-repair-replace-root (&optional root expr module)
   "Stage EXPR for ROOT, or open a source buffer for its replacement."
   (interactive)
-  (let* ((s (gneiss-repl--current))
-         (root (or root (gneiss-repair--root-at-point) (gneiss-repl--read-root)))
-         (module (or module (gneiss-repl--session-module s))))
-    (if expr
-        (gneiss-repair--request 'repair-replace-root `((root . ,root) (expr . ,expr) (module . ,module)))
-      (unless (gneiss-repl--session-candidate s) (user-error "No active repair candidate"))
-      (let* ((info (gneiss-repl-request-sync 'inspect-root `((root . ,root)) s))
-             (buffer (get-buffer-create (format "*gneiss-replace-root: %s*" root))))
-        (with-current-buffer buffer
-          (unless (derived-mode-p 'gneiss-mode) (gneiss-mode))
-          (setq gneiss-repl--buffer-session s)
-          (when (= (buffer-size) 0)
-            (insert (mapconcat (lambda (line) (concat "; " line))
-                               (split-string (format "Replace root %S: %s : %s\nC-c C-c to stage replacement expression; C-c C-k to cancel."
-                                                     root (gneiss-repl--field 'summary info)
-                                                     (gneiss-repl--field 'ty info)) "\n") "\n") "\n\n"))
-          (setq gneiss-repair--replacement (list root module (gneiss-repl--session-candidate s)))
-          (setq-local minor-mode-overriding-map-alist
-                      `((gneiss-live-mode . ,(let ((map (copy-keymap gneiss-live-mode-map)))
-                                               (define-key map (kbd "C-c C-c") #'gneiss-repair--stage-replacement)
-                                               (define-key map (kbd "C-c C-k") #'gneiss-repair--cancel-replacement) map))))
-          (gneiss-live-mode 1))
-        (pop-to-buffer buffer)))))
+  (if expr
+      (gneiss-repair--request 'repair-replace-root
+                              `((root . ,(or root (gneiss-repair--root-at-point) (gneiss-repl--read-root)))
+                                (expr . ,expr) (module . ,(or module (gneiss-repl--session-module
+                                                                    (gneiss-repl--current))))))
+    (gneiss-repair--edit-root root module nil)))
+
+(gneiss-repl--defcommand gneiss-repair-migrate-root (&optional root module)
+  "Edit the extract and construction expressions for ROOT in MODULE."
+  (interactive)
+  (gneiss-repair--edit-root root module t))
 
 (gneiss-repl--defcommand gneiss-repair-release-root (&optional root)
   "Stage release of ROOT, defaulting to the root at point."
@@ -1479,7 +1573,8 @@ Return non-nil when the server supplied an updated checklist."
     (dolist (binding '(("n" . gneiss-repair-next-item) ("p" . gneiss-repair-previous-item)
                        ("RET" . gneiss-repair-visit-item) ("<mouse-1>" . gneiss-repair-mouse-visit)
                        ("q" . gneiss-repair-quit) ("d" . gneiss-repair-define-form) ("r" . gneiss-repair-replace-root)
-                       ("x" . gneiss-repair-release-root) ("c" . gneiss-repair-retry) ("b" . gneiss-repair-rebase)
+                       ("m" . gneiss-repair-migrate-root) ("x" . gneiss-repair-release-root)
+                       ("c" . gneiss-repair-retry) ("b" . gneiss-repair-rebase)
                        ("s" . gneiss-repair-shelve) ("k" . gneiss-repair-discard)
                        ("g" . gneiss-repair-recheck) ("R" . gneiss-repair-reload-buffers)))
       (define-key map (kbd (car binding)) (cdr binding))) map))

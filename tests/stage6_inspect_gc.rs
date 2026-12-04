@@ -202,6 +202,119 @@ fn inspection_covers_scalars_collections_and_partial_values() {
     );
 }
 
+#[test]
+fn l11_pinned_and_following_closures_across_edit_and_removal() {
+    use gneiss::{
+        core::ir::DefId,
+        live::{ClosureCodeStatus, ValueDetails},
+    };
+    let started = std::time::Instant::now();
+    let mut live = LiveSession::from_sources(BTreeMap::from([(
+        "app".into(),
+        "(module app) (define (correct offset x) (+ x offset))".into(),
+    )]))
+    .unwrap();
+    let correct = DefId("app.correct".into());
+    let original = live.active_gen.revisions[&correct];
+    live.eval(None, "(correct 102)", Some("pinned")).unwrap();
+    let wrapper = live
+        .eval(None, "(fn [x] (correct 102 x))", Some("wrapper"))
+        .unwrap();
+    live.eval(None, "correct", Some("fn_ref")).unwrap();
+    let closure = |details| match details {
+        ValueDetails::Closure {
+            revision,
+            code_status,
+            active_revision,
+            calls_globals,
+            ..
+        } => (revision, code_status, active_revision, calls_globals),
+        other => panic!("expected a closure, got {other:?}"),
+    };
+    let assert_inspection = |live: &LiveSession, status| {
+        let active = live.active_gen.revisions[&correct];
+        assert_eq!(
+            closure(live.inspect_root("pinned").unwrap().details),
+            (original, status, Some(active), vec![])
+        );
+        assert_eq!(
+            closure(live.inspect_root("wrapper").unwrap().details),
+            (
+                wrapper.revision,
+                ClosureCodeStatus::Anonymous,
+                None,
+                vec![correct.clone()]
+            )
+        );
+        assert!(matches!(live.inspect_root("fn_ref").unwrap().details,
+            ValueDetails::Global { def_id, revision, .. } if def_id == correct && revision == active));
+    };
+    assert_inspection(&live, ClosureCodeStatus::Current);
+    assert!(matches!(
+        live.define_form("app", "(define (correct offset x) (- x offset))"),
+        PublishOutcome::Published { .. }
+    ));
+    assert_ne!(live.active_gen.revisions[&correct], original);
+    assert_inspection(&live, ClosureCodeStatus::PinnedOlder);
+    live.release_root("wrapper").unwrap();
+    live.release_root("fn_ref").unwrap();
+    assert!(matches!(
+        live.undefine("app", "correct"),
+        PublishOutcome::Published { .. }
+    ));
+    live.gc_revisions();
+    let retained = live.inspect_root("pinned").unwrap();
+    assert_eq!(
+        closure(live.inspect_gc_id(retained.gc_id.unwrap()).unwrap().details),
+        (original, ClosureCodeStatus::PinnedRemoved, None, vec![])
+    );
+    assert_eq!(
+        live.eval(None, "(pinned 1)", None).unwrap().value,
+        Value::Int(103)
+    );
+    eprintln!(
+        "l11_pinned_and_following_closures_across_edit_and_removal: {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn l11_nested_recursive_chunks_report_sorted_unique_globals() {
+    use gneiss::live::ValueDetails;
+    let started = std::time::Instant::now();
+    let mut live = LiveSession::from_sources(BTreeMap::from([(
+        "app".into(),
+        "(module app) (define (z x) (+ x 1)) (define (a x) (- x 1))
+         (define (count-down step n) (if (int= n 0) 0 (count-down step (- n step))))"
+            .into(),
+    )]))
+    .unwrap();
+    let nested = "(fn [x] (fn [y] (let []
+        (define (go n) (if (int= n 0) (z (a (z x))) (go (- n 1))))
+        (go y))))";
+    for (source, expected) in [
+        (nested, &["app.a", "app.z"][..]),
+        ("(count-down 1)", &["app.count-down"]),
+    ] {
+        live.eval(None, source, Some("r")).unwrap();
+        let ValueDetails::Closure { calls_globals, .. } = live.inspect_root("r").unwrap().details
+        else {
+            panic!("expected closure for {source}");
+        };
+        assert_eq!(
+            calls_globals
+                .iter()
+                .map(|id| id.0.as_str())
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+    eprintln!(
+        "l11_nested_recursive_chunks_report_sorted_unique_globals: {:?}",
+        started.elapsed()
+    );
+}
+
 mod l9 {
     //! L9 exercises the information layer through verified source programs.
     use gneiss::{

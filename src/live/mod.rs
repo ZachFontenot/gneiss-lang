@@ -178,6 +178,26 @@ impl LiveSession {
         self.entry_module = Some(module.to_owned());
         Ok(())
     }
+    /// Keep an explicit entry if it survives, otherwise select the same
+    /// dependency root for both candidate checks and published evaluations.
+    fn update_entry_module(&mut self, modules: &BTreeMap<String, LoadedModule>) {
+        if self
+            .entry_module
+            .as_ref()
+            .is_none_or(|entry| !modules.contains_key(entry))
+        {
+            let imported: BTreeSet<_> = modules
+                .values()
+                .flat_map(|module| &module.forms)
+                .filter(|form| form.kind == "import")
+                .filter_map(|form| form.name.as_deref())
+                .collect();
+            self.entry_module = modules
+                .keys()
+                .find(|name| !imported.contains(name.as_str()))
+                .cloned();
+        }
+    }
     pub fn load_project(&mut self, sources: BTreeMap<String, String>) -> PublishOutcome {
         self.publish(sources)
     }
@@ -480,24 +500,7 @@ impl LiveSession {
                     .collect(),
             },
         );
-        if self
-            .entry_module
-            .as_ref()
-            .is_none_or(|entry| !generation.modules.contains_key(entry))
-        {
-            let imported: BTreeSet<_> = generation
-                .modules
-                .values()
-                .flat_map(|module| &module.forms)
-                .filter(|form| form.kind == "import")
-                .filter_map(|form| form.name.as_deref())
-                .collect();
-            self.entry_module = generation
-                .modules
-                .keys()
-                .find(|name| !imported.contains(name.as_str()))
-                .cloned();
-        }
+        self.update_entry_module(&generation.modules);
         self.global_slots = global_slots;
         self.next_snapshot += 1;
         self.vm = vm;

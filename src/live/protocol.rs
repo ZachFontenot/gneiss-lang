@@ -300,27 +300,16 @@ fn repair_error(
                 conditions(session, &session.candidates[candidate], c)
             )
         ),
-        RepairError::InvalidReplacement { diagnostic, root } => {
-            let candidate = &session.candidates[&candidate];
-            let expr = if request.text("root").ok() == Some(root) {
-                request.text("expr").ok()
-            } else {
-                None
-            }
-            .or_else(|| match candidate.root_plan.get(root) {
-                Some(repair::RootPlan::Replace { expr, .. }) => Some(expr.as_str()),
-                _ => None,
-            });
-            diagnostic_fields(diagnostic, |at| {
-                if at.file_id as usize >= candidate.sources.len() {
-                    expr.map_or_else(|| "nil".into(), |source| text_location(None, source, at))
-                } else {
-                    condition_location(session, &candidate.sources, at)
-                }
-            })
-        }
-        RepairError::SpliceFailed(d) | RepairError::RuntimeTrap(d) => diagnostic_fields(d, |at| {
-            if let Ok(source) = request.text("source") {
+        RepairError::InvalidReplacement { diagnostic: d, .. }
+        | RepairError::SpliceFailed(d)
+        | RepairError::RuntimeTrap(d) => diagnostic_fields(d, |at| {
+            if let Some((_, source)) = d
+                .inline_source
+                .as_ref()
+                .filter(|(file, _)| *file == at.file_id)
+            {
+                text_location(None, source, at)
+            } else if let Ok(source) = request.text("source") {
                 text_location(None, source, at)
             } else {
                 condition_location(session, &session.candidates[&candidate].sources, at)
@@ -684,6 +673,13 @@ fn repair_request(s: &mut LiveSession, r: &Request) -> WireResult<String> {
                 root: r.text("root")?.into(),
                 module: r.optional("module")?.map(str::to_owned),
                 expr: source(r.text("expr")?)?.into(),
+                extract: r
+                    .optional("extract")?
+                    .map(source)
+                    .transpose()?
+                    .map(str::to_owned),
+                extract_module: r.optional("extract-module")?.map(str::to_owned),
+                bind: r.optional("bind")?.map(str::to_owned),
             },
             "repair-release-root" => RepairAction::ReleaseRoot {
                 candidate,

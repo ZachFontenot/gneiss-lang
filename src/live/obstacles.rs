@@ -2,7 +2,7 @@
 use super::{
     repair::{Condition, ObstacleTarget, PathStep, RetainingPath},
     store::compatible_schemes,
-    LiveSession,
+    LiveRoot, LiveSession,
 };
 use crate::{
     core::ir::{CoreType, DefId, DepRef, TypeId, TypeScheme},
@@ -40,6 +40,24 @@ pub(super) fn scan(
     types: &BTreeSet<TypeId>,
     skipped: &BTreeSet<String>,
 ) -> Vec<Condition> {
+    scan_roots(
+        session,
+        schemes,
+        types,
+        session
+            .roots
+            .iter()
+            .filter(|(name, _)| !skipped.contains(*name)),
+    )
+}
+
+/// Also used for migration intermediates, before they enter the candidate heap.
+pub(super) fn scan_roots<'a>(
+    session: &LiveSession,
+    schemes: &BTreeMap<DefId, TypeScheme>,
+    types: &BTreeSet<TypeId>,
+    roots: impl IntoIterator<Item = (&'a String, &'a LiveRoot)>,
+) -> Vec<Condition> {
     let mut conditions = Vec::new();
     let type_name = |id: TypeId| {
         session
@@ -48,10 +66,7 @@ pub(super) fn scan(
             .get(&id)
             .map_or_else(|| format!("type {}", id.0), |ty| ty.name.clone())
     };
-    for (name, root) in &session.roots {
-        if skipped.contains(name) {
-            continue;
-        }
+    for (name, root) in roots {
         let root_path = RetainingPath(vec![PathStep::Root(name.clone())]);
         let mut reported_types = BTreeSet::new();
         let reachable = retaining_values(session, root.value, root_path.clone());

@@ -591,6 +591,7 @@
     (should (derived-mode-p 'gneiss-mode))
     (should (string-match-p "; Replace root" (buffer-string)))
     (should (string-match-p (regexp-quote "(Box 1) : Box") (buffer-string)))
+    (should (string-match-p (regexp-quote "; Field 1 (int): 1") (buffer-string)))
     (goto-char (point-max))
     (insert "(Box 42 \"updated\")")
     (call-interactively (key-binding (kbd "C-c C-c"))))
@@ -820,6 +821,114 @@
          (kill-buffer buffer))
        (when-let* ((stderr (get-buffer "*gneiss-server-stderr*"))) (kill-buffer stderr))
        (delete-directory directory t))))
+
+(ert-deftest gneiss-inspect-pinned-and-following-closures ()
+  (gneiss-repl-test--with-startup-project
+    (gneiss-jack-in directory)
+    (gneiss-repl-request-sync 'define-form
+                              '((module . "user") (source . "(define (correct n x) (+ x n))")))
+    (dolist (binding '(("pinned" "(correct 102)") ("wrapper" "(fn [x] (correct 102 x))")
+                       ("fn_ref" "correct")))
+      (gneiss-repl-request-sync 'eval `((bind-root . ,(car binding)) (expr . ,(cadr binding)))))
+    (let (original)
+      (dolist (phase '(current edited))
+        (when (eq phase 'edited)
+          (gneiss-repl-request-sync 'define-form
+                                    '((module . "user") (source . "(define (correct n x) (- x n))"))))
+        (let ((active (gneiss-repl-test--field 'revision (gneiss-live-inspect-root "fn_ref"))))
+          (with-current-buffer "*gneiss-inspect*"
+            (should (search-forward (format "user.correct follows the active generation (revision %s)." active))))
+          (gneiss-live-inspect-root "pinned")
+          (with-current-buffer "*gneiss-inspect*"
+            (if (eq phase 'current)
+                (progn (setq original active)
+                       (should (search-forward (format "Current code for user.correct (active revision %s)." active))))
+              (should-not (equal original active))
+              (should (search-forward (format "Pinned to older revision %s of user.correct (active revision %s)."
+                                              original active))))
+            (should (search-forward "The closure body calls no live globals.")))
+          (gneiss-live-inspect-root "wrapper")
+          (with-current-buffer "*gneiss-inspect*"
+            (should (search-forward "Anonymous closure."))
+            (should (search-forward "Calls through the active generation: user.correct.")))))
+      (dolist (root '("wrapper" "fn_ref"))
+        (gneiss-repl-request-sync 'release-root `((root . ,root))))
+      (gneiss-repl-request-sync 'undefine '((module . "user") (name . "correct")))
+      (gneiss-live-inspect-root "pinned")
+      (with-current-buffer "*gneiss-inspect*"
+        (should (search-forward (format "Pinned to revision %s of removed definition user.correct." original)))))))
+
+(ert-deftest gneiss-repair-root-draft-context ()
+  (let ((session (gneiss-repl--make-session :candidate 1 :module "app"))
+        (root "draft-context-test") (inspections 0) drafts)
+    (unwind-protect
+        (save-window-excursion
+          (cl-letf (((symbol-function 'gneiss-repl--current) (lambda () session))
+                    ((symbol-function 'gneiss-repl-request-sync)
+                     (lambda (op fields s)
+                       (should (eq op 'inspect-root))
+                       (should (equal fields `((root . ,root))))
+                       (should (eq s session))
+                       `((summary ,(number-to-string (cl-incf inspections))) (ty "Int")))))
+            (dolist (change '(initial candidate module session))
+              (pcase change
+                ('candidate (setf (gneiss-repl--session-candidate session) 2))
+                ('module (setf (gneiss-repl--session-module session) "other"))
+                ('session (setq session (gneiss-repl--make-session :candidate 2 :module "other"))))
+              (gneiss-repair-migrate-root root)
+              (let ((fresh (current-buffer)))
+                (push fresh drafts)
+                (should (equal (buffer-name fresh) "*gneiss-migrate-root: draft-context-test*"))
+                (should (string-match-p (format "%S: %d : Int" root inspections) (buffer-string)))
+                (should-not (string-match-p "work in progress" (buffer-string)))
+                (insert "work in progress")
+                (let ((count inspections))
+                  (gneiss-repair-migrate-root root)
+                  (should (eq fresh (current-buffer)))
+                  (should (= count inspections))
+                  (should (string-match-p "work in progress" (buffer-string))))
+                (when-let* ((previous (cadr drafts)))
+                  (with-current-buffer previous
+                    (should-not (equal (buffer-name previous) (buffer-name fresh)))
+                    (should (string-match-p "work in progress" (buffer-string)))
+                    (if (eq change 'module)
+                        (should (equal (nth 1 (gneiss-repair--replacement-context)) "app"))
+                      (should
+                       (equal (should-error (gneiss-repair--replacement-context) :type 'user-error)
+                              '(user-error "This replacement belongs to a different repair candidate"))))))))
+            (should (= inspections 4))))
+      (dolist (draft drafts) (kill-buffer draft)))))
+
+(ert-deftest gneiss-repair-migrate-root-preview-stage-commit ()
+  (gneiss-repl-test--with-startup-project
+    (gneiss-jack-in directory)
+    (gneiss-repl-request-sync 'define-form
+                              '((module . "user") (source . "(define-record Box [n : Int])")))
+    (gneiss-repl-request-sync 'eval '((expr . "(Box 42)") (bind-root . "b")))
+    (should (eq (car (gneiss-repl-request-sync
+                      'define-form '((module . "user") (source . "(define-record Box [n : Int] [label : String])"))))
+                'needs-repair))
+    (with-current-buffer "*gneiss-repair*"
+      (should (string-match-p "m migrate root" (buffer-string)))
+      (call-interactively (key-binding "m")))
+    (with-current-buffer "*gneiss-migrate-root: b*"
+      (should (derived-mode-p 'gneiss-mode))
+      (goto-char (point-min))
+      (should (search-forward "; Migrate root \"b\": (Box 42) : Box"))
+      (should (search-forward "; Field 1 (int): 42"))
+      (search-forward "; --- extract (active generation) ---")
+      (forward-line 1) (insert "(box-n b)")
+      (should (equal (gneiss-repl-test--press-and-echo "C-c C-p") "=> 42 : Int"))
+      (search-forward "; --- construct (new generation; bound as: old) ---")
+      (forward-line 1) (insert "(Box old \"migrated\")")
+      (should (eq (key-binding (kbd "C-c C-k")) #'gneiss-repair--cancel-replacement))
+      (call-interactively (key-binding (kbd "C-c C-c"))))
+    (should-not (get-buffer "*gneiss-migrate-root: b*"))
+    (should (equal (gneiss-repl-test--eval "b" "user") "(Box 42)"))
+    (with-current-buffer "*gneiss-repair*"
+      (should (string-match-p "READY TO COMMIT" (buffer-string)))
+      (call-interactively (key-binding "c")))
+    (should (equal (gneiss-repl-test--eval "b" "user") "(Box 42 \"migrated\")"))))
 
 (defun gneiss-repl-test--assert-startup-repair (file)
   "Assert Candidate #1 has a clickable FILE location for the missing name."

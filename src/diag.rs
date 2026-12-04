@@ -1,4 +1,7 @@
-use crate::{resolve::SourceFile, span::Span};
+use crate::{
+    resolve::SourceFile,
+    span::{FileId, Span},
+};
 use std::{fmt::Write, ops::Deref};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -14,6 +17,8 @@ pub struct DiagnosticDetails {
     pub label: Option<String>,
     pub notes: Vec<SecondarySpan>,
     pub hint: Option<String>,
+    /// Request-local source, e.g. one of several expressions in a live migration.
+    pub(crate) inline_source: Option<(FileId, String)>,
 }
 
 #[derive(Clone, Debug, thiserror::Error)]
@@ -38,6 +43,10 @@ impl Diagnostic {
             message: message.into(),
             details: Box::default(),
         }
+    }
+    pub(crate) fn with_inline_source(mut self, file: FileId, text: &str) -> Self {
+        self.details.inline_source = Some((file, text.to_owned()));
+        self
     }
     pub fn with_title(mut self, title: impl Into<String>) -> Self {
         self.details.title = Some(title.into());

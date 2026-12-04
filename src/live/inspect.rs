@@ -6,7 +6,7 @@ use crate::{
     core::ir::{CoreType, CtorId, DefId, TypeId},
     span::Span,
     vm::{
-        bytecode::{CodeId, RevisionId},
+        bytecode::{CodeId, Instruction, RevisionId},
         heap::{GcId, Object, Value},
         pmap::PersistentMap,
     },
@@ -79,6 +79,13 @@ pub struct InspectedCapture {
     pub summary: String,
     pub gc_id: Option<GcId>,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClosureCodeStatus {
+    Current,
+    PinnedOlder,
+    PinnedRemoved,
+    Anonymous,
+}
 #[derive(Clone, Debug)]
 pub enum ValueDetails {
     Scalar,
@@ -100,6 +107,9 @@ pub enum ValueDetails {
         span: Span,
         source_excerpt: Option<String>,
         captures: Vec<InspectedCapture>,
+        code_status: ClosureCodeStatus,
+        active_revision: Option<RevisionId>,
+        calls_globals: Vec<DefId>,
     },
     Adt {
         type_id: TypeId,
@@ -272,6 +282,36 @@ impl LiveSession {
             }
         }
     }
+    fn calls_globals(&self, code_id: CodeId) -> Vec<DefId> {
+        let mut globals = BTreeSet::new();
+        let mut visited = BTreeSet::new();
+        let mut pending = vec![code_id.0 as usize];
+        while let Some(code) = pending.pop() {
+            if !visited.insert(code) {
+                continue;
+            }
+            let chunk = self.vm.code_store.get(CodeId(code as u32));
+            let mut visit_child = |code, multi: Option<(u16, usize)>| {
+                pending.push(code);
+                pending.extend(multi.map(|(_, code)| code));
+            };
+            for instruction in &chunk.code.instructions {
+                match instruction {
+                    Instruction::Global(id, _) | Instruction::SelfGlobal(id, _) => {
+                        globals.insert(&self.active_gen.table.names[id.0 as usize]);
+                    }
+                    Instruction::Closure { code, multi, .. } => visit_child(*code, *multi),
+                    Instruction::Rec(bindings) => {
+                        for binding in bindings {
+                            visit_child(binding.code, binding.multi);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        globals.into_iter().cloned().collect()
+    }
     fn inspect_value(
         &self,
         value: Value,
@@ -305,6 +345,16 @@ impl LiveSession {
                 Object::Closure { code, env, .. } => {
                     let code_id = CodeId(*code as u32);
                     let meta = &self.vm.code_store.get(code_id).meta;
+                    let active_revision = meta
+                        .def_id
+                        .as_ref()
+                        .and_then(|id| self.active_gen.revisions.get(id).copied());
+                    let code_status = match (&meta.def_id, active_revision) {
+                        (None, _) => ClosureCodeStatus::Anonymous,
+                        (Some(_), None) => ClosureCodeStatus::PinnedRemoved,
+                        (_, Some(id)) if id == meta.revision => ClosureCodeStatus::Current,
+                        (_, Some(_)) => ClosureCodeStatus::PinnedOlder,
+                    };
                     let capture_names = self.capture_names(code_id);
                     let captures = meta
                         .captures
@@ -333,6 +383,9 @@ impl LiveSession {
                         span: meta.span,
                         source_excerpt: self.excerpt(meta.revision, meta.span),
                         captures,
+                        code_status,
+                        active_revision,
+                        calls_globals: self.calls_globals(code_id),
                     }
                 }
                 Object::Adt(ctor, fields) => {

@@ -236,6 +236,9 @@ pub(super) fn inspected(v: &InspectedValue) -> String {
             span: s,
             source_excerpt,
             captures,
+            code_status,
+            active_revision,
+            calls_globals,
         } => fields.extend([
             field("code-id", code_id.0),
             field("revision", quote(&revision.0.to_string())),
@@ -260,6 +263,20 @@ pub(super) fn inspected(v: &InspectedValue) -> String {
                     ])
                 })),
             ),
+            field(
+                "code-status",
+                match code_status {
+                    ClosureCodeStatus::Current => "current",
+                    ClosureCodeStatus::PinnedOlder => "pinned-older",
+                    ClosureCodeStatus::PinnedRemoved => "pinned-removed",
+                    ClosureCodeStatus::Anonymous => "anonymous",
+                },
+            ),
+            field(
+                "active-revision",
+                active_revision.map_or_else(|| "nil".into(), |id| quote(&id.0.to_string())),
+            ),
+            field("calls-globals", defs(calls_globals)),
         ]),
         ValueDetails::Adt {
             type_id,

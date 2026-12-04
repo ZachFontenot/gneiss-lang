@@ -263,6 +263,9 @@ fn l5_nominal_edit_reports_nested_value_and_stages_replacement_and_release() {
         root: "b".into(),
         module: Some("app".into()),
         expr: "(Box 42 \"ok\")".into(),
+        extract: None,
+        extract_module: None,
+        bind: None,
     })
     .unwrap();
     live.repair(RepairAction::ReleaseRoot {
@@ -343,6 +346,9 @@ fn l6_all_mutations_check_generation_first_and_rebase_preserves_sibling_edit() {
             root: "missing".into(),
             module: None,
             expr: ")".into(),
+            extract: None,
+            extract_module: None,
+            bind: None,
         },
         RepairAction::ReleaseRoot {
             candidate,
@@ -458,6 +464,9 @@ fn ln5_invalid_replacement_and_runtime_trap_roll_back_everything() {
                 root: "saved".into(),
                 module: None,
                 expr: expression.into(),
+                extract: None,
+                extract_module: None,
+                bind: None,
             })
             .unwrap_err()
         {
@@ -480,6 +489,9 @@ fn ln5_invalid_replacement_and_runtime_trap_roll_back_everything() {
             root: "saved".into(),
             module: None,
             expr: bad.into(),
+            extract: None,
+            extract_module: None,
+            bind: None,
         })
         .unwrap_err()
     {
@@ -502,6 +514,9 @@ fn ln5_invalid_replacement_and_runtime_trap_roll_back_everything() {
         root: "saved".into(),
         module: None,
         expr: trap.into(),
+        extract: None,
+        extract_module: None,
+        bind: None,
     })
     .unwrap();
     match live
@@ -784,4 +799,260 @@ fn cyclic_closure_scan_terminates_with_one_shortest_retaining_path() {
     assert!(Rc::ptr_eq(&before, &live.active_gen));
     assert_eq!(live.roots["cyclic"].value, output.value);
     assert_eq!(value(&mut live, "((vec-get 0 cyclic) 3)"), Value::Int(2));
+}
+
+const BOX_V1: &str = "(define-record Box [n : Int])";
+const BOX_V2: &str = "(define-record Box [n : Int] [label : String])";
+
+fn migration(candidate: CandidateId, root: &str, extract: &str, expr: &str) -> RepairAction {
+    RepairAction::ReplaceRoot {
+        candidate,
+        expected_gen: GenId(1),
+        root: root.into(),
+        module: None,
+        expr: expr.into(),
+        extract: Some(extract.into()),
+        extract_module: None,
+        bind: None,
+    }
+}
+
+#[test]
+fn l12_migrate_record_and_restore_shadowed_binding() {
+    let mut live = session(BOX_V1);
+    live.eval(None, "(Box 42)", Some("b")).unwrap();
+    live.eval(None, "\"original\"", Some("old")).unwrap();
+    live.eval(None, "0", Some("z")).unwrap();
+    let old_type = live.roots["b"].ty.clone();
+    let (candidate, _) = needs(live.define_form("app", BOX_V2));
+    live.repair(migration(
+        candidate,
+        "b",
+        "(box-n b)",
+        "(Box old \"migrated\")",
+    ))
+    .unwrap();
+    // A subsequent one-step replacement sees the original String-valued root.
+    live.repair(RepairAction::ReplaceRoot {
+        candidate,
+        expected_gen: GenId(1),
+        root: "z".into(),
+        module: None,
+        expr: "(str-byte-len old)".into(),
+        extract: None,
+        extract_module: None,
+        bind: None,
+    })
+    .unwrap();
+    commit(&mut live, candidate, 2);
+    assert_ne!(live.roots["b"].ty, old_type);
+    assert_eq!(value(&mut live, "(box-n b)"), Value::Int(42));
+    assert_eq!(
+        value(&mut live, "(str= (box-label b) \"migrated\")"),
+        Value::Bool(true)
+    );
+    assert_eq!(
+        value(&mut live, "(str= old \"original\")"),
+        Value::Bool(true)
+    );
+    assert_eq!(live.roots["z"].value, Value::Int(8));
+}
+
+#[test]
+fn l12_default_modules_follow_each_generations_entry() {
+    let mut live = session(BOX_V1);
+    live.eval(None, "(Box 42)", Some("b")).unwrap();
+    // Both entry modules have private accessors and constructors.
+    let (candidate, _) = needs(live.load_project(BTreeMap::from([(
+        "renamed".into(),
+        format!("(module renamed)\n{BOX_V2}"),
+    )])));
+    live.repair(migration(
+        candidate,
+        "b",
+        "(box-n b)",
+        "(Box old \"migrated\")",
+    ))
+    .unwrap();
+    commit(&mut live, candidate, 2);
+    assert_eq!(
+        live.eval(None, "(box-n b)", None).unwrap().value,
+        Value::Int(42)
+    );
+}
+
+#[test]
+fn l12_rejects_nonportable_and_malformed_extracts_before_staging() {
+    let mut live = session(BOX_V1);
+    let original = live.eval(None, "(Box 42)", Some("b")).unwrap().value;
+    let (candidate, _) = needs(live.define_form("app", BOX_V2));
+    for (extract, reason, offending) in [
+        ("b", "nominal type", "b"),
+        ("(Some [b])", "nominal type", "(Some [b])"),
+        ("(fn [n] (+ n 1))", "function type", "(fn [n] (+ n 1))"),
+        ("[(fn [n] (+ n 1))]", "function type", "[(fn [n] (+ n 1))]"),
+        ("1 2", "one expression", "1 2"),
+        (
+            "(+ true 1)",
+            "1st argument to `+` has the wrong type",
+            "true",
+        ),
+    ] {
+        match live
+            .repair(migration(candidate, "b", extract, "0"))
+            .unwrap_err()
+        {
+            RepairError::InvalidReplacement { root, diagnostic } => {
+                assert_eq!(root, "b");
+                assert_diag(&diagnostic, reason, 1, extract, offending);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(live.candidate(candidate).unwrap().root_plan.is_empty());
+        assert_eq!(live.roots["b"].value, original);
+    }
+    for name in ["", "two names", "bad)", "bad;comment", "nested.name"] {
+        let mut action = migration(candidate, "b", "(box-n b)", "1");
+        let RepairAction::ReplaceRoot { bind, .. } = &mut action else {
+            unreachable!()
+        };
+        *bind = Some(name.into());
+        match live.repair(action).unwrap_err() {
+            RepairError::InvalidReplacement { root, diagnostic } => {
+                assert_eq!(root, "b");
+                assert_diag(&diagnostic, "simple identifier", 1, name, name);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(live.candidate(candidate).unwrap().root_plan.is_empty());
+    }
+}
+
+#[test]
+fn l12_traps_in_either_step_roll_back_all_root_replacements() {
+    let mut live = session(BOX_V1);
+    live.eval(None, "(Box 1)", Some("a")).unwrap();
+    live.eval(None, "(Box 42)", Some("b")).unwrap();
+    let (candidate, _) = needs(live.define_form("app", BOX_V2));
+    live.repair(migration(
+        candidate,
+        "a",
+        "(box-n a)",
+        "(Box old \"first\")",
+    ))
+    .unwrap();
+    let before = live.active_gen.clone();
+    let roots = live.roots.clone();
+    let counts = |live: &LiveSession| {
+        (
+            live.vm.code_store.live(),
+            live.vm.heap.live(),
+            live.snapshots.len(),
+            live.revisions.len(),
+        )
+    };
+    let initial_counts = counts(&live);
+    for (extract, expr, trap_source) in [
+        (
+            "(+ (box-n b) (/ 1 0))",
+            "(Box old \"second\")",
+            "(+ (box-n b) (/ 1 0))",
+        ),
+        (
+            "(box-n b)",
+            "(Box (+ old (/ 1 0)) \"second\")",
+            "(Box (+ old (/ 1 0)) \"second\")",
+        ),
+    ] {
+        live.repair(migration(candidate, "b", extract, expr))
+            .unwrap();
+        match live
+            .repair(RepairAction::RetryCommit {
+                candidate,
+                expected_gen: GenId(1),
+            })
+            .unwrap_err()
+        {
+            RepairError::RuntimeTrap(diagnostic) => {
+                assert_diag(&diagnostic, "division by zero", 1, trap_source, "(/ 1 0)");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(Rc::ptr_eq(&live.active_gen, &before));
+        assert_eq!(live.roots.len(), roots.len());
+        for (name, original) in &roots {
+            let current = &live.roots[name];
+            assert_eq!(current.value, original.value);
+            assert_eq!(current.ty, original.ty);
+            assert_eq!(current.origin_revision, original.origin_revision);
+            assert_eq!(current.created_gen, original.created_gen);
+        }
+        assert_eq!(counts(&live), initial_counts);
+        assert_eq!(
+            live.candidate(candidate).unwrap().status,
+            CandidateStatus::Open
+        );
+    }
+    assert_eq!(value(&mut live, "(box-n b)"), Value::Int(42));
+}
+
+#[test]
+fn l12_runtime_check_finds_incompatible_global_inside_portable_nominal_value() {
+    let mut live =
+        session("(define-type Envelope (Envelope (Int -> Int)))\n(define (callback n) (+ n 1))");
+    let original = live
+        .eval(None, "(Envelope callback)", Some("e"))
+        .unwrap()
+        .value;
+    let (candidate, _) = needs(live.define_form("app", "(define (callback n) (not n))"));
+    live.repair(migration(candidate, "e", "e", "42")).unwrap();
+    match live
+        .repair(RepairAction::RetryCommit {
+            candidate,
+            expected_gen: GenId(1),
+        })
+        .unwrap_err()
+    {
+        RepairError::InvalidReplacement { root, diagnostic } => {
+            assert_eq!(root, "e");
+            assert_diag(&diagnostic, "app.callback", 1, "e", "e");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(live.active_gen.id, GenId(1));
+    assert_eq!(live.roots["e"].value, original);
+}
+
+#[test]
+fn l12_gc_preserves_extracted_strings_and_replacement_records_through_commit() {
+    let mut live = session(&format!(
+        "{BOX_V1}\n(define (churn n) (if (int= n 0) 0 (let [_ (int->str n)] (churn (- n 1)))))"
+    ));
+    for (root, expr) in [("a", "(Box 17)"), ("b", "(Box 42)")] {
+        live.eval(None, expr, Some(root)).unwrap();
+    }
+    let (candidate, _) = needs(live.define_form("app", BOX_V2));
+    // Collection during a new constant's initialization precedes both constructors.
+    edit(&mut live, candidate, "(define initialized (churn 3000))");
+    for root in ["a", "b"] {
+        live.repair(migration(
+            candidate,
+            root,
+            &format!("(int->str (box-n {root}))"),
+            "(Box (churn 3000) old)",
+        ))
+        .unwrap();
+    }
+    let collections = live.vm.heap.collections;
+    commit(&mut live, candidate, 2);
+    assert!(live.vm.heap.collections >= collections + 3);
+    assert_eq!(
+        value(&mut live, r#"(str= (box-label a) "17")"#),
+        Value::Bool(true)
+    );
+    assert_eq!(
+        value(&mut live, r#"(str= (box-label b) "42")"#),
+        Value::Bool(true)
+    );
+    assert!(!live.roots.contains_key("old"));
 }

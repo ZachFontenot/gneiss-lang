@@ -77,6 +77,9 @@ pub enum RepairAction {
         root: String,
         module: Option<String>,
         expr: String,
+        extract: Option<String>,
+        extract_module: Option<String>,
+        bind: Option<String>,
     },
     ReleaseRoot {
         candidate: CandidateId,
@@ -167,6 +170,9 @@ pub enum RootPlan {
     Replace {
         module: Option<String>,
         expr: String,
+        extract: Option<String>,
+        extract_module: Option<String>,
+        bind: Option<String>,
     },
     Release,
 }
@@ -191,6 +197,66 @@ impl Candidate {
         self.recovered_types.clear();
     }
 }
+fn expression_span(file: u32, source: &str) -> Result<Span> {
+    match lexer::read(file, source)?.as_slice() {
+        [form] => Ok(form.span),
+        _ => Err(Diagnostic::new(
+            Span::new(file, 0, source.len()),
+            "eval requires one expression",
+        )),
+    }
+}
+
+fn is_binding_name(name: &str) -> bool {
+    // Binding names are unqualified value identifiers, excluding literals and special forms.
+    lexer::lower(name)
+        && !matches!(
+            name,
+            "module"
+                | "import"
+                | "as"
+                | "export"
+                | "define-type"
+                | "define-record"
+                | "decl"
+                | "define"
+                | "define-fn"
+                | "fn"
+                | "let"
+                | "if"
+                | "match"
+                | "and"
+                | "or"
+                | "~>"
+                | "->"
+                | "true"
+                | "false"
+        )
+        && !(name.starts_with('-') && name.as_bytes().get(1).is_some_and(u8::is_ascii_digit))
+}
+
+fn nonportable(ty: &CoreType, types: Option<&BTreeMap<TypeId, CoreTypeDecl>>) -> Option<String> {
+    match ty {
+        CoreType::Fun(..) => Some("contains a function type".into()),
+        CoreType::Adt(id, _) if types.is_some_and(|types| !types.contains_key(id)) => Some(
+            format!("nominal type {:016x} is absent from the candidate", id.0),
+        ),
+        CoreType::Adt(_, args) => args.iter().find_map(|arg| nonportable(arg, types)),
+        CoreType::Vec(t) | CoreType::IntMap(t) | CoreType::StrMap(t) => nonportable(t, types),
+        CoreType::Prim(_) | CoreType::Var(_) => None,
+    }
+}
+
+fn eval_root(name: &str, output: EvalOutput) -> LiveRoot {
+    LiveRoot {
+        name: name.to_owned(),
+        value: output.value,
+        ty: output.ty,
+        created_gen: output.gen,
+        origin_revision: Some(output.revision),
+    }
+}
+
 impl LiveSession {
     pub fn candidate(&self, id: CandidateId) -> Option<&Candidate> {
         self.candidates.get(&id)
@@ -253,7 +319,7 @@ impl LiveSession {
             })
             .unwrap_or_else(|| module.to_owned())
     }
-    fn replacement_scope(&self, candidate: &Candidate, compiled: &CompiledProject) -> Result<Self> {
+    fn replacement_scope(&self, candidate: &Candidate, compiled: &CompiledProject) -> Self {
         let mut staged = self.clone();
         let core = &compiled.core;
         let mut generation = (*self.active_gen).clone();
@@ -266,36 +332,177 @@ impl LiveSession {
             .enumerate()
             .map(|(index, def)| (def.id.clone(), index))
             .collect();
+        staged.update_entry_module(&generation.modules);
         staged.active_gen = Rc::new(generation);
         staged.core = core.clone();
+        staged.sources.clone_from(&candidate.sources);
         staged
             .roots
             .retain(|name, _| !candidate.root_plan.contains_key(name));
-        Ok(staged)
+        staged
     }
+
+    /// Evaluate with a lexical migration binding. A root shadowed here must stay
+    /// alive during evaluation and be visible again to the next replacement.
+    fn construct(
+        &mut self,
+        module: Option<&str>,
+        expr: &str,
+        binding: Option<LiveRoot>,
+        check_only: bool,
+    ) -> Result<EvalOutput> {
+        let shadow = binding.map(|binding| {
+            let name = binding.name.clone();
+            let prior = self.roots.insert(name.clone(), binding);
+            if let Some(root) = &prior {
+                self.transient_roots.push(root.value);
+            }
+            (name, prior)
+        });
+        let file = self.active_gen.modules.len() as u32;
+        let result = self
+            .eval_checked(module, expr, None, check_only)
+            .map_err(|d| d.with_inline_source(file, expr));
+        if let Some((name, prior)) = shadow {
+            if let Some(prior) = prior {
+                self.roots.insert(name, prior);
+                self.transient_roots.pop();
+            } else {
+                self.roots.remove(&name);
+            }
+        }
+        result
+    }
+
+    /// The same projection and portability rule is used in the dry run and on
+    /// the private commit heap. Only the latter executes user code.
+    fn extract_root(
+        &mut self,
+        root: &str,
+        plan: &RootPlan,
+        types: Option<&BTreeMap<TypeId, CoreTypeDecl>>,
+        check_only: bool,
+    ) -> std::result::Result<Option<LiveRoot>, RepairError> {
+        let RootPlan::Replace {
+            module,
+            extract: Some(expr),
+            extract_module,
+            bind,
+            ..
+        } = plan
+        else {
+            return Ok(None);
+        };
+        let file = self.active_gen.modules.len() as u32;
+        let invalid = |d: Diagnostic| RepairError::InvalidReplacement {
+            root: root.to_owned(),
+            diagnostic: d.with_inline_source(file, expr),
+        };
+        let result = self
+            .eval_checked(
+                extract_module.as_deref().or(module.as_deref()),
+                expr,
+                None,
+                check_only,
+            )
+            .map_err(|d| {
+                if check_only {
+                    invalid(d)
+                } else {
+                    RepairError::RuntimeTrap(d.with_inline_source(file, expr))
+                }
+            })?;
+        if let Some(reason) = nonportable(&result.ty, types) {
+            let span = expression_span(file, expr).map_err(invalid)?;
+            let ty = info::format_type(&result.ty, &self.active_gen.types);
+            return Err(invalid(Diagnostic::new(
+                span,
+                format!("extracted type {ty} is not portable across generations: {reason}"),
+            )));
+        }
+        Ok(Some(eval_root(bind.as_deref().unwrap_or("old"), result)))
+    }
+
     fn check_replacements(
-        &self,
+        &mut self,
         candidate: &Candidate,
-        compiled: &CompiledProject,
+        compiled: Option<&CompiledProject>,
     ) -> std::result::Result<(), RepairError> {
-        let mut scope = self
-            .replacement_scope(candidate, compiled)
-            .map_err(RepairError::SpliceFailed)?;
+        let mut scope = None;
+        // With verified Core, analyze supplied its exact type declarations.
+        let types = compiled.map(|_| &candidate.recovered_types);
         for (root, plan) in &candidate.root_plan {
             if !self.roots.contains_key(root) {
                 return Err(RepairError::UnknownRoot(root.clone()));
             }
-            if let RootPlan::Replace { module, expr } = plan {
-                scope
-                    .eval_checked(module.as_deref(), expr, None, true)
-                    .map_err(|diagnostic| RepairError::InvalidReplacement {
-                        root: root.clone(),
-                        diagnostic,
-                    })?;
+            if let RootPlan::Replace { module, expr, .. } = plan {
+                let binding = self.extract_root(root, plan, types, true)?;
+                if let Some(compiled) = compiled {
+                    let scope =
+                        scope.get_or_insert_with(|| self.replacement_scope(candidate, compiled));
+                    scope
+                        .construct(module.as_deref(), expr, binding, true)
+                        .map_err(|diagnostic| RepairError::InvalidReplacement {
+                            root: root.clone(),
+                            diagnostic,
+                        })?;
+                }
             }
         }
         Ok(())
     }
+
+    /// Keep each intermediate traced across later extracts, initializers and constructors.
+    fn extract_roots(
+        &mut self,
+        candidate: &Candidate,
+        compiled: &CompiledProject,
+    ) -> std::result::Result<BTreeMap<String, LiveRoot>, RepairError> {
+        let mut extracted = BTreeMap::new();
+        for (root, plan) in &candidate.root_plan {
+            if let Some(binding) =
+                self.extract_root(root, plan, Some(&candidate.recovered_types), false)?
+            {
+                self.transient_roots.push(binding.value);
+                extracted.insert(root.clone(), binding);
+            }
+        }
+        if !extracted.is_empty() {
+            let types = candidate.recovered_types.keys().copied().collect();
+            let schemes = compiled
+                .core
+                .defs
+                .iter()
+                .map(|d| (d.id.clone(), d.scheme.clone()))
+                .collect();
+            if let Some(condition) = obstacles::scan_roots(self, &schemes, &types, &extracted)
+                .into_iter()
+                .next()
+            {
+                let (root, reason) = match condition {
+                    Condition::LiveClosureObstacle { root, reason, .. } => (root, reason),
+                    Condition::LiveValueObstacle {
+                        root, type_name, ..
+                    } => (root, format!("retains removed type {type_name}")),
+                    _ => unreachable!("heap scans only report live obstacles"),
+                };
+                let revision =
+                    &self.revisions[&extracted[&root].origin_revision.expect("extracted by eval")];
+                let span = revision.span;
+                let source = &self.snapshots[&revision.snapshot].files[&span.file_id].text;
+                return Err(RepairError::InvalidReplacement {
+                    root,
+                    diagnostic: Diagnostic::new(
+                        span,
+                        format!("extracted value is not portable across generations: {reason}"),
+                    )
+                    .with_inline_source(span.file_id, source),
+                });
+            }
+        }
+        Ok(extracted)
+    }
+
     pub fn repair(
         &mut self,
         action: RepairAction,
@@ -393,29 +600,45 @@ impl LiveSession {
                 }
             }
             ReplaceRoot {
-                root, module, expr, ..
+                root,
+                module,
+                expr,
+                extract,
+                extract_module,
+                bind,
+                ..
             } => {
                 if !self.roots.contains_key(&root) {
                     return Err(RepairError::UnknownRoot(root));
                 }
-                let file = candidate.sources.len() as u32;
-                let parsed = (|| {
-                    let forms = lexer::read(file, &expr)?;
-                    if forms.len() != 1 {
-                        return Err(Diagnostic::new(
-                            Span::new(file, 0, expr.len()),
-                            "eval requires one expression",
-                        ));
-                    }
-                    Ok(())
-                })();
-                parsed.map_err(|diagnostic| RepairError::InvalidReplacement {
+                let invalid = |diagnostic| RepairError::InvalidReplacement {
                     root: root.clone(),
                     diagnostic,
-                })?;
-                candidate
-                    .root_plan
-                    .insert(root, RootPlan::Replace { module, expr });
+                };
+                let file = candidate.sources.len() as u32;
+                expression_span(file, &expr)
+                    .map_err(|d| invalid(d.with_inline_source(file, &expr)))?;
+                if let Some(name) = &bind {
+                    if !is_binding_name(name) {
+                        return Err(invalid(
+                            Diagnostic::new(
+                                Span::new(file, 0, name.len()),
+                                "bind must be a simple identifier",
+                            )
+                            .with_inline_source(file, name),
+                        ));
+                    }
+                }
+                candidate.root_plan.insert(
+                    root,
+                    RootPlan::Replace {
+                        module,
+                        expr,
+                        extract,
+                        extract_module,
+                        bind,
+                    },
+                );
             }
             ReleaseRoot { root, .. } => {
                 if !self.roots.contains_key(&root) {
@@ -482,9 +705,7 @@ impl LiveSession {
             analysis::analyze(self, &candidate.sources, &skipped);
         candidate.conditions = conditions.clone();
         candidate.recovered_types = recovered_types;
-        if let Some(compiled) = &prepared {
-            self.check_replacements(&candidate, compiled)?;
-        }
+        self.check_replacements(&candidate, prepared.as_ref())?;
         if committing {
             if !conditions.is_empty() {
                 return Err(RepairError::ConditionsRemain {
@@ -494,6 +715,7 @@ impl LiveSession {
             }
             let compiled = prepared.expect("condition-free candidate has verified Core");
             let mut staged = self.clone();
+            let mut extracted = staged.extract_roots(&candidate, &compiled)?;
             // Preserve old roots as GC roots during constant initialization. They are
             // removed from expression scope only after the generation is staged.
             let published = staged
@@ -507,22 +729,12 @@ impl LiveSession {
             for (root, plan) in &candidate.root_plan {
                 match plan {
                     RootPlan::Release => released_roots.push(root.clone()),
-                    RootPlan::Replace { module, expr } => {
+                    RootPlan::Replace { module, expr, .. } => {
                         let result = staged
-                            .eval(module.as_deref(), expr, None)
+                            .construct(module.as_deref(), expr, extracted.remove(root), false)
                             .map_err(RepairError::RuntimeTrap)?;
-                        replacements.insert(
-                            root.clone(),
-                            LiveRoot {
-                                name: root.clone(),
-                                value: result.value,
-                                ty: result.ty,
-                                created_gen: staged.active_gen.id,
-                                origin_revision: Some(result.revision),
-                            },
-                        );
-                        // Protect earlier replacement values from GC while later ones run.
-                        staged.transient_roots = replacements.values().map(|r| r.value).collect();
+                        staged.transient_roots.push(result.value);
+                        replacements.insert(root.clone(), eval_root(root, result));
                     }
                 }
             }

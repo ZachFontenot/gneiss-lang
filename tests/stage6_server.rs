@@ -1151,3 +1151,127 @@ fn cached_self_hosted_eval_preserves_macros_root_shadowing_and_invalidation() {
     let r5 = Response::parse(protocol::handle(&mut session, r#"(req 6 eval (expr "(f 5)"))"#).0);
     assert_eq!(string(r5.field("value")), "25");
 }
+
+#[test]
+fn l11_wire_inspects_pinned_closure_wrapper_and_global_across_edits() {
+    let mut process = Process::spawn(&["--stdio", "--frontend", "seed"]);
+    let mut wire = process.wire();
+    wire.ok(r#"define-form (module "user") (source "(define (correct offset x) (+ offset x))")"#);
+    for (name, expr) in [
+        ("pinned", "(correct 102)"),
+        ("wrapper", "(fn [x] (correct 102 x))"),
+        ("fn_ref", "correct"),
+    ] {
+        wire.ok(&format!(
+            "eval (expr {}) (bind-root {})",
+            quote(expr),
+            quote(name)
+        ));
+    }
+    let mut original = None;
+    for status in ["current", "pinned-older"] {
+        let reference = wire.ok(r#"inspect-root (root "fn_ref")"#);
+        assert_eq!(reference.field("kind").atom(), Some("global"));
+        assert_eq!(string(reference.field("def")), "user.correct");
+        let active_revision = string(reference.field("revision"));
+        let original_revision = original.get_or_insert_with(|| active_revision.to_owned());
+        assert_eq!(original_revision == active_revision, status == "current");
+
+        let pinned = wire.ok(r#"inspect-root (root "pinned")"#);
+        assert_eq!(pinned.field("kind").atom(), Some("closure"));
+        assert_eq!(string(pinned.field("revision")), original_revision);
+        assert_eq!(pinned.field("code-status").atom(), Some(status));
+        assert_eq!(string(pinned.field("active-revision")), active_revision);
+        assert!(list(pinned.field("calls-globals")).is_empty());
+
+        let wrapper = wire.ok(r#"inspect-root (root "wrapper")"#);
+        assert_eq!(wrapper.field("code-status").atom(), Some("anonymous"));
+        assert_eq!(wrapper.field("active-revision").atom(), Some("nil"));
+        assert_eq!(
+            list(wrapper.field("calls-globals"))
+                .iter()
+                .map(string)
+                .collect::<Vec<_>>(),
+            ["user.correct"]
+        );
+        if status == "current" {
+            wire.ok(r#"define-form (module "user") (source "(define (correct offset x) (- offset x))")"#)
+                .contains("published");
+        }
+    }
+    wire.ok(r#"release-root (root "fn_ref")"#);
+    wire.ok(r#"release-root (root "wrapper")"#);
+    wire.ok(r#"undefine (module "user") (name "correct")"#)
+        .contains("published");
+    let removed = wire.ok(r#"inspect-root (root "pinned")"#);
+    assert_eq!(removed.field("code-status").atom(), Some("pinned-removed"));
+    assert_eq!(removed.field("active-revision").atom(), Some("nil"));
+    assert_eq!(string(removed.field("revision")), original.unwrap());
+    assert!(list(removed.field("calls-globals")).is_empty());
+    wire.ok("shutdown");
+    process.finish();
+}
+
+#[test]
+fn l12_wire_migrates_record_with_explicit_extract_module_and_binding() {
+    let mut process = Process::spawn(&["--stdio", "--frontend", "seed"]);
+    let mut wire = process.wire();
+    // The projection is private to its module. The construct expression can
+    // only use the record constructor in app and the explicitly chosen binding.
+    let app = "(module app) (export box-n) (define-record Box [n : Int])";
+    let project = "(module project) (import app as a) (define (project b) (a.box-n b))";
+    wire.ok(&format!(
+        "load-project (sources ((\"app\" {}) (\"project\" {})))",
+        quote(app),
+        quote(project)
+    ));
+    wire.ok(r#"eval (module "app") (expr "(Box 42)") (bind-root "b")"#);
+    let candidate = wire.ok(
+        r#"define-form (module "app") (source "(define-record Box [n : Int] [label : String])")"#,
+    );
+    let guard = format!(
+        "(candidate {}) (expected-gen {})",
+        candidate.number("candidate"),
+        candidate.number("base-gen")
+    );
+    let construct = r#"(Box projected "migrated")"#;
+    let replace = |extract: &str, expr: &str| {
+        format!(
+            r#"repair-replace-root {guard} (root "b") (module "app") (extract-module "project") (extract {}) (bind "projected") (expr {})"#,
+            quote(extract),
+            quote(expr)
+        )
+    };
+    // Both expressions use the same virtual file ID. Location must resolve
+    // against the individual source that produced the diagnostic.
+    for (extract, expr, start, line, col) in [
+        ("(+\n   true 1)", construct, 6, 2, 4),
+        ("(project b)", "(+\n\n true 1)", 5, 3, 2),
+    ] {
+        let response = wire.request(&replace(extract, expr));
+        assert!(response
+            .error("invalid-replacement")
+            .contains("1st argument to `+` has the wrong type"));
+        assert_eq!(
+            (response.number("start"), response.number("end")),
+            (start, start + 4)
+        );
+        let location = response.field("location");
+        assert_eq!(number(find(location, "line").unwrap()), line);
+        assert_eq!(number(find(location, "col").unwrap()), col);
+    }
+    wire.ok(&replace("(project b)", construct));
+    wire.ok(&format!("repair-retry {guard}"))
+        .contains("committed");
+    let migrated = wire.ok(r#"inspect-root (root "b")"#);
+    assert_eq!(string(migrated.field("ctor-name")), "Box");
+    assert_eq!(
+        list(migrated.field("fields"))
+            .iter()
+            .map(|field| string(find(field, "summary").unwrap()))
+            .collect::<Vec<_>>(),
+        ["42", "\"migrated\""]
+    );
+    wire.ok("shutdown");
+    process.finish();
+}
