@@ -800,3 +800,72 @@ fn rejects_polymorphic_expansive_let_and_def_and_accepts_non_expansive_values() 
     };
     verify(&good_let).expect("constructor application of values is non-expansive");
 }
+
+#[test]
+fn verify_def_enforces_same_trust_boundary_as_full_verify() {
+    let base = CoreProgram {
+        types: prims::prelude_types(),
+        defs: vec![CoreDef {
+            id: DefId("base.x".into()),
+            scheme: TypeScheme::mono(int()),
+            body: lit(1),
+            deps: vec![],
+            span: span(),
+        }],
+    };
+    verify(&base).unwrap();
+
+    // Duplicate DefId rejected with exact span and reason.
+    let dup_span = Span::new(1, 2, 6);
+    let dup = CoreDef {
+        id: DefId("base.x".into()),
+        scheme: TypeScheme::mono(int()),
+        body: lit(2),
+        deps: vec![],
+        span: dup_span,
+    };
+    let err = gneiss::core::verify::verify_def(&base, &dup).unwrap_err();
+    assert!(err.message.contains("duplicate Core DefId"), "{}", err.message);
+    assert_eq!(err.span, dup_span);
+
+    // Self-referential non-Lam rejected.
+    let cyc_span = Span::new(1, 10, 15);
+    let cyc = CoreDef {
+        id: DefId("base.loop".into()),
+        scheme: TypeScheme::mono(int()),
+        body: CoreExpr::Global {
+            id: DefId("base.loop".into()),
+            ty_args: vec![],
+            span: cyc_span,
+        },
+        deps: vec![DepRef::Def {
+            id: DefId("base.loop".into()),
+            expected_scheme: TypeScheme::mono(int()),
+        }],
+        span: cyc_span,
+    };
+    let err = gneiss::core::verify::verify_def(&base, &cyc).unwrap_err();
+    assert!(
+        err.message.contains("cyclic Core top-level definition must be a Lam"),
+        "{}",
+        err.message
+    );
+    assert_eq!(err.span, cyc_span);
+
+    // Valid def referencing base.x succeeds.
+    let ok_def = CoreDef {
+        id: DefId("base.y".into()),
+        scheme: TypeScheme::mono(int()),
+        body: CoreExpr::Global {
+            id: DefId("base.x".into()),
+            ty_args: vec![],
+            span: span(),
+        },
+        deps: vec![DepRef::Def {
+            id: DefId("base.x".into()),
+            expected_scheme: TypeScheme::mono(int()),
+        }],
+        span: span(),
+    };
+    gneiss::core::verify::verify_def(&base, &ok_def).unwrap();
+}

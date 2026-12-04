@@ -13,7 +13,12 @@
 (import gneiss.list as list)
 (import gneiss.option as option)
 (import gneiss.result as result)
-(export infer infer-with-globals)
+(export
+  infer
+  infer-with-globals
+  PreparedInfer
+  prepare-infer-eval
+  infer-prepared-eval)
 
 (define-type Target
   (TargetLocal Int)
@@ -2046,6 +2051,128 @@
   diag.RichDiagnostic
   core.CoreProgram)
 (define (infer program) (infer-with-globals program str-map-empty))
+(define-record PreparedInfer
+  [owner : String]
+  [types : StrMap core.CoreTypeDecl]
+  [type-names : StrMap resolve.TypeEntry]
+  [env : Env]
+  [globals : StrMap core.TypeScheme]
+  [next-ty : Int])
+(decl
+  prepare-infer-eval
+  :
+  String
+  ->
+  StrMap
+  resolve.ValueRef
+  ->
+  StrMap
+  resolve.TypeEntry
+  ->
+  [core.CoreTypeDecl]
+  ->
+  StrMap
+  core.TypeScheme
+  ->
+  PreparedInfer)
+(define (prepare-infer-eval owner values type-names type-decls globals)
+  (let [types (vec-fold
+                (fn [types declaration]
+                  (str-map-insert
+                    (core.core-type-decl-id declaration)
+                    declaration
+                    types))
+                str-map-empty
+                type-decls)
+        source (resolve.ResolvedModule owner [] values type-names)
+        env (module-env source globals types str-map-empty)
+        next-ty (initial-next-ty globals type-decls)]
+    (PreparedInfer owner types type-names env globals next-ty)))
+(decl
+  infer-prepared-eval
+  :
+  PreparedInfer
+  ->
+  ast.Expr
+  ->
+  StrMap
+  core.TypeScheme
+  ->
+  Result
+  diag.RichDiagnostic
+  core.CoreProgram)
+(define (infer-prepared-eval prepared expr roots)
+  (let [owner (prepared-infer-owner prepared)
+        types (prepared-infer-types prepared)
+        base-env (prepared-infer-env prepared)
+        (Pair env-globals known) (vec-fold
+                                   (fn [acc entry]
+                                     (let [(Pair env-globals known) acc
+                                           (Pair name scheme) entry
+                                           id (str-concat "$root." name)]
+                                       (Pair
+                                         (str-map-insert
+                                           name
+                                           (Binding
+                                             (TargetGlobal id)
+                                             scheme
+                                             None)
+                                           env-globals)
+                                         (str-map-insert id scheme known))))
+                                   (Pair
+                                     (env-globals base-env)
+                                     (prepared-infer-globals prepared))
+                                   (str-map-entries roots))
+        env (Env env-globals str-map-empty)
+        base-next (prepared-infer-next-ty prepared)
+        next-ty (if (int= (str-map-len roots) 0)
+                  base-next
+                  (let [root-next (initial-next-ty roots [])]
+                    (if (int> root-next base-next)
+                      root-next
+                      base-next)))
+        state (State
+                (uf.Uf next-ty int-map-empty)
+                0
+                int-map-empty
+                list.Nil
+                types
+                (prepared-infer-type-names prepared)
+                int-map-empty)
+        eval-def (ast.Definition "$eval" None expr (ast.expr-span expr) None)]
+    (result.map
+      (fn [pair]
+        (let [(Pair (Pair _ groups) _) pair
+              (Pair known output) (vec-fold
+                                    (fn [acc group]
+                                      (vec-fold
+                                        (fn [acc item]
+                                          (let [(Pair known output) acc]
+                                            (match (item-target item)
+                                              [(TargetGlobal id)
+                                                (Pair
+                                                  (str-map-insert
+                                                    id
+                                                    (item-scheme item)
+                                                    known)
+                                                  (vec.builder-push
+                                                    (core.CoreDef
+                                                      id
+                                                      (item-scheme item)
+                                                      (item-body item)
+                                                      []
+                                                      (item-span item))
+                                                    output))]
+                                              [_
+                                                (panic "non-global module item")])))
+                                        acc
+                                        (group-items group)))
+                                    (Pair known vec.builder-empty)
+                                    groups)]
+          (core.CoreProgram
+            []
+            (vec-map (deps-def types known) (vec.builder-finish output)))))
+      (definitions [eval-def] env str-map-empty (Some owner) false state))))
 (decl
   infer-with-globals
   :

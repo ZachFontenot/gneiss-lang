@@ -16,11 +16,17 @@
 (import gneiss.result as result)
 (export
   handle
+  handle-project-cached
+  prepare-eval-from-sources
+  prepare-eval-from-cache
+  run-prepared-eval
   compile-project
   compile-eval
   recover-project
   EvalRequest
-  Recovery)
+  Recovery
+  ResolvedCache
+  PreparedEval)
 
 (define-record EvalRequest
   [owner : String]
@@ -573,8 +579,30 @@
           (sexp.tag "pattern-binders" [(group (vec.builder-finish binders))])]))
     (result.map-err diag.from-diagnostic (metadata resolved))))
 
+(define-record ResolvedCache
+  [scopes : StrMap resolve.ResolvedModule]
+  [macros : StrMap expand.MacroEnv])
+(define-record PreparedEval
+  [macros : expand.MacroEnv]
+  [type-decls : [core.CoreTypeDecl]]
+  [infer : infer.PreparedInfer])
+(define-record PrepareEvalRequest
+  [owner : String]
+  [values : StrMap resolve.ValueRef]
+  [types : StrMap resolve.TypeEntry]
+  [type-decls : [core.CoreTypeDecl]]
+  [globals : StrMap core.TypeScheme]
+  [sources : StrMap String])
+(define (resolved-cache-from resolved)
+  (ResolvedCache
+    (vec-fold
+      (fn [out scope]
+        (str-map-insert (resolve.resolved-module-name scope) scope out))
+      str-map-empty
+      (resolve.resolved-program-modules resolved))
+    (resolve.resolved-program-macros resolved)))
 (decl
-  compile-project-entry
+  compile-project-entry-cached
   :
   Bool
   ->
@@ -585,14 +613,15 @@
   ->
   Result
   diag.RichDiagnostic
-  sexp.Doc)
-(define (compile-project-entry include-metadata entry sources)
+  (Pair sexp.Doc ResolvedCache))
+(define (compile-project-entry-cached include-metadata entry sources)
   (let [(Pair files loaded) (resolve.resolve-sources sources)]
     (result.and-then
       (fn [loaded-program]
         (let [resolved (resolve.resolved-program-with-entry
                          entry
-                         loaded-program)]
+                         loaded-program)
+              cache (resolved-cache-from resolved)]
           (result.and-then
             (fn [program]
               (let [base [(sexp.tag "entry" [(sexp.string entry)])
@@ -614,9 +643,10 @@
                                   (int-map-entries files)))])]]
                 (if include-metadata
                   (result.map
-                    (fn [extra] (sexp.tag "ok" (vec-concat base extra)))
+                    (fn [extra]
+                      (Pair (sexp.tag "ok" (vec-concat base extra)) cache))
                     (project-metadata-fields resolved))
-                  (Ok (sexp.tag "ok" base)))))
+                  (Ok (Pair (sexp.tag "ok" base) cache)))))
             (result.map-err
               (fn [error]
                 (diag.with-origins
@@ -626,25 +656,42 @@
                   error))
               (infer.infer resolved)))))
       (result.map-err (resolve.enrich-error files) loaded))))
+(decl
+  compile-project-entry
+  :
+  Bool
+  ->
+  String
+  ->
+  StrMap
+  String
+  ->
+  Result
+  diag.RichDiagnostic
+  sexp.Doc)
+(define (compile-project-entry include-metadata entry sources)
+  (result.map
+    (fn [pair]
+      (let [(Pair doc _) pair]
+        doc))
+    (compile-project-entry-cached include-metadata entry sources)))
 (decl compile-project : StrMap String -> Result diag.RichDiagnostic sexp.Doc)
 (define (compile-project sources) (compile-project-entry true "" sources))
 
-(define-record EvalContext
-  [macros : expand.MacroEnv]
-  [scope : resolve.ResolvedModule])
-(define (eval-context request)
+(define (prepare-eval-with-cache cached request)
+  (define owner-name (prepare-eval-request-owner request))
   (define base
     (resolve.ResolvedModule
-      (eval-request-owner request)
+      owner-name
       []
-      (eval-request-values request)
-      (eval-request-types request)))
+      (prepare-eval-request-values request)
+      (prepare-eval-request-types request)))
   (define known-types
     (vec-fold
       (fn [out declaration]
         (str-map-insert (core.core-type-decl-id declaration) true out))
       str-map-empty
-      (eval-request-type-decls request)))
+      (prepare-eval-request-type-decls request)))
   (define (finish env owner scopes)
     (let [owner (resolve.definition-site-scope owner scopes)
           values (vec-fold
@@ -666,54 +713,49 @@
                            out)))
                      str-map-empty
                      (str-map-entries (resolve.resolved-module-values owner)))
-                   (str-map-entries (eval-request-values request)))
+                   (str-map-entries (prepare-eval-request-values request)))
           types (vec-fold
                   (fn [out entry]
                     (let [(Pair name value) entry]
                       (str-map-insert name value out)))
                   (resolve.resolved-module-types owner)
-                  (str-map-entries (eval-request-types request)))
+                  (str-map-entries (prepare-eval-request-types request)))
            ; Runtime names shadow macros in the active expression environment.
           bindings (vec-fold
                      (fn [out entry]
                        (let [(Pair name _) entry]
                          (str-map-remove name out)))
                      (expand.macro-env-bindings env)
-                     (str-map-entries values))
-          bindings (vec-fold
-                     (fn [out entry]
-                       (let [(Pair name _) entry]
-                         (str-map-remove name out)))
-                     bindings
-                     (str-map-entries (eval-request-roots request)))]
+                     (str-map-entries values))]
       (Ok
-        (EvalContext
+        (PreparedEval
           (expand.macro-env-with-bindings bindings env)
-          (resolve.ResolvedModule (eval-request-owner request) [] values types)))))
-  (if (int= (str-map-len (eval-request-sources request)) 0)
-    (finish expand.prelude-macros base str-map-empty)
-    (let [(Pair _ loaded) (resolve.resolve-sources
-                            (eval-request-sources request))]
-      (result.and-then
-        (fn [resolved]
-          (let [scopes (vec-fold
-                         (fn [out scope]
-                           (str-map-insert
-                             (resolve.resolved-module-name scope)
-                             scope
-                             out))
-                         str-map-empty
-                         (resolve.resolved-program-modules resolved))
-                owner (match (str-map-get (eval-request-owner request) scopes)
-                        [None base]
-                        [(Some owner) owner])
-                macros (match (str-map-get
-                                (eval-request-owner request)
-                                (resolve.resolved-program-macros resolved))
-                         [None expand.prelude-macros]
-                         [(Some macros) macros])]
-            (finish macros owner scopes)))
-        (result.map-err diag.from-diagnostic loaded)))))
+          (prepare-eval-request-type-decls request)
+          (infer.prepare-infer-eval
+            owner-name
+            values
+            types
+            (prepare-eval-request-type-decls request)
+            (prepare-eval-request-globals request))))))
+  (define (from-cache cache)
+    (let [scopes (resolved-cache-scopes cache)
+          owner (match (str-map-get owner-name scopes)
+                  [None base]
+                  [(Some owner) owner])
+          macros (match (str-map-get owner-name (resolved-cache-macros cache))
+                   [None expand.prelude-macros]
+                   [(Some macros) macros])]
+      (finish macros owner scopes)))
+  (match cached
+    [(Some cache) (from-cache cache)]
+    [None
+      (if (int= (str-map-len (prepare-eval-request-sources request)) 0)
+        (finish expand.prelude-macros base str-map-empty)
+        (let [(Pair _ loaded) (resolve.resolve-sources
+                                (prepare-eval-request-sources request))]
+          (result.and-then
+            (fn [resolved] (from-cache (resolved-cache-from resolved)))
+            (result.map-err diag.from-diagnostic loaded))))]))
 (define (eval-diagnostic origins error)
   (let [location (diag.rich-diagnostic-span error)
         key (str.join
@@ -726,56 +768,53 @@
         [None []]
         [(Some origins) (syntax.origin-notes origins)])
       error)))
+(define (eval-prepared include-types prepared expr-text file-id roots)
+  (let [env (prepared-eval-macros prepared)
+        macros (if (int= (str-map-len roots) 0)
+                 env
+                 (let [bindings (vec-fold
+                                  (fn [out entry]
+                                    (let [(Pair name _) entry]
+                                      (str-map-remove name out)))
+                                  (expand.macro-env-bindings env)
+                                  (str-map-entries roots))]
+                   (expand.macro-env-with-bindings bindings env)))]
+    (result.and-then
+      (fn [expanded]
+        (let [(Pair expr origins) expanded]
+          (result.map
+            (fn [program]
+              (if include-types
+                (core.CoreProgram
+                  (prepared-eval-type-decls prepared)
+                  (core.core-program-defs program))
+                program))
+            (result.map-err
+              (eval-diagnostic origins)
+              (infer.infer-prepared-eval
+                (prepared-eval-infer prepared)
+                expr
+                roots)))))
+      (expanded-eval macros file-id expr-text))))
 (decl compile-eval : EvalRequest -> Result diag.RichDiagnostic core.CoreProgram)
 (define (compile-eval request)
   (result.and-then
-    (fn [context]
-      (result.and-then
-        (fn [expanded]
-          (let [(Pair expr origins) expanded
-                owner (eval-context-scope context)
-                (Pair values globals) (vec-fold
-                                        (fn [state entry]
-                                          (let [(Pair values globals) state
-                                                (Pair name scheme) entry
-                                                id (str-concat "$root." name)]
-                                            (Pair
-                                              (str-map-insert
-                                                name
-                                                (resolve.ValGlobal id)
-                                                values)
-                                              (str-map-insert id scheme globals))))
-                                        (Pair
-                                          (resolve.resolved-module-values owner)
-                                          (eval-request-globals request))
-                                        (str-map-entries
-                                          (eval-request-roots request)))
-                scope (resolve.ResolvedModule
-                        (eval-request-owner request)
-                        [(ast.Definition
-                           "$eval"
-                           None
-                           expr
-                           (ast.expr-span expr)
-                           None)]
-                        values
-                        (resolve.resolved-module-types owner))]
-            (result.map-err
-              (eval-diagnostic origins)
-              (infer.infer-with-globals
-                (resolve.ResolvedProgram
-                  [scope]
-                  (eval-request-type-decls request)
-                  ""
-                  int-map-empty
-                  origins
-                  str-map-empty)
-                globals))))
-        (expanded-eval
-          (eval-context-macros context)
-          (eval-request-file-id request)
-          (eval-request-expr request))))
-    (eval-context request)))
+    (fn [prepared]
+      (eval-prepared
+        true
+        prepared
+        (eval-request-expr request)
+        (eval-request-file-id request)
+        (eval-request-roots request)))
+    (prepare-eval-with-cache
+      None
+      (PrepareEvalRequest
+        (eval-request-owner request)
+        (eval-request-values request)
+        (eval-request-types request)
+        (eval-request-type-decls request)
+        (eval-request-globals request)
+        (eval-request-sources request)))))
 
 (define (definition-id scope def)
   (str-concat
@@ -1331,23 +1370,177 @@
                 (reader.sexp-span request)
                 "unknown compiler service operation")))]))
     (result.map-err diag.from-diagnostic (decode-fields request))))
+(define (parse-single-request text)
+  (result.and-then
+    (fn [forms]
+      (if (int= (vec-len forms) 1)
+        (Ok (vec-get 0 forms))
+        (Err
+          (diag.with-title
+            "INVALID REQUEST"
+            (diag.diagnostic
+              (span.Span 0 0 (str-byte-len text))
+              "expected one compiler service request")))))
+    (result.map-err diag.from-diagnostic (reader.read 0 text))))
+(define (format-response response)
+  (sexp.format-doc
+    (match response
+      [(Ok doc) doc]
+      [(Err error) (sexp.tag "err" [(rich-doc error)])])))
+(define (decode-prepare-eval request fields)
+  (result.and-then
+    (fn [owner]
+      (result.and-then
+        (fn [values]
+          (result.and-then
+            (fn [types]
+              (result.and-then
+                (fn [decls]
+                  (result.and-then
+                    (fn [globals]
+                      (result.map
+                        (PrepareEvalRequest owner values types decls globals)
+                        (match (str-map-get "sources" fields)
+                          [None (Ok str-map-empty)]
+                          [(Some node) (decode-map sexp.decode-string node)])))
+                    (field
+                      request
+                      fields
+                      "globals"
+                      (decode-map sexp.decode-scheme))))
+                (field
+                  request
+                  fields
+                  "type-decls"
+                  (fn [node]
+                    (result.and-then
+                      (sexp.collect sexp.decode-type-decl)
+                      (sexp.decode-list node))))))
+            (field request fields "types" (decode-map decode-type-entry))))
+        (field request fields "values" (decode-map decode-value))))
+    (field request fields "module" sexp.decode-string)))
 (decl handle : String -> String)
 (define (handle text)
-  (let [response (result.and-then
-                   (fn [forms]
-                     (if (int= (vec-len forms) 1)
-                       (dispatch (vec-get 0 forms))
-                       (Err
-                         (diag.with-title
-                           "INVALID REQUEST"
-                           (diag.diagnostic
-                             (span.Span 0 0 (str-byte-len text))
-                             "expected one compiler service request")))))
-                   (result.map-err diag.from-diagnostic (reader.read 0 text)))]
-    (sexp.format-doc
-      (match response
-        [(Ok doc) doc]
-        [(Err error) (sexp.tag "err" [(rich-doc error)])]))))
+  (format-response (result.and-then dispatch (parse-single-request text))))
+(decl handle-project-cached : String -> Pair String (Option ResolvedCache))
+(define (handle-project-cached text)
+  (let [outcome (result.and-then
+                  (fn [request]
+                    (result.and-then
+                      (fn [fields]
+                        (if (str= (form-kind request) "compile-project")
+                          (result.and-then
+                            (fn [entry]
+                              (result.and-then
+                                (compile-project-entry-cached true entry)
+                                (result.map-err
+                                  diag.from-diagnostic
+                                  (field
+                                    request
+                                    fields
+                                    "sources"
+                                    (decode-map sexp.decode-string)))))
+                            (result.map-err
+                              diag.from-diagnostic
+                              (match (str-map-get "entry" fields)
+                                [None (Ok "")]
+                                [(Some node) (sexp.decode-string node)])))
+                          (Err
+                            (diag.with-title
+                              "INVALID REQUEST"
+                              (diag.diagnostic
+                                (reader.sexp-span request)
+                                "expected compile-project request")))))
+                      (result.map-err
+                        diag.from-diagnostic
+                        (decode-fields request))))
+                  (parse-single-request text))]
+    (match outcome
+      [(Ok (Pair doc cache)) (Pair (sexp.format-doc doc) (Some cache))]
+      [(Err error)
+        (Pair (sexp.format-doc (sexp.tag "err" [(rich-doc error)])) None)])))
+(define (prepare-eval-request cached text)
+  (let [outcome (result.and-then
+                  (fn [request]
+                    (result.and-then
+                      (fn [fields]
+                        (if (str= (form-kind request) "prepare-eval")
+                          (result.and-then
+                            (prepare-eval-with-cache cached)
+                            (result.map-err
+                              diag.from-diagnostic
+                              (decode-prepare-eval request fields)))
+                          (Err
+                            (diag.with-title
+                              "INVALID REQUEST"
+                              (diag.diagnostic
+                                (reader.sexp-span request)
+                                "expected prepare-eval request")))))
+                      (result.map-err
+                        diag.from-diagnostic
+                        (decode-fields request))))
+                  (parse-single-request text))]
+    (match outcome
+      [(Ok prepared) (Pair "(ok)" (Some prepared))]
+      [(Err error)
+        (Pair (sexp.format-doc (sexp.tag "err" [(rich-doc error)])) None)])))
+(decl prepare-eval-from-sources : String -> Pair String (Option PreparedEval))
+(define (prepare-eval-from-sources text) (prepare-eval-request None text))
+(decl
+  prepare-eval-from-cache
+  :
+  ResolvedCache
+  ->
+  String
+  ->
+  Pair
+  String
+  (Option PreparedEval))
+(define (prepare-eval-from-cache cache text)
+  (prepare-eval-request (Some cache) text))
+(decl run-prepared-eval : PreparedEval -> String -> String)
+(define (run-prepared-eval prepared text)
+  (format-response
+    (result.and-then
+      (fn [request]
+        (result.and-then
+          (fn [fields]
+            (if (str= (form-kind request) "eval-expr")
+              (result.and-then
+                (fn [expr]
+                  (result.and-then
+                    (fn [file]
+                      (result.and-then
+                        (fn [roots]
+                          (result.map
+                            (fn [program]
+                              (sexp.tag
+                                "ok"
+                                [(sexp.tag
+                                   "core"
+                                   [(sexp.Atom (sexp.format-core program))])]))
+                            (eval-prepared false prepared expr file roots)))
+                        (result.map-err
+                          diag.from-diagnostic
+                          (field
+                            request
+                            fields
+                            "roots"
+                            (decode-map sexp.decode-scheme)))))
+                    (result.map-err
+                      diag.from-diagnostic
+                      (field request fields "file-id" sexp.decode-int))))
+                (result.map-err
+                  diag.from-diagnostic
+                  (field request fields "expr" sexp.decode-string)))
+              (Err
+                (diag.with-title
+                  "INVALID REQUEST"
+                  (diag.diagnostic
+                    (reader.sexp-span request)
+                    "expected eval-expr request")))))
+          (result.map-err diag.from-diagnostic (decode-fields request))))
+      (parse-single-request text))))
 
 (define (expanded-eval env file source)
   (result.and-then

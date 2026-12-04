@@ -651,9 +651,7 @@ impl LiveSession {
         }
         def.deps
             .retain(|dep| !matches!(dep, DepRef::Def { id, .. } if root_ids.contains_key(id)));
-        let mut checked = self.core.clone();
-        checked.defs.push(def.clone());
-        verify::verify(&checked)?;
+        verify::verify_def(&self.core, &def)?;
         if check_only {
             return Ok(EvalOutput {
                 value: Value::Unit,
@@ -664,10 +662,10 @@ impl LiveSession {
                 revision: RevisionId(0),
             });
         }
-        let revision = revision_ids(&checked)[&def.id];
+        let revision = revision_id_for_def(&def, &self.active_gen.revisions);
         let mut vm = self.vm.clone();
         let (entry_code, code_ids) = compile::compile_live_verified(
-            &checked,
+            &self.core,
             &def,
             revision,
             None,

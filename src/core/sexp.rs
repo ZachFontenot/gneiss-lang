@@ -240,23 +240,45 @@ impl Doc {
             }
         }
     }
+    fn render_compact(&self, out: &mut String) {
+        match self {
+            Self::Atom(s) => out.push_str(s),
+            Self::List(open, xs) => {
+                out.push(*open);
+                for (i, x) in xs.iter().enumerate() {
+                    if i > 0 {
+                        out.push(' ');
+                    }
+                    x.render_compact(out);
+                }
+                out.push(if *open == '(' { ')' } else { ']' });
+            }
+        }
+    }
+}
+fn type_decl_doc(t: &CoreTypeDecl) -> Doc {
+    let mut xs = vec![tid(t.id), string(&t.name), vars(&t.params), span(t.span)];
+    xs.extend(t.ctors.iter().map(|c| {
+        list(
+            "ctor",
+            vec![a(c.id.tag), string(&c.name), vector(&c.fields, ty)],
+        )
+    }));
+    list("type", xs)
+}
+pub fn format_scheme(s: &TypeScheme) -> String {
+    let mut out = String::new();
+    scheme(s).render_compact(&mut out);
+    out
+}
+pub fn format_type_decl(decl: &CoreTypeDecl) -> String {
+    let mut out = String::new();
+    type_decl_doc(decl).render_compact(&mut out);
+    out
 }
 /// Emit deterministic Core text, preserving declaration and dependency order.
 pub fn format_core(program: &CoreProgram) -> String {
-    let types = program
-        .types
-        .iter()
-        .map(|t| {
-            let mut xs = vec![tid(t.id), string(&t.name), vars(&t.params), span(t.span)];
-            xs.extend(t.ctors.iter().map(|c| {
-                list(
-                    "ctor",
-                    vec![a(c.id.tag), string(&c.name), vector(&c.fields, ty)],
-                )
-            }));
-            list("type", xs)
-        })
-        .collect();
+    let types = program.types.iter().map(type_decl_doc).collect();
     let defs = program
         .defs
         .iter()

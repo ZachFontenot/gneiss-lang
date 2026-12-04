@@ -688,8 +688,96 @@ fn recover_seed(
 pub struct SelfHostedFrontend {
     service: Rc<RefCell<WarmService>>,
 }
+struct CachedSources {
+    sources: BTreeMap<String, String>,
+    value: Value,
+}
+#[derive(PartialEq, Eq)]
+struct EvalCacheKey {
+    sources: BTreeMap<String, String>,
+    module: String,
+    values: BTreeMap<String, ValueRef>,
+    types: BTreeMap<String, (TypeId, usize)>,
+    type_decls: Vec<CoreTypeDecl>,
+    globals: BTreeMap<DefId, TypeScheme>,
+}
+impl EvalCacheKey {
+    fn matches(&self, req: &EvalRequest<'_>) -> bool {
+        self.module == req.module
+            && self.sources == *req.sources
+            && self.values == req.module_scope.values
+            && self.types == req.module_scope.types
+            && self.type_decls == req.type_decls
+            && self.globals == *req.globals
+    }
+    fn from_request(req: &EvalRequest<'_>) -> Self {
+        Self {
+            sources: req.sources.clone(),
+            module: req.module.to_owned(),
+            values: req.module_scope.values.clone(),
+            types: req.module_scope.types.clone(),
+            type_decls: req.type_decls.to_vec(),
+            globals: req.globals.clone(),
+        }
+    }
+}
+struct CachedEval {
+    key: EvalCacheKey,
+    value: Value,
+}
 struct WarmService {
     vm: Vm,
+    cached_sources: Option<CachedSources>,
+    cached_eval: Option<CachedEval>,
+}
+impl WarmService {
+    fn sync_live_roots(&mut self) {
+        let mut roots = Vec::with_capacity(2);
+        if let Some(cached) = &self.cached_sources {
+            roots.push(cached.value);
+        }
+        if let Some(cached) = &self.cached_eval {
+            roots.push(cached.value);
+        }
+        self.vm.set_live_roots(roots);
+    }
+    fn unpack_string(vm: &Vm, value: Value) -> Result<String> {
+        match value {
+            Value::Heap(id) => match vm.heap.get_opt(id) {
+                Some(Object::String(text)) => Ok(text.clone()),
+                _ => Err(invalid()),
+            },
+            _ => Err(invalid()),
+        }
+    }
+    fn unpack_string_option(vm: &Vm, value: Value) -> Result<(String, Option<Value>)> {
+        let fields = match value {
+            Value::Heap(id) => match vm.heap.get_opt(id) {
+                Some(Object::Adt(ctor, fields))
+                    if ctor.ty == crate::vm::prims::PAIR && ctor.tag == 0 && fields.len() == 2 =>
+                {
+                    fields
+                }
+                _ => return Err(invalid()),
+            },
+            _ => return Err(invalid()),
+        };
+        let text = Self::unpack_string(vm, fields[0])?;
+        let cached = match fields[1] {
+            Value::Heap(id) => match vm.heap.get_opt(id) {
+                Some(Object::Adt(ctor, opt_fields)) if ctor.ty == crate::vm::prims::OPTION => {
+                    match (ctor.tag, opt_fields.as_slice()) {
+                        (0, []) => None,
+                        (1, [inner]) => Some(*inner),
+                        _ => return Err(invalid()),
+                    }
+                }
+                _ => return Err(invalid()),
+            },
+            _ => return Err(invalid()),
+        };
+        Ok((text, cached))
+    }
 }
 impl SelfHostedFrontend {
     pub fn new(sysroot: &Sysroot, no_cache: bool) -> Result<Self> {
@@ -714,11 +802,16 @@ impl SelfHostedFrontend {
         vm.initialize()
             .map_err(|t| Diagnostic::new(t.span, t.message))?;
         Ok(Self {
-            service: Rc::new(RefCell::new(WarmService { vm })),
+            service: Rc::new(RefCell::new(WarmService {
+                vm,
+                cached_sources: None,
+                cached_eval: None,
+            })),
         })
     }
     fn request(&self, text: &str) -> Result<String> {
         let mut service = self.service.borrow_mut();
+        service.sync_live_roots();
         let vm = &mut service.vm;
         vm.fuel = Some(2_000_000_000);
         let result = (|| {
@@ -729,15 +822,202 @@ impl SelfHostedFrontend {
             let value = vm
                 .call(function, input)
                 .map_err(|t| Diagnostic::new(t.span, t.message))?;
-            match value {
-                Value::Heap(id) => match vm.heap.get_opt(id) {
-                    Some(Object::String(text)) => Ok(text.clone()),
-                    _ => Err(invalid()),
-                },
-                _ => Err(invalid()),
-            }
+            WarmService::unpack_string(vm, value)
         })();
-        vm.collect(&[]);
+        service.vm.collect(&[]);
+        result
+    }
+    fn request_project_cached(
+        &self,
+        sources: &BTreeMap<String, String>,
+        text: &str,
+    ) -> Result<String> {
+        let mut service = self.service.borrow_mut();
+        service.sync_live_roots();
+        service.vm.fuel = Some(2_000_000_000);
+        let outcome = (|| {
+            let function = service
+                .vm
+                .global(&DefId(
+                    "gneiss.compiler.service.handle-project-cached".into(),
+                ))
+                .ok_or_else(invalid)?;
+            let input = service.vm.string(text);
+            let value = service
+                .vm
+                .call(function, input)
+                .map_err(|t| Diagnostic::new(t.span, t.message))?;
+            WarmService::unpack_string_option(&service.vm, value)
+        })();
+        let result = match outcome {
+            Ok((response_text, cached)) => {
+                if let Some(value) = cached {
+                    service.cached_sources = Some(CachedSources {
+                        sources: sources.clone(),
+                        value,
+                    });
+                    if service
+                        .cached_eval
+                        .as_ref()
+                        .is_some_and(|eval| eval.key.sources != *sources)
+                    {
+                        service.cached_eval = None;
+                    }
+                    service.sync_live_roots();
+                }
+                Ok(response_text)
+            }
+            Err(error) => Err(error),
+        };
+        service.vm.collect(&[]);
+        result
+    }
+    fn eval_cached(&self, req: &EvalRequest<'_>) -> Result<String> {
+        let mut service = self.service.borrow_mut();
+        service.sync_live_roots();
+        let prepared = if let Some(cached) = &service.cached_eval {
+            if cached.key.matches(req) {
+                Some(cached.value)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let prepared = match prepared {
+            Some(value) => value,
+            None => {
+                let values = req
+                    .module_scope
+                    .values
+                    .iter()
+                    .map(|(name, value)| {
+                        let value = match value {
+                            ValueRef::Global(id) => format!("(global {})", quote(&id.0)),
+                            ValueRef::Prim(op) => format!("(prim {})", quote(&op.0)),
+                            ValueRef::Ctor(id) => {
+                                format!("(ctor {} {})", quote(&format!("{:016x}", id.ty.0)), id.tag)
+                            }
+                        };
+                        format!("({} {value})", quote(name))
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let types = req
+                    .module_scope
+                    .types
+                    .iter()
+                    .map(|(name, (id, arity))| {
+                        format!(
+                            "({} ({} {arity}))",
+                            quote(name),
+                            quote(&format!("{:016x}", id.0))
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let decls = req
+                    .type_decls
+                    .iter()
+                    .map(sexp::format_type_decl)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let cached_sources = service
+                    .cached_sources
+                    .as_ref()
+                    .filter(|cached| cached.sources == *req.sources)
+                    .map(|cached| cached.value);
+                let prep_text = if cached_sources.is_some() {
+                    format!(
+                        "(prepare-eval (module {}) (values ({values})) (types ({types})) (type-decls ({decls})) (globals {}))",
+                        quote(req.module),
+                        schemes_doc(req.globals),
+                    )
+                } else {
+                    format!(
+                        "(prepare-eval (module {}) (values ({values})) (types ({types})) (type-decls ({decls})) (globals {}) (sources {}))",
+                        quote(req.module),
+                        schemes_doc(req.globals),
+                        sources_doc(req.sources),
+                    )
+                };
+                service.vm.fuel = Some(2_000_000_000);
+                let prep_result = (|| {
+                    let value = if let Some(cache_val) = cached_sources {
+                        let function = service
+                            .vm
+                            .global(&DefId(
+                                "gneiss.compiler.service.prepare-eval-from-cache".into(),
+                            ))
+                            .ok_or_else(invalid)?;
+                        let partial = service
+                            .vm
+                            .call(function, cache_val)
+                            .map_err(|t| Diagnostic::new(t.span, t.message))?;
+                        let input = service.vm.string(&prep_text);
+                        service
+                            .vm
+                            .call(partial, input)
+                            .map_err(|t| Diagnostic::new(t.span, t.message))?
+                    } else {
+                        let function = service
+                            .vm
+                            .global(&DefId(
+                                "gneiss.compiler.service.prepare-eval-from-sources".into(),
+                            ))
+                            .ok_or_else(invalid)?;
+                        let input = service.vm.string(&prep_text);
+                        service
+                            .vm
+                            .call(function, input)
+                            .map_err(|t| Diagnostic::new(t.span, t.message))?
+                    };
+                    WarmService::unpack_string_option(&service.vm, value)
+                })();
+                let (prep_response, prepared_val) = match prep_result {
+                    Ok(pair) => pair,
+                    Err(error) => {
+                        service.vm.collect(&[]);
+                        return Err(error);
+                    }
+                };
+                let Some(prepared_val) = prepared_val else {
+                    service.vm.collect(&[]);
+                    return Ok(prep_response);
+                };
+                service.cached_eval = Some(CachedEval {
+                    key: EvalCacheKey::from_request(req),
+                    value: prepared_val,
+                });
+                service.sync_live_roots();
+                service.vm.collect(&[]);
+                prepared_val
+            }
+        };
+        let eval_text = format!(
+            "(eval-expr (expr {}) (file-id {}) (roots {}))",
+            quote(req.expr_source),
+            req.file_id,
+            schemes_doc(req.roots),
+        );
+        service.vm.fuel = Some(2_000_000_000);
+        let result = (|| {
+            let function = service
+                .vm
+                .global(&DefId("gneiss.compiler.service.run-prepared-eval".into()))
+                .ok_or_else(invalid)?;
+            let partial = service
+                .vm
+                .call(function, prepared)
+                .map_err(|t| Diagnostic::new(t.span, t.message))?;
+            let input = service.vm.string(&eval_text);
+            let value = service
+                .vm
+                .call(partial, input)
+                .map_err(|t| Diagnostic::new(t.span, t.message))?;
+            WarmService::unpack_string(&service.vm, value)
+        })();
+        service.vm.collect(&[]);
         result
     }
 }
@@ -890,30 +1170,11 @@ fn sources_doc(sources: &BTreeMap<String, String>) -> String {
             .join(" ")
     )
 }
-fn scheme_doc(scheme: &TypeScheme) -> String {
-    let core = CoreProgram {
-        types: vec![],
-        defs: vec![CoreDef {
-            id: DefId("codec".into()),
-            scheme: scheme.clone(),
-            body: CoreExpr::Lit {
-                val: Literal::Unit,
-                span: Span::default(),
-            },
-            deps: vec![],
-            span: Span::default(),
-        }],
-    };
-    let text = sexp::format_core(&core);
-    let nodes = lexer::read(0, &text).expect("canonical Core");
-    let def = &tagged(&nodes[0], "defs").unwrap()[0];
-    raw(&list(def).unwrap()[2], &text).unwrap().into()
-}
 fn schemes_doc(map: &BTreeMap<DefId, TypeScheme>) -> String {
     format!(
         "({})",
         map.iter()
-            .map(|(id, s)| format!("({} {})", quote(&id.0), scheme_doc(s)))
+            .map(|(id, s)| format!("({} {})", quote(&id.0), sexp::format_scheme(s)))
             .collect::<Vec<_>>()
             .join(" ")
     )
@@ -993,11 +1254,14 @@ impl Frontend for SelfHostedFrontend {
         sources: &BTreeMap<String, String>,
         entry: &str,
     ) -> Result<CompiledProject> {
-        let text = self.request(&format!(
-            "(compile-project (sources {}) (entry {}))",
-            sources_doc(sources),
-            quote(entry)
-        ))?;
+        let text = self.request_project_cached(
+            sources,
+            &format!(
+                "(compile-project (sources {}) (entry {}))",
+                sources_doc(sources),
+                quote(entry)
+            ),
+        )?;
         let node = response(&text)?;
         let core = sexp::parse_core(0, raw(field(&node, "core")?, &text)?)?;
         let mut files = Vec::new();
@@ -1172,48 +1436,13 @@ impl Frontend for SelfHostedFrontend {
         Ok(project)
     }
     fn compile_eval(&self, req: &EvalRequest<'_>) -> Result<CoreProgram> {
-        let values = req
-            .module_scope
-            .values
-            .iter()
-            .map(|(name, value)| {
-                let value = match value {
-                    ValueRef::Global(id) => format!("(global {})", quote(&id.0)),
-                    ValueRef::Prim(op) => format!("(prim {})", quote(&op.0)),
-                    ValueRef::Ctor(id) => {
-                        format!("(ctor {} {})", quote(&format!("{:016x}", id.ty.0)), id.tag)
-                    }
-                };
-                format!("({} {value})", quote(name))
-            })
-            .collect::<Vec<_>>()
-            .join(" ");
-        let types = req
-            .module_scope
-            .types
-            .iter()
-            .map(|(name, (id, arity))| {
-                format!(
-                    "({} ({} {arity}))",
-                    quote(name),
-                    quote(&format!("{:016x}", id.0))
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(" ");
-        let declarations = sexp::format_core(&CoreProgram {
-            types: req.type_decls.to_vec(),
-            defs: vec![],
-        });
-        let forms = lexer::read(0, &declarations)?;
-        let decls = tagged(&forms[0], "types")?
-            .iter()
-            .map(|n| raw(n, &declarations))
-            .collect::<Result<Vec<_>>>()?
-            .join(" ");
-        let text=self.request(&format!("(compile-eval (module {}) (expr {}) (file-id {}) (values ({values})) (types ({types})) (type-decls ({decls})) (globals {}) (roots {}) (sources {}))",quote(req.module),quote(req.expr_source),req.file_id,schemes_doc(req.globals),schemes_doc(req.roots),sources_doc(req.sources)))?;
+        let text = self.eval_cached(req)?;
         let node = response(&text)?;
-        sexp::parse_core(0, raw(field(&node, "core")?, &text)?)
+        let mut program = sexp::parse_core(0, raw(field(&node, "core")?, &text)?)?;
+        if program.types.is_empty() && !req.type_decls.is_empty() {
+            program.types = req.type_decls.to_vec();
+        }
+        Ok(program)
     }
     fn recover_project(
         &self,
@@ -1340,6 +1569,22 @@ mod tests {
         assert_eq!(error.message, seed_error.message);
         assert_eq!(error.title, seed_error.title);
         assert_eq!(error.label, seed_error.label);
-        assert_eq!(frontend.service.borrow().vm.heap.live(), initial);
+        let after_first_eval = frontend.service.borrow().vm.heap.live();
+        assert!(frontend.service.borrow().cached_eval.is_some());
+        for _ in 0..2 {
+            let _ = frontend
+                .compile_eval(&EvalRequest {
+                    sources: &sources,
+                    module: "m",
+                    expr_source: "(if 1 2 3)",
+                    file_id: 1,
+                    module_scope: &compiled.modules["m"],
+                    type_decls: &compiled.core.types,
+                    globals: &BTreeMap::new(),
+                    roots: &BTreeMap::new(),
+                })
+                .unwrap_err();
+        }
+        assert_eq!(frontend.service.borrow().vm.heap.live(), after_first_eval);
     }
 }

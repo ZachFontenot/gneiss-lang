@@ -81,6 +81,113 @@ fn check_substitution_depth_at(
     }
     Ok(())
 }
+fn check_def_depth(def: &CoreDef) -> Result<()> {
+    check_type_depth(&def.scheme.body, def.span)?;
+    for dep in &def.deps {
+        if let DepRef::Def {
+            expected_scheme, ..
+        } = dep
+        {
+            check_type_depth(&expected_scheme.body, def.span)?;
+        }
+    }
+    let mut pending = vec![(&def.body, 1)];
+    while let Some((expr, depth)) = pending.pop() {
+        use CoreExpr::*;
+        let span = match expr {
+            Lit { span, .. }
+            | Local { span, .. }
+            | Global { span, .. }
+            | Ctor { span, .. }
+            | Prim { span, .. }
+            | Lam { span, .. }
+            | App { span, .. }
+            | Let { span, .. }
+            | LetRec { span, .. }
+            | If { span, .. }
+            | VecLit { span, .. }
+            | Case { span, .. } => *span,
+        };
+        if depth > MAX_CORE_DEPTH {
+            return error(span, "Core nesting depth limit exceeded");
+        }
+        match expr {
+            Lit { .. } => {}
+            Local { ty_args, .. }
+            | Global { ty_args, .. }
+            | Ctor { ty_args, .. }
+            | Prim { ty_args, .. } => {
+                for ty in ty_args {
+                    check_type_depth(ty, span)?;
+                }
+            }
+            Lam { param_ty, body, .. } => {
+                check_type_depth(param_ty, span)?;
+                pending.push((body, depth + 1));
+            }
+            App { func, arg, .. } => {
+                pending.push((func, depth + 1));
+                pending.push((arg, depth + 1));
+            }
+            Let {
+                val_ty, rhs, body, ..
+            } => {
+                check_type_depth(val_ty, span)?;
+                pending.push((rhs, depth + 1));
+                pending.push((body, depth + 1));
+            }
+            LetRec { bindings, body, .. } => {
+                for binding in bindings {
+                    check_type_depth(&binding.ty, span)?;
+                    pending.push((&binding.rhs, depth + 1));
+                }
+                pending.push((body, depth + 1));
+            }
+            If {
+                cond,
+                then_br,
+                else_br,
+                ..
+            } => {
+                pending.push((cond, depth + 1));
+                pending.push((then_br, depth + 1));
+                pending.push((else_br, depth + 1));
+            }
+            VecLit { elem_ty, elems, .. } => {
+                check_type_depth(elem_ty, span)?;
+                pending.extend(elems.iter().map(|e| (e, depth + 1)));
+            }
+            Case {
+                scrutinee,
+                scrutinee_ty,
+                result_ty,
+                arms,
+                default,
+                ..
+            } => {
+                check_type_depth(scrutinee_ty, span)?;
+                check_type_depth(result_ty, span)?;
+                pending.push((scrutinee, depth + 1));
+                for arm in arms {
+                    let body = match arm {
+                        CoreCaseArm::Ctor { binders, body, .. } => {
+                            for (_, ty) in binders {
+                                check_type_depth(ty, span)?;
+                            }
+                            body
+                        }
+                        CoreCaseArm::Lit { body, .. } => body,
+                    };
+                    pending.push((body, depth + 1));
+                }
+                if let Some(body) = default {
+                    pending.push((body, depth + 1));
+                }
+            }
+        }
+    }
+    Ok(())
+}
 fn check_program_depth(program: &CoreProgram) -> Result<()> {
     for decl in &program.types {
         for ctor in &decl.ctors {
@@ -90,110 +197,7 @@ fn check_program_depth(program: &CoreProgram) -> Result<()> {
         }
     }
     for def in &program.defs {
-        check_type_depth(&def.scheme.body, def.span)?;
-        for dep in &def.deps {
-            if let DepRef::Def {
-                expected_scheme, ..
-            } = dep
-            {
-                check_type_depth(&expected_scheme.body, def.span)?;
-            }
-        }
-        let mut pending = vec![(&def.body, 1)];
-        while let Some((expr, depth)) = pending.pop() {
-            use CoreExpr::*;
-            let span = match expr {
-                Lit { span, .. }
-                | Local { span, .. }
-                | Global { span, .. }
-                | Ctor { span, .. }
-                | Prim { span, .. }
-                | Lam { span, .. }
-                | App { span, .. }
-                | Let { span, .. }
-                | LetRec { span, .. }
-                | If { span, .. }
-                | VecLit { span, .. }
-                | Case { span, .. } => *span,
-            };
-            if depth > MAX_CORE_DEPTH {
-                return error(span, "Core nesting depth limit exceeded");
-            }
-            match expr {
-                Lit { .. } => {}
-                Local { ty_args, .. }
-                | Global { ty_args, .. }
-                | Ctor { ty_args, .. }
-                | Prim { ty_args, .. } => {
-                    for ty in ty_args {
-                        check_type_depth(ty, span)?;
-                    }
-                }
-                Lam { param_ty, body, .. } => {
-                    check_type_depth(param_ty, span)?;
-                    pending.push((body, depth + 1));
-                }
-                App { func, arg, .. } => {
-                    pending.push((func, depth + 1));
-                    pending.push((arg, depth + 1));
-                }
-                Let {
-                    val_ty, rhs, body, ..
-                } => {
-                    check_type_depth(val_ty, span)?;
-                    pending.push((rhs, depth + 1));
-                    pending.push((body, depth + 1));
-                }
-                LetRec { bindings, body, .. } => {
-                    for binding in bindings {
-                        check_type_depth(&binding.ty, span)?;
-                        pending.push((&binding.rhs, depth + 1));
-                    }
-                    pending.push((body, depth + 1));
-                }
-                If {
-                    cond,
-                    then_br,
-                    else_br,
-                    ..
-                } => {
-                    pending.push((cond, depth + 1));
-                    pending.push((then_br, depth + 1));
-                    pending.push((else_br, depth + 1));
-                }
-                VecLit { elem_ty, elems, .. } => {
-                    check_type_depth(elem_ty, span)?;
-                    pending.extend(elems.iter().map(|e| (e, depth + 1)));
-                }
-                Case {
-                    scrutinee,
-                    scrutinee_ty,
-                    result_ty,
-                    arms,
-                    default,
-                    ..
-                } => {
-                    check_type_depth(scrutinee_ty, span)?;
-                    check_type_depth(result_ty, span)?;
-                    pending.push((scrutinee, depth + 1));
-                    for arm in arms {
-                        let body = match arm {
-                            CoreCaseArm::Ctor { binders, body, .. } => {
-                                for (_, ty) in binders {
-                                    check_type_depth(ty, span)?;
-                                }
-                                body
-                            }
-                            CoreCaseArm::Lit { body, .. } => body,
-                        };
-                        pending.push((body, depth + 1));
-                    }
-                    if let Some(body) = default {
-                        pending.push((body, depth + 1));
-                    }
-                }
-            }
-        }
+        check_def_depth(def)?;
     }
     Ok(())
 }
@@ -627,6 +631,92 @@ impl Checker<'_> {
         }
     }
 }
+fn verify_single_def<'a>(checker: &mut Checker<'a>, def: &'a CoreDef) -> Result<()> {
+    checker.type_deps.clear();
+    checker.def_deps.clear();
+    checker.check_deps = false;
+    for dep in &def.deps {
+        match dep {
+            DepRef::Type { id } => {
+                if !checker.types.contains_key(id) || !checker.type_deps.insert(*id) {
+                    return error(def.span, "unknown or duplicate type dependency");
+                }
+            }
+            DepRef::Def {
+                id,
+                expected_scheme,
+            } => {
+                let target = checker
+                    .defs
+                    .get(id)
+                    .ok_or_else(|| Diagnostic::new(def.span, "unknown global dependency"))?;
+                if target.scheme != *expected_scheme || !checker.def_deps.insert(id.clone()) {
+                    return error(def.span, "mismatched or duplicate global dependency");
+                }
+            }
+        }
+    }
+    checker.check_deps = true;
+    for dep in &def.deps {
+        if let DepRef::Def {
+            expected_scheme, ..
+        } = dep
+        {
+            let vars = checker.extend_vars(&Vars::new(), &expected_scheme.vars, def.span)?;
+            checker.ty(&expected_scheme.body, &vars, def.span)?;
+        }
+    }
+    checker.used_types.borrow_mut().clear();
+    checker.used_defs.borrow_mut().clear();
+    let vars = checker.extend_vars(&Vars::new(), &def.scheme.vars, def.span)?;
+    if !def.scheme.vars.is_empty() && !is_non_expansive(&def.body) {
+        return error(
+            def.span,
+            "polymorphic binding requires a non-expansive value",
+        );
+    }
+    checker.ty(&def.scheme.body, &vars, def.span)?;
+    equal(
+        &checker.expr(&def.body, &Locals::new(), &vars)?,
+        &def.scheme.body,
+        def.span,
+    )?;
+    if *checker.used_defs.borrow() != checker.def_deps {
+        return error(def.span, "unused Core global dependency");
+    }
+    if *checker.used_types.borrow() != checker.type_deps {
+        return error(def.span, "unused Core type dependency");
+    }
+    Ok(())
+}
+
+/// Verify a single fresh definition against an already-verified base program.
+/// Equivalent to `verify(base + def)` when `base` has already passed `verify`.
+pub fn verify_def(base: &CoreProgram, def: &CoreDef) -> Result<()> {
+    check_def_depth(def)?;
+    let mut checker = Checker {
+        types: base.types.iter().map(|d| (d.id, d)).collect(),
+        defs: base.defs.iter().map(|d| (d.id.clone(), d)).collect(),
+        type_deps: BTreeSet::new(),
+        def_deps: BTreeSet::new(),
+        check_deps: false,
+        used_types: RefCell::new(BTreeSet::new()),
+        used_defs: RefCell::new(BTreeSet::new()),
+    };
+    if checker.defs.insert(def.id.clone(), def).is_some() {
+        return error(def.span, "duplicate Core DefId");
+    }
+    verify_single_def(&mut checker, def)?;
+    let self_ref = def
+        .deps
+        .iter()
+        .any(|dep| matches!(dep, DepRef::Def { id, .. } if *id == def.id));
+    if self_ref && !matches!(def.body, CoreExpr::Lam { .. }) {
+        return error(def.span, "cyclic Core top-level definition must be a Lam");
+    }
+    Ok(())
+}
+
 /// Verify all declarations and bodies before bytecode compilation. Input may be hostile or buggy Core.
 pub fn verify(program: &CoreProgram) -> Result<()> {
     check_program_depth(program)?;
@@ -674,61 +764,7 @@ pub fn verify(program: &CoreProgram) -> Result<()> {
         }
     }
     for def in &program.defs {
-        checker.type_deps.clear();
-        checker.def_deps.clear();
-        checker.check_deps = false;
-        for dep in &def.deps {
-            match dep {
-                DepRef::Type { id } => {
-                    if !checker.types.contains_key(id) || !checker.type_deps.insert(*id) {
-                        return error(def.span, "unknown or duplicate type dependency");
-                    }
-                }
-                DepRef::Def {
-                    id,
-                    expected_scheme,
-                } => {
-                    let target = checker
-                        .defs
-                        .get(id)
-                        .ok_or_else(|| Diagnostic::new(def.span, "unknown global dependency"))?;
-                    if target.scheme != *expected_scheme || !checker.def_deps.insert(id.clone()) {
-                        return error(def.span, "mismatched or duplicate global dependency");
-                    }
-                }
-            }
-        }
-        checker.check_deps = true;
-        for dep in &def.deps {
-            if let DepRef::Def {
-                expected_scheme, ..
-            } = dep
-            {
-                let vars = checker.extend_vars(&Vars::new(), &expected_scheme.vars, def.span)?;
-                checker.ty(&expected_scheme.body, &vars, def.span)?;
-            }
-        }
-        checker.used_types.borrow_mut().clear();
-        checker.used_defs.borrow_mut().clear();
-        let vars = checker.extend_vars(&Vars::new(), &def.scheme.vars, def.span)?;
-        if !def.scheme.vars.is_empty() && !is_non_expansive(&def.body) {
-            return error(
-                def.span,
-                "polymorphic binding requires a non-expansive value",
-            );
-        }
-        checker.ty(&def.scheme.body, &vars, def.span)?;
-        equal(
-            &checker.expr(&def.body, &Locals::new(), &vars)?,
-            &def.scheme.body,
-            def.span,
-        )?;
-        if *checker.used_defs.borrow() != checker.def_deps {
-            return error(def.span, "unused Core global dependency");
-        }
-        if *checker.used_types.borrow() != checker.type_deps {
-            return error(def.span, "unused Core type dependency");
-        }
+        verify_single_def(&mut checker, def)?;
     }
     check_top_level_cycles(program)
 }

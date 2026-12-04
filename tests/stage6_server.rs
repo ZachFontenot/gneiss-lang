@@ -1077,3 +1077,77 @@ fn repl_eval_fuel_defaults_to_unlimited_and_honors_config_cap() {
     );
     assert_eq!(string(recovered.field("value")), "10");
 }
+
+#[test]
+fn cached_self_hosted_eval_preserves_macros_root_shadowing_and_invalidation() {
+    use gneiss::{
+        live::{frontend::SelfHostedFrontend, protocol, LiveSession},
+        project::Sysroot,
+    };
+    use std::{collections::BTreeMap, rc::Rc};
+
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let frontend = SelfHostedFrontend::new(
+        &Sysroot {
+            stdlib: root.join("stdlib"),
+            tools: Some(root.join("tools")),
+            compiler: Some(root.join("compiler")),
+        },
+        false,
+    )
+    .unwrap();
+    let helpers = "(module helpers)\n\
+                   (export bump add-via-macro)\n\
+                   (define (secret x) (+ x 100))\n\
+                   (define (bump x) (+ x 1))\n\
+                   (define-syntax add-via-macro\n\
+                     (syntax-rules []\n\
+                       [(_ x) (secret x)]))\n";
+    let user = "(module user)\n\
+                (import helpers as h)\n\
+                (define (f x) (h.bump x))\n";
+    let mut session = LiveSession::from_sources_with_frontend(
+        BTreeMap::from([
+            ("helpers.gneiss".into(), helpers.into()),
+            ("user.gneiss".into(), user.into()),
+        ]),
+        Rc::new(frontend),
+    )
+    .unwrap();
+    session.set_entry_module("user").unwrap();
+
+    // First eval warms PreparedEval; subsequent evals hit cache including hygienic macro expansion.
+    let r1 = Response::parse(protocol::handle(&mut session, r#"(req 1 eval (expr "(f 5)"))"#).0);
+    assert_eq!(string(r1.field("value")), "6");
+    let r2 = Response::parse(
+        protocol::handle(&mut session, r#"(req 2 eval (expr "(h.add-via-macro 7)"))"#).0,
+    );
+    assert_eq!(string(r2.field("value")), "107");
+
+    // Root binding is visible on cached evals without invalidating the base prepared context.
+    let r3 = Response::parse(
+        protocol::handle(
+            &mut session,
+            r#"(req 3 eval (expr "(f 10)") (bind-root "r"))"#,
+        )
+        .0,
+    );
+    assert_eq!(string(r3.field("value")), "11");
+    let r4 = Response::parse(
+        protocol::handle(&mut session, r#"(req 4 eval (expr "(+ r 2)"))"#).0,
+    );
+    assert_eq!(string(r4.field("value")), "13");
+
+    // Redefining a form invalidates the cached context so the new definition is observed.
+    let pub_res = Response::parse(
+        protocol::handle(
+            &mut session,
+            r#"(req 5 define-form (module "user") (source "(define (f x) (+ x 20))"))"#,
+        )
+        .0,
+    );
+    pub_res.contains("(published");
+    assert_eq!(pub_res.number("gen"), 2);
+    let r5 = Response::parse(protocol::handle(&mut session, r#"(req 6 eval (expr "(f 5)"))"#).0);
+    assert_eq!(string(r5.field("value")), "25");
+}

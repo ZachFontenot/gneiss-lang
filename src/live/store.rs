@@ -335,6 +335,26 @@ pub fn revision_ids(program: &CoreProgram) -> BTreeMap<DefId, RevisionId> {
     }
     revisions
 }
+/// Compute the deterministic `RevisionId` for a fresh definition whose external
+/// dependencies already have revisions in `known`. Bit-exact with `revision_ids`.
+pub fn revision_id_for_def(def: &CoreDef, known: &BTreeMap<DefId, RevisionId>) -> RevisionId {
+    let mut hash = 0xcbf29ce484222325;
+    let canonical = canonical_def(def);
+    let text = sexp::format_core(&CoreProgram {
+        types: vec![],
+        defs: vec![canonical.clone()],
+    });
+    hash = hash_bytes(hash, text.as_bytes());
+    for dep in &canonical.deps {
+        let text = match dep {
+            DepRef::Type { id } => format!("type:{};", id.0),
+            DepRef::Def { id, .. } if *id == def.id => format!("scc:{};", id.0),
+            DepRef::Def { id, .. } => format!("dep:{}:{};", id.0, known[id].0),
+        };
+        hash = hash_bytes(hash, text.as_bytes());
+    }
+    RevisionId(hash_bytes(hash, def.id.0.as_bytes()))
+}
 
 /// Extract only the contiguous comment block immediately before a form.
 pub fn leading_doc(source: &str, span: Span) -> Option<String> {
@@ -622,5 +642,29 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn revision_id_for_def_matches_full_program_revision_ids() {
+        let resolved = resolve::resolve_source(
+            "(module app)\n\
+             (define (helper x) (+ x 1))\n\
+             (define (entry y) (helper y))\n",
+        )
+        .unwrap();
+        let full = crate::types::infer::infer(&resolved).unwrap();
+        let expected = revision_ids(&full);
+        let entry = full
+            .defs
+            .iter()
+            .find(|d| d.id.0 == "app.entry")
+            .unwrap()
+            .clone();
+        let base_revisions: BTreeMap<_, _> = expected
+            .iter()
+            .filter(|(id, _)| id.0 != "app.entry")
+            .map(|(id, rev)| (id.clone(), *rev))
+            .collect();
+        assert_eq!(revision_id_for_def(&entry, &base_revisions), expected[&entry.id]);
     }
 }
