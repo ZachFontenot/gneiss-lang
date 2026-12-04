@@ -130,44 +130,17 @@
       (loop (+ i 1) (f acc i (vec-get i xs)))))
   (loop 0 initial))
 (decl filter : (a -> Bool) -> [a] -> [a])
-(define (filter pred xs)
-  (builder-finish
-    (vec-fold
-      (fn [b x]
-        (if (pred x) (builder-push x b) b))
-      builder-empty
-      xs)))
+(define filter vec-filter)
 (decl filter-map : (a -> Option b) -> [a] -> [b])
-(define (filter-map f xs)
-  (builder-finish
-    (vec-fold
-      (fn [b x]
-        (match (f x)
-          [None b]
-          [(Some y) (builder-push y b)]))
-      builder-empty
-      xs)))
+(define filter-map vec-filter-map)
 (decl flat-map : (a -> [b]) -> [a] -> [b])
-(define (flat-map f xs)
-  (builder-finish
-    (vec-fold (fn [b x] (builder-push-all (f x) b)) builder-empty xs)))
+(define (flat-map f xs) (vec-concat-all (vec-map f xs)))
 (decl any? : (a -> Bool) -> [a] -> Bool)
-(define (any? pred xs)
-  (define (loop i)
-    (if (int= i (vec-len xs))
-      false
-      (if (pred (vec-get i xs)) true (loop (+ i 1)))))
-  (loop 0))
+(define any? vec-any?)
 (decl all? : (a -> Bool) -> [a] -> Bool)
-(define (all? pred xs) (not (any? (fn [x] (not (pred x))) xs)))
+(define all? vec-all?)
 (decl find : (a -> Bool) -> [a] -> Option a)
-(define (find pred xs)
-  (define (loop i)
-    (if (int= i (vec-len xs))
-      None
-      (let [x (vec-get i xs)]
-        (if (pred x) (Some x) (loop (+ i 1))))))
-  (loop 0))
+(define find vec-find)
 (decl rev : [a] -> [a])
 (define (rev xs)
   (vec-from-fn (vec-len xs) (fn [i] (vec-get (- (- (vec-len xs) 1) i) xs))))
@@ -176,9 +149,7 @@
 (decl concat : [a] -> [a] -> [a])
 (define concat vec-concat)
 (decl concat-all : [[a]] -> [a])
-(define (concat-all chunks)
-  (builder-finish
-    (vec-fold (fn [b xs] (builder-push-all xs b)) builder-empty chunks)))
+(define concat-all vec-concat-all)
 ; Half-open ascending range; reversed bounds produce an empty vector.
 (decl range : Int -> Int -> [Int])
 (define (range start end)

@@ -26,13 +26,24 @@ pub struct CallFrame {
 pub(crate) struct NativeFrame {
     pub kind: PrimId,
     pub func: Value,
-    pub items: Vec<Value>,
+    // Retain the immutable input vector by handle. vec-from-fn uses the
+    // implicit indices 0..len and needs no input allocation.
+    pub items: Option<Value>,
+    pub len: usize,
     pub index: usize,
     pub acc: Value,
     pub output: Vec<Value>,
     pub phase: u8,
     pub base: usize,
     pub span: Span,
+}
+impl NativeFrame {
+    fn item(&self, vm: &Vm) -> RuntimeResult<Value> {
+        match self.items {
+            Some(vector) => Ok(vm.vec_ref(&vector)?[self.index]),
+            None => Ok(Value::Int(self.index as i64)),
+        }
+    }
 }
 #[derive(Clone, Debug)]
 enum Frame {
@@ -351,7 +362,7 @@ impl Vm {
                     .flat_map(|f| {
                         [f.func, f.acc]
                             .into_iter()
-                            .chain(f.items.iter().copied())
+                            .chain(f.items)
                             .chain(f.output.iter().copied())
                     }),
             );
@@ -694,12 +705,7 @@ impl Vm {
                     } else {
                         start
                     };
-                    let result =
-                        if matches!(op, PrimId::VecMap | PrimId::VecFold | PrimId::VecFromFn) {
-                            self.start_native(*op, &stack[start..], base).map(|()| None)
-                        } else {
-                            self.primitive(*op, &stack[start..]).map(Some)
-                        };
+                    let result = self.call_primitive(*op, &stack[start..], base);
                     stack.truncate(base);
                     self.stack = stack;
                     if let Some(v) = result? {
@@ -983,10 +989,7 @@ impl Vm {
                 if args.len() < op.arity() {
                     let v = self.heap.alloc(Object::Prim { op, args });
                     self.stack.push(v)
-                } else if matches!(op, PrimId::VecMap | PrimId::VecFold | PrimId::VecFromFn) {
-                    self.start_native(op, &args, base)?;
-                } else {
-                    let v = self.primitive(op, &args)?;
+                } else if let Some(v) = self.call_primitive(op, &args, base)? {
                     self.stack.push(v)
                 }
             }
@@ -994,23 +997,41 @@ impl Vm {
         }
         Ok(())
     }
-    fn start_native(&mut self, op: PrimId, args: &[Value], base: usize) -> RuntimeResult<()> {
-        let (func, items, acc) = match op {
-            PrimId::VecMap => (args[0], self.vec_value(&args[1])?, Value::Unit),
-            PrimId::VecFold => (args[0], self.vec_value(&args[2])?, args[1]),
-            PrimId::VecFromFn => {
+    fn call_primitive(
+        &mut self,
+        op: PrimId,
+        args: &[Value],
+        base: usize,
+    ) -> RuntimeResult<Option<Value>> {
+        use PrimId::*;
+        let (func, items, len, acc) = match op {
+            VecMap | VecFilter | VecFilterMap | VecAny | VecAll | VecFind => (
+                args[0],
+                Some(args[1]),
+                self.vec_ref(&args[1])?.len(),
+                Value::Unit,
+            ),
+            VecFold => (
+                args[0],
+                Some(args[2]),
+                self.vec_ref(&args[2])?.len(),
+                args[1],
+            ),
+            VecFromFn => {
                 let n = self.int_value(&args[0])?;
                 if n < 0 {
                     return Err(self.trap("negative vec-from-fn length"));
                 }
-                (args[1], (0..n).map(Value::Int).collect(), Value::Unit)
+                let len = usize::try_from(n).map_err(|_| self.trap("vector too large"))?;
+                (args[1], None, len, Value::Unit)
             }
-            _ => unreachable!(),
+            _ => return self.primitive(op, args).map(Some),
         };
         self.frames.push(Frame::Native(NativeFrame {
             kind: op,
             func,
             items,
+            len,
             index: 0,
             acc,
             output: vec![],
@@ -1018,22 +1039,49 @@ impl Vm {
             base,
             span: self.span,
         }));
-        Ok(())
+        Ok(None)
+    }
+    fn finish_native(&mut self, base: usize, value: Value) {
+        self.stack.truncate(base);
+        self.stack.push(value);
     }
     fn native_step(&mut self) -> RuntimeResult<()> {
+        use PrimId::*;
         let Frame::Native(mut n) = self.frames.pop().unwrap() else {
             unreachable!()
         };
         self.span = n.span;
         if n.phase == 1 {
             let result = self.pop()?;
-            if n.kind == PrimId::VecFold {
-                let arg = n.items[n.index];
-                n.phase = 2;
-                self.frames.push(Frame::Native(n));
-                return self.dispatch(result, arg, self.stack.len());
+            match n.kind {
+                VecFold => {
+                    let arg = n.item(self)?;
+                    n.phase = 2;
+                    self.frames.push(Frame::Native(n));
+                    return self.dispatch(result, arg, self.stack.len());
+                }
+                VecMap | VecFromFn => n.output.push(result),
+                VecFilterMap => n.output.extend(self.option_value(result)?),
+                VecFilter => {
+                    if self.bool_value(&result)? {
+                        n.output.push(n.item(self)?);
+                    }
+                }
+                VecAny | VecAll => {
+                    if self.bool_value(&result)? == (n.kind == VecAny) {
+                        self.finish_native(n.base, result);
+                        return Ok(());
+                    }
+                }
+                VecFind => {
+                    if self.bool_value(&result)? {
+                        let found = self.option(Some(n.item(self)?));
+                        self.finish_native(n.base, found);
+                        return Ok(());
+                    }
+                }
+                _ => unreachable!(),
             }
-            n.output.push(result);
             n.index += 1;
             n.phase = 0;
         } else if n.phase == 2 {
@@ -1041,20 +1089,22 @@ impl Vm {
             n.index += 1;
             n.phase = 0;
         }
-        if n.index == n.items.len() {
-            let v = if n.kind == PrimId::VecFold {
-                n.acc
-            } else {
-                self.vector(n.output)
+        if n.index == n.len {
+            let v = match n.kind {
+                VecFold => n.acc,
+                VecAny => Value::Bool(false),
+                VecAll => Value::Bool(true),
+                VecFind => self.option(None),
+                VecMap | VecFromFn | VecFilter | VecFilterMap => self.vector(n.output),
+                _ => unreachable!(),
             };
-            self.stack.truncate(n.base);
-            self.stack.push(v);
+            self.finish_native(n.base, v);
             return Ok(());
         }
-        let arg = if n.kind == PrimId::VecFold {
+        let arg = if n.kind == VecFold {
             n.acc
         } else {
-            n.items[n.index]
+            n.item(self)?
         };
         let func = n.func;
         n.phase = 1;
@@ -1271,37 +1321,106 @@ mod tests {
         let at = Span::new(0, 10, 20);
         vm.span = at;
         // An empty native continuation still consumes a VM execution step.
-        vm.frames.push(Frame::Native(NativeFrame {
-            kind: PrimId::VecMap,
-            func: Value::Unit,
-            items: vec![],
-            index: 0,
-            acc: Value::Unit,
-            output: vec![],
-            phase: 0,
-            base: 0,
-            span: at,
-        }));
+        let empty = vm.vector(vec![]);
+        vm.call_primitive(PrimId::VecMap, &[Value::Unit, empty], 0)
+            .unwrap();
         vm.fuel = Some(1);
         vm.execute().unwrap();
         assert_eq!(vm.fuel, Some(0));
-        vm.frames.push(Frame::Native(NativeFrame {
-            kind: PrimId::VecMap,
-            func: Value::Unit,
-            items: vec![],
-            index: 0,
-            acc: Value::Unit,
-            output: vec![],
-            phase: 0,
-            base: 0,
-            span: at,
-        }));
+        vm.call_primitive(PrimId::VecMap, &[Value::Unit, empty], 0)
+            .unwrap();
         vm.fuel = None;
         vm.steps = 1024;
         vm.cancel = Some(Arc::new(AtomicBool::new(true)));
         let error = vm.execute().unwrap_err();
         assert_eq!(error.message, "execution interrupted");
         assert_eq!(error.span, at);
+
+        // A primitive callback runs within its dispatch step. Inspecting the
+        // second result completes any? without a step for the third element.
+        vm.cancel = None;
+        let not = vm.heap.alloc(Object::Prim {
+            op: PrimId::Not,
+            args: vec![],
+        });
+        let any_not = vm.heap.alloc(Object::Prim {
+            op: PrimId::VecAny,
+            args: vec![not],
+        });
+        let input = vm.vector(vec![
+            Value::Bool(true),
+            Value::Bool(false),
+            Value::Bool(true),
+        ]);
+        for budget in 0..=3 {
+            vm.fuel = Some(budget);
+            let result = vm.call(any_not, input);
+            if budget == 3 {
+                assert_eq!(result.unwrap(), Value::Bool(true));
+            } else {
+                let error = result.unwrap_err();
+                assert_eq!(error.message, "execution fuel exhausted");
+                assert_eq!(error.span, at);
+            }
+            assert_eq!(vm.fuel, Some(0));
+        }
+    }
+
+    #[test]
+    fn vector_primitives_check_host_supplied_values_at_the_call_span() {
+        for op in [
+            "vec-concat-all",
+            "vec-filter-map",
+            "vec-filter",
+            "vec-any?",
+            "vec-all?",
+            "vec-find",
+        ] {
+            let call = if op == "vec-concat-all" {
+                format!("({op} xs)")
+            } else {
+                format!("({op} (fn [x] x) xs)")
+            };
+            let source = format!("(module input) (define (check xs) {call})");
+            let start = source.find(&call).unwrap();
+            let at = Span::new(0, start, start + call.len());
+            let resolved = crate::resolve::resolve_source(&source).unwrap();
+            let core = crate::types::infer::infer(&resolved).unwrap();
+            let mut vm = Vm::new(compile(&core).unwrap());
+            vm.initialize().unwrap();
+            let f = vm.global(&DefId("input.check".into())).unwrap();
+            let check = |vm: &mut Vm, argument: Value, reason: &str| {
+                let error = vm.call(f, argument).unwrap_err();
+                assert_eq!(error.message, reason, "{op}");
+                assert_eq!(error.span, at, "{op}");
+            };
+            match op {
+                "vec-concat-all" => {
+                    check(&mut vm, Value::Unit, "expected Vec");
+                    let outer = vm.vector(vec![Value::Unit]);
+                    check(&mut vm, outer, "expected Vec");
+                }
+                "vec-filter-map" => {
+                    let outer = vm.vector(vec![Value::Unit]);
+                    check(&mut vm, outer, "expected Option");
+                    for (ty, tag, fields) in [
+                        (prims::RESULT, 1, vec![Value::Unit]),
+                        (prims::OPTION, 2, vec![]),
+                        (prims::OPTION, 0, vec![Value::Unit]),
+                        (prims::OPTION, 1, vec![]),
+                        (prims::OPTION, 1, vec![Value::Unit; 2]),
+                    ] {
+                        let adt = vm.heap.alloc(Object::Adt(CtorId { ty, tag }, fields));
+                        let outer = vm.vector(vec![adt]);
+                        check(&mut vm, outer, "expected Option");
+                    }
+                }
+                _ => {
+                    let outer = vm.vector(vec![Value::Int(1)]);
+                    check(&mut vm, outer, "expected Bool");
+                }
+            }
+        }
     }
 
     use super::*;
@@ -1593,7 +1712,7 @@ mod tests {
             span: s(),
         };
         let (mut vm, result) = evaluate(e, CoreType::vec(ft));
-        let closures = vm.vec_value(&result.unwrap()).unwrap();
+        let closures = vm.vec_ref(&result.unwrap()).unwrap().clone();
         assert_eq!(vm.call(closures[0], Value::Int(0)).unwrap(), Value::Int(1));
         assert_eq!(vm.call(closures[1], Value::Int(0)).unwrap(), Value::Int(4));
     }

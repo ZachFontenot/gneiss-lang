@@ -693,6 +693,33 @@ private theorem pure_vec_concat_sound {T : TypeEnv} {G : GlobalEnv} {vs : List N
       · exact hx0 value member
       · exact hx1 value member
 
+private theorem concatVectors_typed (chunks : List RuntimeValue)
+    (typed : ∀ chunk ∈ chunks, HasTypeVal T G vs chunk (.vec a)) :
+    ∃ values, concatVectors chunks = some values ∧
+      ∀ v ∈ values, HasTypeVal T G vs v a := by
+  induction chunks with
+  | nil => exact ⟨[], rfl, by simp⟩
+  | cons head tail ih =>
+    obtain ⟨chunk, rfl, headTyped⟩ := HasTypeVal_vec_canonical (typed head (by simp))
+    obtain ⟨rest, found, tailTyped⟩ := ih (fun v member => typed v (by simp [member]))
+    refine ⟨chunk ++ rest, by simp [concatVectors, found], ?_⟩
+    intro v member
+    exact (List.mem_append.mp member).elim (headTyped v) (tailTyped v)
+
+private theorem pure_vec_concat_all_sound (call : TypedPrimitiveCall T G vs "vec-concat-all" values result) :
+    ∃ outcome, evalPurePrim "vec-concat-all" values = some outcome ∧ HasTypeOutcome T G vs result outcome := by
+  obtain ⟨args, count, checks, eq, _, typed⟩ := TypedPrimitiveCall_signature
+    (vars := [0]) (inputs := [.vec (.vec (.var 0))]) (output := .vec (.var 0)) rfl rfl call
+  obtain ⟨a, rfl⟩ := List.length_eq_one_iff.mp count.symm
+  simp [substTy, substOfList] at eq typed
+  subst result
+  cases typed with | cons vector rest =>
+    cases rest
+    obtain ⟨chunks, rfl, chunksTyped⟩ := HasTypeVal_vec_canonical vector
+    obtain ⟨flat, evaluated, elements⟩ := concatVectors_typed chunks chunksTyped
+    exact ⟨.val (.vec flat), by change (concatVectors chunks).map _ = _; rw [evaluated]; rfl,
+      HasTypeVal.vec (checks a (by simp)) elements⟩
+
 private theorem pure_vec_slice_sound {T : TypeEnv} {G : GlobalEnv} {vs : List Nat}
     {values : List RuntimeValue} {result : CoreType} (_wf : WellFormedTypes T)
     (call : TypedPrimitiveCall T G vs "vec-slice" values result) :
@@ -1054,22 +1081,21 @@ private def PrimitiveReady (T : TypeEnv) (G : GlobalEnv) (vs : List Nat)
   (∃ outcome, evalPurePrim op values = some outcome ∧ HasTypeOutcome T G vs result outcome) ∨
   (evalPurePrim op values = none ∧ ∃ state, MachineStep generation (.primitive op values k) state)
 
-private theorem vec_map_ready {T : TypeEnv} {G : GlobalEnv} {vs : List Nat}
-    {values : List RuntimeValue} {result : CoreType}
-    (generation : GenTable) (k : List Frame)
-    (call : TypedPrimitiveCall T G vs "vec-map" values result) :
-    PrimitiveReady T G vs "vec-map" values result generation k := by
-  obtain ⟨args, _, _, _, _, typed⟩ :=
-    TypedPrimitiveCall_signature (vars := [0,1]) (inputs := [.fun (.var 0) (.var 1), .vec (.var 0)])
-      (output := .vec (.var 1)) (by rfl) (by rfl) call
+/-- All unary vector callbacks start once the saturated second argument is a vector. -/
+private theorem vec_callback_ready
+    (call : TypedPrimitiveCall T G vs op values result)
+    (sig : primSignature op = some ⟨vars, arrows [.fun (.var 0) callback, .vec (.var 0)] output⟩)
+    (arity : primitiveArity op = some 2)
+    (start : ∀ f xs, evalPurePrim op [f, .vec xs] = none ∧
+      ∃ state, MachineStep generation (.primitive op [f, .vec xs] k) state) :
+    PrimitiveReady T G vs op values result generation k := by
+  obtain ⟨_, _, _, _, _, typed⟩ := TypedPrimitiveCall_signature sig arity call
   simp only [List.map_cons, List.map_nil, substTy] at typed
-  cases typed with | cons h0 typed =>
-    cases typed with | cons h1 typed =>
-      cases typed
-      obtain ⟨v1, rfl, _⟩ := HasTypeVal_vec_canonical h1
-      apply Or.inr
-      refine ⟨rfl, ?_⟩
-      exact ⟨_, .mapStart⟩
+  cases typed with | cons _ rest =>
+    cases rest with | cons vector rest =>
+      cases rest
+      obtain ⟨xs, rfl, _⟩ := HasTypeVal_vec_canonical vector
+      exact .inr (start _ xs)
 
 private theorem vec_fold_ready {T : TypeEnv} {G : GlobalEnv} {vs : List Nat}
     {values : List RuntimeValue} {result : CoreType}
@@ -1336,8 +1362,20 @@ private theorem primitive_ready {T : TypeEnv} {G : GlobalEnv} {vs : List Nat}
   · apply Or.inl; exact pure_vec_get_opt_sound wf call
   · apply Or.inl; exact pure_vec_push_sound wf call
   · apply Or.inl; exact pure_vec_concat_sound wf call
+  · apply Or.inl; exact pure_vec_concat_all_sound call
   · apply Or.inl; exact pure_vec_slice_sound wf call
-  · exact vec_map_ready generation k call
+  · exact vec_callback_ready (vars := [0, 1]) (callback := .var 1) (output := .vec (.var 1))
+      call rfl rfl (fun _ _ => ⟨rfl, _, .mapStart⟩)
+  · exact vec_callback_ready (vars := [0]) (callback := .prim .bool) (output := .vec (.var 0))
+      call rfl rfl (fun _ _ => ⟨rfl, _, .scanStart (op := .filter)⟩)
+  · exact vec_callback_ready (vars := [0, 1]) (callback := .adt OPTION [.var 1]) (output := .vec (.var 1))
+      call rfl rfl (fun _ _ => ⟨rfl, _, .scanStart (op := .filterMap)⟩)
+  · exact vec_callback_ready (vars := [0]) (callback := .prim .bool) (output := .prim .bool)
+      call rfl rfl (fun _ _ => ⟨rfl, _, .scanStart (op := .any)⟩)
+  · exact vec_callback_ready (vars := [0]) (callback := .prim .bool) (output := .prim .bool)
+      call rfl rfl (fun _ _ => ⟨rfl, _, .scanStart (op := .all)⟩)
+  · exact vec_callback_ready (vars := [0]) (callback := .prim .bool) (output := .adt OPTION [.var 0])
+      call rfl rfl (fun _ _ => ⟨rfl, _, .scanStart (op := .find)⟩)
   · exact vec_fold_ready generation k call
   · exact vec_from_fn_ready generation k call
   · apply Or.inl; exact pure_int_map_empty_sound wf call
@@ -1514,7 +1552,7 @@ theorem primStep_preservation {T : TypeEnv} {G : GlobalEnv} {vs : List Nat}
   | hostTrap _ => trivial
 
 /-- Every saturated well-typed primitive has a CEK transition, including the
-    three callback primitives whose evaluation continues in explicit frames. -/
+    callback primitives whose evaluation continues in explicit frames. -/
 theorem primStep_progress {T : TypeEnv} {G : GlobalEnv} {vs : List Nat}
     {op : String} {values : List RuntimeValue} {result : CoreType}
     (wf : WellFormedTypes T) (call : TypedPrimitiveCall T G vs op values result)

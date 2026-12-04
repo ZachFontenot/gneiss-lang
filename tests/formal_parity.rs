@@ -150,6 +150,42 @@ fn every_primitive_signature() {
 }
 
 #[test]
+fn filter_map_unwraps_one_option_layer_in_its_result_type() {
+    let Some(binary) = verifier() else { return };
+    let text_ty = CoreType::Prim(PrimType::String);
+    let option_text = CoreType::Adt(prims::OPTION, vec![text_ty.clone()]);
+    let op_ty = |elem| {
+        CoreType::fun(
+            CoreType::fun(int(), option_text.clone()),
+            CoreType::fun(CoreType::vec(int()), CoreType::vec(elem)),
+        )
+    };
+    let mut core = program(
+        CoreExpr::Prim {
+            op: PrimOp("vec-filter-map".into()),
+            ty_args: vec![int(), text_ty.clone()],
+            span: span(),
+        },
+        op_ty(text_ty),
+        vec![DepRef::Type { id: prims::OPTION }],
+    );
+    verify(&core).unwrap();
+    lean_accepts(
+        &binary,
+        "filter-map Int to String",
+        &sexp::format_core(&core),
+        true,
+    );
+    main_def(&mut core).scheme = TypeScheme::mono(op_ty(option_text.clone()));
+    reject(
+        &binary,
+        "filter-map cannot retain the callback Option",
+        core,
+        "Core type mismatch",
+    );
+}
+
+#[test]
 fn bytes_is_a_distinct_core_type() {
     let Some(binary) = verifier() else { return };
     let body = CoreExpr::App {

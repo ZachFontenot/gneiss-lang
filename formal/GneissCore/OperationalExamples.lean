@@ -158,4 +158,29 @@ theorem generation_callback_indices (generation : GenTable) (f first : RuntimeVa
       (.apply f (.lit (.int 1)) [.generatedElement f 2 2 [first]]) := by
   exact ⟨.generateNext (by decide), .generateReady, .generateNext (by decide)⟩
 
+example (x y : RuntimeValue) :
+    evalPurePrim "vec-concat-all" [.vec [.vec [x, y], .vec [], .vec [x]]] =
+      some (.val (.vec [x, y, x])) := by rfl
+
+-- A successful filter retains the original element. A successful filter-map
+-- retains the callback payload, even when that payload is itself an Option.
+example (g : GenTable) (f x y : RuntimeValue) :
+    MachineStep g (.returnValue (.lit (.bool true)) [.scannedElement .filter f x [] [y]])
+      (.scanValues .filter f [] [x, y] []) ∧
+    MachineStep g (.scanValues .filter f [] [x, y] []) (.returnValue (.vec [y, x]) []) ∧
+    MachineStep g (.returnValue (optionValue (some (optionValue none)))
+      [.scannedElement .filterMap f x [] []])
+      (.scanValues .filterMap f [] [optionValue none] []) :=
+  ⟨.scanReady (.filter true), .scanDone, .scanReady .filterSome⟩
+
+-- A decisive answer drops even a nonempty suffix from the continuation.
+example (g : GenTable) (f x later : RuntimeValue) (k : List Frame) :
+    MachineStep g (.returnValue (.lit (.bool true)) (.scannedElement .any f x [later] [] :: k))
+      (.returnValue (.lit (.bool true)) k) ∧
+    MachineStep g (.returnValue (.lit (.bool false)) (.scannedElement .all f x [later] [] :: k))
+      (.returnValue (.lit (.bool false)) k) ∧
+    MachineStep g (.returnValue (.lit (.bool true)) (.scannedElement .find f x [later] [] :: k))
+      (.returnValue (optionValue (some x)) k) :=
+  ⟨.scanReady (.any true), .scanReady (.all false), .scanReady (.find true)⟩
+
 end GneissCore

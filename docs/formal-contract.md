@@ -79,8 +79,9 @@ Transport under equality of entire environments is only a supporting lemma.
 Required acceptance includes polymorphic identity closures at two different types,
 mutually recursive closures, a non-lambda function global, pure constant globals,
 nullary and saturated constructors, ordered constructor field binding, literal and
-default case arms, empty/nonempty vectors, partial primitives, all three vector
-callback primitives, and arithmetic/bounds/UTF-8/panic traps. Negative live-update
+default case arms, empty/nonempty vectors, partial primitives, ordered vector
+concatenation and filtering, short-circuiting vector queries, map/fold/generation
+callbacks, and arithmetic/bounds/UTF-8/panic traps. Negative live-update
 cases change a referenced constructor field, a referenced global scheme, or the
 element type of an empty retained container. A positive example changes both an
 unrelated layout and unrelated global signature.

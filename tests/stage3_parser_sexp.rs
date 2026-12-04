@@ -642,6 +642,8 @@ const PRIMS_CORPUS: &str = r#"(module test)
     ["str->int" [(c.DepType p.option-type-id)]]
     ["int->char" [(c.DepType p.option-type-id)]]
     ["vec-get-opt" [(c.DepType p.option-type-id)]]
+    ["vec-filter-map" [(c.DepType p.option-type-id)]]
+    ["vec-find" [(c.DepType p.option-type-id)]]
     ["int-map-get" [(c.DepType p.option-type-id)]]
     ["str-map-get" [(c.DepType p.option-type-id)]]
     ["bytes-index-of-byte" [(c.DepType p.option-type-id)]]

@@ -29,6 +29,12 @@ def concatBytes (chunks : List ByteArray) : ByteArray :=
   chunks.foldl (fun dest chunk => chunk.copySlice 0 dest dest.size chunk.size)
     (ByteArray.emptyWithCapacity capacity)
 
+/-- Flatten one level, preserving each chunk's order and validating its vector tag. -/
+def concatVectors : List RuntimeValue → Option (List RuntimeValue)
+  | [] => some []
+  | .vec chunk :: rest => (concatVectors rest).map (chunk ++ ·)
+  | _ :: _ => none
+
 def optionIndex (found : Option Nat) : RuntimeValue :=
   optionValue (found.map (fun index => .lit (.int index)))
 
@@ -159,6 +165,7 @@ def evalPurePrim (op : String) (args : List RuntimeValue) : Option PrimOutcome :
     some (.val (optionValue (if 0 ≤ i then values[i.toNat]? else none)))
   | "vec-push", [value, .vec values] => some (.val (.vec (values ++ [value])))
   | "vec-concat", [.vec a, .vec b] => some (.val (.vec (a ++ b)))
+  | "vec-concat-all", [.vec chunks] => (concatVectors chunks).map (fun values => .val (.vec values))
   | "vec-slice", [.lit (.int start), .lit (.int stop), .vec values] =>
     some (if sliceInBounds start stop values.length then
       .val (.vec ((values.drop start.toNat).take (stop - start).toNat)) else .trap .outOfBounds)

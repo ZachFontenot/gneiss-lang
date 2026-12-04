@@ -202,6 +202,8 @@ fn vector_queries_ranges_and_transformations() {
     checks(
         "(define xs [3 -2 3 0]) (define (cmp x) (ord.compare-int x 3))",
         &[
+            r#"(same (same str=) [["a"] [] ["b" "c"]] (vec.concat-all [[["a"] []] [] [["b" "c"]]]))"#,
+            r#"(same str= ["1" "1" "3" "3"] (vec.flat-map (fn [n] (if (int= n 0) [] [(int->str n) (int->str n)])) [1 0 3]))"#,
             "(same int= [] (vec.sort-ints []))",
             "(same int= [-2 0 3 3] (vec.sort-ints xs))",
             r#"(same str= ["" "é" "é" "λ"] (vec.sort-strs ["λ" "é" "" "é"]))"#,

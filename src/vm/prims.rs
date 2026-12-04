@@ -57,8 +57,14 @@ primitives! {
     VecGetOpt => ("vec-get-opt", 2),
     VecPush => ("vec-push", 2),
     VecConcat => ("vec-concat", 2),
+    VecConcatAll => ("vec-concat-all", 1),
     VecSlice => ("vec-slice", 3),
     VecMap => ("vec-map", 2),
+    VecFilter => ("vec-filter", 2),
+    VecFilterMap => ("vec-filter-map", 2),
+    VecAny => ("vec-any?", 2),
+    VecAll => ("vec-all?", 2),
+    VecFind => ("vec-find", 2),
     VecFold => ("vec-fold", 3),
     VecFromFn => ("vec-from-fn", 2),
     IntMapEmpty => ("int-map-empty", 0),
@@ -173,6 +179,10 @@ pub fn signature(op: &PrimOp) -> Option<TypeScheme> {
             n = 1;
             vec![v.clone(), v.clone(), v]
         }
+        "vec-concat-all" => {
+            n = 1;
+            vec![T::vec(v.clone()), v]
+        }
         "vec-slice" => {
             n = 1;
             vec![i.clone(), i, v.clone(), v]
@@ -180,6 +190,22 @@ pub fn signature(op: &PrimOp) -> Option<TypeScheme> {
         "vec-map" => {
             n = 2;
             vec![T::fun(a, z.clone()), v, T::vec(z)]
+        }
+        "vec-filter" => {
+            n = 1;
+            vec![T::fun(a, b), v.clone(), v]
+        }
+        "vec-filter-map" => {
+            n = 2;
+            vec![T::fun(a, opt(z.clone())), v, T::vec(z)]
+        }
+        "vec-any?" | "vec-all?" => {
+            n = 1;
+            vec![T::fun(a, b.clone()), v, b]
+        }
+        "vec-find" => {
+            n = 1;
+            vec![T::fun(a.clone(), b), v, opt(a)]
         }
         "vec-fold" => {
             n = 2;

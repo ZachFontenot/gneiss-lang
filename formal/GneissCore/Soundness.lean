@@ -63,6 +63,7 @@ theorem progress (wellTyped : WellTypedGeneration T generation)
     cases rest with
     | nil => exact .inr ⟨_, .mapDone⟩
     | cons head tail => exact .inr ⟨_, .mapNext⟩
+  | scanValues => exact .inr (progress_scanValues _ _ _ _ _)
   | foldValues function accumulator remaining continuation =>
     rename_i vs a b f acc rest k
     cases rest with
@@ -91,6 +92,7 @@ theorem progress (wellTyped : WellTypedGeneration T generation)
         exact .inr (case_frame_progress generation _ _ valueTyped covered armChecks)
       | vectorElement => exact .inr ⟨_, .vectorReady⟩
       | mappedElement => exact .inr ⟨_, .mapReady⟩
+      | scannedElement => exact .inr (progress_scanReady wellTyped.1 valueTyped)
       | foldFunction => exact .inr ⟨_, .foldFunctionReady⟩
       | foldResult => exact .inr ⟨_, .foldReady⟩
       | generatedElement => exact .inr ⟨_, .generateReady⟩
@@ -119,6 +121,10 @@ theorem preservation (wellTyped : WellTypedGeneration T generation)
   | mapDone => exact preservation_mapDone typed
   | mapNext => exact preservation_mapNext typed
   | mapReady => exact preservation_mapReady typed
+  | scanStart => exact preservation_scanStart typed
+  | scanNext => exact preservation_scanNext typed
+  | scanDone => exact preservation_scanDone wellTyped.1 typed
+  | scanReady response => exact preservation_scanReady wellTyped.1 typed response
   | foldStart => exact preservation_foldStart typed
   | foldDone => exact preservation_foldDone typed
   | foldNext => exact preservation_foldNext typed

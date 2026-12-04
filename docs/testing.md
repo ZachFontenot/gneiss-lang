@@ -70,7 +70,7 @@ before a decoded program can reach the verifier.
 The formal development completes the runtime soundness requirements in
 `docs/formal-contract.md`. `PrimitiveSoundness.lean` proves exhaustive primitive
 preservation and progress, including concrete pure results, defined traps, host
-I/O outcomes, and all three vector callback dispatches. `StateTyping.lean` types
+I/O outcomes, and native vector callback dispatch. `StateTyping.lean` types
 every CEK state and frame; `Soundness.lean` proves `preservation`, `progress`,
 `init_state_typed`, and finite-execution `type_safety`. Executable closed-expression
 acceptance connects directly through `verifyExpr_sound` and
@@ -770,3 +770,37 @@ threshold. They retain distinct CLI, project, server, and compiler-entry
 coverage, including shared fixture startup. The longest were the three-stage
 bootstrap and self-check (53.25 s), Stage 7 protocol and repair (30.11 s), and
 information and registry tests (26.73 s).
+
+## Priority 3 native vector combinators
+
+The comparison below uses the same VM for both columns. The baseline loads
+`gneiss.vec` from `d14c167`. The native version loads the new stdlib aliases.
+Counts cover a single call after module initialization and input construction.
+
+| Stdlib operation | Result | VM steps, baseline → native | VM heap allocations, baseline → native |
+| --- | ---: | ---: | ---: |
+| `filter` | 5,000 kept | 624,847 → 60,007 | 55,025 → 3 |
+| `filter-map` | 5,000 kept | 704,847 → 100,007 | 65,025 → 10,003 |
+| `concat-all` | 20,000 elements | 2,179,807 → 4 | 230,025 → 1 |
+| `any?` | true | 160,015 → 10,012 | 4 → 3 |
+| `all?` | false | 200,022 → 10,011 | 6 → 3 |
+| `find` | Some 9999 | 180,024 → 10,019 | 5 → 4 |
+
+The input was the ascending integers 0 through 9,999. Both filters kept even
+integers, with the filter-map callback explicitly returning `Some x` or `None`.
+Concatenation used 10,000 two-element chunks `[x x]`. The result of each
+vector-producing operation was passed to `vec-len`. Both `any?` and `find`
+searched for 9,999, and `all?` checked that every value was smaller than
+9,999. The query results were converted to integers in Gneiss.
+
+VM steps are measured by fuel consumed. Heap allocations are the change in
+`heap.live() + heap.reclaimed` across the call. Native Rust work inside a
+primitive does not consume additional VM steps. In particular, concatenation
+still copies every element once. These counts do not measure wall-clock time
+or Rust allocator calls.
+
+The formal-required debug suite passed all 508 tests. Each new test took at
+most 13 ms. The 57 existing tests above two seconds cover the three-generation
+bootstrap and self-check (53.8 s maximum), Box 1 compilation, real CLI and
+project startup, compiler entry resolution and execution, or live server
+sessions. These tests retain their existing coverage and timing thresholds.

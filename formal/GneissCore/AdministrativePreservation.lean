@@ -311,6 +311,117 @@ theorem preservation_mapStart
         | vec elementChecked elements =>
           exact .mapValues (by simpa only [checkTy] using checked) function elements (by simp) continuation
 
+private theorem subst_callbackResult (op : VecScan) (σ : Nat → CoreType) (b : CoreType) :
+    substTy σ (op.callbackResult b) = op.callbackResult (substTy σ b) := by
+  cases op <;> simp [VecScan.callbackResult, substTy]
+
+private theorem subst_scanResult (op : VecScan) (σ : Nat → CoreType) (a b : CoreType) :
+    substTy σ (op.resultType a b) = op.resultType (substTy σ a) (substTy σ b) := by
+  cases op <;> simp [VecScan.resultType, substTy]
+
+theorem preservation_scanStart {op : VecScan}
+    (typed : HasTypeState T G (.primitive op.name [f, .vec values] k) ty) :
+    HasTypeState T G (.scanValues op f values [] k) ty := by
+  cases typed with
+  | primitive call continuation =>
+    let vars : List Nat := match op with | .filterMap => [0, 1] | _ => [0]
+    obtain ⟨args, _, _, resultEq, checked, valuesTyped⟩ :=
+      TypedPrimitiveCall_signature (vars := vars)
+        (inputs := [.fun (.var 0) (op.callbackResult (.var 1)), .vec (.var 0)])
+        (output := op.resultType (.var 0) (.var 1))
+        (by cases op <;> rfl) (by cases op <;> rfl) call
+    simp only [List.map_cons, List.map_nil, substTy, subst_callbackResult, subst_scanResult]
+      at resultEq valuesTyped
+    rw [resultEq] at checked continuation
+    cases valuesTyped with
+    | cons function rest => cases rest with
+      | cons vector _ => cases vector with
+        | vec _ inputs =>
+          exact .scanValues ⟨checked, function, inputs, by simp⟩ continuation
+
+theorem preservation_scanNext
+    (typed : HasTypeState T G (.scanValues op f (value :: remaining) done k) ty) :
+    HasTypeState T G (.apply f value (.scannedElement op f value remaining done :: k)) ty := by
+  cases typed with
+  | scanValues scan cont =>
+    have valueTyped := scan.inputs value (by simp)
+    exact .apply scan.function valueTyped
+      (.cons (.scannedElement { scan with inputs := fun v mem => scan.inputs v (by simp [mem]) }
+        valueTyped) cont)
+
+theorem preservation_scanDone (wf : WellFormedTypes T) {op : VecScan}
+    (typed : HasTypeState T G (.scanValues op f [] done k) ty) :
+    HasTypeState T G (.returnValue (op.finish done) k) ty := by
+  cases typed with
+  | scanValues scan cont =>
+    apply HasTypeState.returnValue _ cont
+    cases op with
+    | filter | filterMap =>
+      exact .vec (by simpa [VecScan.resultType, checkTy] using scan.resultChecked) (fun v mem => scan.outputs v (by simpa using mem))
+    | any | all => exact .lit
+    | find => exact optionNone_typed wf scan.resultChecked
+
+private theorem TypedScan.keep (scan : TypedScan T G vs op f remaining done a b)
+    (typed : HasTypeVal T G vs v (op.outputElement a b)) :
+    TypedScan T G vs op f remaining (v :: done) a b := by
+  refine { scan with outputs := ?_ }
+  intro x mem
+  rcases List.mem_cons.mp mem with rfl | rest
+  · exact typed
+  · exact scan.outputs x rest
+
+theorem progress_scanValues (op : VecScan) (f : RuntimeValue) (remaining done : List RuntimeValue)
+    (k : List Frame) : ∃ next, MachineStep G (.scanValues op f remaining done k) next := by
+  cases remaining with
+  | nil => exact ⟨_, .scanDone⟩
+  | cons value rest => exact ⟨_, .scanNext⟩
+
+theorem progress_scanReady (wf : WellFormedTypes T) {op : VecScan}
+    (typed : HasTypeVal T G vs reply (op.callbackResult b)) :
+    ∃ next, MachineStep generation (.returnValue reply (.scannedElement op f element remaining done :: k)) next := by
+  cases op with
+  | filterMap =>
+    rcases HasTypeVal_option_canonical wf typed with rfl | ⟨v, rfl, _⟩
+    · exact ⟨_, .scanReady .filterNone⟩
+    · exact ⟨_, .scanReady .filterSome⟩
+  | filter | any | all | find =>
+    obtain ⟨v, rfl⟩ := HasTypeVal_bool_canonical typed
+    first
+    | exact ⟨_, .scanReady (.filter v)⟩
+    | exact ⟨_, .scanReady (.any v)⟩
+    | exact ⟨_, .scanReady (.all v)⟩
+    | exact ⟨_, .scanReady (.find v)⟩
+
+theorem preservation_scanReady (wf : WellFormedTypes T)
+    (typed : HasTypeState T G (.returnValue reply (.scannedElement op f element remaining done :: k)) ty)
+    (response : ScanResponse f element remaining done k op reply next) :
+    HasTypeState T G next ty := by
+  cases typed with
+  | returnValue replyTyped continuation =>
+    cases continuation with
+    | cons frame rest => cases frame with
+      | scannedElement scan elementTyped =>
+        cases response with
+        | filter keep =>
+          cases keep with
+          | false => exact .scanValues scan rest
+          | true => exact .scanValues (scan.keep elementTyped) rest
+        | filterNone => exact .scanValues scan rest
+        | filterSome =>
+          rcases HasTypeVal_option_canonical wf replyTyped with impossible | ⟨v, same, vTyped⟩
+          · cases impossible
+          · cases same
+            exact .scanValues (scan.keep vTyped) rest
+        | any found => cases found with
+          | false => exact .scanValues scan rest
+          | true => exact .returnValue .lit rest
+        | all holds => cases holds with
+          | false => exact .returnValue .lit rest
+          | true => exact .scanValues scan rest
+        | find found => cases found with
+          | false => exact .scanValues scan rest
+          | true => exact .returnValue (optionSome_typed wf scan.resultChecked elementTyped) rest
+
 theorem preservation_foldStart
     (typed : HasTypeState T G (.primitive "vec-fold" [f, accumulator, .vec values] k) ty) :
     HasTypeState T G (.foldValues f accumulator values k) ty := by

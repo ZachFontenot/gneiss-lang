@@ -8,6 +8,28 @@ def HasTypeCode (T : TypeEnv) (G : GlobalEnv) (vs : List Nat)
   ∃ locals source, LocalsClosed vs locals ∧ HasTypeEnv T G vs environment locals ∧
     HasType T G locals vs source ty ∧ erase source = code
 
+def VecScan.callbackResult : VecScan → CoreType → CoreType
+  | .filterMap, b => .adt OPTION [b]
+  | _, _ => .prim .bool
+
+def VecScan.outputElement : VecScan → CoreType → CoreType → CoreType
+  | .filterMap, _, b => b
+  | _, a, _ => a
+
+def VecScan.resultType : VecScan → CoreType → CoreType → CoreType
+  | .filter, a, _ => .vec a
+  | .filterMap, _, b => .vec b
+  | .any, _, _ | .all, _, _ => .prim .bool
+  | .find, a, _ => .adt OPTION [a]
+
+/-- The current scan holds the same typed callback and prefix across calls. -/
+structure TypedScan (T : TypeEnv) (G : GlobalEnv) (vs : List Nat) (op : VecScan)
+    (f : RuntimeValue) (remaining done : List RuntimeValue) (a b : CoreType) : Prop where
+  resultChecked : checkTy T vs (op.resultType a b) = .ok ()
+  function : HasTypeVal T G vs f (.fun a (op.callbackResult b))
+  inputs : ∀ v ∈ remaining, HasTypeVal T G vs v a
+  outputs : ∀ v ∈ done, HasTypeVal T G vs v (op.outputElement a b)
+
 /-- Only polymorphic let frames discharge a lexical type-variable scope. -/
 inductive HasTypeFrame (T : TypeEnv) (G : GlobalEnv) :
     Frame → List Nat → CoreType → List Nat → CoreType → Prop where
@@ -40,6 +62,10 @@ inductive HasTypeFrame (T : TypeEnv) (G : GlobalEnv) :
       (∀ value ∈ remaining, HasTypeVal T G vs value a) →
       (∀ value ∈ done, HasTypeVal T G vs value b) →
       HasTypeFrame T G (.mappedElement function remaining done) vs b vs (.vec b)
+  | scannedElement {op : VecScan} : TypedScan T G vs op function remaining done a b →
+      HasTypeVal T G vs element a →
+      HasTypeFrame T G (.scannedElement op function element remaining done)
+        vs (op.callbackResult b) vs (op.resultType a b)
   | foldFunction : HasTypeVal T G vs function (.fun a (.fun b a)) →
       HasTypeVal T G vs element b → (∀ value ∈ remaining, HasTypeVal T G vs value b) →
       HasTypeFrame T G (.foldFunction function element remaining) vs (.fun b a) vs a
@@ -87,6 +113,9 @@ inductive HasTypeState (T : TypeEnv) (generation : GenTable) :
       (∀ value ∈ done, HasTypeVal T generation.schemes vs value b) →
       HasTypeCont T generation.schemes k vs (.vec b) result →
       HasTypeState T generation (.mapValues function remaining done k) result
+  | scanValues {op : VecScan} : TypedScan T generation.schemes vs op function remaining done a b →
+      HasTypeCont T generation.schemes k vs (op.resultType a b) result →
+      HasTypeState T generation (.scanValues op function remaining done k) result
   | foldValues : HasTypeVal T generation.schemes vs function (.fun a (.fun b a)) →
       HasTypeVal T generation.schemes vs accumulator a →
       (∀ value ∈ remaining, HasTypeVal T generation.schemes vs value b) →

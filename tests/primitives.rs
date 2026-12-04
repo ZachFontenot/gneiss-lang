@@ -44,6 +44,106 @@ fn vector_builders_and_slices() {
         assert_eq!(execute(expr).0, n, "{expr}")
     }
 }
+
+#[test]
+fn native_vector_combinators_cover_empty_single_and_mixed_inputs() {
+    // Print each kept value. Delimit the two output vectors so omissions,
+    // duplicates and order changes are all observable.
+    let (_, out) = execute(
+        r#"(define (row xs)
+             (define (positive x) (int< 0 x))
+             (vec-fold (fn [_ x] (io-print (int->str x))) () (vec-filter positive xs))
+             (io-print "/")
+             (vec-fold (fn [_ s] (io-print s)) ()
+               (vec-filter-map (fn [x] (if (positive x) (Some (int->str x)) None)) xs))
+             (io-print (if (vec-any? positive xs) "/any" "/none"))
+             (io-print (if (vec-all? positive xs) "/all" "/some-missing"))
+             (io-println (match (vec-find positive xs) [(Some x) (int->str x)] [None "-"])))
+           (row (vec-concat-all []))
+           (row (vec-concat-all [[4]]))
+           (row (vec-concat-all [[0]]))
+           (row (vec-concat-all [[] [-1 3] [] [2 -5] [3] []]))
+           0"#,
+    );
+    assert_eq!(
+        out,
+        "//none/all-\n4/4/any/all4\n//none/some-missing-\n323/323/any/some-missing3\n"
+    );
+}
+
+#[test]
+fn native_vector_callbacks_run_left_to_right_and_stop_at_decisive_element() {
+    for (op, call, expected) in [
+        ("vec-any?", "(if (scan pred xs) 1 0)", 1),
+        ("vec-all?", "(if (scan (fn [s] (not (pred s))) xs) 1 0)", 0),
+        (
+            "vec-find",
+            "(match (scan pred xs) [(Some s) (str-byte-len s)] [None 0])",
+            3,
+        ),
+    ] {
+        let expression = format!(
+            r#"(define (pred s) (io-print s)
+                 (if (str= s "late") (panic "past decisive element") (str= s "hit")))
+               (let [xs ["no" "hit" "late"] scan {op}] {call})"#
+        );
+        assert_eq!(execute(&expression), (expected, "nohit".into()), "{op}");
+    }
+    for (op, reply) in [("vec-filter", "false"), ("vec-filter-map", "(str->int s)")] {
+        let expr = format!(
+            r#"(let [scan ({op} (fn [s] (io-print s) {reply}))] (vec-len (scan ["c" "a" "b"])))"#
+        );
+        assert_eq!(execute(&expr), (0, "cab".into()), "{op}");
+    }
+}
+
+#[test]
+fn native_vector_filter_callbacks_retain_heap_values_through_collection() {
+    // Filter holds an input of closures. Filter-map builds new closures that
+    // capture distinct strings. Check every retained capture after more GC.
+    let source = r#"(module primitives)
+        (define (make i) (let [s (int->str i)] (fn [_] s)))
+        (define (main args)
+          (let [label (str-concat "item" ":")
+                fs (vec-filter (fn [f] (int> (str-byte-len (str-concat label (f ()))) 0))
+                               (vec-from-fn 3000 make))
+                gs (vec-filter-map (fn [f]
+                         (let [s (str-concat label (f ()))] (Some (fn [_] s)))) fs)]
+            (vec-fold (fn [i g] (if (str= (g ()) (str-concat label (int->str i)))
+                                     (+ i 1) (panic "lost closure capture"))) 0 gs)))"#;
+    let core = infer::infer(&resolve::resolve_source(source).unwrap()).unwrap();
+    let mut vm = Vm::new(compile::compile(&core).unwrap());
+    assert_eq!(vm.run(&DefId("primitives.main".into()), &[]).unwrap(), 3000);
+    assert!(vm.heap.collections >= 2);
+}
+
+#[test]
+fn native_vector_callback_traps_point_to_callback_body() {
+    let failure = r#"(panic "callback failed")"#;
+    for (op, keep_going) in [
+        ("vec-filter", "true"),
+        ("vec-filter-map", "(Some n)"),
+        ("vec-any?", "false"),
+        ("vec-all?", "true"),
+        ("vec-find", "false"),
+    ] {
+        let source = format!(
+            "(module primitives) (define (main args)
+                (let [ignored ({op} (fn [n] (if (int= n 2) {failure} {keep_going})) [1 2 3])] 0))"
+        );
+        let core = infer::infer(&resolve::resolve_source(&source).unwrap()).unwrap();
+        let mut vm = Vm::new(compile::compile(&core).unwrap());
+        let trap = vm.run(&DefId("primitives.main".into()), &[]).unwrap_err();
+        assert_eq!(trap.message, "callback failed", "{op}");
+        let start = source.find(failure).unwrap();
+        assert_eq!(
+            trap.span,
+            gneiss::span::Span::new(0, start, start + failure.len()),
+            "{op}"
+        );
+    }
+}
+
 #[test]
 fn string_and_character_order_and_concatenation() {
     for (expression, expected) in [

@@ -79,9 +79,6 @@ impl Vm {
         }
         Err(self.trap("expected Vec"))
     }
-    pub(crate) fn vec_value(&self, v: &Value) -> RuntimeResult<Vec<Value>> {
-        Ok(self.vec_ref(v)?.clone())
-    }
     pub fn string_value(&self, v: &Value) -> RuntimeResult<String> {
         Ok(self.str_ref(v)?.to_owned())
     }
@@ -149,7 +146,19 @@ impl Vm {
         }
         Err(self.trap("expected StrMap"))
     }
-    fn option(&mut self, v: Option<Value>) -> Value {
+    pub(super) fn option_value(&self, v: Value) -> RuntimeResult<Option<Value>> {
+        if let Value::Heap(id) = v {
+            if let Object::Adt(CtorId { ty: OPTION, tag }, fields) = self.heap.get(id) {
+                match (*tag, fields.as_slice()) {
+                    (0, []) => return Ok(None),
+                    (1, [value]) => return Ok(Some(*value)),
+                    _ => {}
+                }
+            }
+        }
+        Err(self.trap("expected Option"))
+    }
+    pub(super) fn option(&mut self, v: Option<Value>) -> Value {
         self.heap.alloc(Object::Adt(
             CtorId {
                 ty: OPTION,
@@ -402,6 +411,20 @@ impl Vm {
                 xs.extend_from_slice(right);
                 self.vector(xs)
             }
+            VecConcatAll => {
+                let chunks = self.vec_ref(&a[0])?;
+                let len = chunks.iter().try_fold(0usize, |len, chunk| {
+                    len.checked_add(self.vec_ref(chunk)?.len())
+                        .ok_or_else(|| self.trap("vector too large"))
+                })?;
+                let mut xs = Vec::new();
+                xs.try_reserve_exact(len)
+                    .map_err(|_| self.trap("vector too large"))?;
+                for chunk in chunks {
+                    xs.extend_from_slice(self.vec_ref(chunk)?);
+                }
+                self.vector(xs)
+            }
             VecSlice => {
                 let xs = self.vec_ref(&a[2])?;
                 let (i, j) =
@@ -532,7 +555,8 @@ impl Vm {
                 let value = line.map(|s| self.string(s));
                 self.option(value)
             }
-            IntMapEmpty | StrMapEmpty | VecMap | VecFold | VecFromFn => {
+            IntMapEmpty | StrMapEmpty | VecMap | VecFold | VecFromFn | VecFilter | VecFilterMap
+            | VecAny | VecAll | VecFind => {
                 unreachable!("primitive handled by VM dispatch")
             }
         })

@@ -41,6 +41,24 @@ def selectArm (value : RuntimeValue) (env : RuntimeEnv) : List ErasedCaseArm →
     | some selected => some selected
     | none => selectArm value env arms
 
+/-- Native traversals which inspect each callback's result before advancing. -/
+inductive VecScan where
+  | filter | filterMap | any | all | find
+  deriving Repr
+
+def VecScan.name : VecScan → String
+  | .filter => "vec-filter"
+  | .filterMap => "vec-filter-map"
+  | .any => "vec-any?"
+  | .all => "vec-all?"
+  | .find => "vec-find"
+
+def VecScan.finish : VecScan → List RuntimeValue → RuntimeValue
+  | .filter, done | .filterMap, done => .vec done.reverse
+  | .any, _ => .lit (.bool false)
+  | .all, _ => .lit (.bool true)
+  | .find, _ => optionValue none
+
 inductive Frame where
   | appFunction (argument : ErasedExpr) (environment : RuntimeEnv)
   | appArgument (function : RuntimeValue)
@@ -50,6 +68,7 @@ inductive Frame where
   | caseArms (arms : List ErasedCaseArm) (default : Option ErasedExpr) (environment : RuntimeEnv)
   | vectorElement (done : List RuntimeValue) (remaining : List ErasedExpr) (environment : RuntimeEnv)
   | mappedElement (function : RuntimeValue) (remaining done : List RuntimeValue)
+  | scannedElement (op : VecScan) (function element : RuntimeValue) (remaining done : List RuntimeValue)
   | foldFunction (function element : RuntimeValue) (remaining : List RuntimeValue)
   | foldResult (function : RuntimeValue) (remaining : List RuntimeValue)
   | generatedElement (function : RuntimeValue) (next count : Nat) (done : List RuntimeValue)
@@ -63,11 +82,30 @@ inductive MachineState where
   | vector (done : List RuntimeValue) (remaining : List ErasedExpr)
       (environment : RuntimeEnv) (continuation : List Frame)
   | mapValues (function : RuntimeValue) (remaining done : List RuntimeValue) (continuation : List Frame)
+  | scanValues (op : VecScan) (function : RuntimeValue) (remaining done : List RuntimeValue)
+      (continuation : List Frame)
   | foldValues (function accumulator : RuntimeValue) (remaining : List RuntimeValue) (continuation : List Frame)
   | generateValues (function : RuntimeValue) (next count : Nat) (done : List RuntimeValue)
       (continuation : List Frame)
   | trap (reason : RuntimeTrap)
   deriving Repr
+
+/-- A decisive predicate returns directly to the caller's continuation. Only
+    continuing branches retain the unvisited elements and callback. -/
+inductive ScanResponse (f element : RuntimeValue) (remaining done : List RuntimeValue) (k : List Frame) :
+    VecScan → RuntimeValue → MachineState → Prop where
+  | filter (keep : Bool) : ScanResponse f element remaining done k .filter (.lit (.bool keep))
+      (.scanValues .filter f remaining (if keep then element :: done else done) k)
+  | filterNone : ScanResponse f element remaining done k .filterMap (optionValue none)
+      (.scanValues .filterMap f remaining done k)
+  | filterSome : ScanResponse f element remaining done k .filterMap (optionValue (some value))
+      (.scanValues .filterMap f remaining (value :: done) k)
+  | any (found : Bool) : ScanResponse f element remaining done k .any (.lit (.bool found))
+      (if found then .returnValue (.lit (.bool true)) k else .scanValues .any f remaining done k)
+  | all (holds : Bool) : ScanResponse f element remaining done k .all (.lit (.bool holds))
+      (if holds then .scanValues .all f remaining done k else .returnValue (.lit (.bool false)) k)
+  | find (found : Bool) : ScanResponse f element remaining done k .find (.lit (.bool found))
+      (if found then .returnValue (optionValue (some element)) k else .scanValues .find f remaining done k)
 
 /-- Erased call-by-value CEK transitions. Global handles dispatch through the
     active table; closure and recursive-closure code is revision-pinned. Missing
@@ -147,6 +185,12 @@ inductive MachineStep (generation : GenTable) : MachineState → MachineState �
       (.apply f value (.mappedElement f remaining done :: k))
   | mapReady : MachineStep generation (.returnValue value (.mappedElement f remaining done :: k))
       (.mapValues f remaining (value :: done) k)
+  | scanStart {op : VecScan} : MachineStep generation (.primitive op.name [f, .vec values] k) (.scanValues op f values [] k)
+  | scanDone {op : VecScan} : MachineStep generation (.scanValues op f [] done k) (.returnValue (op.finish done) k)
+  | scanNext : MachineStep generation (.scanValues op f (element :: remaining) done k)
+      (.apply f element (.scannedElement op f element remaining done :: k))
+  | scanReady : ScanResponse f element remaining done k op reply next →
+      MachineStep generation (.returnValue reply (.scannedElement op f element remaining done :: k)) next
   | foldStart : MachineStep generation (.primitive "vec-fold" [f, accumulator, .vec values] k)
       (.foldValues f accumulator values k)
   | foldDone : MachineStep generation (.foldValues f accumulator [] k) (.returnValue accumulator k)

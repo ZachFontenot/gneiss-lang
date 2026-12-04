@@ -129,6 +129,7 @@ import GneissCore.OperationalExamples
 #print axioms GneissCore.checkTy_adt_spec
 #print axioms GneissCore.optionNone_typed
 #print axioms GneissCore.optionSome_typed
+#print axioms GneissCore.HasTypeVal_option_canonical
 #print axioms GneissCore.optionValue_typed
 #print axioms GneissCore.resultOk_typed
 #print axioms GneissCore.resultError_typed
@@ -280,6 +281,11 @@ import GneissCore.OperationalExamples
 #print axioms GneissCore.preservation_mapDone
 #print axioms GneissCore.preservation_mapNext
 #print axioms GneissCore.preservation_mapReady
+#print axioms GneissCore.preservation_scanStart
+#print axioms GneissCore.preservation_scanNext
+#print axioms GneissCore.preservation_scanDone
+#print axioms GneissCore.preservation_scanReady
+#print axioms GneissCore.progress_scanReady
 #print axioms GneissCore.preservation_foldDone
 #print axioms GneissCore.preservation_foldNext
 #print axioms GneissCore.preservation_foldFunctionReady
@@ -297,6 +303,7 @@ import GneissCore.OperationalExamples
 #print axioms GneissCore.preservation_vectorLiteral
 #print axioms GneissCore.preservation_caseExpr
 #print axioms GneissCore.progress_vector
+#print axioms GneissCore.progress_scanValues
 #print axioms GneissCore.progress_mapValues
 #print axioms GneissCore.progress_foldValues
 #print axioms GneissCore.progress_generateValues

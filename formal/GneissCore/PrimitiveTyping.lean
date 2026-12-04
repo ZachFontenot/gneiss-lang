@@ -150,6 +150,55 @@ theorem optionNone_typed (wf : WellFormedTypes T) (checked : checkTy T vs (.adt 
   · rfl
   · simp
 
+/-- Only the canonical None and Some layouts can inhabit an instantiated Option. -/
+theorem HasTypeVal_option_canonical (wf : WellFormedTypes T)
+    (h : HasTypeVal T G vs v (.adt OPTION [a])) :
+    v = optionValue none ∨ ∃ x, v = optionValue (some x) ∧ HasTypeVal T G vs x a := by
+  obtain ⟨decl, found, _, _⟩ := checkTy_adt_spec (HasTypeVal_result_checked h)
+  have layout := wf.2.2 ⟨OPTION, "Option", [0],
+    [⟨⟨OPTION, 0⟩, "None", []⟩, ⟨⟨OPTION, 1⟩, "Some", [.var 0]⟩]⟩
+    (by simp [preludeTypes]) decl found
+  cases v with
+  | lit l => cases l <;> cases h
+  | adt id values =>
+    obtain ⟨nominal, tag⟩ := id
+    cases h with
+    | adt schemeFound inst count fields =>
+      change semCtorScheme T ⟨OPTION, tag⟩ = _ at schemeFound
+      simp only [semCtorScheme, found, Option.toExcept, bind, Except.bind] at schemeFound
+      rw [layout.1, layout.2] at schemeFound
+      cases tag with
+      | zero =>
+        change Except.ok (ε := String) (α := TypeScheme) ⟨[0], .adt OPTION [.var 0]⟩ = _ at schemeFound
+        cases schemeFound
+        have shape := (semInstantiate_spec.mp inst).2.2.2
+        simp [substTy, substOfList] at shape
+        rename_i inputs
+        cases inputs with
+        | nil => obtain rfl := List.length_eq_zero_iff.mp count; exact .inl rfl
+        | cons _ _ => cases shape
+      | succ tag =>
+        cases tag with
+        | zero =>
+          change Except.ok (ε := String) (α := TypeScheme) ⟨[0], .fun (.var 0) (.adt OPTION [.var 0])⟩ = _ at schemeFound
+          cases schemeFound
+          have shape := (semInstantiate_spec.mp inst).2.2.2
+          simp [substTy, substOfList] at shape
+          rename_i inputs
+          cases inputs with
+          | nil => cases shape
+          | cons first rest =>
+            have parts := CoreType.fun.inj shape
+            cases rest with
+            | nil =>
+              obtain ⟨x, rfl⟩ := List.length_eq_one_iff.mp count
+              have eq : first = a := parts.1
+              subst first
+              exact .inr ⟨x, rfl, fields (x, a) (by simp)⟩
+            | cons _ _ => cases parts.2
+        | succ _ => contradiction
+  | _ => cases h
+
 theorem optionSome_typed (wf : WellFormedTypes T) (checked : checkTy T vs (.adt OPTION [a]) = .ok ())
     (typed : HasTypeVal T G vs value a) :
     HasTypeVal T G vs (optionValue (some value)) (.adt OPTION [a]) := by

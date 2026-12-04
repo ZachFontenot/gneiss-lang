@@ -77,8 +77,14 @@
     "vec-get-opt"
     "vec-push"
     "vec-concat"
+    "vec-concat-all"
     "vec-slice"
     "vec-map"
+    "vec-filter"
+    "vec-filter-map"
+    "vec-any?"
+    "vec-all?"
+    "vec-find"
     "vec-fold"
     "vec-from-fn"
     "int-map-empty"
@@ -201,8 +207,15 @@
       ["vec-get-opt" (signature [0] [i v (opt a)])]
       ["vec-push" (signature [0] [a v v])]
       ["vec-concat" (signature [0] [v v v])]
+      ["vec-concat-all" (signature [0] [(core.TyVec v) v])]
       ["vec-slice" (signature [0] [i i v v])]
       ["vec-map" (signature [0 1] [(core.TyFun a z) v (core.TyVec z)])]
+      ["vec-filter" (signature [0] [(core.TyFun a b) v v])]
+      ["vec-filter-map"
+        (signature [0 1] [(core.TyFun a (opt z)) v (core.TyVec z)])]
+      ["vec-any?" (signature [0] [(core.TyFun a b) v b])]
+      ["vec-all?" (signature [0] [(core.TyFun a b) v b])]
+      ["vec-find" (signature [0] [(core.TyFun a b) v (opt a)])]
       ["vec-fold" (signature [0 1] [(core.TyFun z (core.TyFun a z)) z v z])]
       ["vec-from-fn" (signature [0] [i (core.TyFun i a) v])]
       ["int-map-empty" (signature [0] [(core.TyIntMap a)])]
