@@ -180,6 +180,18 @@ fn in_scope_spelling_suggestions() {
             "target",
         ),
         (
+            "(decl f : Opion Int) (define f None)",
+            "Opion",
+            "UNKNOWN TYPE",
+            "Option",
+        ),
+        (
+            "(define (f x) (match x [Sme 1]))",
+            "Sme",
+            "UNKNOWN CONSTRUCTOR",
+            "Some",
+        ),
+        (
             "(decl f : Strng) (define f 1)",
             "Strng",
             "UNKNOWN TYPE",
@@ -240,6 +252,18 @@ fn in_scope_spelling_suggestions() {
             Some(format!("Did you mean `{suggested}`?").as_str())
         );
         assert_eq!(d.message, message);
+    }
+}
+
+#[test]
+fn short_unknown_values_do_not_suggest_unrelated_symbols() {
+    for name in ["x", "xs"] {
+        let source = format!("(module app) (define bad {name})");
+        let diagnostic = failure(&source);
+        assert_eq!(slice(&source, diagnostic.span), name);
+        assert_eq!(diagnostic.message, format!("unknown value `{name}`"));
+        assert_eq!(diagnostic.title.as_deref(), Some("UNKNOWN VALUE"));
+        assert_eq!(diagnostic.hint, None);
     }
 }
 

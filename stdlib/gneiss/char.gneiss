@@ -1,5 +1,12 @@
 (module gneiss.char)
 (export
+  to-int
+  from-int
+  to-string
+  eq?
+  lt?
+  to-lower
+  to-upper
   is-ascii-digit?
   is-ascii-hex?
   hex-digit-value
@@ -7,11 +14,7 @@
   is-ascii-lower?
   is-ascii-alpha?
   is-ascii-alnum?
-  is-whitespace?
-  is-ident-start-lower?
-  is-ident-cont-lower?
-  is-ident-cont-upper?
-  is-delimiter?)
+  is-whitespace?)
 
 (define (between lo hi c)
   (and (int>= (char->int c) lo) (int<= (char->int c) hi)))
@@ -23,6 +26,30 @@
         true
         (loop (+ i 1)))))
   (loop 0))
+(decl to-int : Char -> Int)
+(define to-int char->int)
+(decl from-int : Int -> Option Char)
+(define from-int int->char)
+(decl to-string : Char -> String)
+(define (to-string c) (chars->str [c]))
+(decl eq? : Char -> Char -> Bool)
+(define eq? char=)
+(decl lt? : Char -> Char -> Bool)
+(define lt? char<)
+(decl to-lower : Char -> Char)
+(define (to-lower c)
+  (if (between 65 90 c)
+    (match (int->char (+ (char->int c) 32))
+      [(Some lower) lower]
+      [None c])
+    c))
+(decl to-upper : Char -> Char)
+(define (to-upper c)
+  (if (between 97 122 c)
+    (match (int->char (- (char->int c) 32))
+      [(Some upper) upper]
+      [None c])
+    c))
 (decl is-ascii-digit? : Char -> Bool)
 (define (is-ascii-digit? c) (between 48 57 c))
 (decl is-ascii-upper? : Char -> Bool)
@@ -47,13 +74,3 @@
         None))))
 (decl is-whitespace? : Char -> Bool)
 (define (is-whitespace? c) (in-string? " \t\n\r" c))
-(decl is-ident-start-lower? : Char -> Bool)
-(define (is-ident-start-lower? c)
-  (or (is-ascii-lower? c) (in-string? "+-*/<>=~$&|^%" c)))
-(decl is-ident-cont-lower? : Char -> Bool)
-(define (is-ident-cont-lower? c)
-  (or (is-ascii-alnum? c) (in-string? "-_?!'/<>=+*~$&|^%" c)))
-(decl is-ident-cont-upper? : Char -> Bool)
-(define (is-ident-cont-upper? c) (or (is-ascii-alnum? c) (in-string? "-_?!" c)))
-(decl is-delimiter? : Char -> Bool)
-(define (is-delimiter? c) (in-string? "()[];" c))

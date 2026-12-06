@@ -328,6 +328,21 @@
                     (Ok (Pair end (LitChar first)))
                     (error file start end "invalid character literal"))]))))))))
 
+(define (char-in-ascii? s c)
+  (define (loop i)
+    (if (int= i (str-byte-len s))
+      false
+      (if (int= (str-byte-at i s) (char->int c))
+        true
+        (loop (+ i 1)))))
+  (loop 0))
+(define (ident-start-lower? c)
+  (or (char.is-ascii-lower? c) (char-in-ascii? "+-*/<>=~$&|^%" c)))
+(define (ident-cont-lower? c)
+  (or (char.is-ascii-alnum? c) (char-in-ascii? "-_?!'/<>=+*~$&|^%" c)))
+(define (ident-cont-upper? c)
+  (or (char.is-ascii-alnum? c) (char-in-ascii? "-_?!" c)))
+
 (define (valid-ident? s)
   (define (segment i first upper)
     (if (int= i (str-byte-len s))
@@ -338,11 +353,11 @@
           (if first
             (if (char.is-ascii-upper? c)
               (segment (+ i 1) false true)
-              (and (char.is-ident-start-lower? c) (segment (+ i 1) false false)))
+              (and (ident-start-lower? c) (segment (+ i 1) false false)))
             (and
               (if upper
-                (char.is-ident-cont-upper? c)
-                (char.is-ident-cont-lower? c))
+                (ident-cont-upper? c)
+                (ident-cont-lower? c))
               (segment (advance s i) false upper)))))))
   (or
     (str= s "...")

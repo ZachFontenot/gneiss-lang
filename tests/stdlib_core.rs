@@ -416,32 +416,16 @@ fn invalid_arithmetic_and_vector_operations_report_the_offending_call() {
 fn short_circuit_traversals() {
     checks(
         r#"
-(define (ok-int expected result)
-  (match result [(Ok value) (int= expected value)] [(Err _) false]))
 (define (err-is expected result)
   (match result [(Ok _) false] [(Err error) (str= expected error)]))
 (define (ok-vec expected result)
   (match result [(Ok value) (same str= expected value)] [(Err _) false]))
-(define (digits acc x) (+ (* acc 10) x))
-(define (until acc x)
-  (if (int= x 2) (vec.Done (+ acc 20))
-    (vec.Continue (digits acc (/ 1 x)))))
-(define (fallible acc x)
-  (if (int= x 2) (Err "stop") (Ok (digits acc (/ 1 x)))))
 (define (result-map x)
   (if (int= x 2) (Err "stop") (Ok (int->str (/ 1 x)))))
 (define (option-map x)
   (if (int= x 2) None (Some (/ 1 x))))
 "#,
         &[
-            "(int= 123 (vec.fold-until (fn [acc x] (vec.Continue (digits acc x))) 0 [1 2 3]))",
-            "(int= 21 (vec.fold-until until 0 [1 2 0]))",
-            "(int= 20 (vec.fold-until until 0 [2 0]))",
-            "(int= 7 (vec.fold-until until 7 []))",
-            "(ok-int 123 (vec.fold-result (fn [acc x] (Ok (digits acc x))) 0 [1 2 3]))",
-            "(ok-int 7 (vec.fold-result fallible 7 []))",
-            "(err-is \"stop\" (vec.fold-result fallible 0 [1 2 0]))",
-            "(err-is \"stop\" (vec.fold-result fallible 0 [2 0]))",
             "(ok-vec [\"3\" \"1\" \"2\"] (vec.traverse-result (fn [x] (Ok (int->str x))) [3 1 2]))",
             "(ok-vec [] (vec.traverse-result result-map []))",
             "(err-is \"stop\" (vec.traverse-result result-map [1 2 0]))",
@@ -450,40 +434,6 @@ fn short_circuit_traversals() {
             "(some (same int=) [] (vec.traverse-option option-map []))",
             "(opt.is-none? (vec.traverse-option option-map [1 2 0]))",
             "(opt.is-none? (vec.traverse-option option-map [2 0]))",
-        ],
-    );
-}
-
-#[test]
-fn indexed_window_reverse_and_byte_folds() {
-    checks(
-        r#"
-(define (window acc xs start end)
-  (vec.builder-push [start end (vec-len xs) (vec-get start xs) (vec-get (- end 1) xs)] acc))
-(define (windows size xs)
-  (vec.builder-finish (vec.fold-windows size window vec.builder-empty xs)))
-(define (unused acc xs start end) (panic "invalid window callback"))
-(define (bytes acc i byte) (vec.Continue (vec.builder-push (Pair i byte) acc)))
-(define (stop-byte acc i byte)
-  (if (int= byte 98) (vec.Done (+ acc i))
-    (if (int= byte 99) (panic "past byte stop") (vec.Continue (+ acc byte)))))
-"#,
-        &[
-            "(same (same int=) [[0 2 3 4 5] [1 3 3 5 6]] (windows 2 [4 5 6]))",
-            "(same (same int=) [[0 1 3 4 4] [1 2 3 5 5] [2 3 3 6 6]] (windows 1 [4 5 6]))",
-            "(same (same int=) [[0 3 3 4 6]] (windows 3 [4 5 6]))",
-            "(int= 9 (vec.fold-windows 0 unused 9 [1]))",
-            "(int= 9 (vec.fold-windows -1 unused 9 [1]))",
-            "(int= 9 (vec.fold-windows 2 unused 9 [1]))",
-            "(int= 9 (vec.fold-windows 1 unused 9 []))",
-            "(int= 9 (vec.fold-windows 0 unused 9 []))",
-            "(same int= [26 15 4] (vec.builder-finish (vec.fold-rev-indexed (fn [acc i x] (vec.builder-push (+ (* i 10) x) acc)) vec.builder-empty [4 5 6])))",
-            "(int= 7 (vec.fold-rev-indexed (fn [_ _ _] (panic \"empty reverse\")) 7 []))",
-            "(int= 4 (vec.fold-rev-indexed (fn [acc i x] (+ acc (+ i x))) 0 [4]))",
-            "(same (pair-eq int= int=) [(Pair 0 97) (Pair 1 195) (Pair 2 169)] (vec.builder-finish (str.fold-bytes-until bytes vec.builder-empty \"aé\")))",
-            "(int= 7 (str.fold-bytes-until stop-byte 7 \"\"))",
-            "(int= 98 (str.fold-bytes-until stop-byte 0 \"abc\"))",
-            "(int= 7 (str.fold-bytes-until stop-byte 7 \"bc\"))",
         ],
     );
 }

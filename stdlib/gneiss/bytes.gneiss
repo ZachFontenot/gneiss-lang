@@ -3,10 +3,13 @@
 (export
   empty
   is-empty?
+  singleton
   len
   get
   get-opt
   slice
+  concat
+  concat-all
   compact
   eq?
   from-str
@@ -14,7 +17,9 @@
   starts-with?
   ends-with?
   index-of-byte
+  index-of-byte-from
   index-of
+  index-of-from
   split-byte
   split-once
   BytesBuilder
@@ -44,6 +49,8 @@
 (define empty (bytes-from-str ""))
 (decl is-empty? : Bytes -> Bool)
 (define (is-empty? contents) (int= 0 (bytes-len contents)))
+(decl singleton : Int -> Bytes)
+(define singleton bytes-singleton)
 (decl len : Bytes -> Int)
 (define len bytes-len)
 (decl get : Int -> Bytes -> Int)
@@ -55,6 +62,10 @@
     None))
 (decl slice : Int -> Int -> Bytes -> Bytes)
 (define slice bytes-slice)
+(decl concat : Bytes -> Bytes -> Bytes)
+(define concat bytes-concat)
+(decl concat-all : [Bytes] -> Bytes)
+(define concat-all bytes-concat-many)
 (decl compact : Bytes -> Bytes)
 (define compact bytes-compact)
 (decl eq? : Bytes -> Bytes -> Bool)
@@ -75,8 +86,12 @@
   (let [end (bytes-len contents)
         start (- end (bytes-len suffix))]
     (and (int>= start 0) (bytes-eq suffix (bytes-slice start end contents)))))
+(decl index-of-byte-from : Int -> Int -> Bytes -> Option Int)
+(define index-of-byte-from bytes-index-of-byte)
 (decl index-of-byte : Int -> Bytes -> Option Int)
 (define (index-of-byte byte contents) (bytes-index-of-byte byte 0 contents))
+(decl index-of-from : Bytes -> Int -> Bytes -> Option Int)
+(define index-of-from bytes-index-of)
 (decl index-of : Bytes -> Bytes -> Option Int)
 (define (index-of needle contents) (bytes-index-of needle 0 contents))
 

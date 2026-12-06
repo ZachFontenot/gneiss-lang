@@ -804,3 +804,46 @@ most 13 ms. The 57 existing tests above two seconds cover the three-generation
 bootstrap and self-check (53.8 s maximum), Box 1 compilation, real CLI and
 project startup, compiler entry resolution and execution, or live server
 sessions. These tests retain their existing coverage and timing thresholds.
+
+## Stdlib/prelude/parser cleanup coverage
+
+The curated user prelude is checked through both the compiler CLI and service.
+Stage 0 fixtures stay unchanged; their self-hosted differential and Core CLI
+round trips use temporary `gneiss.*` copies to retain the raw bootstrap prelude.
+Resolver metadata comparisons adapt only the intentional ambient primitive map;
+ASTs, nominal types, imports, ordering and spans remain exact. `gneiss.parse`,
+like `gneiss.macros`, is outside seed syntax inventories and receives real
+self-hosted compilation/execution plus full formatter coverage.
+
+Removed fold API tests have no surviving API to protect. Ordinary vector
+fold/fold-indexed/reverse behavior remains in `stdlib`, windows in `stdlib_core`,
+byte scans in `stdlib_bytes`, and short-circuit traversals in `stdlib_core`.
+Lexer-specific predicates moved out of public `gneiss.char`: general character
+classification stays exhaustive in `stdlib`; accepted ASCII identifier classes
+and precise rejection spans are exercised through the `stage2_tools` reader.
+
+The serial debug timing audit still flags retained compiler and process-level
+workloads: shared bootstrap/tampering (~43s) and fixed-point self-check (~11s),
+Box 1 CLI diagnostic/macro/formatter cases (~2–9s), CLI fixture/argument/exit and
+Core round-trip cases (~2–5s), project discovery/dependency/server cases (~3–9s),
+self-hosted formatter entries (~2.3s), compiler resolver entries (~2.7–4.7s), and
+real server startup/repair/root discovery (~2.3–5.4s). These preserve the distinct
+coverage owners above; they remain profiling targets rather than raised limits.
+
+The new parser acceptance binary reports shared cold self-hosted compilation
+separately (~4.4–4.7s debug). Its first named test owns that one-time initialization;
+other cases reuse verified bytecode. This exceeds the per-test review signal
+because the real macro-bearing library and acceptance grammar are compiled once,
+not because parsing is slow. Execution measurements at 2,500/5,000 tokens were
+~34/65ms debug (~1.9x for twice the input), with exact counts/sums and bounded VM
+frames. Runtime measurements exclude shared compilation. Wall-clock durations
+are reported, not asserted as flaky test limits.
+
+Final verification passed all 527 Rust tests, Clippy with warnings denied, strict
+Emacs byte compilation, and all 57 ERT tests. The release parser acceptance
+binary passed all seven cases: 2,500/5,000 tokens took 25.6/49.3ms (~1.93x).
+Its shared cold compiler initialization accounts for the ~3.9s suite duration,
+above the 0.25s review signal for the same distinct compilation workload described
+above; parser execution stays below that signal. The final tree preserves the
+starting contents of the protected examples/README and leaves Core, VM, formal,
+conformance tests and fixtures unchanged.

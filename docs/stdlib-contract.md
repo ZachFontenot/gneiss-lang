@@ -5,9 +5,9 @@ This contract specifies the general-purpose standard library extensions under `s
 All modules MUST obey:
 - **Gneiss conventions:** curried, **data-last**, explicit `(export ...)`, explicit `(decl ...)` on every exported binding, formatted canonically (`gneiss.fmt-cli --check`).
 - **VM cost model (`AGENTS.md` §2):** zero hidden $O(N^2)$ `vec-slice`/`vec-concat`/`str-slice-bytes` loops, zero per-call constant allocations, tail-recursive loops (bounded call stack), $O(\log N)$ map/set/heap operations, and $O(N \log N)$ builders/sorting.
-- **Corpus completeness:** every new `stdlib/gneiss/<mod>.gneiss` MUST be registered in `tests/stage3_compiler.rs` (`stdlib_differentials!`) and `tests/stage3_resolve.rs` (`entries!`).
+- **Corpus completeness:** every Stage 0-compatible `stdlib/gneiss/<mod>.gneiss` MUST be registered in `tests/stage3_compiler.rs` (`stdlib_differentials!`) and `tests/stage3_resolve.rs` (`entries!`). Macro modules (`macros`, `parse`) receive self-hosted coverage instead; formatter inventories still include them; self-hosted compilation exercises their reader path.
 
-**Explicit non-goals:** No `gneiss.grid` module (left to users), no new VM primitives, no typeclasses or macros.
+**Explicit non-goals:** No `gneiss.grid` module (left to users), no new VM primitives or typeclasses. `gneiss.parse.let-parse` uses the existing hygienic macro engine.
 
 ---
 
@@ -19,6 +19,7 @@ Layer 0 (primitives only):
 
 Layer 1 (depends on Layer 0):
   gneiss.vec       (option, list, ord)
+  gneiss.bytes     (vec)
   gneiss.queue     (option, list)
   gneiss.int-map   (option, vec)
   gneiss.str-map   (option, vec)
@@ -32,6 +33,9 @@ Layer 2 (depends on Layer 0–1):
   gneiss.str       (option, char, vec)
   gneiss.span      (option, vec, str)
   gneiss.reader, gneiss.fmt, gneiss.fmt-cli
+
+Layer 3:
+  gneiss.parse     (char, list, str, vec; exports a self-hosted macro)
 ```
 
 ---
@@ -219,3 +223,93 @@ Purely functional leftist or pairing min-heap carrying `cmp : a -> a -> ord.Orde
 - **Core tests (`tests/stdlib_core.rs`):** unit & edge-case coverage for `ord`, `int` (including negative `mod-euclid`/`div-euclid`, `gcd`/`lcm` with 0 & negatives, `pow`), `pair`, `str` (`split`, `split-whitespace`, `split-once`, `replace`, `parse-ints` on messy AoC lines), and `vec` (stability & scale of `sort-by` on 2,000+ elements, `binary-search-by`, `windows`/`chunks`, `transpose`, `scan`, `unique-ints`).
 - **Container tests (`tests/stdlib_containers.rs`):** unit, invariant, and scale tests for `int-map`, `str-map`, `int-set`, `str-set`, `queue` (5,000 push/pop FIFO), `map`/`set` (1,000+ inserts/deletes with custom record keys verifying sorted order & balance), `heap` (2,000 elements heap-sort + Dijkstra shortest-path end-to-end test on a weighted graph using custom record keys with `gneiss.map` + `gneiss.heap`!).
 - Every single test MUST complete well under the 2s debug / 0.25s release budget.
+
+
+## 5. Primitive Mirrors and Ambient Prelude
+
+The frozen seed and self-hosted `gneiss.*` modules retain the complete primitive
+prelude. This preserves seed compilation and byte-identical bootstrap artifacts.
+Other self-hosted modules receive the same curated prelude through both compiler
+CLI and service resolution. It contains arithmetic, comparisons, conversions,
+I/O, `panic`, `None`/`Some`/`Err`/`Ok`/`Pair`, and the existing seven prelude
+macros (`cond`, `when`, `unless`, `let-ok`, `let-some`, `and*`, `or*`).
+Collection defaults `len`, `get`, `get-opt`, `push`, `map`, `filter`, `filter-map`,
+`any?`, `all?`, `find`, and `fold` directly name the corresponding vector Core
+primitives. They require no implicit module imports or wrapper definitions.
+
+Specialized raw `int-map-*`, `str-map-*`, `bytes-*`, `bit-*`, `vec-*`, and raw
+string scanning/concatenation/conversion primitives are absent from user ambient
+scope. Import their public stdlib modules instead. Explicit imports and local
+bindings retain normal shadowing rules; no Core primitive ABI changes.
+
+New public mirrors (all curried, with the collection last):
+
+- `str.len : String -> Int` aliases `byte-len`; `char-len : String -> Int` counts
+  Unicode scalar values with an allocation-free UTF-8 byte scan. `concat`,
+  `concat-all`, `eq?`, `lt?`, `to-lower`, `to-upper`, and
+  `index-of-byte-from : Int -> Int -> String -> Option Int` complete the mirrors.
+  Case conversion changes ASCII letters only and preserves other scalars.
+  Offset search takes byte then starting byte offset; invalid byte/start returns
+  `None`. Case conversion copies disjoint chunks into a builder, never suffixes.
+- `vec.push : a -> [a] -> [a]` and
+  `vec.from-fn : Int -> (Int -> a) -> [a]` mirror the native primitives.
+  Repeated `push` copies vectors; use `VecBuilder` when accumulating many items.
+- `bytes.singleton`, `concat`, `concat-all`,
+  `index-of-byte-from : Int -> Int -> Bytes -> Option Int`, and
+  `index-of-from : Bytes -> Int -> Bytes -> Option Int` mirror native primitives,
+  including their validation and trap behavior.
+- `char.to-int`, `from-int`, `to-string`, `eq?`, `lt?`, `to-lower`, and `to-upper`
+  provide scalar operations; case conversion is ASCII-only. Lexer-specific
+  identifier predicates belong privately to `gneiss.reader`.
+- `int.band`, `bor`, `bxor`, `bnot`, `shl`, `shr`, and `ushr` directly wrap `bit-*`
+  primitives, retaining their operand order and checked shift-count behavior.
+
+`vec` retains `fold`, `fold-indexed`, `traverse-result`, and `traverse-option`.
+`FoldStep`, `fold-until`, `fold-result`, `fold-windows`, `fold-rev-indexed`, and
+`str.fold-bytes-until` are removed. Set subset checks use native short-circuit
+`vec.all?` after their length guard. Existing windows, scan, fold-indexed, byte
+scan, and traversal tests own the remaining collection behaviors.
+
+## 6. `gneiss.parse`
+
+An Angstrom-inspired parser library implemented in self-hosted Gneiss with no
+VM additions. It depends on `gneiss.char`, `gneiss.list`, `gneiss.str`, and `gneiss.vec`; its
+exported `let-parse` macro requires the existing post-seed macro engine, just as
+`gneiss.macros` does. The module is excluded from Stage 0 AST/resolver/compiler
+differentials (including the frozen-reader inventory) and included in formatter and self-hosted execution coverage.
+
+`Parser a` threads the immutable input and a byte cursor. `parse-string` requires
+end-of-input; `parse-prefix` returns `Pair value remainder`. Scans advance indices
+without repeatedly copying input suffixes. Character parsers consume Unicode
+scalars, byte parsers consume individual UTF-8 bytes; callers must keep the cursor
+at a scalar boundary when switching back to character parsers or string slices.
+
+Public combinators: `pure`, `fail`, `map`, `map2`, `and-then`, `apply`, `keep`,
+`skip`, `keep-left`, `keep-right`, `both`, `alt`, `choice`, `option`, `optional`,
+`many`, `many1`, `count`, `sep-by`, `sep-by1`, `many-till`, `between`, `skip-many`,
+`commit`, `label`, and `lazy`. `keep`/`skip` support data-last `~>` applicative
+pipelines. `lazy` defers recursive grammar construction until parsing.
+`let-parse [pattern parser ...] body ...` sequences parsers hygienically; both
+qualified and selective imports preserve definition-site helper resolution.
+
+Input parsers: `end-of-input`, `at-end?`, `peek-byte`, `peek-char`, `any-byte`,
+`any-char`, `satisfy`, `satisfy-byte`, `char`, `not-char`, `string`, `take`,
+`take-while`, `take-while1`, `take-till`, `skip-while`, `spaces`, `spaces1`,
+`hspace`, `newline`, `uint`, `int`, and `lexeme`. `take` counts scalars;
+whitespace follows `char.is-whitespace?`; `newline` accepts LF or CRLF.
+Integers accept decimal i64 values; `int` permits either sign and overflow is a
+parse error. A sign without digits can backtrack normally.
+
+Alternatives retry from their original cursor regardless of consumption unless
+an executed `commit` prevents backtracking. `choice` selects the furthest failure
+(first on ties); a committed failure takes priority. `label` stores contexts
+outermost first. Repetition uses builders and detects zero-progress success;
+`many`/`skip-many` stop, and `many-till` reports a parse error when its item cannot
+advance and the terminator does not match.
+
+`ParseError` exposes byte `offset`, 1-based `line` and Unicode scalar `col`,
+outer-to-inner `context`, and `message`. Positions are calculated only after
+failure, treating LF and CRLF as line endings. `format-error` renders
+`line L, col C: MESSAGE` with ` (in outer > inner)` when labels are present.
+`tests/stdlib_parse.rs` owns combinator behavior, exact error fields, backtracking,
+commit, recursive grammar, macro hygiene, a realistic token grammar, and scale.

@@ -1,5 +1,7 @@
 #[path = "support/library.rs"]
 mod library;
+#[path = "support/prelude.rs"]
+mod prelude;
 use gneiss::{
     core::{ir::*, sexp, verify},
     resolve,
@@ -260,12 +262,20 @@ fn differential(path: &Path, roots: &[PathBuf], args: Option<&[String]>) {
 #[test]
 fn s3_p4_stage0_fixtures() {
     let _timing = Timing::new("s3_p4_stage0_fixtures");
+    let temp = Temp::new();
     for n in 1..=6 {
-        differential(
-            &root().join(format!("tests/fixtures/positive/p{n}.gneiss")),
-            &[],
-            Some(&[]),
+        // The unchanged Stage 0 corpus uses raw primitives. Compile a temporary
+        // bootstrap-module copy so differential coverage retains that scope.
+        let source =
+            fs::read_to_string(root().join(format!("tests/fixtures/positive/p{n}.gneiss")))
+                .unwrap();
+        let source = source.replacen(
+            &format!("(module p{n})"),
+            &format!("(module gneiss.p{n})"),
+            1,
         );
+        let path = temp.write(&format!("p{n}.gneiss"), &source);
+        differential(&path, &[], Some(&[]));
     }
 }
 #[test]
@@ -342,6 +352,8 @@ fn s3_p4_stdlib_inventory_has_differential_coverage() {
     // Post-Stage-0 macro definitions cannot be compiled by the frozen Stage 0
     // seed; they are covered by `tests/box1_macros_unit.rs` (and Wave 1B tests).
     expected.insert(PathBuf::from("stdlib/gneiss/macros.gneiss"));
+    // The parser library exports let-parse; stdlib_parse owns self-hosted coverage.
+    expected.insert(PathBuf::from("stdlib/gneiss/parse.gneiss"));
     assert_eq!(
         actual, expected,
         "each library module needs differential coverage"
@@ -381,7 +393,7 @@ fn s3_p4_polymorphism_scoped_annotations_and_dependencies() {
         "(decl f : a -> b -> a) (define (f x y) (define (g [z : b]) x) (g y)) (define (main args) (f 42 true))",
         "(define-type Unused (Unused Int)) (define-record (Box a) [value : a]) (define answer 42) (define (id x) x) (define (constant x y) x) (define boxed (Box 7)) (define (unwrap b) (match b [(Box x) x])) (define read-int str->int) (define (discard s) (let [_ (str->int s)] 0)) (define alias boxed) (define combined (Pair (Some 1) (Box 2))) (define (main args) (let [_ (int-map-entries int-map-empty) _ (id [])] (unwrap alias)))",
     ].iter().enumerate() {
-        let path = temp.write(&format!("case{index}.gneiss"), &format!("(module case{index}) {source}"));
+        let path = temp.write(&format!("case{index}.gneiss"), &format!("(module gneiss.case{index}) {source}"));
         differential(&path, &[], Some(&[]));
     }
 }
@@ -484,7 +496,7 @@ fn s3_n3_n4_diagnostic_reasons_and_exact_spans() {
         ("(define (f x) (f [x]))", "infinite type (occurs check)"),
         ("(define (main args) true)", "cannot unify"),
     ] {
-        cases.push((format!("(module test) {source}"), reason));
+        cases.push((format!("(module gneiss.test) {source}"), reason));
     }
     let mut failures = Vec::new();
     for (source, reason) in cases {
@@ -783,6 +795,8 @@ fn p2_diagnostic_fields_match_seed() {
     vm.set_host_io(std::rc::Rc::new(gneiss::vm::host_io::SandboxHostIo));
     vm.initialize().unwrap();
     for forms in [
+        "(define bad x)",
+        "(define bad xs)",
         "(define bad io-prntln)",
         "(decl bad : Opion Int) (define bad None)",
         "(define (bad x) (match x [(Sme y) y]))",
@@ -810,7 +824,7 @@ fn p2_diagnostic_fields_match_seed() {
         "(define-fn incomplete [(None) 0] [((Some (Some x))) x])",
         "(define-fn incomplete [(true true) 0])",
     ] {
-        let source = format!("(module app) {forms}");
+        let source = format!("(module gneiss.app) {forms}");
         let expected = resolve::resolve_source(&source)
             .and_then(|program| infer::infer(&program))
             .unwrap_err();
@@ -1025,7 +1039,8 @@ fn p2_service_metadata_matches_seed_and_source_spans() {
     )
     .unwrap();
     verify::verify(&core).unwrap();
-    let resolved = resolve::resolve_sources(&sources).unwrap();
+    let mut resolved = resolve::resolve_sources(&sources).unwrap();
+    prelude::curate(&mut resolved);
     let (modules, types) = gneiss::live::frontend::module_metadata(&resolved).unwrap();
     metadata_expect(metadata_field(response, "entry"), "\"\"");
     let source_items = resolved
@@ -1498,7 +1513,7 @@ fn p2_service_recovery_preserves_polymorphic_scc_schemes() {
     let _timing = Timing::new("p2_service_recovery_preserves_polymorphic_scc_schemes");
     // Each SCC starts a new infer-with-globals call. Reusing its predecessors'
     // quantified IDs would spuriously specialize these independently polymorphic functions.
-    let poly = r#"(module poly)
+    let poly = r#"(module gneiss.poly)
 (export Box wrap unwrap carry fold-two use-fold)
 (define-type (Box a) (Box a))
 (define-type (Chain a) Empty (Link a (Chain a)))
@@ -1515,17 +1530,21 @@ fn p2_service_recovery_preserves_polymorphic_scc_schemes() {
 (define (use-fold x)
   (let [built (carry 1 [x] Empty)]
     (fold-two (fn [_ b] b) (fn [a _] (Box a)) built x)))"#;
-    let app = "(module app) (import poly as p) (define (ok x) (p.unwrap (p.use-fold x))) (decl bad : [p.Box Int] -> Int) (define (bad xs) (p.unwrap xs))";
-    let good_app = "(module app) (import poly as p) (define (ok x) (p.unwrap (p.use-fold x)))";
+    let app = "(module app) (import gneiss.poly as p) (define (ok x) (p.unwrap (p.use-fold x))) (decl bad : [p.Box Int] -> Int) (define (bad xs) (p.unwrap xs))";
+    let good_app =
+        "(module app) (import gneiss.poly as p) (define (ok x) (p.unwrap (p.use-fold x)))";
     let good_sources = BTreeMap::from([
         ("app".into(), good_app.into()),
-        ("poly".into(), poly.into()),
+        ("gneiss/poly.gneiss".into(), poly.into()),
     ]);
     let expected = infer::infer(&resolve::resolve_sources(&good_sources).unwrap()).unwrap();
-    let bad_sources = BTreeMap::from([("app".into(), app.into()), ("poly".into(), poly.into())]);
+    let bad_sources = BTreeMap::from([
+        ("app".into(), app.into()),
+        ("gneiss/poly.gneiss".into(), poly.into()),
+    ]);
     let error = infer::infer(&resolve::resolve_sources(&bad_sources).unwrap()).unwrap_err();
     let output = service(&format!(
-        "(recover-project (sources ((\"app\" {app:?}) (\"poly\" {poly:?}))) (fallback-schemes ()))"
+        "(recover-project (sources ((\"app\" {app:?}) (\"gneiss/poly.gneiss\" {poly:?}))) (fallback-schemes ()))"
     ));
     let nodes = gneiss::syntax::lexer::read(0, &output).unwrap();
     let response = &nodes[0];
@@ -1643,7 +1662,7 @@ fn p2_diagnostic_suggestions_use_qualified_suffix_and_lexical_order() {
     let mut vm = Vm::new(harness().clone());
     vm.set_host_io(std::rc::Rc::new(gneiss::vm::host_io::SandboxHostIo));
     vm.initialize().unwrap();
-    for expression in ["A", "(fn [x] (match x [C 0]))"] {
+    for expression in ["A", "(fn [x] (match x [AB 0]))"] {
         let source = format!("(module z) (import a) (import b) (define bad {expression})");
         let sources = BTreeMap::from([
             ("a".into(), "(module a) (define-type Foo A)".into()),
@@ -1675,6 +1694,68 @@ fn p2_diagnostic_suggestions_use_qualified_suffix_and_lexical_order() {
                 "(span {} {} {})",
                 expected.span.file_id, expected.span.start, expected.span.end
             )),
+            "{actual}"
+        );
+    }
+}
+
+// User ambient names must lower to the same raw Core primitives through both
+// entry points, while specialized names require explicit module imports.
+#[test]
+fn curated_user_prelude_is_shared_by_cli_and_service() {
+    let temp = Temp::new();
+    let source = r#"(module app)
+(define (main _)
+  (let [xs (push 4 [1 2 3])
+        ys (filter-map (fn [x] (if (int< x 3) None (Some x))) xs)]
+    (if (and* (int= (len xs) 4)
+              (int= (get 0 xs) 1)
+              (match (get-opt 3 xs) [(Some x) (int= x 4)] [None false])
+              (all? (fn [x] (int> x 0)) xs)
+              (any? (int= 3) xs)
+              (match (find (int= 2) xs) [(Some x) (int= x 2)] [None false])
+              (int= (fold + 0 (map (+ 1) (filter (int< 1) ys))) 9))
+      0 1)))"#;
+    let path = temp.write("app.gneiss", source);
+    let (exit, emitted, stderr) = cli(&["emit-core".into(), path.display().to_string()]);
+    assert_eq!(exit, 0, "{stderr}");
+    assert!(stderr.is_empty(), "{stderr}");
+    let response = service(&format!(
+        "(compile-project (sources (({:?} {source:?}))))",
+        path.display().to_string()
+    ));
+    let nodes = gneiss::syntax::lexer::read(0, &response).unwrap();
+    let core_node = metadata_field(&nodes[0], "core");
+    let service_core = &response[core_node.span.start as usize..core_node.span.end as usize];
+    for text in [&emitted, service_core] {
+        let core = sexp::parse_core(0, text).unwrap();
+        verify::verify(&core).unwrap();
+        let mut vm = Vm::new(compile::compile(&core).unwrap());
+        assert_eq!(vm.run(&DefId("app.main".into()), &[]).unwrap(), 0);
+    }
+    for name in [
+        "int-map-empty",
+        "str-map-empty",
+        "bytes-len",
+        "bit-and",
+        "vec-map",
+        "str-byte-len",
+        "str-byte-at",
+        "str-concat",
+        "str->chars",
+        "chars->str",
+        "str-slice-bytes",
+        "str-index-of-byte",
+    ] {
+        let source = format!("(module app) (define bad {name})");
+        let start = source.rfind(name).unwrap();
+        let actual = diagnostic(&source);
+        assert!(
+            actual.starts_with(&format!("0:{start}:{}:", start + name.len())),
+            "{actual}"
+        );
+        assert!(
+            actual.contains(&format!("unknown value `{name}`")),
             "{actual}"
         );
     }

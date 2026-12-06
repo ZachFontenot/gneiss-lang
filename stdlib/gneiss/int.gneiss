@@ -13,7 +13,14 @@
   lcm
   pow
   parse
-  to-string)
+  to-string
+  band
+  bor
+  bxor
+  bnot
+  shl
+  shr
+  ushr)
 
 (decl abs : Int -> Int)
 (define (abs x)
@@ -87,3 +94,18 @@
 
 (decl to-string : Int -> String)
 (define to-string int->str)
+
+(decl band : Int -> Int -> Int)
+(define band bit-and)
+(decl bor : Int -> Int -> Int)
+(define bor bit-or)
+(decl bxor : Int -> Int -> Int)
+(define bxor bit-xor)
+(decl bnot : Int -> Int)
+(define bnot bit-not)
+(decl shl : Int -> Int -> Int)
+(define shl bit-shl)
+(decl shr : Int -> Int -> Int)
+(define shr bit-shr)
+(decl ushr : Int -> Int -> Int)
+(define ushr bit-ushr)

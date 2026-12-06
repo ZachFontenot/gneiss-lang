@@ -1,0 +1,664 @@
+(module gneiss.parse)
+(import gneiss.char as char)
+(import gneiss.list as list)
+(import gneiss.str as str)
+(import gneiss.vec as vec)
+(export
+  Parser
+  ParseError
+  parse-string
+  parse-prefix
+  format-error
+  pure
+  fail
+  commit
+  label
+  lazy
+  map
+  map2
+  and-then
+  apply
+  keep
+  skip
+  keep-left
+  keep-right
+  both
+  alt
+  choice
+  option
+  optional
+  many
+  many1
+  count
+  sep-by
+  sep-by1
+  many-till
+  between
+  skip-many
+  end-of-input
+  at-end?
+  peek-byte
+  peek-char
+  any-byte
+  any-char
+  satisfy
+  satisfy-byte
+  char
+  not-char
+  string
+  take
+  take-while
+  take-while1
+  take-till
+  skip-while
+  spaces
+  spaces1
+  hspace
+  newline
+  uint
+  int
+  lexeme
+  let-parse)
+
+; Line and column numbers are computed once on failure so the happy path
+; only threads the source string and a byte offset.
+(define-record ParseError
+  [offset : Int]
+  [line : Int]
+  [col : Int]
+  [context : [String]]
+  [message : String])
+
+(define-record ParseState
+  [input : String]
+  [pos : Int])
+
+(define-type (Reply a)
+  (OkReply a Int Bool)
+  (ErrReply Int Bool (list.List String) String))
+
+(define-record (Parser a) [run : ParseState -> Reply a])
+
+(define (run-parser parser state)
+  ((parser-run parser) state))
+
+(define (compute-line-col input target)
+  (let [limit (if (int< target (str-byte-len input))
+                target
+                (str-byte-len input))]
+    (define (loop i line col)
+      (if (int>= i limit)
+        (Pair line col)
+        (let [b (str-byte-at i input)]
+          (if (int= b 10)
+            (loop (+ i 1) (+ line 1) 1)
+            (let [next-col (if (or (int< b 128) (int>= b 192)) (+ col 1) col)]
+              (loop (+ i 1) line next-col))))))
+    (loop 0 1 1)))
+
+(define (make-error input offset context message)
+  (let [(Pair line col) (compute-line-col input offset)]
+    (ParseError offset line col (vec.from-list context) message)))
+
+(decl format-error : ParseError -> String)
+(define (format-error err)
+  (let [base (str.join
+               ""
+               ["line "
+                 (int->str (parse-error-line err))
+                 ", col "
+                 (int->str (parse-error-col err))
+                 ": "
+                 (parse-error-message err)])
+        ctx (parse-error-context err)]
+    (if (int= (vec-len ctx) 0)
+      base
+      (str.join "" [base " (in " (str.join " > " ctx) ")"]))))
+
+; Source strings are valid UTF-8. Decode a scalar directly from byte indices;
+; scanning never allocates a temporary substring or character vector.
+(define (decode-char-at input pos)
+  (let [b (str-byte-at pos input)
+        width (if (int< b 128)
+                1
+                (if (int< b 224)
+                  2
+                  (if (int< b 240) 3 4)))
+        first (if (int< b 128)
+                b
+                (mod
+                  b
+                  (if (int= width 2)
+                    32
+                    (if (int= width 3) 16 8))))]
+    (define (loop i code)
+      (if (int= i width)
+        (match (int->char code)
+          [(Some c) (Pair c (+ pos width))]
+          [None (panic "invalid UTF-8 scalar")])
+        (loop (+ i 1) (+ (* code 64) (mod (str-byte-at (+ pos i) input) 64)))))
+    (loop 1 first)))
+
+(decl parse-prefix : Parser a -> String -> Result ParseError (Pair a String))
+(define (parse-prefix parser input)
+  (match (run-parser parser (ParseState input 0))
+    [(OkReply value next _)
+      (Ok (Pair value (str-slice-bytes next (str-byte-len input) input)))]
+    [(ErrReply offset _ ctx message)
+      (Err (make-error input offset ctx message))]))
+
+(decl parse-string : Parser a -> String -> Result ParseError a)
+(define (parse-string parser input)
+  (match (run-parser (keep-left parser end-of-input) (ParseState input 0))
+    [(OkReply value _ _) (Ok value)]
+    [(ErrReply offset _ ctx message)
+      (Err (make-error input offset ctx message))]))
+
+(decl pure : a -> Parser a)
+(define (pure value)
+  (Parser (fn [st] (OkReply value (parse-state-pos st) false))))
+
+(decl fail : String -> Parser a)
+(define (fail message)
+  (Parser (fn [st] (ErrReply (parse-state-pos st) false list.Nil message))))
+
+; Prevents enclosing alt/choice/option combinators from backtracking past
+; this point, matching Angstrom's explicit commit semantics.
+(decl commit : Parser Unit)
+(define commit (Parser (fn [st] (OkReply () (parse-state-pos st) true))))
+
+(decl label : String -> Parser a -> Parser a)
+(define (label name parser)
+  (Parser
+    (fn [st]
+      (match (run-parser parser st)
+        [(OkReply value next committed) (OkReply value next committed)]
+        [(ErrReply offset committed ctx message)
+          (ErrReply offset committed (list.Cons name ctx) message)]))))
+
+(decl lazy : (Unit -> Parser a) -> Parser a)
+(define (lazy thunk)
+  (Parser (fn [st] (run-parser (thunk ()) st))))
+
+(decl map : (a -> b) -> Parser a -> Parser b)
+(define (map f parser)
+  (Parser
+    (fn [st]
+      (match (run-parser parser st)
+        [(OkReply value next committed) (OkReply (f value) next committed)]
+        [(ErrReply offset committed ctx message)
+          (ErrReply offset committed ctx message)]))))
+
+(decl and-then : (a -> Parser b) -> Parser a -> Parser b)
+(define (and-then f parser)
+  (Parser
+    (fn [st]
+      (match (run-parser parser st)
+        [(ErrReply offset committed ctx message)
+          (ErrReply offset committed ctx message)]
+        [(OkReply value next c1)
+          (match (run-parser (f value) (ParseState (parse-state-input st) next))
+            [(OkReply out next2 c2) (OkReply out next2 (or c1 c2))]
+            [(ErrReply offset c2 ctx message)
+              (ErrReply offset (or c1 c2) ctx message)])]))))
+
+(decl apply : Parser (a -> b) -> Parser a -> Parser b)
+(define (apply pf pa)
+  (and-then (fn [f] (map f pa)) pf))
+
+; Data-last applicative pipeline combinators for use with `~>`:
+;   (~> (p.pure Pair) (p.keep p.int) (p.skip (p.char #\,)) (p.keep p.int))
+(decl keep : Parser a -> Parser (a -> b) -> Parser b)
+(define (keep pa pf) (apply pf pa))
+
+(decl skip : Parser b -> Parser a -> Parser a)
+(define (skip ignored parser) (keep-left parser ignored))
+
+(decl map2 : (a -> b -> c) -> Parser a -> Parser b -> Parser c)
+(define (map2 f pa pb)
+  (and-then (fn [a] (map (fn [b] (f a b)) pb)) pa))
+
+(decl keep-left : Parser a -> Parser b -> Parser a)
+(define (keep-left pa pb)
+  (map2 (fn [a _] a) pa pb))
+
+(decl keep-right : Parser a -> Parser b -> Parser b)
+(define (keep-right pa pb)
+  (map2 (fn [_ b] b) pa pb))
+
+(decl both : Parser a -> Parser b -> Parser (Pair a b))
+(define (both pa pb) (map2 Pair pa pb))
+
+; Tries first; backtracks to second unless first called `commit`.
+(decl alt : Parser a -> Parser a -> Parser a)
+(define (alt first second)
+  (Parser
+    (fn [st]
+      (match (run-parser first st)
+        [(OkReply value next committed) (OkReply value next committed)]
+        [(ErrReply offset true ctx message) (ErrReply offset true ctx message)]
+        [(ErrReply _ false _ _) (run-parser second st)]))))
+
+(decl choice : [Parser a] -> Parser a)
+(define (choice parsers)
+  (Parser
+    (fn [st]
+      (let [total (vec-len parsers)]
+        (define (loop i best-err)
+          (if (int= i total)
+            (match best-err
+              [(Some err) err]
+              [None
+                (ErrReply
+                  (parse-state-pos st)
+                  false
+                  list.Nil
+                  "no choice matched")])
+            (match (run-parser (vec-get i parsers) st)
+              [(OkReply value next committed) (OkReply value next committed)]
+              [(ErrReply offset true ctx message)
+                (ErrReply offset true ctx message)]
+              [(ErrReply offset false ctx message)
+                (let [next-best (match best-err
+                                  [None
+                                    (Some (ErrReply offset false ctx message))]
+                                  [(Some prev)
+                                    (match prev
+                                      [(ErrReply prev-off _ _ _)
+                                        (if (int> offset prev-off)
+                                          (Some
+                                            (ErrReply offset false ctx message))
+                                          best-err)]
+                                      [_ best-err])])]
+                  (loop (+ i 1) next-best))])))
+        (loop 0 None)))))
+
+(decl option : a -> Parser a -> Parser a)
+(define (option fallback parser)
+  (alt parser (pure fallback)))
+
+(decl optional : Parser a -> Parser (Option a))
+(define (optional parser)
+  (alt (map Some parser) (pure None)))
+
+(define (run-many parser input pos committed acc)
+  (match (run-parser parser (ParseState input pos))
+    [(OkReply value next c)
+      (if (int= next pos)
+        (OkReply (vec.builder-finish acc) pos (or committed c))
+        (run-many
+          parser
+          input
+          next
+          (or committed c)
+          (vec.builder-push value acc)))]
+    [(ErrReply offset true ctx message) (ErrReply offset true ctx message)]
+    [(ErrReply _ false _ _) (OkReply (vec.builder-finish acc) pos committed)]))
+
+; Repetition stops on an uncommitted failure or zero-progress success.
+(decl many : Parser a -> Parser [a])
+(define (many parser)
+  (Parser
+    (fn [st]
+      (run-many
+        parser
+        (parse-state-input st)
+        (parse-state-pos st)
+        false
+        vec.builder-empty))))
+
+(define (one-then-many first-parser rest-parser)
+  (Parser
+    (fn [st]
+      (match (run-parser first-parser st)
+        [(ErrReply offset c ctx message) (ErrReply offset c ctx message)]
+        [(OkReply first next c)
+          (run-many
+            rest-parser
+            (parse-state-input st)
+            next
+            c
+            (vec.builder-push first vec.builder-empty))]))))
+
+(decl many1 : Parser a -> Parser [a])
+(define (many1 parser) (one-then-many parser parser))
+
+(decl count : Int -> Parser a -> Parser [a])
+(define (count n parser)
+  (Parser
+    (fn [st]
+      (let [input (parse-state-input st)]
+        (define (loop remaining pos committed acc)
+          (if (int<= remaining 0)
+            (OkReply (vec.builder-finish acc) pos committed)
+            (match (run-parser parser (ParseState input pos))
+              [(OkReply value next c)
+                (loop
+                  (- remaining 1)
+                  next
+                  (or committed c)
+                  (vec.builder-push value acc))]
+              [(ErrReply offset c ctx message)
+                (ErrReply offset (or committed c) ctx message)])))
+        (loop n (parse-state-pos st) false vec.builder-empty)))))
+
+(decl sep-by1 : Parser sep -> Parser a -> Parser [a])
+(define (sep-by1 sep item)
+  (one-then-many item (keep-right sep item)))
+
+(decl sep-by : Parser sep -> Parser a -> Parser [a])
+(define (sep-by sep item)
+  (alt (sep-by1 sep item) (pure [])))
+
+(decl many-till : Parser end -> Parser a -> Parser [a])
+(define (many-till end item)
+  (Parser
+    (fn [st]
+      (let [input (parse-state-input st)]
+        (define (loop pos committed acc)
+          (match (run-parser end (ParseState input pos))
+            [(OkReply _ next c)
+              (OkReply (vec.builder-finish acc) next (or committed c))]
+            [(ErrReply offset true ctx message)
+              (ErrReply offset true ctx message)]
+            [(ErrReply _ false _ _)
+              (match (run-parser item (ParseState input pos))
+                [(OkReply value next c)
+                  (if (int= next pos)
+                    (ErrReply
+                      pos
+                      (or committed c)
+                      list.Nil
+                      "many-till item made no progress")
+                    (loop next (or committed c) (vec.builder-push value acc)))]
+                [(ErrReply offset c ctx message)
+                  (ErrReply offset (or committed c) ctx message)])]))
+        (loop (parse-state-pos st) false vec.builder-empty)))))
+
+(decl between : Parser open -> Parser close -> Parser a -> Parser a)
+(define (between open close inner)
+  (keep-right open (keep-left inner close)))
+
+(decl skip-many : Parser a -> Parser Unit)
+(define (skip-many parser)
+  (Parser
+    (fn [st]
+      (let [input (parse-state-input st)]
+        (define (loop pos committed)
+          (match (run-parser parser (ParseState input pos))
+            [(OkReply _ next c)
+              (if (int= next pos)
+                (OkReply () pos (or committed c))
+                (loop next (or committed c)))]
+            [(ErrReply offset true ctx message)
+              (ErrReply offset true ctx message)]
+            [(ErrReply _ false _ _) (OkReply () pos committed)]))
+        (loop (parse-state-pos st) false)))))
+
+(decl at-end? : Parser Bool)
+(define at-end?
+  (Parser
+    (fn [st]
+      (OkReply
+        (int= (parse-state-pos st) (str-byte-len (parse-state-input st)))
+        (parse-state-pos st)
+        false))))
+
+(decl end-of-input : Parser Unit)
+(define end-of-input
+  (Parser
+    (fn [st]
+      (let [pos (parse-state-pos st)]
+        (if (int= pos (str-byte-len (parse-state-input st)))
+          (OkReply () pos false)
+          (ErrReply pos false list.Nil "expected end of input"))))))
+
+(decl peek-byte : Parser (Option Int))
+(define peek-byte
+  (Parser
+    (fn [st]
+      (let [input (parse-state-input st)
+            pos (parse-state-pos st)]
+        (if (int= pos (str-byte-len input))
+          (OkReply None pos false)
+          (OkReply (Some (str-byte-at pos input)) pos false))))))
+
+(decl peek-char : Parser (Option Char))
+(define peek-char
+  (Parser
+    (fn [st]
+      (let [input (parse-state-input st)
+            pos (parse-state-pos st)]
+        (if (int= pos (str-byte-len input))
+          (OkReply None pos false)
+          (let [(Pair c _) (decode-char-at input pos)]
+            (OkReply (Some c) pos false)))))))
+
+(decl any-byte : Parser Int)
+(define any-byte
+  (Parser
+    (fn [st]
+      (let [input (parse-state-input st)
+            pos (parse-state-pos st)]
+        (if (int= pos (str-byte-len input))
+          (ErrReply pos false list.Nil "unexpected end of input")
+          (OkReply (str-byte-at pos input) (+ pos 1) false))))))
+
+(decl any-char : Parser Char)
+(define any-char
+  (Parser
+    (fn [st]
+      (let [input (parse-state-input st)
+            pos (parse-state-pos st)]
+        (if (int= pos (str-byte-len input))
+          (ErrReply pos false list.Nil "unexpected end of input")
+          (let [(Pair c next) (decode-char-at input pos)]
+            (OkReply c next false)))))))
+
+(decl satisfy-byte : (Int -> Bool) -> Parser Int)
+(define (satisfy-byte pred)
+  (Parser
+    (fn [st]
+      (let [input (parse-state-input st)
+            pos (parse-state-pos st)]
+        (if (int= pos (str-byte-len input))
+          (ErrReply pos false list.Nil "unexpected end of input")
+          (let [b (str-byte-at pos input)]
+            (if (pred b)
+              (OkReply b (+ pos 1) false)
+              (ErrReply pos false list.Nil "byte did not satisfy predicate"))))))))
+
+(decl satisfy : (Char -> Bool) -> Parser Char)
+(define (satisfy pred)
+  (Parser
+    (fn [st]
+      (let [input (parse-state-input st)
+            pos (parse-state-pos st)]
+        (if (int= pos (str-byte-len input))
+          (ErrReply pos false list.Nil "unexpected end of input")
+          (let [(Pair c next) (decode-char-at input pos)]
+            (if (pred c)
+              (OkReply c next false)
+              (ErrReply
+                pos
+                false
+                list.Nil
+                (str.join "" ["unexpected `" (char.to-string c) "`"])))))))))
+
+(decl char : Char -> Parser Char)
+(define (char expected)
+  (Parser
+    (fn [st]
+      (let [input (parse-state-input st)
+            pos (parse-state-pos st)]
+        (if (int= pos (str-byte-len input))
+          (ErrReply
+            pos
+            false
+            list.Nil
+            (str.join
+              ""
+              ["expected `" (char.to-string expected) "`, found end of input"]))
+          (let [(Pair c next) (decode-char-at input pos)]
+            (if (char= c expected)
+              (OkReply c next false)
+              (ErrReply
+                pos
+                false
+                list.Nil
+                (str.join
+                  ""
+                  ["expected `"
+                    (char.to-string expected)
+                    "`, found `"
+                    (char.to-string c)
+                    "`"])))))))))
+
+(decl not-char : Char -> Parser Char)
+(define (not-char forbidden)
+  (satisfy (fn [c] (not (char= c forbidden)))))
+
+(decl string : String -> Parser String)
+(define (string expected)
+  (let [width (str-byte-len expected)]
+    (Parser
+      (fn [st]
+        (let [input (parse-state-input st)
+              pos (parse-state-pos st)]
+          (define (match-bytes i)
+            (if (int= i width)
+              true
+              (if (int= (str-byte-at i expected) (str-byte-at (+ pos i) input))
+                (match-bytes (+ i 1))
+                false)))
+          (if (and (int<= (+ pos width) (str-byte-len input)) (match-bytes 0))
+            (OkReply expected (+ pos width) false)
+            (ErrReply
+              pos
+              false
+              list.Nil
+              (str.join "" ["expected \"" expected "\""]))))))))
+
+(decl take : Int -> Parser String)
+(define (take n)
+  (Parser
+    (fn [st]
+      (let [input (parse-state-input st)
+            start (parse-state-pos st)
+            size (str-byte-len input)]
+        (define (loop remaining pos)
+          (if (int<= remaining 0)
+            (OkReply (str-slice-bytes start pos input) pos false)
+            (if (int= pos size)
+              (ErrReply start false list.Nil "not enough input for take")
+              (let [(Pair _ next) (decode-char-at input pos)]
+                (loop (- remaining 1) next)))))
+        (loop n start)))))
+
+(decl take-while : (Char -> Bool) -> Parser String)
+(define (take-while pred)
+  (Parser
+    (fn [st]
+      (let [input (parse-state-input st)
+            start (parse-state-pos st)
+            size (str-byte-len input)]
+        (define (scan pos)
+          (if (int= pos size)
+            (OkReply (str-slice-bytes start pos input) pos false)
+            (let [(Pair c next) (decode-char-at input pos)]
+              (if (pred c)
+                (scan next)
+                (OkReply (str-slice-bytes start pos input) pos false)))))
+        (scan start)))))
+
+(decl take-while1 : (Char -> Bool) -> Parser String)
+(define (take-while1 pred)
+  (Parser
+    (fn [st]
+      (let [input (parse-state-input st)
+            start (parse-state-pos st)
+            size (str-byte-len input)]
+        (define (scan pos)
+          (if (int= pos size)
+            pos
+            (let [(Pair c next) (decode-char-at input pos)]
+              (if (pred c) (scan next) pos))))
+        (let [end (scan start)]
+          (if (int= end start)
+            (ErrReply
+              start
+              false
+              list.Nil
+              "expected at least one matching character")
+            (OkReply (str-slice-bytes start end input) end false)))))))
+
+(decl take-till : (Char -> Bool) -> Parser String)
+(define (take-till pred)
+  (take-while (fn [c] (not (pred c)))))
+
+(decl skip-while : (Char -> Bool) -> Parser Unit)
+(define (skip-while pred)
+  (Parser
+    (fn [st]
+      (let [input (parse-state-input st)
+            size (str-byte-len input)]
+        (define (scan pos)
+          (if (int= pos size)
+            (OkReply () pos false)
+            (let [(Pair c next) (decode-char-at input pos)]
+              (if (pred c) (scan next) (OkReply () pos false)))))
+        (scan (parse-state-pos st))))))
+
+(decl spaces : Parser Unit)
+(define spaces (skip-while char.is-whitespace?))
+
+(decl spaces1 : Parser Unit)
+(define spaces1 (keep-right (satisfy char.is-whitespace?) spaces))
+
+(decl hspace : Parser Unit)
+(define hspace (skip-while (fn [c] (or (char= c #\space) (char= c #\tab)))))
+
+(decl newline : Parser Unit)
+(define newline
+  (alt
+    (keep-right (string "\r\n") (pure ()))
+    (keep-right (char #\newline) (pure ()))))
+
+(decl uint : Parser Int)
+(define uint
+  (and-then
+    (fn [digits]
+      (match (str->int digits)
+        [(Some n) (pure n)]
+        [None (fail (str.join "" ["integer out of range: " digits]))]))
+    (take-while1 char.is-ascii-digit?)))
+
+(decl int : Parser Int)
+(define int
+  (and-then
+    (fn [sign]
+      (and-then
+        (fn [digits]
+          (let [raw (match sign
+                      [(Some #\-) (str-concat "-" digits)]
+                      [_ digits])]
+            (match (str->int raw)
+              [(Some n) (pure n)]
+              [None (fail (str.join "" ["integer out of range: " raw]))])))
+        (take-while1 char.is-ascii-digit?)))
+    (optional (alt (char #\-) (char #\+)))))
+
+(decl lexeme : Parser a -> Parser a)
+(define (lexeme parser) (keep-left parser spaces))
+
+(define-syntax
+  let-parse
+  (syntax-rules
+    []
+    [(let-parse [] body ...)
+      (pure
+        (let []
+          body
+          ...))]
+    [(let-parse [pat parser rest ...] body ...)
+      (and-then (fn [pat] (let-parse [rest ...] body ...)) parser)]))

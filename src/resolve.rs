@@ -574,9 +574,18 @@ pub(crate) fn unknown_name<'a>(
 }
 
 // Identifiers are ASCII. Only the five diagonals within two edits of
-// the main diagonal can contribute to an accepted distance.
+// the main diagonal can contribute to an accepted distance. Short names use a
+// tighter cutoff so punctuation and unrelated one-letter names are not hints.
 fn edit_distance(a: &[u8], b: &[u8]) -> Option<usize> {
-    if a.len().abs_diff(b.len()) > 2 {
+    let max_len = a.len().max(b.len());
+    let limit = if max_len <= 1 {
+        0
+    } else if max_len <= 3 {
+        1
+    } else {
+        2
+    };
+    if a.len().abs_diff(b.len()) > limit {
         return None;
     }
     let mut prev = [3, 3, 0, 1, 2];
@@ -596,13 +605,13 @@ fn edit_distance(a: &[u8], b: &[u8]) -> Option<usize> {
                     .min(if k > 0 { next[k - 1] + 1 } else { 3 })
             };
         }
-        if next.iter().all(|&v| v > 2) {
+        if next.iter().all(|&v| v > limit) {
             return None;
         }
         prev = next;
     }
     let result = prev[b.len() + 2 - a.len()];
-    (result <= 2).then_some(result)
+    (result <= limit).then_some(result)
 }
 
 fn missing_module(import: &Import, roots: &[PathBuf], relative: &str) -> Diagnostic {

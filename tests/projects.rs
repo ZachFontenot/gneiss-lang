@@ -70,7 +70,7 @@ fn failure(output: Output, reason: &str) -> String {
     assert!(stderr.contains(reason), "{stderr}");
     stderr
 }
-const SCRIPT: &str = "(module main)\n(import gneiss.str as str)\n(import gneiss.vec as vec)\n(define (main args) (if (str= (str.trim \" x \") \"x\") (vec-len (vec.map (fn [x] x) args)) 1))\n";
+const SCRIPT: &str = "(module main)\n(import gneiss.str as str)\n(import gneiss.vec as vec)\n(define (main args) (if (str= (str.trim \" x \") \"x\") (vec.len (vec.map (fn [x] x) args)) 1))\n";
 #[test]
 fn prj_p1_standalone_and_stdlib_flags() {
     let dir = TempDir::new();

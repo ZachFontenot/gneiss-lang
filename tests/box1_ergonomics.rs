@@ -158,7 +158,7 @@ fn values_and_local_macro_definitions_shadow_macros() {
 (define-syntax last (syntax-rules [] [(last prefix ... tail) tail]))
 (define (main args)
   (io-println (int->str (cond 7)))
-  (io-println (int->str (vec-get 1 (vec-get 0 (nest [1 2] [3 4])))))
+  (io-println (int->str (get 1 (get 0 (nest [1 2] [3 4])))))
   (io-println (int->str (last 1 2 3)))
   0)"#,
         "7\n2\n3\n",
@@ -613,7 +613,7 @@ fn box1_formatter_and_library_idempotence() {
         );
     }
     files.sort();
-    assert_eq!(files.len(), 38);
+    assert_eq!(files.len(), 39);
     let output = command.args(files).output().unwrap();
     assert!(
         output.status.success(),

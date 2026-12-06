@@ -182,16 +182,34 @@ fn s2_p5_reader_matches_rust_including_every_node_span() {
             fs::read_to_string(root().join(format!("tests/fixtures/positive/p{i}.gneiss"))).unwrap()
         })
         .collect();
-    // The macro prelude deliberately uses post-Stage-0 syntax; its reader and
-    // formatter coverage lives in box1_macros_unit.
+    // Macro exports deliberately use post-Stage-0 syntax; their self-hosted
+    // behavior is covered by box1_macros_unit and stdlib_parse. Formatting
+    // still includes every source in s2_p6_all_modules_are_self_formatted.
     inputs.extend(
         modules()
             .iter()
-            .filter(|p| !p.ends_with("stdlib/gneiss/macros.gneiss"))
+            .filter(|p| {
+                !p.ends_with("stdlib/gneiss/macros.gneiss")
+                    && !p.ends_with("stdlib/gneiss/parse.gneiss")
+            })
             .map(|p| fs::read_to_string(p).unwrap()),
     );
     inputs.push(r##"-9223372036854775808 9223372036854775807 1_000 #\λ #\😀 #\space #\newline #\tab #\return #\\ #\u{1f600} "a\n\r\t\0\"\\λ\u{1f600}" ~~ $$ && || ^^ %% a~$&|^% math./ x.y.Some () true false _ : ->"##.into());
     inputs.push("; CRLF\r\n[#\\; #\\( #\\) #\\[ #\\] a b] ; eof".into());
+    // Identifier predicates moved from the public char library into the reader.
+    // Exercise their whole accepted ASCII domain through actual tokens.
+    for c in (0..=127).filter_map(char::from_u32) {
+        if c.is_ascii_lowercase() || "+-*/<>=~$&|^%".contains(c) {
+            inputs.push(format!("{c}z"));
+        }
+        if c.is_ascii_alphanumeric() || "-_?!'/<>=+*~$&|^%".contains(c) {
+            inputs.push(format!("a{c}z"));
+        }
+        if c.is_ascii_alphanumeric() || "-_?!".contains(c) {
+            inputs.push(format!("A{c}z"));
+        }
+    }
+
     inputs.push(sexp::format_core(&checked(
         &root().join("tests/fixtures/positive/p1.gneiss"),
     )));

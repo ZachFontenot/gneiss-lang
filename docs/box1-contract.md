@@ -8,7 +8,7 @@ This contract specifies **Box 1** — the first post-Stage-0 language & stdlib m
 
 1. **Frozen Stage 0 Rust Seed:** Do **not** add new language features to `src/syntax/`, `src/resolve.rs`, or `src/types/`.
 2. **Bootstrap Compatibility (`tests/bootstrap.rs`):** Every module in `compiler/gneiss/compiler/*.gneiss`, `tools/gneiss/*.gneiss`, and core `stdlib/gneiss/*.gneiss` imported by the compiler **must remain written in the Stage 0 Gneiss subset** so Stage 0 (Rust seed) → Stage 1 → Stage 2 → Stage 3 remains byte-identical.
-   - `stdlib/gneiss/macros.gneiss`, user modules, and future Stage 7 `harness/` modules are compiled by the self-hosted compiler and may freely use all Box 1 features.
+   - `stdlib/gneiss/macros.gneiss`, `stdlib/gneiss/parse.gneiss`, user modules, and future Stage 7 `harness/` modules are compiled by the self-hosted compiler and may freely use all Box 1 features.
 3. **Zero Core IR / VM / Lean Churn:** Every Box 1 surface feature (`:keyword` delimiters, guards, `or`-patterns, parameter destructuring, module re-exports, `define-syntax`/`syntax-rules`) compiles down to unchanged Stage 0 `CoreProgram` IR verified by `src/core/verify.rs`.
 4. **Syntax-Extension-Proof Rust Header/Splice Scanning:** CLI file discovery (`src/main.rs`), live header scanning (`src/live/mod.rs`), form splicing (`src/live/splice.rs`), and recovery analysis (`src/live/analysis.rs`) must **not** reject Box 1 tokens (`:keyword`, `...`) or `define-syntax` forms; they use a small generic balanced S-expr form scanner rather than the Stage 0 semantic lexer.
 
@@ -38,28 +38,16 @@ This contract specifies **Box 1** — the first post-Stage-0 language & stdlib m
 All additions stay strictly within Stage 0 Gneiss and follow the VM cost model (no $O(N^2)$ slicing/concatenation in loops, no per-call constant allocations).
 
 ### 2.1 `stdlib/gneiss/vec.gneiss`
-- Export `FoldStep` ADT:
-  ```gneiss
-  (define-type (FoldStep a)
-    (Continue a)
-    (Done a))
-  ```
-- Export and implement:
-  - `fold-until : (b -> a -> FoldStep b) -> b -> [a] -> b` — left-to-right index loop; returns `acc` immediately on `(Done acc)`, or final `acc` after last element.
-  - `fold-result : (b -> a -> Result e b) -> b -> [a] -> Result e b` — left-to-right error-aware fold; short-circuits on first `Err`.
-  - `traverse-result : (a -> Result e b) -> [a] -> Result e [b]` — maps left-to-right into a `VecBuilder`, short-circuiting on first `Err`.
-  - `traverse-option : (a -> Option b) -> [a] -> Option [b]` — maps left-to-right into a `VecBuilder`, short-circuiting on first `None`.
-  - `fold-windows : Int -> (b -> [a] -> Int -> Int -> b) -> b -> [a] -> b` — zero-copy sliding-window fold invoking `(f acc xs start (+ start size))` for `start = 0 ..= (len - size)`; returns `initial` unchanged when `size <= 0` or `size > len`.
-  - `fold-rev-indexed : (b -> Int -> a -> b) -> b -> [a] -> b` — right-to-left fold passing `(acc index elem)` for `index = (len - 1)` down to `0` without allocating a reversed copy.
+- Retain `fold`, `fold-indexed`, `traverse-result`, and `traverse-option`.
+- `traverse-result : (a -> Result e b) -> [a] -> Result e [b]` maps left-to-right into a `VecBuilder`, stopping at the first `Err`.
+- `traverse-option : (a -> Option b) -> [a] -> Option [b]` stops at the first `None`.
+- Remove `FoldStep`, `fold-until`, `fold-result`, `fold-windows`, and `fold-rev-indexed`; callers use ordinary folds, explicit index loops, or native short-circuit predicates.
 
 ### 2.2 `stdlib/gneiss/str.gneiss`
-- Export and implement:
-  - `fold-bytes-until : (b -> Int -> Int -> vec.FoldStep b) -> b -> String -> b` — left-to-right raw byte fold passing `(acc byte-index byte-val)`, stopping immediately on `(vec.Done acc)`.
+- Remove `fold-bytes-until`; byte scans carry source and indices explicitly.
 
-### 2.3 `stdlib/gneiss/int-set.gneiss`, `stdlib/gneiss/str-set.gneiss`, `stdlib/gneiss/set.gneiss`
-- `is-subset?` must short-circuit on the first element of `candidate` absent from `superset`:
-  - `int-set` and `str-set`: use `vec.fold-until` over `(map.keys members)` (after the `len` guard).
-  - `set`: short-circuit directly over the underlying `map.Map` (or `vec.fold-until` over keys) without evaluating remaining elements once a mismatch is found.
+### 2.3 Set modules
+- `int-set`, `str-set`, and `set` implement `is-subset? superset candidate` with a length guard followed by native `vec.all?` over candidate keys. Membership callbacks stop at the first missing key.
 
 ---
 
@@ -229,7 +217,7 @@ All implemented in `compiler/gneiss/compiler/*` (and formatted/highlighted in `t
 ## 5. Acceptance Cases (Positive & Negative)
 
 ### Positive
-1. **Stdlib (`1A`):** `vec.fold-until` stops immediately (verified via short-circuit test), `vec.fold-result` / `traverse-result` / `traverse-option` stop on first error/`None`, `vec.fold-windows` visits exact `(start, end)` bounds without copying, `vec.fold-rev-indexed` visits descending indices, `str.fold-bytes-until` stops early, `int-set`/`str-set`/`set` `is-subset?` short-circuits.
+1. **Stdlib (`1A`):** `vec.traverse-result` / `traverse-option` stop on first error/`None`; `int-set`/`str-set`/`set` `is-subset?` short-circuits.
 2. **Macro Engine (`1B`):** `syntax-rules` with `:keyword` literals, nested `...` ellipses, fixed tail patterns, hygiene (macro `let` binder does not capture caller variable; caller `let` does not capture macro's free reference), and all 7 macros in `stdlib/gneiss/macros.gneiss`.
 3. **End-to-End Ergonomics & Macros (`1C`):**
    - Prelude `cond` (`:else`), `when`, `unless`, `let-ok`, `let-some`, `and*`, `or*` work without explicit import AND can be shadowed by local variables (`(fn [cond] cond)`).

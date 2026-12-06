@@ -97,10 +97,4 @@
 (define (is-subset? superset candidate)
   (and
     (int<= (len candidate) (len superset))
-    (vec.fold-until
-      (fn [_ key]
-        (if (contains? key superset)
-          (vec.Continue true)
-          (vec.Done false)))
-      true
-      (to-vec candidate))))
+    (vec.all? (fn [key] (contains? key superset)) (to-vec candidate))))

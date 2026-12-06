@@ -278,7 +278,7 @@ fn l10_stdio_updates_info_inspection_and_output_isolation() {
         "(module math) (export delta) (define delta 1)",
     )
     .unwrap();
-    let source = "(module app) (import math [delta]) (define (inc x) (+ x delta))";
+    let source = "(module app) (import math [delta]) (import gneiss.int-map as im) (define (inc x) (+ x delta))";
     let entry = dir.0.join("entry.gneiss");
     fs::write(&entry, source).unwrap();
     let mut process = Process::spawn(&[
@@ -291,7 +291,7 @@ fn l10_stdio_updates_info_inspection_and_output_isolation() {
     wire.ok("status").contains("(gen 1)");
     wire.eval("None", "None");
     wire.eval(r"#\a", r"#\a");
-    wire.eval(r#"(int-map-insert 1 "a" int-map-empty)"#, r#"{1 => "a"}"#);
+    wire.eval(r#"(im.insert 1 "a" im.empty)"#, r#"{1 => "a"}"#);
     let expression = "(+\n \"x\" 1)";
     let err = wire.request(&format!("eval (expr {})", quote(expression)));
     assert_eq!(
@@ -408,7 +408,7 @@ fn l10_wire_atomic_repairs_stale_generation_and_rebase() {
     );
     assert_eq!(stale.number("expected-gen"), 0);
     assert_eq!(stale.number("gen"), base);
-    wire.ok(&format!("repair-define-form (candidate {id}) (expected-gen \"{base}\") (module \"app\") (source \"(define (g x) (str-byte-len (f x)))\")"));
+    wire.ok(&format!("repair-define-form (candidate {id}) (expected-gen \"{base}\") (module \"app\") (source \"(define (g x) (match (str->int (f x)) [(Some n) n] [None 0]))\")"));
     wire.ok("define-form (module \"app\") (source \"(define sibling 99)\")");
     wire.error(
         &format!("repair-retry (candidate {id}) (expected-gen {base})"),
@@ -419,7 +419,7 @@ fn l10_wire_atomic_repairs_stale_generation_and_rebase() {
     wire.ok(&format!(
         "repair-retry (candidate {id}) (expected-gen {current})"
     ));
-    wire.eval("(g 123)", "3");
+    wire.eval("(g 123)", "123");
     wire.eval("sibling", "99");
     wire.ok("eval (expr \"(Box 42)\") (bind-root \"b\")");
     let candidate =
@@ -707,13 +707,13 @@ fn manifest_persists_publications_and_atomic_repair_commits_across_restart() {
         wire.ok("define-form (module \"app\") (source \"(define (f x) (int->str x))\")");
     let id = candidate.number("candidate");
     let base = candidate.number("base-gen");
-    wire.ok(&format!("repair-define-form (candidate {id}) (expected-gen {base}) (module \"app\") (source \"(define (g x) (str-byte-len (f x)))\")"));
+    wire.ok(&format!("repair-define-form (candidate {id}) (expected-gen {base}) (module \"app\") (source \"(define (g x) (match (str->int (f x)) [(Some n) n] [None 0]))\")"));
     wire.ok(&format!(
         "repair-retry (candidate {id}) (expected-gen {base})"
     ));
     let generation = wire.ok("status").number("gen");
     let committed = fs::read_to_string(manifest.join("manifest.gneiss-gen")).unwrap();
-    assert!(committed.contains("str-byte-len"));
+    assert!(committed.contains("str->int"));
     wire.ok("shutdown");
     first.finish();
     drop(wire);
@@ -723,7 +723,7 @@ fn manifest_persists_publications_and_atomic_repair_commits_across_restart() {
     let mut wire = second.wire();
     assert_eq!(wire.ok("status").number("gen"), generation);
     wire.eval("saved", "73");
-    wire.eval("(g 1234)", "4");
+    wire.eval("(g 1234)", "1234");
     wire.ok("shutdown");
     second.finish();
 }
@@ -935,7 +935,7 @@ fn p2_5_live_format_source_preserves_session_after_diagnostic() {
 
 // One workflow runs through both the direct kernel protocol and the real stdio
 // transport. Existing suites own the individual transaction edge cases.
-fn frontend_workflow(mut request: impl FnMut(&str) -> Response) {
+fn frontend_workflow(mut request: impl FnMut(&str) -> Response, curated: bool) {
     let source = "(module app)\n(define (f x) (+ x 1))\n(define (g x) (+ (f x) 1))\n(define (unwrap value) (match value [None 0] [(Some item) (+ item 1)]))";
     let mut ok = |body: &str| {
         let response = request(body);
@@ -947,6 +947,68 @@ fn frontend_workflow(mut request: impl FnMut(&str) -> Response) {
         );
         response
     };
+    if curated {
+        // Reuse this server startup to cover aliases at every live composition boundary.
+        let aliases = "(module user)\n(define (items x) (map (+ x) [1 2]))";
+        ok(&format!(
+            "load-module (module \"user\") (source {})",
+            quote(aliases)
+        ))
+        .contains("published");
+        for (name, canonical, ty) in [
+            ("map", "vec-map", "(a -> b) -> [a] -> [b]"),
+            ("len", "vec-len", "[a] -> Int"),
+            ("fold", "vec-fold", "(a -> b -> a) -> a -> [b] -> a"),
+            ("get", "vec-get", "Int -> [a] -> a"),
+        ] {
+            let response = ok(&format!(
+                "describe-symbol (module \"user\") (name {})",
+                quote(name)
+            ));
+            assert_eq!(string(response.field("canonical-name")), canonical);
+            assert_eq!(string(response.field("ty")), ty);
+        }
+        let completions = ok("completions (module \"user\") (prefix \"\")");
+        completions.contains("(label \"map\")");
+        for hidden in ["vec-map", "int-map-empty"] {
+            assert!(!completions.text.contains(hidden), "{}", completions.text);
+        }
+        let offset = aliases.find("map").unwrap();
+        let response = ok(&format!("type-at (module \"user\") (offset {offset})"));
+        assert_eq!(
+            string(response.field("ty")),
+            "(Int -> Int) -> [Int] -> [Int]"
+        );
+        assert_eq!(response.number("start"), offset as u64);
+        assert_eq!(response.number("end"), (offset + 3) as u64);
+        assert_eq!(
+            string(
+                ok("eval (expr \"(fold + (len [0]) (map (+ (get 0 [10])) [1 2]))\")")
+                    .field("value")
+            ),
+            "24"
+        );
+        ok("define-form (module \"user\") (source \"(define (total x) (len (items x)))\")")
+            .contains("published");
+        assert_eq!(string(ok("eval (expr \"(total 10)\")").field("value")), "2");
+        let candidate = ok("define-form (module \"user\") (source \"(define (items x) (fold + 0 (map (+ x) [1 2])))\")");
+        candidate.contains("incompatible-caller");
+        let id = candidate.number("candidate");
+        let base = candidate.number("base-gen");
+        // The old generation remains callable until the caller is repaired.
+        assert_eq!(string(ok("eval (expr \"(total 10)\")").field("value")), "2");
+        ok(&format!(
+            "repair-define-form (candidate {id}) (expected-gen {base}) (module \"user\") (source \"(define (total x) (+ (items x) (get 0 (map (+ x) [3]))))\")"
+        ));
+        ok(&format!(
+            "repair-retry (candidate {id}) (expected-gen {base})"
+        ))
+        .contains("committed");
+        assert_eq!(
+            string(ok("eval (expr \"(total 10)\")").field("value")),
+            "36"
+        );
+    }
     ok(&format!(
         "load-project (sources ((\"app\" {})))",
         quote(source)
@@ -985,14 +1047,14 @@ fn frontend_workflow(mut request: impl FnMut(&str) -> Response) {
         string(ok("eval (module \"app\") (expr \"(g saved)\")").field("value")),
         "42"
     );
-    ok(&format!("repair-define-form (candidate {id}) (expected-gen {base}) (module \"app\") (source \"(define (g x) (str-byte-len (f x)))\")"));
+    ok(&format!("repair-define-form (candidate {id}) (expected-gen {base}) (module \"app\") (source \"(define (g x) (match (str->int (f x)) [(Some n) n] [None 0]))\")"));
     ok(&format!(
         "repair-retry (candidate {id}) (expected-gen {base})"
     ))
     .contains("committed");
     assert_eq!(
         string(ok("eval (module \"app\") (expr \"(g saved)\")").field("value")),
-        "2"
+        "40"
     );
     ok("shutdown");
 }
@@ -1021,15 +1083,18 @@ fn p2_8_self_hosted_in_process_and_stdio_workflow() {
     )
     .unwrap();
     let mut id = 0;
-    frontend_workflow(|body| {
-        id += 1;
-        Response::parse(protocol::handle(&mut session, &format!("(req {id} {body})")).0)
-    });
+    frontend_workflow(
+        |body| {
+            id += 1;
+            Response::parse(protocol::handle(&mut session, &format!("(req {id} {body})")).0)
+        },
+        true,
+    );
     // Explicit seed also exercises the same public service boundary.
     for args in [&["--stdio"][..], &["--stdio", "--frontend", "seed"][..]] {
         let mut process = Process::spawn(args);
         let mut wire = process.wire();
-        frontend_workflow(|body| wire.request(body));
+        frontend_workflow(|body| wire.request(body), args.len() == 1);
         process.finish();
     }
 }

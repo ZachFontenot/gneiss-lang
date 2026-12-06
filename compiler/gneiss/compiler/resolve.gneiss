@@ -638,7 +638,7 @@
         vec.builder-empty
         fields))))
 
-(define prelude-values
+(define prelude-ctors
   (vec-fold
     (fn [values ty]
       (vec-fold
@@ -649,11 +649,67 @@
             values))
         values
         (core.core-type-decl-ctors ty)))
-    (vec-fold
-      (fn [values name] (str-map-insert name (ValPrim name) values))
-      str-map-empty
-      prims.prim-names)
+    str-map-empty
     prims.prelude-types))
+(define prelude-values
+  (vec-fold
+    (fn [values name] (str-map-insert name (ValPrim name) values))
+    prelude-ctors
+    prims.prim-names))
+(define user-prelude-prims
+  [(Pair "+" "+")
+    (Pair "-" "-")
+    (Pair "*" "*")
+    (Pair "/" "/")
+    (Pair "mod" "mod")
+    (Pair "neg" "neg")
+    (Pair "int=" "int=")
+    (Pair "int<" "int<")
+    (Pair "int<=" "int<=")
+    (Pair "int>" "int>")
+    (Pair "int>=" "int>=")
+    (Pair "int->str" "int->str")
+    (Pair "str->int" "str->int")
+    (Pair "not" "not")
+    (Pair "bool=" "bool=")
+    (Pair "char=" "char=")
+    (Pair "char<" "char<")
+    (Pair "char->int" "char->int")
+    (Pair "int->char" "int->char")
+    (Pair "str=" "str=")
+    (Pair "str<" "str<")
+    (Pair "len" "vec-len")
+    (Pair "get" "vec-get")
+    (Pair "get-opt" "vec-get-opt")
+    (Pair "push" "vec-push")
+    (Pair "map" "vec-map")
+    (Pair "filter" "vec-filter")
+    (Pair "filter-map" "vec-filter-map")
+    (Pair "any?" "vec-any?")
+    (Pair "all?" "vec-all?")
+    (Pair "find" "vec-find")
+    (Pair "fold" "vec-fold")
+    (Pair "panic" "panic")
+    (Pair "io-read-file" "io-read-file")
+    (Pair "io-write-file" "io-write-file")
+    (Pair "io-is-file?" "io-is-file?")
+    (Pair "io-print" "io-print")
+    (Pair "io-println" "io-println")
+    (Pair "io-eprintln" "io-eprintln")
+    (Pair "io-read-line" "io-read-line")
+    (Pair "io-read-bytes" "io-read-bytes")
+    (Pair "io-write-bytes" "io-write-bytes")])
+(define user-prelude-values
+  (vec-fold
+    (fn [values entry]
+      (let [(Pair surface prim) entry]
+        (str-map-insert surface (ValPrim prim) values)))
+    prelude-ctors
+    user-prelude-prims))
+(define (module-prelude-values module-name)
+  (if (str.starts-with? "gneiss." module-name)
+    prelude-values
+    user-prelude-values))
 (define prelude-types
   (vec-fold
     (fn [types ty]
@@ -770,7 +826,7 @@
                     (loop (+ i 1) state)
                     (fail sp (str.join "" ["item " name " is not exported"])))])]))))
     (loop 0 initial)))
-(define (resolve-imports imports exports)
+(define (resolve-imports module-name imports exports)
   (define (loop i state)
     (if (int= i (vec-len imports))
       (Ok state)
@@ -785,7 +841,11 @@
           [(Ok next) (loop (+ i 1) next)]))))
   (loop
     0
-    (ImportState prelude-values prelude-types str-map-empty str-map-empty)))
+    (ImportState
+      (module-prelude-values module-name)
+      prelude-types
+      str-map-empty
+      str-map-empty)))
 (define (check-type-names declarations imports)
   (define (ctors-loop ctors i names)
     (if (int= i (vec-len ctors))
@@ -1131,7 +1191,10 @@
                   (ast.module-defs source-module)
                   (import-state-values imports)))))
           (check-type-names (ast.module-types source-module) imports)))
-      (resolve-imports (ast.module-imports source-module) exports))))
+      (resolve-imports
+        (ast.module-name source-module)
+        (ast.module-imports source-module)
+        exports))))
 (define (trace-bind origins result next)
   (match result
     [(Err error) (Pair origins (Err error))]

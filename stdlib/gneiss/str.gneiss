@@ -17,14 +17,22 @@
   parse-ints
   empty
   is-empty?
+  len
   byte-len
+  char-len
+  concat
+  concat-all
+  eq?
+  lt?
+  to-lower
+  to-upper
   byte-at
-  fold-bytes-until
   slice-bytes
   starts-with?
   ends-with?
   contains-char?
   index-of-byte
+  index-of-byte-from
   split-lines
   join
   repeat
@@ -78,12 +86,64 @@
 (define empty "")
 (decl is-empty? : String -> Bool)
 (define (is-empty? text) (int= 0 (str-byte-len text)))
+(decl len : String -> Int)
+(define len str-byte-len)
 (decl byte-len : String -> Int)
 (define byte-len str-byte-len)
+; Count Unicode scalar values by skipping UTF-8 continuation bytes (0x80..=0xBF).
+(decl char-len : String -> Int)
+(define (char-len text)
+  (let [size (str-byte-len text)]
+    (define (go i count)
+      (if (int= i size)
+        count
+        (let [b (str-byte-at i text)]
+          (go
+            (+ i 1)
+            (if (or (int< b 128) (int>= b 192))
+              (+ count 1)
+              count)))))
+    (go 0 0)))
+(decl concat : String -> String -> String)
+(define concat str-concat)
+(decl concat-all : [String] -> String)
+(define (concat-all parts) (join "" parts))
+(decl eq? : String -> String -> Bool)
+(define eq? str=)
+(decl lt? : String -> String -> Bool)
+(define lt? str<)
 (decl byte-at : Int -> String -> Int)
 (define byte-at str-byte-at)
 (decl slice-bytes : Int -> Int -> String -> String)
 (define slice-bytes str-slice-bytes)
+
+; Flush only disjoint completed chunks: total sliced bytes stay linear in input.
+(define (map-ascii-case lo hi delta text)
+  (let [size (str-byte-len text)]
+    (define (loop i chunk-start changed acc)
+      (if (int= i size)
+        (if changed
+          (builder-finish
+            (if (int< chunk-start size)
+              (builder-push (str-slice-bytes chunk-start size text) acc)
+              acc))
+          text)
+        (let [b (str-byte-at i text)]
+          (if (and (int>= b lo) (int<= b hi))
+            (let [acc (if (int< chunk-start i)
+                        (builder-push (str-slice-bytes chunk-start i text) acc)
+                        acc)
+                  mapped (match (int->char (+ b delta))
+                           [(Some c) (chars->str [c])]
+                           [None ""])]
+              (loop (+ i 1) (+ i 1) true (builder-push mapped acc)))
+            (loop (+ i 1) chunk-start changed acc)))))
+    (loop 0 0 false builder-empty)))
+
+(decl to-lower : String -> String)
+(define (to-lower text) (map-ascii-case 65 90 32 text))
+(decl to-upper : String -> String)
+(define (to-upper text) (map-ascii-case 97 122 -32 text))
 
 ; Compare bytes rather than slicing: a mismatched prefix may end mid-scalar.
 (define (matches-at offset needle text)
@@ -117,11 +177,15 @@
           (go (+ i 1)))))
     (go 0)))
 
-(decl index-of-byte : Int -> String -> Option Int)
-(define (index-of-byte byte text)
-  (if (and (int>= byte 0) (int<= byte 255))
-    (str-index-of-byte byte 0 text)
+(decl index-of-byte-from : Int -> Int -> String -> Option Int)
+(define (index-of-byte-from byte start text)
+  (if (and
+        (and (int>= byte 0) (int<= byte 255))
+        (and (int>= start 0) (int<= start (str-byte-len text))))
+    (str-index-of-byte byte start text)
     None))
+(decl index-of-byte : Int -> String -> Option Int)
+(define (index-of-byte byte text) (index-of-byte-from byte 0 text))
 
 ; Like source lines: empty input has no lines; a terminal LF adds no empty line.
 ; CR is stripped only as part of CRLF, never from an unterminated final line.
@@ -482,22 +546,3 @@
                   [(Some value) (vec.builder-push value acc)])))
             (loop (+ i 1) acc)))))
     (loop 0 vec.builder-empty)))
-
-(decl
-  fold-bytes-until
-  :
-  (b -> Int -> Int -> vec.FoldStep b)
-  ->
-  b
-  ->
-  String
-  ->
-  b)
-(define (fold-bytes-until f initial text)
-  (define (loop i acc)
-    (if (int= i (str-byte-len text))
-      acc
-      (match (f acc i (str-byte-at i text))
-        [(vec.Continue next) (loop (+ i 1) next)]
-        [(vec.Done result) result])))
-  (loop 0 initial))

@@ -929,27 +929,51 @@ Top-level definitions route to `define-form' (or the active repair candidate)."
                      (module (gneiss-live--module))
                      (table (and module (gneiss-live--completion-table s module in-repl))))
                 (when table
-                  (list start end (mapcar #'car table)
-                        :exclusive 'no
-                        :annotation-function
-                        (lambda (name)
-                          (let* ((i (cdr (assoc name table)))
-                                 (detail (gneiss-repl--field 'detail i))
-                                 (kind (gneiss-repl--field 'kind i)))
-                            (if (and detail (not (string-empty-p detail)))
-                                (format " : %s [%s]" detail kind)
-                              (format " [%s]" kind))))
-                        :company-docsig
-                        (lambda (name)
-                          (let* ((i (cdr (assoc name table)))
-                                 (detail (gneiss-repl--field 'detail i))
-                                 (doc (gneiss-repl--field 'doc i)))
-                            (concat (or detail "")
-                                    (and doc (concat " — " (car (split-string doc "\n")))))))
-                        :company-kind
-                        (lambda (name)
-                          (gneiss-live--completion-kind
-                           (gneiss-repl--field 'kind (cdr (assoc name table))))))))))))))
+                  (let* ((candidates (mapcar #'car table))
+                         (buf (current-buffer))
+                         (start-marker (copy-marker start))
+                         (collection
+                          (lambda (string pred action)
+                            (if (eq action 'metadata)
+                                '(metadata (category . gneiss-symbol))
+                              (let* ((prefix
+                                      (if (and (buffer-live-p buf)
+                                               (eq (current-buffer) buf)
+                                               (marker-position start-marker)
+                                               (>= (point) (marker-position start-marker)))
+                                          (buffer-substring-no-properties
+                                           (marker-position start-marker) (point))
+                                        string))
+                                     (dot (cl-position ?. prefix :from-end t))
+                                     (qualifier (and dot (substring prefix 0 (1+ dot))))
+                                     (filtered
+                                      (if qualifier
+                                          (cl-remove-if-not
+                                           (lambda (c) (string-prefix-p qualifier c))
+                                           candidates)
+                                        candidates)))
+                                (complete-with-action action filtered string pred))))))
+                    (list start end collection
+                          :exclusive 'no
+                          :annotation-function
+                          (lambda (name)
+                            (let* ((i (cdr (assoc name table)))
+                                   (detail (gneiss-repl--field 'detail i))
+                                   (kind (gneiss-repl--field 'kind i)))
+                              (if (and detail (not (string-empty-p detail)))
+                                  (format " : %s [%s]" detail kind)
+                                (format " [%s]" kind))))
+                          :company-docsig
+                          (lambda (name)
+                            (let* ((i (cdr (assoc name table)))
+                                   (detail (gneiss-repl--field 'detail i))
+                                   (doc (gneiss-repl--field 'doc i)))
+                              (concat (or detail "")
+                                      (and doc (concat " — " (car (split-string doc "\n")))))))
+                          :company-kind
+                          (lambda (name)
+                            (gneiss-live--completion-kind
+                             (gneiss-repl--field 'kind (cdr (assoc name table)))))))))))))))
 (defun gneiss-live--xref-backend () 'gneiss-live)
 (cl-defmethod xref-backend-identifier-at-point ((_backend (eql gneiss-live)))
   (thing-at-point 'symbol t))

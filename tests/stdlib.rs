@@ -120,9 +120,11 @@ fn option_and_result_combinators() {
     );
 }
 #[test]
-fn lexical_character_classes_match_the_seed() {
+fn general_character_classes_match_the_contract() {
     // Exhaust the ASCII domain and include non-ASCII scalars, independently
-    // deriving expected classes from the lexical contract.
+    // deriving expected general-purpose classes from the contract.
+    // Identifier/delimiter behavior is owned by stage2_tools reader parity;
+    // those predicates are now private reader implementation details.
     let mut expressions = Vec::new();
     for c in (0..=127)
         .filter_map(char::from_u32)
@@ -137,16 +139,6 @@ fn lexical_character_classes_match_the_seed() {
             ("is-ascii-alpha?", c.is_ascii_alphabetic()),
             ("is-ascii-alnum?", alnum),
             ("is-whitespace?", " \t\n\r".contains(c)),
-            (
-                "is-ident-start-lower?",
-                c.is_ascii_lowercase() || "+-*/<>=~$&|^%".contains(c),
-            ),
-            (
-                "is-ident-cont-lower?",
-                alnum || "-_?!'/<>=+*~$&|^%".contains(c),
-            ),
-            ("is-ident-cont-upper?", alnum || "-_?!".contains(c)),
-            ("is-delimiter?", "()[];".contains(c)),
         ];
         for (function, value) in expected {
             expressions.push(format!(

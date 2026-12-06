@@ -74,7 +74,8 @@
           error)
         error))))
 ; Identifier edit distance visits only five diagonals (distance <= 2). The
-; strings remain intact: qualified candidates use a byte start offset.
+; strings remain intact: qualified candidates use a byte start offset. Short
+; names use a tighter cutoff to avoid unrelated single-letter symbol hints.
 (define suggestion-initial [3 3 0 1 2])
 (define builtin-type-names
   ["Bool" "Bytes" "Int" "String" "Char" "Unit" "IntMap" "StrMap" "Vec"])
@@ -82,11 +83,15 @@
   (if (int< a b) a b))
 (define (bounded-distance name candidate start)
   (let [width (- (str-byte-len candidate) start)
-        height (str-byte-len name)]
+        height (str-byte-len name)
+        max-len (if (int> width height) width height)
+        limit (if (int<= max-len 1)
+                0
+                (if (int<= max-len 3) 1 2))]
     (define (rows row previous)
       (if (int= row height)
         (let [distance (vec-get (- (+ width 2) height) previous)]
-          (if (int<= distance 2) (Some distance) None))
+          (if (int<= distance limit) (Some distance) None))
         (let [next-row (+ row 1)]
           (define (diagonals diagonal left useful output)
             (if (int= diagonal 5)
@@ -116,10 +121,10 @@
                 (diagonals
                   (+ diagonal 1)
                   distance
-                  (or useful (int<= distance 2))
+                  (or useful (int<= distance limit))
                   (vec.builder-push distance output)))))
           (diagonals 0 3 false vec.builder-empty))))
-    (if (or (int> (- width height) 2) (int> (- height width) 2))
+    (if (or (int> (- width height) limit) (int> (- height width) limit))
       None
       (rows 0 suggestion-initial))))
 (define-record Suggestion

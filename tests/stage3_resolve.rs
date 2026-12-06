@@ -1,5 +1,7 @@
 #[path = "support/library.rs"]
 mod library;
+#[path = "support/prelude.rs"]
+mod prelude;
 
 use gneiss::{
     core::{ir::*, verify},
@@ -509,7 +511,8 @@ fn assert_nodes(actual: &Node, expected: &Node, path: &str) {
     }
 }
 fn assert_source(source: &str) {
-    let rust = resolve::resolve_source(source).unwrap();
+    let mut rust = resolve::resolve_source(source).unwrap();
+    prelude::curate(&mut rust);
     assert_nodes(
         &resolver().call("source", &[source.into()]),
         &c("Ok", vec![rust.canon()]),
@@ -535,7 +538,8 @@ fn assert_source(source: &str) {
     assert_eq!(resolver().call("groups", &[source.into()]), expected);
 }
 fn assert_load(path: &Path, roots: &[PathBuf]) {
-    let rust = resolve::load_with_roots(path, roots).unwrap();
+    let mut rust = resolve::load_with_roots(path, roots).unwrap();
+    prelude::curate(&mut rust);
     let args = std::iter::once(path.to_string_lossy().into_owned())
         .chain(roots.iter().map(|p| p.to_string_lossy().into_owned()))
         .collect::<Vec<_>>();
@@ -1119,7 +1123,8 @@ fn in_memory_project_resolution_matches_seed_order_and_spans() {
             ("a.gneiss".to_owned(), first.to_owned()),
             ("z.gneiss".to_owned(), second.to_owned()),
         ]);
-        let seed = resolve::resolve_sources(&sources).unwrap();
+        let mut seed = resolve::resolve_sources(&sources).unwrap();
+        prelude::curate(&mut seed);
         assert_nodes(
             &resolver().call("sources", &[first.into(), second.into()]),
             &c("Ok", vec![seed.canon()]),

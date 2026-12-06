@@ -55,8 +55,7 @@ impl Drop for File {
 }
 #[test]
 fn run_propagates_exit_code_arguments_and_output() {
-    let file =
-        File::new("(module cli) (define (main args) (io-println (vec-get 0 args)) (vec-len args))");
+    let file = File::new("(module cli) (define (main args) (io-println (get 0 args)) (len args))");
     let output = gneiss_command()
         .arg("run")
         .arg(&file.0)
@@ -282,7 +281,7 @@ fn check_and_run_accept_repeated_source_root_options() {
             );
             assert!(output.stderr.is_empty());
 
-            fs::write(&entry, "(module entry) (import shared.value [answer]) (import shared.extra [delta]) (define (main args) (io-println (vec-get 0 args)) (io-println (int->str (+ answer delta))) 0)").unwrap();
+            fs::write(&entry, "(module entry) (import shared.value [answer]) (import shared.extra [delta]) (define (main args) (io-println (get 0 args)) (io-println (int->str (+ answer delta))) 0)").unwrap();
             let mut invocation = gneiss_command();
             invocation
                 .arg(command)
@@ -360,7 +359,15 @@ fn stage_zero_fixtures_execute_identically_through_core_cli() {
     for number in 1..=6 {
         let source = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join(format!("tests/fixtures/positive/p{number}.gneiss"));
-        let core = emit_file(&source);
+        // Keep the unchanged Stage 0 corpus in the bootstrap primitive scope
+        // while exercising the shipped self-hosted CLI and Core round trip.
+        let text = fs::read_to_string(&source).unwrap().replacen(
+            &format!("(module p{number})"),
+            &format!("(module gneiss.p{number})"),
+            1,
+        );
+        let source = File::new(&text);
+        let core = emit_file(&source.0);
         let verified = gneiss_command()
             .arg("verify-core")
             .arg(&core.0)
@@ -368,7 +375,7 @@ fn stage_zero_fixtures_execute_identically_through_core_cli() {
             .unwrap();
         assert_eq!(verified.status.code(), Some(0), "{verified:?}");
         assert!(verified.stdout.is_empty() && verified.stderr.is_empty());
-        let source_output = gneiss_command().arg("run").arg(&source).output().unwrap();
+        let source_output = gneiss_command().arg("run").arg(&source.0).output().unwrap();
         let core_output = gneiss_command()
             .arg("run-core")
             .arg(&core.0)
@@ -402,7 +409,7 @@ fn emit_core_loads_roots_and_run_core_passes_program_arguments() {
     )
     .unwrap();
     let source = dir.0.join("source/main.gneiss");
-    fs::write(&source, "(module app) (import shared.value [answer]) (define (main args) (io-println (vec-get 0 args)) (+ answer (vec-len args)))").unwrap();
+    fs::write(&source, "(module app) (import shared.value [answer]) (define (main args) (io-println (get 0 args)) (+ answer (len args)))").unwrap();
     for option in ["--root", "-I"] {
         let emitted = gneiss_command()
             .args(["emit-core", option])
@@ -505,7 +512,7 @@ fn run_core_validates_and_disambiguates_entries() {
     );
     assert!(output.stdout.is_empty());
 
-    let first = File::new("(module first) (define (main args) (io-println (vec-get 0 args)) 17)");
+    let first = File::new("(module first) (define (main args) (io-println (get 0 args)) 17)");
     let second = File::new("(module second) (define (main args) 23)");
     let first_core = emit_file(&first.0);
     let second_core = emit_file(&second.0);
@@ -579,7 +586,7 @@ fn imported_parse_failures_retain_the_imported_source() {
 
 #[test]
 fn p2_8_frontend_selection_and_entry_contract() {
-    let valid = File::new("(module cli) (define (main args) (vec-len args))");
+    let valid = File::new("(module gneiss.cli) (define (main args) (vec-len args))");
     for frontend in [None, Some("seed")] {
         for operation in ["check", "run", "emit-core"] {
             let mut command = gneiss_command();
