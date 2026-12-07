@@ -682,3 +682,199 @@ fn default_eval_module_is_entry_and_survives_unrelated_loads() {
         Value::Int(0)
     );
 }
+
+#[test]
+fn ln2_deferred_callbacks_publish_without_running_effects() {
+    let source = r#"(module app)
+(define-record Handler [run : String -> Unit])
+(define-type Bomb (Bomb (Unit -> Int)))
+(define (emit msg) (io-println msg))
+(define (explode _) (: (panic "deferred boom") Int))
+(define handler (Handler (fn [msg] (emit msg))))
+(define bomb (Bomb (fn [x] (explode x))))
+(define (make-handler prefix) (Handler (fn [msg] (emit (str-concat prefix msg)))))
+(define prefixed (make-handler "later: "))
+(define local (let [callback (fn [msg] (emit msg))] (Handler callback)))
+(define recursive
+  (let [] (define (callback msg) (emit msg)) (Handler callback)))
+"#;
+    let mut live =
+        LiveSession::from_sources(BTreeMap::from([("app".into(), source.into())])).unwrap();
+    assert!(live.vm.stdout.is_empty());
+    assert!(live.vm.stderr.is_empty());
+    for (expression, expected) in [
+        (r#"(handler-run handler "hello")"#, "hello\n"),
+        (r#"(handler-run prefixed "hello")"#, "later: hello\n"),
+        (r#"(handler-run local "local")"#, "local\n"),
+        (r#"(handler-run recursive "recursive")"#, "recursive\n"),
+    ] {
+        let output = live.eval(Some("app"), expression, None).unwrap();
+        assert_eq!(output.value, Value::Unit);
+        assert_eq!(output.stdout, expected);
+        assert!(output.stderr.is_empty());
+    }
+    let diagnostic = live
+        .eval(Some("app"), "(match bomb [(Bomb f) (f ())])", None)
+        .unwrap_err();
+    assert!(diagnostic.message.contains("deferred boom"), "{diagnostic}");
+    assert_span(
+        &diagnostic,
+        live.active_gen.modules["app"].file_id,
+        source,
+        r#"(panic "deferred boom")"#,
+    );
+}
+
+#[test]
+fn ln2_immediate_lambda_and_primitive_alias_remain_rejected() {
+    for (form, offending) in [
+        ("(define bad io-println)", "io-println"),
+        (
+            r#"(define bad ((fn [x] (io-println x)) "hi"))"#,
+            "io-println",
+        ),
+        (r#"(define bad ((fn [x] (: (panic x) Int)) "no"))"#, "panic"),
+    ] {
+        let mut live = session("");
+        let before = live.active_gen.clone();
+        let candidate = format!("{}{form}\n", before.modules["app"].source);
+        let diagnostic = rejected(live.define_form("app", form));
+        assert!(
+            diagnostic.message.contains("live purity: app.bad"),
+            "{diagnostic}"
+        );
+        assert_span(
+            &diagnostic,
+            before.modules["app"].file_id,
+            &candidate,
+            offending,
+        );
+        assert!(Rc::ptr_eq(&before, &live.active_gen));
+    }
+}
+
+#[test]
+fn ln2_indirect_initializer_io_traps_without_output_or_publication() {
+    let dir = ImportDir::new();
+    let path = dir.0.join("untouched.txt");
+    std::fs::write(&path, "original").unwrap();
+    let path = path.to_str().unwrap();
+    for effect in [
+        r#"(io-print "hi")"#.to_owned(),
+        r#"(io-println "hi")"#.to_owned(),
+        r#"(io-eprintln "hi")"#.to_owned(),
+        "(io-read-line ())".to_owned(),
+        format!("(io-read-file {path:?})"),
+        format!("(io-read-bytes {path:?})"),
+        format!("(io-write-file {path:?} \"changed\")"),
+        format!("(io-write-bytes {path:?} (bytes-from-str \"changed\"))"),
+        format!("(io-is-file? {path:?})"),
+    ] {
+        for initializer in [
+            format!("(let [f (fn [_] {effect})] (f ()))"),
+            format!("(let [] (define (f _) {effect}) (f ()))"),
+        ] {
+            let mut live = session("(define n 42)");
+            live.eval(Some("app"), "n", Some("saved")).unwrap();
+            let before = live.active_gen.clone();
+            let codes = live.vm.code_store.live();
+            let revisions = live.revisions.len();
+            let snapshots = live.snapshots.len();
+            let form = format!("(define sneaky {initializer})");
+            let candidate = format!("{}{form}\n", before.modules["app"].source);
+            let diagnostic = rejected(live.define_form("app", &form));
+            assert_eq!(
+                diagnostic.message,
+                "live purity: host I/O is forbidden in top-level initializers"
+            );
+            assert_span(
+                &diagnostic,
+                before.modules["app"].file_id,
+                &candidate,
+                &effect,
+            );
+            assert!(Rc::ptr_eq(&before, &live.active_gen));
+            assert_eq!(live.vm.code_store.live(), codes);
+            assert_eq!(live.revisions.len(), revisions);
+            assert_eq!(live.snapshots.len(), snapshots);
+            assert_eq!(live.roots["saved"].value, Value::Int(42));
+            assert!(live.vm.stdout.is_empty());
+            assert!(live.vm.stderr.is_empty());
+            assert_eq!(std::fs::read_to_string(path).unwrap(), "original");
+            assert_eq!(value(&mut live, "n"), Value::Int(42));
+            let output = live
+                .eval(Some("app"), r#"(io-println "still live")"#, None)
+                .unwrap();
+            assert_eq!(output.stdout, "still live\n");
+        }
+    }
+    // A successful publication also restores file I/O for later eval.
+    let mut live = session("(define n 42)");
+    live.eval(
+        Some("app"),
+        &format!("(io-write-file {path:?} \"explicit eval\")"),
+        None,
+    )
+    .unwrap();
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "explicit eval");
+}
+
+#[test]
+fn ln2_self_hosted_parse_callbacks_and_combinators_load_live() {
+    use gneiss::{live::SelfHostedFrontend, project::Sysroot};
+    let start = std::time::Instant::now();
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let frontend = SelfHostedFrontend::new(
+        &Sysroot {
+            stdlib: root.join("stdlib"),
+            tools: Some(root.join("tools")),
+            compiler: Some(root.join("compiler")),
+        },
+        true,
+    )
+    .unwrap();
+    let mut live = LiveSession::from_sources_with_frontend(
+        BTreeMap::from([("app".into(), "(module app)".into())]),
+        Rc::new(frontend),
+    )
+    .unwrap()
+    .with_search_roots(vec![root.join("stdlib")]);
+    let source = r#"(module app)
+(import gneiss.parse as p)
+(define lparen (p.char #\())
+(define cmd (p.between (p.char #\[) (p.char #\]) p.uint))
+(define sum (p.let-parse [x p.int _ (p.char #\,) y p.int] (+ x y)))
+(define peek (p.keep-right p.peek-char p.any-char))
+(define (parsed-int parser input)
+  (match (p.parse-string parser input) [(Ok x) x] [(Err _) -999]))
+"#;
+    published(live.load_module(None, source), 2);
+    assert!(live.vm.stdout.is_empty());
+    assert!(live.vm.stderr.is_empty());
+    assert_eq!(
+        value(&mut live, r#"(parsed-int cmd "[42]")"#),
+        Value::Int(42)
+    );
+    assert_eq!(
+        value(&mut live, r#"(parsed-int sum "-2,5")"#),
+        Value::Int(3)
+    );
+    assert_eq!(
+        value(
+            &mut live,
+            r#"(match (p.parse-string lparen "(") [(Ok c) (char= c #\()] [(Err _) false])"#
+        ),
+        Value::Bool(true)
+    );
+    assert_eq!(
+        value(
+            &mut live,
+            r#"(match (p.parse-string peek "λ") [(Ok c) (char= c #\λ)] [(Err _) false])"#
+        ),
+        Value::Bool(true)
+    );
+    eprintln!(
+        "self-hosted live parse load and eval: {:?}",
+        start.elapsed()
+    );
+}

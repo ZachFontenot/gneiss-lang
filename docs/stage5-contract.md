@@ -325,12 +325,23 @@ anonymous revision and source snapshot, and captures its output independently.
 Revision identity excludes source positions and generated binder numbers, so
 moving an unchanged sibling preserves its original code and source provenance.
 
-The first purity checker is conservative: a non-lambda initializer is rejected
-if any primitive anywhere in its body, or in a transitively referenced definition,
-is `io-*` or `panic`. This also rejects aliases to effectful functions. Function
-definitions themselves may perform effects when called by eval. Pure initializers
-can still trap; their execution occurs on staged VM state and publication rolls
-back on such a trap. More precise effect analysis is outside this slice.
+Live purity distinguishes immediate evaluation from deferred closure bodies.
+For function definitions, static analysis peels the leading lambda chain and
+records immediate `io-*`, `panic`, and global dependencies in the applied body.
+For constants it starts at the initializer. Nested lambdas and local recursive
+bindings are deferred; immediately applied lambdas are traversed. Effects propagate
+through immediate global references, rejecting effectful constants (including
+primitive aliases) while permitting constructors/records containing callbacks
+and parser combinators returning closures.
+
+During constant staging, `PureInitHostIo` denies every host I/O capability with
+`live purity: host I/O is forbidden in top-level initializers`, including indirect
+higher-order and local recursive calls that static analysis cannot follow. It
+also disables VM output capture. The session's original host is restored before
+publication or replacement-root evaluation. Any initializer trap, including
+`panic`, rolls back staged state and leaves the active generation unchanged.
+Callbacks may perform effects only when invoked later, such as by eval. More
+precise higher-order effect analysis is outside this slice.
 
 ### Slice 5.2 kernel API checkpoint
 

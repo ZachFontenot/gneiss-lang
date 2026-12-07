@@ -16,6 +16,7 @@ pub use info::*;
 pub use inspect::*;
 pub use manifest::*;
 mod obstacles;
+mod pure_init;
 pub mod repair;
 pub use repair::*;
 pub mod splice;
@@ -451,9 +452,12 @@ impl LiveSession {
         }
         let defs = core.defs.iter().map(|d| (d.id.clone(), d)).collect();
         let mut seen = BTreeSet::new();
+        let session_host = vm.host_io.clone();
+        vm.set_host_io(Rc::new(pure_init::PureInitHostIo));
         for d in &core.defs {
             initialize(&d.id, &defs, &mut seen, &mut vm)?;
         }
+        vm.set_host_io(session_host);
         let mut type_dependents: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
         let mut def_dependents: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
         for d in &core.defs {

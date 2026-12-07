@@ -399,7 +399,7 @@ pub(super) fn children(expr: &CoreExpr) -> Vec<&CoreExpr> {
     }
 }
 /// Conservative transitive effect analysis, performed before any initializer.
-/// Function bodies may contain effects, but a constant cannot depend on them.
+/// Deferred closures may contain effects; immediate dependencies propagate effects.
 pub fn check_purity(program: &CoreProgram) -> Result<()> {
     let indices: BTreeMap<_, _> = program
         .defs
@@ -441,7 +441,11 @@ pub fn check_purity(program: &CoreProgram) -> Result<()> {
     let mut references = BTreeMap::<DefId, Vec<(DefId, Span)>>::new();
     let mut reverse = BTreeMap::<DefId, Vec<DefId>>::new();
     for def in &program.defs {
-        let mut pending = vec![&def.body];
+        let mut outer_body = &def.body;
+        while let CoreExpr::Lam { body, .. } = outer_body {
+            outer_body = body;
+        }
+        let mut pending = vec![outer_body];
         while let Some(expr) = pending.pop() {
             match expr {
                 CoreExpr::Prim { op, span, .. } if op.0.starts_with("io-") || op.0 == "panic" => {
@@ -458,7 +462,19 @@ pub fn check_purity(program: &CoreProgram) -> Result<()> {
                 }
                 _ => {}
             }
-            pending.extend(children(expr).into_iter().rev());
+            match expr {
+                CoreExpr::Lam { .. } => {}
+                CoreExpr::LetRec { body, .. } => pending.push(body),
+                CoreExpr::App { func, arg, .. } => {
+                    pending.push(arg);
+                    if let CoreExpr::Lam { body, .. } = func.as_ref() {
+                        pending.push(body);
+                    } else {
+                        pending.push(func);
+                    }
+                }
+                _ => pending.extend(children(expr).into_iter().rev()),
+            }
         }
     }
     let mut pending: Vec<_> = effects.keys().cloned().collect();
