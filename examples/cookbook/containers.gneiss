@@ -1,0 +1,53 @@
+(module cookbook.containers)
+(import gneiss.int-map as im)
+(import gneiss.str-map as sm)
+(import gneiss.map as ordered)
+(import gneiss.set as set)
+(import gneiss.queue as queue)
+(import gneiss.heap as heap)
+(import gneiss.ord as ord)
+(import gneiss.str as str)
+
+(define-record Job
+  [priority : Int]
+  [name : String])
+; Compare priority first, then break ties by name for deterministic scheduling.
+(define job-order
+  (ord.then
+    (ord.by job-priority ord.compare-int)
+    (ord.by job-name ord.compare-str)))
+
+(define (main args)
+  (let [counts (fold
+                 (fn [table word] (sm.insert-with + word 1 table))
+                 sm.empty
+                 ["red" "blue" "red"])]
+    (io-println (int->str (sm.get-or 0 "red" counts))))
+  (io-println (int->str (im.get-or 0 7 (im.singleton 7 42))))
+  (let [jobs [(Job 2 "write") (Job 1 "read") (Job 1 "plan")]
+        labels (fold
+                 (fn [table job] (ordered.insert job (job-name job) table))
+                 (ordered.empty job-order)
+                 jobs)
+        pending (heap.from-vec job-order jobs)]
+    (io-println (str.join "," (ordered.values labels)))
+    (io-println
+      (match (heap.pop pending)
+        [(Some (Pair job rest))
+          (str.concat
+            (job-name job)
+            (str.concat ":" (int->str (heap.len rest))))]
+        [None "empty heap"])))
+  (io-println
+    (str.join
+      ","
+      (set.to-vec (set.from-vec ord.compare-str ["red" "blue" "red"]))))
+  (let [work (~> queue.empty
+                 (queue.push "first")
+                 (queue.push "second"))]
+    (io-println
+      (match (queue.pop work)
+        [(Some (Pair item rest))
+          (str.concat item (str.concat ":" (int->str (queue.len rest))))]
+        [None "empty queue"])))
+  0)

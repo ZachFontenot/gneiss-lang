@@ -51,7 +51,11 @@
 (define-type Contents
   NoChunks
   (Chunks Int String Contents))
+; Accumulate text chunks without repeatedly copying a growing string.
+; Example: (str.builder-finish (str.builder-push "hi" str.builder-empty)) => "hi"
 (define-record StrBuilder [contents : Contents])
+; Start an empty persistent text builder.
+; Example: (str.builder-finish str.builder-empty) => ""
 (decl builder-empty : StrBuilder)
 (define builder-empty (StrBuilder NoChunks))
 
@@ -63,17 +67,25 @@
         (carry (+ count n) (str-concat older chunk) rest)
         (Chunks count chunk buckets))]))
 
+; Append a text chunk to a builder.
+; Example: (str.builder-finish (str.builder-push "hi" str.builder-empty)) => "hi"
 (decl builder-push : String -> StrBuilder -> StrBuilder)
 (define (builder-push chunk builder)
   (StrBuilder (carry 1 chunk (str-builder-contents builder))))
 
+; Append one Unicode scalar to a builder.
+; Example: (str.builder-finish (str.builder-push-char #\λ str.builder-empty)) => "λ"
 (decl builder-push-char : Char -> StrBuilder -> StrBuilder)
 (define (builder-push-char c builder) (builder-push (chars->str [c]) builder))
 
+; Append text followed by LF.
+; Example: (str.builder-finish (str.builder-push-line "hi" str.builder-empty)) => "hi\n"
 (decl builder-push-line : String -> StrBuilder -> StrBuilder)
 (define (builder-push-line line builder)
   (builder-push "\n" (builder-push line builder)))
 
+; Materialize text chunks in insertion order.
+; Example: (str.builder-finish str.builder-empty) => ""
 (decl builder-finish : StrBuilder -> String)
 (define (builder-finish builder)
   (define (go acc buckets)
@@ -82,15 +94,26 @@
       [(Chunks _ chunk rest) (go (str-concat chunk acc) rest)]))
   (go "" (str-builder-contents builder)))
 
+; The empty string.
+; Example: (str.len str.empty) => 0
 (decl empty : String)
 (define empty "")
+; Test whether text is empty.
+; Example: (str.is-empty? "") => true
 (decl is-empty? : String -> Bool)
 (define (is-empty? text) (int= 0 (str-byte-len text)))
+; Count UTF-8 bytes, not Unicode scalars.
+; Example: (str.len "éλ😀") => 8
 (decl len : String -> Int)
 (define len str-byte-len)
+; Count UTF-8 bytes; an alias of len.
+; Example: (str.byte-len "é") => 2
 (decl byte-len : String -> Int)
 (define byte-len str-byte-len)
 ; Count Unicode scalar values by skipping UTF-8 continuation bytes (0x80..=0xBF).
+
+; Count Unicode scalars, not grapheme clusters.
+; Example: (str.char-len "éλ😀") => 3
 (decl char-len : String -> Int)
 (define (char-len text)
   (let [size (str-byte-len text)]
@@ -104,16 +127,28 @@
               (+ count 1)
               count)))))
     (go 0 0)))
+; Append the second string after the first.
+; Example: (str.concat "a" "b") => "ab"
 (decl concat : String -> String -> String)
 (define concat str-concat)
+; Join text chunks without a separator.
+; Example: (str.concat-all ["a" "b"]) => "ab"
 (decl concat-all : [String] -> String)
 (define (concat-all parts) (join "" parts))
+; Test string equality.
+; Example: (str.eq? "a" "a") => true
 (decl eq? : String -> String -> Bool)
 (define eq? str=)
+; Compare strings lexicographically.
+; Example: (str.lt? "a" "b") => true
 (decl lt? : String -> String -> Bool)
 (define lt? str<)
+; Read a UTF-8 byte by zero-based offset; invalid offsets trap.
+; Example: (str.byte-at 0 "é") => 195
 (decl byte-at : Int -> String -> Int)
 (define byte-at str-byte-at)
+; Copy a half-open byte range whose endpoints must be scalar boundaries.
+; Example: (str.slice-bytes 0 2 "éx") => "é"
 (decl slice-bytes : Int -> Int -> String -> String)
 (define slice-bytes str-slice-bytes)
 
@@ -140,8 +175,12 @@
             (loop (+ i 1) chunk-start changed acc)))))
     (loop 0 0 false builder-empty)))
 
+; Lowercase ASCII letters while preserving other scalars.
+; Example: (str.to-lower "AÉ") => "aÉ"
 (decl to-lower : String -> String)
 (define (to-lower text) (map-ascii-case 65 90 32 text))
+; Uppercase ASCII letters while preserving other scalars.
+; Example: (str.to-upper "aé") => "Aé"
 (decl to-upper : String -> String)
 (define (to-upper text) (map-ascii-case 97 122 -32 text))
 
@@ -155,17 +194,23 @@
         false)))
   (go 0))
 
+; Test whether text starts with a literal prefix.
+; Example: (str.starts-with? "ab" "abc") => true
 (decl starts-with? : String -> String -> Bool)
 (define (starts-with? prefix text)
   (and
     (int<= (str-byte-len prefix) (str-byte-len text))
     (matches-at 0 prefix text)))
+; Test whether text ends with a literal suffix.
+; Example: (str.ends-with? "bc" "abc") => true
 (decl ends-with? : String -> String -> Bool)
 (define (ends-with? suffix text)
   (and
     (int<= (str-byte-len suffix) (str-byte-len text))
     (matches-at (- (str-byte-len text) (str-byte-len suffix)) suffix text)))
 
+; Test whether a Unicode scalar occurs in text.
+; Example: (str.contains-char? #\λ "aλ") => true
 (decl contains-char? : Char -> String -> Bool)
 (define (contains-char? needle text)
   (let [chars (str->chars text)]
@@ -177,6 +222,8 @@
           (go (+ i 1)))))
     (go 0)))
 
+; Find a byte at or after a starting byte offset; invalid inputs return None.
+; Example: (str.index-of-byte-from 97 1 "aba") => (Some 2)
 (decl index-of-byte-from : Int -> Int -> String -> Option Int)
 (define (index-of-byte-from byte start text)
   (if (and
@@ -184,11 +231,16 @@
         (and (int>= start 0) (int<= start (str-byte-len text))))
     (str-index-of-byte byte start text)
     None))
+; Find the first occurrence of a UTF-8 byte.
+; Example: (str.index-of-byte 98 "abc") => (Some 1)
 (decl index-of-byte : Int -> String -> Option Int)
 (define (index-of-byte byte text) (index-of-byte-from byte 0 text))
 
 ; Like source lines: empty input has no lines; a terminal LF adds no empty line.
 ; CR is stripped only as part of CRLF, never from an unterminated final line.
+
+; Split on LF, removing a preceding CR from each line.
+; Example: (str.split-lines "a\nb") => ["a" "b"]
 (decl split-lines : String -> [String])
 (define (split-lines text)
   (let [size (str-byte-len text)]
@@ -210,6 +262,8 @@
               (vec.builder-push (str-slice-bytes start end text) acc)))]))
     (go 0 vec.builder-empty)))
 
+; Join text chunks with a separator.
+; Example: (str.join "," ["a" "b"]) => "a,b"
 (decl join : String -> [String] -> String)
 (define (join separator parts)
   (define (go i acc)
@@ -223,6 +277,9 @@
   (go 0 builder-empty))
 
 ; Nonpositive counts produce the empty string.
+
+; Repeat a string a nonnegative number of times.
+; Example: (str.repeat 3 "ab") => "ababab"
 (decl repeat : Int -> String -> String)
 (define (repeat count text)
   (define (go n chunk acc)
@@ -237,8 +294,12 @@
     ""
     (go count text "")))
 
+; Decode text into Unicode scalar values.
+; Example: (str.chars "éλ") => [#\é #\λ]
 (decl chars : String -> [Char])
 (define chars str->chars)
+; Encode Unicode scalars as UTF-8 text.
+; Example: (str.from-chars [#\é #\λ]) => "éλ"
 (decl from-chars : [Char] -> String)
 (define from-chars chars->str)
 
@@ -253,12 +314,18 @@
   (if (and (int> end start) (trim-space? (str-byte-at (- end 1) text)))
     (trim-right text start (- end 1))
     end))
+; Remove leading ASCII whitespace.
+; Example: (str.trim-start "  a ") => "a "
 (decl trim-start : String -> String)
 (define (trim-start text)
   (str-slice-bytes (trim-left text 0) (str-byte-len text) text))
+; Remove trailing ASCII whitespace.
+; Example: (str.trim-end " a  ") => " a"
 (decl trim-end : String -> String)
 (define (trim-end text)
   (str-slice-bytes 0 (trim-right text 0 (str-byte-len text)) text))
+; Remove leading and trailing ASCII whitespace.
+; Example: (str.trim " a ") => "a"
 (decl trim : String -> String)
 (define (trim text)
   (let [start (trim-left text 0)]
@@ -289,6 +356,9 @@
         (chars->str [c]))]))
 
 ; Complete canonical literal including its quotes, as in Core S-expression output.
+
+; Render a quoted string literal with escaped control characters.
+; Example: (str.escape-string "a") => "\"a\""
 (decl escape-string : String -> String)
 (define (escape-string text)
   (let [parts (str->chars text)]
@@ -318,6 +388,8 @@
                   (int= n 8233)
                   (or (int= n 8239) (or (int= n 8287) (int= n 12288))))))))))))
 
+; Render a character as source syntax.
+; Example: (str.escape-char #\a) => "#\\a"
 (decl escape-char : Char -> String)
 (define (escape-char c)
   (match c
@@ -343,11 +415,15 @@
         (str-concat "#" (unicode-escape c))
         (str-concat "#\\" (chars->str [c])))]))
 
+; Remove a matching prefix, or return None.
+; Example: (str.strip-prefix "ab" "abc") => (Some "c")
 (decl strip-prefix : String -> String -> Option String)
 (define (strip-prefix prefix text)
   (if (starts-with? prefix text)
     (Some (str-slice-bytes (str-byte-len prefix) (str-byte-len text) text))
     None))
+; Remove a matching suffix, or return None.
+; Example: (str.strip-suffix "bc" "abc") => (Some "a")
 (decl strip-suffix : String -> String -> Option String)
 (define (strip-suffix suffix text)
   (if (ends-with? suffix text)
@@ -436,8 +512,12 @@
                     (search (+ pos shift) overlap))))))
           (fn [start] (search start 0)))))))
 
+; Find a substring, returning its first byte offset.
+; Example: (str.index-of "λ" "éλ") => (Some 2)
 (decl index-of : String -> String -> Option Int)
 (define (index-of needle text) ((substring-finder needle text) 0))
+; Test whether a literal substring occurs.
+; Example: (str.contains? "bc" "abc") => true
 (decl contains? : String -> String -> Bool)
 (define (contains? needle text)
   (match (index-of needle text)
@@ -464,6 +544,8 @@
       vec.builder-push
       vec.builder-empty)))
 
+; Split on every nonoverlapping separator; empty separator returns [text].
+; Example: (str.split "," "a,b,c") => ["a" "b" "c"]
 (decl split : String -> String -> [String])
 (define (split separator text)
   (if (is-empty? separator)
@@ -472,12 +554,16 @@
       (substring-finder separator text)
       (str-byte-len separator)
       text)))
+; Split on one Unicode scalar.
+; Example: (str.split-char #\, "a,b") => ["a" "b"]
 (decl split-char : Char -> String -> [String])
 (define (split-char separator text)
   (let [byte (char->int separator)]
     (if (int< byte 128)
       (collect-fields (fn [start] (str-index-of-byte byte start text)) 1 text)
       (split (chars->str [separator]) text))))
+; Split at the first separator, returning None when absent.
+; Example: (str.split-once ":" "a:b:c") => (Some (Pair "a" "b:c"))
 (decl split-once : String -> String -> Option (Pair String String))
 (define (split-once separator text)
   (match (index-of separator text)
@@ -490,6 +576,8 @@
             (+ pos (str-byte-len separator))
             (str-byte-len text)
             text)))]))
+; Replace nonoverlapping occurrences of the first string with the second.
+; Example: (str.replace "a" "x" "aba") => "xbx"
 (decl replace : String -> String -> String -> String)
 (define (replace from to text)
   (if (is-empty? from)
@@ -505,6 +593,8 @@
 
 (define (ascii-space? byte)
   (or (int= byte 32) (and (int>= byte 9) (int<= byte 13))))
+; Split on ASCII whitespace runs, omitting empty tokens.
+; Example: (str.split-whitespace " a  b ") => ["a" "b"]
 (decl split-whitespace : String -> [String])
 (define (split-whitespace text)
   (let [end (str-byte-len text)]
@@ -521,6 +611,8 @@
     (loop 0 0 vec.builder-empty)))
 
 (define (digit-byte? byte) (and (int>= byte 48) (int<= byte 57)))
+; Extract signed decimal integers, skipping out-of-range values.
+; Example: (str.parse-ints "x=2, y=-18") => [2 -18]
 (decl parse-ints : String -> [Int])
 (define (parse-ints text)
   (let [end (str-byte-len text)]

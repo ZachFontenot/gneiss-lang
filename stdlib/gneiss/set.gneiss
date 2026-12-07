@@ -25,18 +25,26 @@
 
 ; The public record's contents type is private.
 (define-type (Contents a) (Members (map.Map a Unit)))
+; A persistent set; construct through public operations to preserve invariants.
+; Example: (set.len (set.empty ord.compare-int)) => 0
 (define-record (Set a) [contents : Contents a])
 
 (define (wrap members) (Set (Members members)))
 (define-fn unwrap
   [((Set (Members members))) members])
 
+; Construct an empty persistent set.
+; Example: (set.len (set.empty ord.compare-int)) => 0
 (decl empty : (a -> a -> ord.Ordering) -> Set a)
 (define (empty cmp) (wrap (map.empty cmp)))
 
+; Construct a set with one member.
+; Example: (set.to-vec (set.singleton ord.compare-int 1)) => [1]
 (decl singleton : (a -> a -> ord.Ordering) -> a -> Set a)
 (define (singleton cmp key) (wrap (map.singleton cmp key ())))
 
+; Build a set, deduplicating equal members.
+; Example: (set.to-vec (set.from-vec ord.compare-int [1 1])) => [1]
 (decl from-vec : (a -> a -> ord.Ordering) -> [a] -> Set a)
 (define (from-vec cmp keys)
   (wrap
@@ -45,54 +53,82 @@
       (map.empty cmp)
       keys)))
 
+; Return members in ascending order.
+; Example: (set.to-vec (set.singleton ord.compare-int 1)) => [1]
 (decl to-vec : Set a -> [a])
 (define (to-vec set) (map.keys (unwrap set)))
 
+; Return the cached number of members in constant time.
+; Example: (set.len (set.singleton ord.compare-int 1)) => 1
 (decl len : Set a -> Int)
 (define (len set) (map.len (unwrap set)))
 
+; Test whether the set is empty.
+; Example: (set.is-empty? (set.empty ord.compare-int)) => true
 (decl is-empty? : Set a -> Bool)
 (define (is-empty? set) (map.is-empty? (unwrap set)))
 
+; Test membership in O(log N).
+; Example: (set.contains? 1 (set.singleton ord.compare-int 1)) => true
 (decl contains? : a -> Set a -> Bool)
 (define (contains? key set) (map.contains? key (unwrap set)))
 
+; Insert a member, leaving existing membership unchanged.
+; Example: (set.len (set.insert 1 (set.singleton ord.compare-int 1))) => 1
 (decl insert : a -> Set a -> Set a)
 (define (insert key set) (wrap (map.insert key () (unwrap set))))
 
+; Remove a member if present.
+; Example: (set.len (set.remove 1 (set.singleton ord.compare-int 1))) => 0
 (decl remove : a -> Set a -> Set a)
 (define (remove key set) (wrap (map.remove key (unwrap set))))
 
 (define-fn entry-key
   [((Pair key _)) key])
 
+; Return the least member, if present.
+; Example: (set.min (set.singleton ord.compare-int 1)) => (Some 1)
 (decl min : Set a -> Option a)
 (define (min set) (option.map entry-key (map.min-entry (unwrap set))))
 
+; Return the greatest member, if present.
+; Example: (set.max (set.singleton ord.compare-int 1)) => (Some 1)
 (decl max : Set a -> Option a)
 (define (max set) (option.map entry-key (map.max-entry (unwrap set))))
 
+; Fold members in ascending order with accumulator before member.
+; Example: (set.fold (fn [acc value] (+ acc 1)) 0 (set.singleton ord.compare-int 1)) => 1
 (decl fold : (b -> a -> b) -> b -> Set a -> b)
 (define (fold step initial set)
   (map.fold (fn [acc key _] (step acc key)) initial (unwrap set)))
 
+; Keep members satisfying the predicate.
+; Example: (set.len (set.filter (fn [_] false) (set.singleton ord.compare-int 1))) => 0
 (decl filter : (a -> Bool) -> Set a -> Set a)
 (define (filter pred set)
   (wrap (map.filter (fn [key _] (pred key)) (unwrap set))))
 
+; Return members present in either set.
+; Example: (set.len (set.union (set.singleton ord.compare-int 1) (set.singleton ord.compare-int 1))) => 1
 (decl union : Set a -> Set a -> Set a)
 (define (union other set)
   (wrap
     (fold (fn [members key] (map.insert key () members)) (unwrap set) other)))
 
+; Return members present in both sets.
+; Example: (set.len (set.intersection (set.singleton ord.compare-int 1) (set.empty ord.compare-int))) => 0
 (decl intersection : Set a -> Set a -> Set a)
 (define (intersection other set) (filter (fn [key] (contains? key other)) set))
 
+; Remove the first set's members from the last set.
+; Example: (set.len (set.difference (set.singleton ord.compare-int 1) (set.singleton ord.compare-int 1))) => 0
 (decl difference : Set a -> Set a -> Set a)
 (define (difference excluded set)
   (wrap
     (fold (fn [members key] (map.remove key members)) (unwrap set) excluded)))
 
+; Test whether the last set is a subset of the first set.
+; Example: (set.is-subset? (set.singleton ord.compare-int 1) (set.empty ord.compare-int)) => true
 (decl is-subset? : Set a -> Set a -> Bool)
 (define (is-subset? superset candidate)
   (and

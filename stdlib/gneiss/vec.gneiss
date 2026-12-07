@@ -67,8 +67,13 @@
 ; Buckets are newest first, with strictly increasing power-of-two sizes.
 ; Each carry merges an older bucket before the newer one. An element is
 ; copied at most once per level, giving O(N log N) total construction work.
+
+; Accumulate chunks without repeatedly copying a growing vector.
+; Example: (vec.builder-finish (vec.builder-push 1 vec.builder-empty)) => [1]
 (define-record (VecBuilder a) [contents : Contents a])
 (define-type (Contents a) (Buckets (list.List (Pair Int [a]))))
+; Start an empty persistent vector builder.
+; Example: (vec.builder-finish vec.builder-empty) => []
 (decl builder-empty : VecBuilder a)
 (define builder-empty (VecBuilder (Buckets list.Nil)))
 (define (carry size chunk buckets)
@@ -78,13 +83,19 @@
       (if (int= size old-size)
         (carry (+ size size) (vec-concat old chunk) rest)
         (list.Cons (Pair size chunk) buckets))]))
+; Append one element to a builder.
+; Example: (vec.builder-finish (vec.builder-push 1 vec.builder-empty)) => [1]
 (decl builder-push : a -> VecBuilder a -> VecBuilder a)
 (define (builder-push x builder)
   (let [(VecBuilder (Buckets buckets)) builder]
     (VecBuilder (Buckets (carry 1 [x] buckets)))))
+; Append a chunk to a builder.
+; Example: (vec.builder-finish (vec.builder-push-all [1 2] vec.builder-empty)) => [1 2]
 (decl builder-push-all : [a] -> VecBuilder a -> VecBuilder a)
 (define (builder-push-all xs builder)
   (vec-fold (fn [b x] (builder-push x b)) builder xs))
+; Materialize the builder in insertion order.
+; Example: (vec.builder-finish vec.builder-empty) => []
 (decl builder-finish : VecBuilder a -> [a])
 (define (builder-finish builder)
   (let [(VecBuilder (Buckets buckets)) builder]
@@ -95,34 +106,63 @@
       []
       buckets)))
 
+; The empty vector.
+; Example: (vec.len vec.empty) => 0
 (decl empty : [a])
 (define empty [])
+; Test whether a vector has no elements.
+; Example: (vec.is-empty? []) => true
 (decl is-empty? : [a] -> Bool)
 (define (is-empty? xs) (int= (vec-len xs) 0))
+; Construct a vector containing one element.
+; Example: (vec.singleton 3) => [3]
 (decl singleton : a -> [a])
 (define (singleton x) [x])
+; Return the number of elements.
+; Example: (vec.len [1 2]) => 2
 (decl len : [a] -> Int)
 (define len vec-len)
+; Read a zero-based element; out-of-bounds indices trap.
+; Example: (vec.get 1 [4 5]) => 5
 (decl get : Int -> [a] -> a)
 (define get vec-get)
+; Read a zero-based element, returning None outside the bounds.
+; Example: (vec.get-opt 2 [4 5]) => None
 (decl get-opt : Int -> [a] -> Option a)
 (define get-opt vec-get-opt)
+; Append an element by copying the vector; prefer builders in loops.
+; Example: (vec.push 3 [1 2]) => [1 2 3]
 (decl push : a -> [a] -> [a])
 (define push vec-push)
+; Generate elements by zero-based index.
+; Example: (vec.from-fn 3 (fn [i] (* i 2))) => [0 2 4]
 (decl from-fn : Int -> (Int -> a) -> [a])
 (define from-fn vec-from-fn)
+; Return the first element, if present.
+; Example: (vec.first [4 5]) => (Some 4)
 (decl first : [a] -> Option a)
 (define (first xs) (vec-get-opt 0 xs))
+; Return the last element, if present.
+; Example: (vec.last [4 5]) => (Some 5)
 (decl last : [a] -> Option a)
 (define (last xs) (vec-get-opt (- (vec-len xs) 1) xs))
+; Transform every element in order.
+; Example: (vec.map int->str [1 2]) => ["1" "2"]
 (decl map : (a -> b) -> [a] -> [b])
 (define map vec-map)
 ; Indexed callbacks receive the index before the element.
+
+; Transform elements with callback arguments index then element.
+; Example: (vec.map-indexed + [10 10]) => [10 11]
 (decl map-indexed : (Int -> a -> b) -> [a] -> [b])
 (define (map-indexed f xs)
   (vec-from-fn (vec-len xs) (fn [i] (f i (vec-get i xs)))))
+; Fold left with callback arguments accumulator then element.
+; Example: (vec.fold + 0 [1 2 3]) => 6
 (decl fold : (b -> a -> b) -> b -> [a] -> b)
 (define fold vec-fold)
+; Fold left with callback arguments accumulator, index, then element.
+; Example: (vec.fold-indexed (fn [acc i x] (+ acc (* i x))) 0 [4 5]) => 5
 (decl fold-indexed : (b -> Int -> a -> b) -> b -> [a] -> b)
 (define (fold-indexed f initial xs)
   (define (loop i acc)
@@ -130,34 +170,60 @@
       acc
       (loop (+ i 1) (f acc i (vec-get i xs)))))
   (loop 0 initial))
+; Keep elements satisfying the predicate.
+; Example: (vec.filter (fn [x] (int> x 1)) [1 2 3]) => [2 3]
 (decl filter : (a -> Bool) -> [a] -> [a])
 (define filter vec-filter)
+; Transform elements and discard None results.
+; Example: (vec.filter-map int.parse ["1" "x" "2"]) => [1 2]
 (decl filter-map : (a -> Option b) -> [a] -> [b])
 (define filter-map vec-filter-map)
+; Transform elements into vectors and concatenate them in order.
+; Example: (vec.flat-map vec.singleton [1 2]) => [1 2]
 (decl flat-map : (a -> [b]) -> [a] -> [b])
 (define (flat-map f xs) (vec-concat-all (vec-map f xs)))
+; Stop at the first element satisfying the predicate.
+; Example: (vec.any? (fn [x] (int> x 1)) [1 2]) => true
 (decl any? : (a -> Bool) -> [a] -> Bool)
 (define any? vec-any?)
+; Stop at the first element failing the predicate.
+; Example: (vec.all? (fn [x] (int> x 0)) [1 2]) => true
 (decl all? : (a -> Bool) -> [a] -> Bool)
 (define all? vec-all?)
+; Return the first element satisfying the predicate.
+; Example: (vec.find (fn [x] (int> x 1)) [1 2 3]) => (Some 2)
 (decl find : (a -> Bool) -> [a] -> Option a)
 (define find vec-find)
+; Reverse element order.
+; Example: (vec.rev [1 2]) => [2 1]
 (decl rev : [a] -> [a])
 (define (rev xs)
   (vec-from-fn (vec-len xs) (fn [i] (vec-get (- (- (vec-len xs) 1) i) xs))))
+; Copy the half-open index range [start, end).
+; Example: (vec.slice 1 3 [0 1 2 3]) => [1 2]
 (decl slice : Int -> Int -> [a] -> [a])
 (define slice vec-slice)
+; Append the second vector after the first.
+; Example: (vec.concat [1] [2]) => [1 2]
 (decl concat : [a] -> [a] -> [a])
 (define concat vec-concat)
+; Flatten a vector of vectors in order.
+; Example: (vec.concat-all [[1] [2 3]]) => [1 2 3]
 (decl concat-all : [[a]] -> [a])
 (define concat-all vec-concat-all)
 ; Half-open ascending range; reversed bounds produce an empty vector.
+
+; Construct an ascending half-open integer range.
+; Example: (vec.range 2 5) => [2 3 4]
 (decl range : Int -> Int -> [Int])
 (define (range start end)
   (if (int<= end start)
     []
     (vec-from-fn (- end start) (fn [i] (+ start i)))))
 ; Zip truncates to the shorter input.
+
+; Combine corresponding elements, truncating to the shorter input.
+; Example: (vec.zip-with + [1 2] [10]) => [11]
 (decl zip-with : (a -> b -> c) -> [a] -> [b] -> [c])
 (define (zip-with f xs ys)
   (vec-from-fn
@@ -165,11 +231,17 @@
       (vec-len xs)
       (vec-len ys))
     (fn [i] (f (vec-get i xs) (vec-get i ys)))))
+; Pair corresponding elements, truncating to the shorter input.
+; Example: (vec.zip [1 2] ["a"]) => [(Pair 1 "a")]
 (decl zip : [a] -> [b] -> [Pair a b])
 (define (zip xs ys) (zip-with Pair xs ys))
+; Convert a linked list to a vector.
+; Example: (vec.from-list (list.Cons 1 list.Nil)) => [1]
 (decl from-list : list.List a -> [a])
 (define (from-list xs)
   (builder-finish (list.foldl (fn [b x] (builder-push x b)) builder-empty xs)))
+; Convert a vector to a linked list.
+; Example: (vec.to-list [1]) => (list.Cons 1 list.Nil)
 (decl to-list : [a] -> list.List a)
 (define (to-list xs)
   (define (loop i acc)
@@ -195,6 +267,8 @@
               [_ (merge xs right (list.Cons x prefix))])])]))
   (merge left right list.Nil))
 
+; Stably sort in O(N log N) using the supplied comparator.
+; Example: (vec.sort-by ord.compare-int [3 1 2]) => [1 2 3]
 (decl sort-by : (a -> a -> ord.Ordering) -> [a] -> [a])
 (define (sort-by cmp xs)
   (define (run lo hi)
@@ -205,11 +279,17 @@
   (if (int<= (vec-len xs) 1)
     xs
     (from-list (run 0 (vec-len xs)))))
+; Sort integers in ascending order.
+; Example: (vec.sort-ints [3 1 2]) => [1 2 3]
 (decl sort-ints : [Int] -> [Int])
 (define (sort-ints xs) (sort-by ord.compare-int xs))
+; Sort strings lexicographically.
+; Example: (vec.sort-strs ["b" "a"]) => ["a" "b"]
 (decl sort-strs : [String] -> [String])
 (define (sort-strs xs) (sort-by ord.compare-str xs))
 
+; Search a sorted vector; compare element to target using Lt, Eq, Gt.
+; Example: (vec.binary-search-by (fn [x] (ord.compare-int x 3)) [1 3 5]) => (Some 1)
 (decl binary-search-by : (a -> ord.Ordering) -> [a] -> Option Int)
 (define (binary-search-by cmp xs)
   (define (search lo hi)
@@ -221,6 +301,8 @@
           [ord.Eq (Some mid)]
           [ord.Gt (search lo mid)]))))
   (search 0 (vec-len xs)))
+; Return the index of the first matching element.
+; Example: (vec.find-index (fn [x] (int= x 3)) [1 3]) => (Some 1)
 (decl find-index : (a -> Bool) -> [a] -> Option Int)
 (define (find-index pred xs)
   (define (search i)
@@ -230,6 +312,8 @@
         (Some i)
         (search (+ i 1)))))
   (search 0))
+; Test membership using an explicit equality function.
+; Example: (vec.contains-by? int= 2 [1 2]) => true
 (decl contains-by? : (a -> a -> Bool) -> a -> [a] -> Bool)
 (define (contains-by? equal target xs) (any? (equal target) xs))
 
@@ -237,19 +321,29 @@
   (if (int< n 0)
     0
     (if (int> n size) size n)))
+; Copy at most the first n elements.
+; Example: (vec.take 2 [1 2 3]) => [1 2]
 (decl take : Int -> [a] -> [a])
 (define (take n xs) (vec-slice 0 (bounded-count n (vec-len xs)) xs))
+; Copy all elements after the first n.
+; Example: (vec.drop 2 [1 2 3]) => [3]
 (decl drop : Int -> [a] -> [a])
 (define (drop n xs) (vec-slice (bounded-count n (vec-len xs)) (vec-len xs) xs))
 (define (prefix-len pred xs)
   (match (find-index (fn [x] (not (pred x))) xs)
     [None (vec-len xs)]
     [(Some i) i]))
+; Copy the longest prefix satisfying the predicate.
+; Example: (vec.take-while (fn [x] (int< x 3)) [1 2 3]) => [1 2]
 (decl take-while : (a -> Bool) -> [a] -> [a])
 (define (take-while pred xs) (take (prefix-len pred xs) xs))
+; Remove the longest prefix satisfying the predicate.
+; Example: (vec.drop-while (fn [x] (int< x 3)) [1 2 3]) => [3]
 (decl drop-while : (a -> Bool) -> [a] -> [a])
 (define (drop-while pred xs) (drop (prefix-len pred xs) xs))
 
+; Partition into nonempty chunks; nonpositive size returns [].
+; Example: (vec.chunks 2 [1 2 3]) => [[1 2] [3]]
 (decl chunks : Int -> [a] -> [[a]])
 (define (chunks size xs)
   (let [n (vec-len xs)]
@@ -260,6 +354,8 @@
         (fn [i]
           (let [start (* i size)]
             (vec-slice start (+ start (bounded-count size (- n start))) xs)))))))
+; Copy overlapping windows; nonpositive or oversized widths return [].
+; Example: (vec.windows 2 [1 2 3]) => [[1 2] [2 3]]
 (decl windows : Int -> [a] -> [[a]])
 (define (windows size xs)
   (let [n (vec-len xs)]
@@ -267,8 +363,12 @@
       empty
       (vec-from-fn (+ 1 (- n size)) (fn [i] (vec-slice i (+ i size) xs))))))
 
+; Pair each element with its zero-based index.
+; Example: (vec.enumerate [8 9]) => [(Pair 0 8) (Pair 1 9)]
 (decl enumerate : [a] -> [Pair Int a])
 (define (enumerate xs) (map-indexed Pair xs))
+; Count elements satisfying a predicate.
+; Example: (vec.count (fn [x] (int> x 1)) [1 2 3]) => 2
 (decl count : (a -> Bool) -> [a] -> Int)
 (define (count pred xs)
   (vec-fold
@@ -276,6 +376,8 @@
       (if (pred x) (+ n 1) n))
     0
     xs))
+; Return matching elements first and remaining elements second.
+; Example: (vec.partition (fn [x] (int> x 1)) [1 2 3]) => (Pair [2 3] [1])
 (decl partition : (a -> Bool) -> [a] -> Pair [a] [a])
 (define (partition pred xs)
   (define (loop i yes no)
@@ -287,6 +389,8 @@
           (loop (+ i 1) yes (builder-push x no))))))
   (loop 0 builder-empty builder-empty))
 
+; Return a minimum element using the supplied comparator.
+; Example: (vec.min-by ord.compare-int [3 1 2]) => (Some 1)
 (decl min-by : (a -> a -> ord.Ordering) -> [a] -> Option a)
 (define (min-by cmp xs)
   (define (loop i best)
@@ -295,12 +399,20 @@
       (let [x (vec-get i xs)]
         (loop (+ i 1) (if (ord.is-lt? (cmp x best)) x best)))))
   (if (is-empty? xs) None (loop 1 (vec-get 0 xs))))
+; Return a maximum element using the supplied comparator.
+; Example: (vec.max-by ord.compare-int [3 1 2]) => (Some 3)
 (decl max-by : (a -> a -> ord.Ordering) -> [a] -> Option a)
 (define (max-by cmp xs) (min-by (ord.reverse cmp) xs))
+; Sum integers; the empty sum is zero.
+; Example: (vec.sum [1 2 3]) => 6
 (decl sum : [Int] -> Int)
 (define (sum xs) (vec-fold + 0 xs))
+; Multiply integers; the empty product is one.
+; Example: (vec.product [2 3]) => 6
 (decl product : [Int] -> Int)
 (define (product xs) (vec-fold * 1 xs))
+; Return each left-fold accumulator, including the initial value.
+; Example: (vec.scan + 0 [1 2 3]) => [0 1 3 6]
 (decl scan : (b -> a -> b) -> b -> [a] -> [b])
 (define (scan f initial xs)
   (define (loop i acc output)
@@ -310,6 +422,8 @@
         (loop (+ i 1) (f acc (vec-get i xs)) next-output))))
   (loop 0 initial builder-empty))
 
+; Transpose a rectangular matrix.
+; Example: (vec.transpose [[1 2] [3 4]]) => [[1 3] [2 4]]
 (decl transpose : [[a]] -> [[a]])
 (define (transpose rows)
   (match (first rows)
@@ -329,13 +443,19 @@
           [(Some _) (loop (+ i 1) seen output)]
           [None (loop (+ i 1) (insert x () seen) (builder-push x output))]))))
   (loop 0 seen builder-empty))
+; Deduplicate integers while preserving first-seen order.
+; Example: (vec.unique-ints [2 1 2]) => [2 1]
 (decl unique-ints : [Int] -> [Int])
 (define (unique-ints xs)
   (unique-with int-map-get int-map-insert int-map-empty xs))
+; Deduplicate strings while preserving first-seen order.
+; Example: (vec.unique-strs ["b" "a" "b"]) => ["b" "a"]
 (decl unique-strs : [String] -> [String])
 (define (unique-strs xs)
   (unique-with str-map-get str-map-insert str-map-empty xs))
 
+; Copy a vector with one indexed element transformed; invalid indices trap.
+; Example: (vec.update 1 (fn [x] (+ x 1)) [2 3]) => [2 4]
 (decl update : Int -> (a -> a) -> [a] -> [a])
 (define (update index f xs)
   (let [replacement (f (vec-get index xs))]
@@ -343,9 +463,13 @@
       (vec-len xs)
       (fn [i]
         (if (int= i index) replacement (vec-get i xs))))))
+; Copy a vector with one indexed element replaced; invalid indices trap.
+; Example: (vec.set 1 9 [2 3]) => [2 9]
 (decl set : Int -> a -> [a] -> [a])
 (define (set index value xs) (update index (fn [_] value) xs))
 
+; Transform in order, stopping at the first Err.
+; Example: (vec.traverse-result (fn [x] (Ok x)) [1 2]) => (Ok [1 2])
 (decl traverse-result : (a -> Result e b) -> [a] -> Result e [b])
 (define (traverse-result f xs)
   (define (loop i output)
@@ -356,6 +480,8 @@
         [(Err error) (Err error)])))
   (loop 0 builder-empty))
 
+; Transform in order, stopping at the first None.
+; Example: (vec.traverse-option int.parse ["1" "2"]) => (Some [1 2])
 (decl traverse-option : (a -> Option b) -> [a] -> Option [b])
 (define (traverse-option f xs)
   (define (loop i output)

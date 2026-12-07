@@ -30,6 +30,8 @@
 (define-type (Tree k v)
   Leaf
   (Node Int Int k v (Tree k v) (Tree k v)))
+; A persistent AVL map carrying its comparator; use public constructors.
+; Example: (map.len (map.empty ord.compare-int)) => 0
 (define-record (Map k v) [contents : Contents k v])
 (define-type (Contents k v) (Members (k -> k -> ord.Ordering) (Tree k v)))
 
@@ -87,16 +89,26 @@
           [Leaf (panic "right-heavy leaf")])
         (branch k v left right)))))
 
+; Construct an empty persistent map with a retained comparator.
+; Example: (map.len (map.empty ord.compare-int)) => 0
 (decl empty : (k -> k -> ord.Ordering) -> Map k v)
 (define (empty cmp) (Map (Members cmp Leaf)))
+; Construct a map with one key and value.
+; Example: (map.get 1 (map.singleton ord.compare-int 1 2)) => (Some 2)
 (decl singleton : (k -> k -> ord.Ordering) -> k -> v -> Map k v)
 (define (singleton cmp k v) (Map (Members cmp (Node 1 1 k v Leaf Leaf))))
+; Return the cached number of entries in constant time.
+; Example: (map.len (map.singleton ord.compare-int 1 2)) => 1
 (decl len : Map k v -> Int)
 (define-fn len
   [((Map (Members _ tree))) (size tree)])
+; Test whether the map has no entries.
+; Example: (map.is-empty? (map.empty ord.compare-int)) => true
 (decl is-empty? : Map k v -> Bool)
 (define (is-empty? m) (int= (len m) 0))
 
+; Look up a key in O(log N), returning None when absent.
+; Example: (map.get 1 (map.singleton ord.compare-int 1 2)) => (Some 2)
 (decl get : k -> Map k v -> Option v)
 (define (get key m)
   (let [(Map (Members cmp root)) m]
@@ -109,8 +121,12 @@
             [ord.Lt (search left)]
             [ord.Gt (search right)])]))
     (search root)))
+; Test for a key in O(log N).
+; Example: (map.contains? 1 (map.singleton ord.compare-int 1 2)) => true
 (decl contains? : k -> Map k v -> Bool)
 (define (contains? key m) (option.is-some? (get key m)))
+; Look up a key, using the first argument as default.
+; Example: (map.get-or 0 1 (map.empty ord.compare-int)) => 0
 (decl get-or : v -> k -> Map k v -> v)
 (define (get-or fallback key m) (option.unwrap-or fallback (get key m)))
 
@@ -133,6 +149,8 @@
           (let [(Pair (Pair k v) rest) (extract-min right)]
             (balance k v left rest))])]))
 
+; Transform an optional value; None removes the key.
+; Example: (map.len (map.update 1 (fn [_] None) (map.singleton ord.compare-int 1 2))) => 0
 (decl update : k -> (Option v -> Option v) -> Map k v -> Map k v)
 (define (update key change m)
   (let [(Map (Members cmp root)) m]
@@ -151,11 +169,18 @@
                 [None (join-children left right)]
                 [(Some value) (Node h n k value left right)])])]))
     (Map (Members cmp (edit root)))))
+; Insert or replace one key in O(log N).
+; Example: (map.get 1 (map.insert 1 3 (map.empty ord.compare-int))) => (Some 3)
 (decl insert : k -> v -> Map k v -> Map k v)
 (define (insert key value m) (update key (fn [_] (Some value)) m))
+; Remove a key if present.
+; Example: (map.len (map.remove 1 (map.singleton ord.compare-int 1 2))) => 0
 (decl remove : k -> Map k v -> Map k v)
 (define (remove key m) (update key (fn [_] None) m))
 ; Combine the incoming value with the existing value, in that order.
+
+; Insert a value, combining incoming value then existing value on collision.
+; Example: (map.get 1 (map.insert-with + 1 3 (map.singleton ord.compare-int 1 2))) => (Some 5)
 (decl insert-with : (v -> v -> v) -> k -> v -> Map k v -> Map k v)
 (define (insert-with combine key value m)
   (update
@@ -166,6 +191,8 @@
           [None value]
           [(Some old) (combine value old)])))
     m))
+; Build a map from key-value pairs; later duplicate keys replace earlier values.
+; Example: (map.get 1 (map.from-entries ord.compare-int [(Pair 1 2)])) => (Some 2)
 (decl from-entries : (k -> k -> ord.Ordering) -> [Pair k v] -> Map k v)
 (define (from-entries cmp xs)
   (vec-fold
@@ -175,6 +202,8 @@
     (empty cmp)
     xs))
 
+; Return the least key and its value, if present.
+; Example: (map.min-entry (map.singleton ord.compare-int 1 2)) => (Some (Pair 1 2))
 (decl min-entry : Map k v -> Option (Pair k v))
 (define (min-entry m)
   (define (first tree)
@@ -184,6 +213,8 @@
       [(Node _ _ _ _ left _) (first left)]))
   (let [(Map (Members _ tree)) m]
     (first tree)))
+; Return the greatest key and its value, if present.
+; Example: (map.max-entry (map.singleton ord.compare-int 1 2)) => (Some (Pair 1 2))
 (decl max-entry : Map k v -> Option (Pair k v))
 (define (max-entry m)
   (define (last tree)
@@ -194,6 +225,8 @@
   (let [(Map (Members _ tree)) m]
     (last tree)))
 
+; Fold in key order with callback arguments accumulator, key, value.
+; Example: (map.fold (fn [acc key value] (+ acc value)) 0 (map.singleton ord.compare-int 1 2)) => 2
 (decl fold : (b -> k -> v -> b) -> b -> Map k v -> b)
 (define (fold f initial m)
   (define (walk acc tree)
@@ -253,13 +286,21 @@
     [End []]
     [(Bucket width tree older)
       (flatten-level (len m) [(finish-chunks width tree older)])]))
+; Return key-value pairs in ascending key order.
+; Example: (map.entries (map.singleton ord.compare-int 1 2)) => [(Pair 1 2)]
 (decl entries : Map k v -> [Pair k v])
 (define (entries m) (collect Pair m))
+; Return keys in ascending order.
+; Example: (map.keys (map.singleton ord.compare-int 1 2)) => [1]
 (decl keys : Map k v -> [k])
 (define (keys m) (collect (fn [k _] k) m))
+; Return values in ascending key order.
+; Example: (map.values (map.singleton ord.compare-int 1 2)) => [2]
 (decl values : Map k v -> [v])
 (define (values m) (collect (fn [_ v] v) m))
 
+; Transform values while preserving keys.
+; Example: (map.values (map.map-values int->str (map.singleton ord.compare-int 1 2))) => ["2"]
 (decl map-values : (v -> w) -> Map k v -> Map k w)
 (define (map-values f m)
   (define (walk tree)
@@ -270,6 +311,8 @@
           (Node h n k (f v) new-left (walk right)))]))
   (let [(Map (Members cmp tree)) m]
     (Map (Members cmp (walk tree)))))
+; Keep entries whose key-value predicate succeeds.
+; Example: (map.len (map.filter (fn [key value] (int> value 0)) (map.singleton ord.compare-int 1 2))) => 1
 (decl filter : (k -> v -> Bool) -> Map k v -> Map k v)
 (define (filter pred m)
   (let [(Map (Members cmp _)) m]
@@ -278,6 +321,8 @@
         (if (pred k v) (insert k v acc) acc))
       (empty cmp)
       m)))
+; Merge maps, combining overlapping values in left-to-right argument order.
+; Example: (map.get 1 (map.union-with + (map.singleton ord.compare-int 1 2) (map.singleton ord.compare-int 1 2))) => (Some 4)
 (decl union-with : (v -> v -> v) -> Map k v -> Map k v -> Map k v)
 (define (union-with combine left right)
   (fold (fn [acc k v] (insert-with combine k v acc)) right left))

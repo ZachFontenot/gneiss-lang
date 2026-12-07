@@ -62,6 +62,9 @@
 
 ; Line and column numbers are computed once on failure so the happy path
 ; only threads the source string and a byte offset.
+
+; A parse failure with byte offset, 1-based scalar line/column, context, and message.
+; Example: (parse.parse-string parse.uint "x") => (Err error)
 (define-record ParseError
   [offset : Int]
   [line : Int]
@@ -77,6 +80,8 @@
   (OkReply a Int Bool)
   (ErrReply Int Bool (list.List String) String))
 
+; A parser value; compose public combinators instead of constructing internal state.
+; Example: (parse.parse-string parse.int "-2") => (Ok -2)
 (define-record (Parser a) [run : ParseState -> Reply a])
 
 (define (run-parser parser state)
@@ -100,6 +105,8 @@
   (let [(Pair line col) (compute-line-col input offset)]
     (ParseError offset line col (vec.from-list context) message)))
 
+; Render a failure as line L, col C: MESSAGE with optional label context.
+; Example: (match (parse.parse-string parse.uint "x") [(Err e) (parse.format-error e)] [_ "ok"])
 (decl format-error : ParseError -> String)
 (define (format-error err)
   (let [base (str.join
@@ -139,6 +146,8 @@
         (loop (+ i 1) (+ (* code 64) (mod (str-byte-at (+ pos i) input) 64)))))
     (loop 1 first)))
 
+; Parse a prefix and return its value paired with unconsumed text.
+; Example: (parse.parse-prefix parse.uint "12!") => (Ok (Pair 12 "!"))
 (decl parse-prefix : Parser a -> String -> Result ParseError (Pair a String))
 (define (parse-prefix parser input)
   (match (run-parser parser (ParseState input 0))
@@ -147,6 +156,8 @@
     [(ErrReply offset _ ctx message)
       (Err (make-error input offset ctx message))]))
 
+; Parse the entire input, rejecting unconsumed suffixes.
+; Example: (parse.parse-string parse.int "-12") => (Ok -12)
 (decl parse-string : Parser a -> String -> Result ParseError a)
 (define (parse-string parser input)
   (match (run-parser (keep-left parser end-of-input) (ParseState input 0))
@@ -154,19 +165,28 @@
     [(ErrReply offset _ ctx message)
       (Err (make-error input offset ctx message))]))
 
+; Succeed without consuming input.
+; Example: (parse.parse-string (parse.pure 7) "") => (Ok 7)
 (decl pure : a -> Parser a)
 (define (pure value)
   (Parser (fn [st] (OkReply value (parse-state-pos st) false))))
 
+; Fail at the current byte cursor with a message.
+; Example: (parse.parse-string (parse.fail "bad") "") => (Err error)
 (decl fail : String -> Parser a)
 (define (fail message)
   (Parser (fn [st] (ErrReply (parse-state-pos st) false list.Nil message))))
 
 ; Prevents enclosing alt/choice/option combinators from backtracking past
 ; this point, matching Angstrom's explicit commit semantics.
+
+; Prevent backtracking after this point if the current branch later fails.
+; Example: (parse.keep-right (parse.string "let") (parse.keep-right parse.commit parse.int))
 (decl commit : Parser Unit)
 (define commit (Parser (fn [st] (OkReply () (parse-state-pos st) true))))
 
+; Attach an outer context name to failures.
+; Example: (parse.parse-string (parse.label "count" parse.uint) "x") => (Err error)
 (decl label : String -> Parser a -> Parser a)
 (define (label name parser)
   (Parser
@@ -176,10 +196,14 @@
         [(ErrReply offset committed ctx message)
           (ErrReply offset committed (list.Cons name ctx) message)]))))
 
+; Delay grammar construction until parsing, enabling recursive grammars.
+; Example: (parse.lazy (fn [_] parse.int))
 (decl lazy : (Unit -> Parser a) -> Parser a)
 (define (lazy thunk)
   (Parser (fn [st] (run-parser (thunk ()) st))))
 
+; Transform a successful parser value.
+; Example: (parse.parse-string (parse.map (fn [n] (+ n 1)) parse.int) "2") => (Ok 3)
 (decl map : (a -> b) -> Parser a -> Parser b)
 (define (map f parser)
   (Parser
@@ -189,6 +213,8 @@
         [(ErrReply offset committed ctx message)
           (ErrReply offset committed ctx message)]))))
 
+; Choose the next parser using the previous value.
+; Example: (parse.parse-string (parse.and-then parse.take parse.uint) "2hi") => (Ok "hi")
 (decl and-then : (a -> Parser b) -> Parser a -> Parser b)
 (define (and-then f parser)
   (Parser
@@ -202,34 +228,52 @@
             [(ErrReply offset c2 ctx message)
               (ErrReply offset (or c1 c2) ctx message)])]))))
 
+; Parse a function then its argument.
+; Example: (parse.parse-string (parse.apply (parse.pure int->str) parse.int) "2") => (Ok "2")
 (decl apply : Parser (a -> b) -> Parser a -> Parser b)
 (define (apply pf pa)
   (and-then (fn [f] (map f pa)) pf))
 
 ; Data-last applicative pipeline combinators for use with `~>`:
 ;   (~> (p.pure Pair) (p.keep p.int) (p.skip (p.char #\,)) (p.keep p.int))
+
+; Parse an argument after the function parser; suitable for data-last pipelines.
+; Example: (~> (parse.pure Pair) (parse.keep parse.int) (parse.skip (parse.char #\,)) (parse.keep parse.int))
 (decl keep : Parser a -> Parser (a -> b) -> Parser b)
 (define (keep pa pf) (apply pf pa))
 
+; Parse and discard a suffix, keeping the pipeline's earlier value.
+; Example: (~> parse.int (parse.skip (parse.char #\!)))
 (decl skip : Parser b -> Parser a -> Parser a)
 (define (skip ignored parser) (keep-left parser ignored))
 
+; Parse two values in sequence and combine them.
+; Example: (parse.parse-string (parse.map2 + (parse.keep-left parse.int (parse.char #\,)) parse.int) "2,3") => (Ok 5)
 (decl map2 : (a -> b -> c) -> Parser a -> Parser b -> Parser c)
 (define (map2 f pa pb)
   (and-then (fn [a] (map (fn [b] (f a b)) pb)) pa))
 
+; Sequence two parsers and retain the first result.
+; Example: (parse.parse-string (parse.keep-left parse.int (parse.char #\!)) "2!") => (Ok 2)
 (decl keep-left : Parser a -> Parser b -> Parser a)
 (define (keep-left pa pb)
   (map2 (fn [a _] a) pa pb))
 
+; Sequence two parsers and retain the second result.
+; Example: (parse.parse-string (parse.keep-right (parse.char #\!) parse.int) "!2") => (Ok 2)
 (decl keep-right : Parser a -> Parser b -> Parser b)
 (define (keep-right pa pb)
   (map2 (fn [_ b] b) pa pb))
 
+; Sequence two parsers and pair their results.
+; Example: (parse.parse-string (parse.both (parse.char #\a) parse.int) "a2") => (Ok (Pair #\a 2))
 (decl both : Parser a -> Parser b -> Parser (Pair a b))
 (define (both pa pb) (map2 Pair pa pb))
 
 ; Tries first; backtracks to second unless first called `commit`.
+
+; Try the first parser, retrying the second from the original cursor unless committed.
+; Example: (parse.parse-string (parse.alt (parse.string "ac") (parse.string "ab")) "ab") => (Ok "ab")
 (decl alt : Parser a -> Parser a -> Parser a)
 (define (alt first second)
   (Parser
@@ -239,6 +283,8 @@
         [(ErrReply offset true ctx message) (ErrReply offset true ctx message)]
         [(ErrReply _ false _ _) (run-parser second st)]))))
 
+; Try alternatives in order; report the furthest failure, first on ties.
+; Example: (parse.parse-string (parse.choice [(parse.string "a") (parse.string "b")]) "b") => (Ok "b")
 (decl choice : [Parser a] -> Parser a)
 (define (choice parsers)
   (Parser
@@ -273,10 +319,14 @@
                   (loop (+ i 1) next-best))])))
         (loop 0 None)))))
 
+; Use a default after an uncommitted failure without consuming input.
+; Example: (parse.parse-string (parse.option 0 parse.int) "") => (Ok 0)
 (decl option : a -> Parser a -> Parser a)
 (define (option fallback parser)
   (alt parser (pure fallback)))
 
+; Return Some on success or None on uncommitted failure.
+; Example: (parse.parse-string (parse.optional parse.int) "") => (Ok None)
 (decl optional : Parser a -> Parser (Option a))
 (define (optional parser)
   (alt (map Some parser) (pure None)))
@@ -296,6 +346,9 @@
     [(ErrReply _ false _ _) (OkReply (vec.builder-finish acc) pos committed)]))
 
 ; Repetition stops on an uncommitted failure or zero-progress success.
+
+; Parse zero or more values; stop on uncommitted failure or zero progress.
+; Example: (parse.parse-string (parse.many (parse.char #\a)) "aa") => (Ok [#\a #\a])
 (decl many : Parser a -> Parser [a])
 (define (many parser)
   (Parser
@@ -320,9 +373,13 @@
             c
             (vec.builder-push first vec.builder-empty))]))))
 
+; Parse at least one value, then repeat while progress is made.
+; Example: (parse.parse-string (parse.many1 (parse.char #\a)) "a") => (Ok [#\a])
 (decl many1 : Parser a -> Parser [a])
 (define (many1 parser) (one-then-many parser parser))
 
+; Parse a fixed number of values; nonpositive counts return [].
+; Example: (parse.parse-string (parse.count 2 parse.any-char) "ab") => (Ok [#\a #\b])
 (decl count : Int -> Parser a -> Parser [a])
 (define (count n parser)
   (Parser
@@ -342,14 +399,20 @@
                 (ErrReply offset (or committed c) ctx message)])))
         (loop n (parse-state-pos st) false vec.builder-empty)))))
 
+; Parse one or more items separated by the first parser.
+; Example: (parse.parse-string (parse.sep-by1 (parse.char #\,) parse.int) "1,2") => (Ok [1 2])
 (decl sep-by1 : Parser sep -> Parser a -> Parser [a])
 (define (sep-by1 sep item)
   (one-then-many item (keep-right sep item)))
 
+; Parse zero or more items separated by the first parser.
+; Example: (parse.parse-string (parse.sep-by (parse.char #\,) parse.int) "") => (Ok [])
 (decl sep-by : Parser sep -> Parser a -> Parser [a])
 (define (sep-by sep item)
   (alt (sep-by1 sep item) (pure [])))
 
+; Collect items until the first parser matches and consumes the terminator.
+; Example: (parse.parse-string (parse.many-till (parse.char #\!) parse.any-char) "ab!") => (Ok [#\a #\b])
 (decl many-till : Parser end -> Parser a -> Parser [a])
 (define (many-till end item)
   (Parser
@@ -375,10 +438,14 @@
                   (ErrReply offset (or committed c) ctx message)])]))
         (loop (parse-state-pos st) false vec.builder-empty)))))
 
+; Parse an opening delimiter, value, and closing delimiter; retain the value.
+; Example: (parse.parse-string (parse.between (parse.char #\[) (parse.char #\]) parse.int) "[2]") => (Ok 2)
 (decl between : Parser open -> Parser close -> Parser a -> Parser a)
 (define (between open close inner)
   (keep-right open (keep-left inner close)))
 
+; Repeat a parser while it advances, discarding results.
+; Example: (parse.parse-string (parse.skip-many (parse.char #\a)) "aa") => (Ok ())
 (decl skip-many : Parser a -> Parser Unit)
 (define (skip-many parser)
   (Parser
@@ -395,6 +462,8 @@
             [(ErrReply _ false _ _) (OkReply () pos committed)]))
         (loop (parse-state-pos st) false)))))
 
+; Report whether the cursor is at end without consuming input.
+; Example: (parse.parse-prefix parse.at-end? "x") => (Ok (Pair false "x"))
 (decl at-end? : Parser Bool)
 (define at-end?
   (Parser
@@ -404,6 +473,8 @@
         (parse-state-pos st)
         false))))
 
+; Succeed only at the end of input.
+; Example: (parse.parse-string parse.end-of-input "") => (Ok ())
 (decl end-of-input : Parser Unit)
 (define end-of-input
   (Parser
@@ -413,6 +484,8 @@
           (OkReply () pos false)
           (ErrReply pos false list.Nil "expected end of input"))))))
 
+; Read the next UTF-8 byte without consuming it.
+; Example: (parse.parse-prefix parse.peek-byte "A") => (Ok (Pair (Some 65) "A"))
 (decl peek-byte : Parser (Option Int))
 (define peek-byte
   (Parser
@@ -423,6 +496,8 @@
           (OkReply None pos false)
           (OkReply (Some (str-byte-at pos input)) pos false))))))
 
+; Read the next Unicode scalar without consuming it.
+; Example: (parse.parse-prefix parse.peek-char "λ") => (Ok (Pair (Some #\λ) "λ"))
 (decl peek-char : Parser (Option Char))
 (define peek-char
   (Parser
@@ -434,6 +509,8 @@
           (let [(Pair c _) (decode-char-at input pos)]
             (OkReply (Some c) pos false)))))))
 
+; Consume one UTF-8 byte; preserve scalar boundaries before character parsing.
+; Example: (parse.parse-string parse.any-byte "A") => (Ok 65)
 (decl any-byte : Parser Int)
 (define any-byte
   (Parser
@@ -444,6 +521,8 @@
           (ErrReply pos false list.Nil "unexpected end of input")
           (OkReply (str-byte-at pos input) (+ pos 1) false))))))
 
+; Consume one Unicode scalar.
+; Example: (parse.parse-string parse.any-char "λ") => (Ok #\λ)
 (decl any-char : Parser Char)
 (define any-char
   (Parser
@@ -455,6 +534,8 @@
           (let [(Pair c next) (decode-char-at input pos)]
             (OkReply c next false)))))))
 
+; Consume a byte satisfying the predicate.
+; Example: (parse.parse-string (parse.satisfy-byte (fn [b] (int= b 65))) "A") => (Ok 65)
 (decl satisfy-byte : (Int -> Bool) -> Parser Int)
 (define (satisfy-byte pred)
   (Parser
@@ -468,6 +549,8 @@
               (OkReply b (+ pos 1) false)
               (ErrReply pos false list.Nil "byte did not satisfy predicate"))))))))
 
+; Consume a Unicode scalar satisfying the predicate.
+; Example: (parse.parse-string (parse.satisfy char.is-ascii-digit?) "7") => (Ok #\7)
 (decl satisfy : (Char -> Bool) -> Parser Char)
 (define (satisfy pred)
   (Parser
@@ -485,6 +568,8 @@
                 list.Nil
                 (str.join "" ["unexpected `" (char.to-string c) "`"])))))))))
 
+; Consume one exact Unicode scalar.
+; Example: (parse.parse-string (parse.char #\λ) "λ") => (Ok #\λ)
 (decl char : Char -> Parser Char)
 (define (char expected)
   (Parser
@@ -514,10 +599,14 @@
                     (char.to-string c)
                     "`"])))))))))
 
+; Consume any scalar except the supplied one.
+; Example: (parse.parse-string (parse.not-char #\,) "a") => (Ok #\a)
 (decl not-char : Char -> Parser Char)
 (define (not-char forbidden)
   (satisfy (fn [c] (not (char= c forbidden)))))
 
+; Consume an exact literal string.
+; Example: (parse.parse-string (parse.string "hi") "hi") => (Ok "hi")
 (decl string : String -> Parser String)
 (define (string expected)
   (let [width (str-byte-len expected)]
@@ -539,6 +628,8 @@
               list.Nil
               (str.join "" ["expected \"" expected "\""]))))))))
 
+; Consume an exact count of Unicode scalars, not bytes.
+; Example: (parse.parse-prefix (parse.take 1) "éx") => (Ok (Pair "é" "x"))
 (decl take : Int -> Parser String)
 (define (take n)
   (Parser
@@ -555,6 +646,8 @@
                 (loop (- remaining 1) next)))))
         (loop n start)))))
 
+; Consume the longest scalar prefix satisfying the predicate.
+; Example: (parse.parse-prefix (parse.take-while char.is-ascii-digit?) "12!") => (Ok (Pair "12" "!"))
 (decl take-while : (Char -> Bool) -> Parser String)
 (define (take-while pred)
   (Parser
@@ -571,6 +664,8 @@
                 (OkReply (str-slice-bytes start pos input) pos false)))))
         (scan start)))))
 
+; Consume a nonempty scalar prefix satisfying the predicate.
+; Example: (parse.parse-string (parse.take-while1 char.is-ascii-digit?) "12") => (Ok "12")
 (decl take-while1 : (Char -> Bool) -> Parser String)
 (define (take-while1 pred)
   (Parser
@@ -592,10 +687,14 @@
               "expected at least one matching character")
             (OkReply (str-slice-bytes start end input) end false)))))))
 
+; Consume scalars until the predicate becomes true, leaving the delimiter.
+; Example: (parse.parse-prefix (parse.take-till (fn [c] (char.eq? c #\,))) "ab,c") => (Ok (Pair "ab" ",c"))
 (decl take-till : (Char -> Bool) -> Parser String)
 (define (take-till pred)
   (take-while (fn [c] (not (pred c)))))
 
+; Consume and discard scalars satisfying the predicate.
+; Example: (parse.parse-string (parse.skip-while char.is-ascii-digit?) "12") => (Ok ())
 (decl skip-while : (Char -> Bool) -> Parser Unit)
 (define (skip-while pred)
   (Parser
@@ -609,21 +708,31 @@
               (if (pred c) (scan next) (OkReply () pos false)))))
         (scan (parse-state-pos st))))))
 
+; Skip zero or more spaces, tabs, LF, or CR.
+; Example: (parse.parse-string parse.spaces " \n") => (Ok ())
 (decl spaces : Parser Unit)
 (define spaces (skip-while char.is-whitespace?))
 
+; Skip at least one space, tab, LF, or CR.
+; Example: (parse.parse-string parse.spaces1 " ") => (Ok ())
 (decl spaces1 : Parser Unit)
 (define spaces1 (keep-right (satisfy char.is-whitespace?) spaces))
 
+; Skip horizontal spaces and tabs, preserving line endings.
+; Example: (parse.parse-prefix parse.hspace " \nx") => (Ok (Pair () "\nx"))
 (decl hspace : Parser Unit)
 (define hspace (skip-while (fn [c] (or (char= c #\space) (char= c #\tab)))))
 
+; Consume LF or CRLF.
+; Example: (parse.parse-string parse.newline "\r\n") => (Ok ())
 (decl newline : Parser Unit)
 (define newline
   (alt
     (keep-right (string "\r\n") (pure ()))
     (keep-right (char #\newline) (pure ()))))
 
+; Parse a nonnegative decimal i64; overflow is a parse error.
+; Example: (parse.parse-string parse.uint "42") => (Ok 42)
 (decl uint : Parser Int)
 (define uint
   (and-then
@@ -633,6 +742,8 @@
         [None (fail (str.join "" ["integer out of range: " digits]))]))
     (take-while1 char.is-ascii-digit?)))
 
+; Parse a signed decimal i64; overflow is a parse error.
+; Example: (parse.parse-string parse.int "-42") => (Ok -42)
 (decl int : Parser Int)
 (define int
   (and-then
@@ -648,9 +759,13 @@
         (take-while1 char.is-ascii-digit?)))
     (optional (alt (char #\-) (char #\+)))))
 
+; Parse a value followed by optional whitespace.
+; Example: (parse.parse-string (parse.lexeme parse.int) "42 ") => (Ok 42)
 (decl lexeme : Parser a -> Parser a)
 (define (lexeme parser) (keep-left parser spaces))
 
+; Bind parsed values sequentially and wrap the final body value with pure.
+; Example: (parse.parse-string (parse.let-parse [x parse.int] (+ x 1)) "2") => (Ok 3)
 (define-syntax
   let-parse
   (syntax-rules

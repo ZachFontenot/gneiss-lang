@@ -21,24 +21,38 @@
   fold
   union-with)
 
+; Construct an empty persistent map.
+; Example: (int-map.len int-map.empty) => 0
 (decl empty : IntMap v)
 (define empty int-map-empty)
 
+; Return key-value pairs in ascending key order.
+; Example: (int-map.entries (int-map.singleton 1 2)) => [(Pair 1 2)]
 (decl entries : IntMap v -> [Pair Int v])
 (define entries int-map-entries)
 
+; Look up a key in O(log N), returning None when absent.
+; Example: (int-map.get 1 (int-map.singleton 1 2)) => (Some 2)
 (decl get : Int -> IntMap v -> Option v)
 (define get int-map-get)
 
+; Insert or replace one key in O(log N).
+; Example: (int-map.get 1 (int-map.insert 1 3 int-map.empty)) => (Some 3)
 (decl insert : Int -> v -> IntMap v -> IntMap v)
 (define insert int-map-insert)
 
+; Remove a key if present.
+; Example: (int-map.len (int-map.remove 1 (int-map.singleton 1 2))) => 0
 (decl remove : Int -> IntMap v -> IntMap v)
 (define remove int-map-remove)
 
+; Construct a map with one key and value.
+; Example: (int-map.get 1 (int-map.singleton 1 2)) => (Some 2)
 (decl singleton : Int -> v -> IntMap v)
 (define (singleton key value) (insert key value empty))
 
+; Build a map from key-value pairs; later duplicate keys replace earlier values.
+; Example: (int-map.get 1 (int-map.from-entries [(Pair 1 2)])) => (Some 2)
 (decl from-entries : [Pair Int v] -> IntMap v)
 (define (from-entries pairs)
   (vec-fold
@@ -48,6 +62,8 @@
     empty
     pairs))
 
+; Return keys in ascending order.
+; Example: (int-map.keys (int-map.singleton 1 2)) => [1]
 (decl keys : IntMap v -> [Int])
 (define (keys table)
   (vec-map
@@ -56,6 +72,8 @@
         key))
     (entries table)))
 
+; Return values in ascending key order.
+; Example: (int-map.values (int-map.singleton 1 2)) => [2]
 (decl values : IntMap v -> [v])
 (define (values table)
   (vec-map
@@ -64,18 +82,28 @@
         value))
     (entries table)))
 
+; Return the cached number of entries in constant time.
+; Example: (int-map.len (int-map.singleton 1 2)) => 1
 (decl len : IntMap v -> Int)
 (define len int-map-len)
 
+; Test whether the map has no entries.
+; Example: (int-map.is-empty? int-map.empty) => true
 (decl is-empty? : IntMap v -> Bool)
 (define (is-empty? table) (int= 0 (len table)))
 
+; Test for a key in O(log N).
+; Example: (int-map.contains? 1 (int-map.singleton 1 2)) => true
 (decl contains? : Int -> IntMap v -> Bool)
 (define (contains? key table) (option.is-some? (get key table)))
 
+; Look up a key, using the first argument as default.
+; Example: (int-map.get-or 0 1 int-map.empty) => 0
 (decl get-or : v -> Int -> IntMap v -> v)
 (define (get-or fallback key table) (option.unwrap-or fallback (get key table)))
 
+; Transform an optional value; None removes the key.
+; Example: (int-map.len (int-map.update 1 (fn [_] None) (int-map.singleton 1 2))) => 0
 (decl update : Int -> (Option v -> Option v) -> IntMap v -> IntMap v)
 (define (update key change table)
   (match (change (get key table))
@@ -83,6 +111,9 @@
     [(Some value) (insert key value table)]))
 
 ; On collision combine receives the incoming value, then the existing value.
+
+; Insert a value, combining incoming value then existing value on collision.
+; Example: (int-map.get 1 (int-map.insert-with + 1 3 (int-map.singleton 1 2))) => (Some 5)
 (decl insert-with : (v -> v -> v) -> Int -> v -> IntMap v -> IntMap v)
 (define (insert-with combine key incoming table)
   (insert
@@ -92,6 +123,8 @@
       [(Some existing) (combine incoming existing)])
     table))
 
+; Fold in key order with callback arguments accumulator, key, value.
+; Example: (int-map.fold (fn [acc key value] (+ acc value)) 0 (int-map.singleton 1 2)) => 2
 (decl fold : (b -> Int -> v -> b) -> b -> IntMap v -> b)
 (define (fold step initial table)
   (vec-fold
@@ -101,10 +134,14 @@
     initial
     (entries table)))
 
+; Transform values while preserving keys.
+; Example: (int-map.values (int-map.map-values int->str (int-map.singleton 1 2))) => ["2"]
 (decl map-values : (v -> w) -> IntMap v -> IntMap w)
 (define (map-values f table)
   (fold (fn [acc key value] (insert key (f value) acc)) empty table))
 
+; Keep entries whose key-value predicate succeeds.
+; Example: (int-map.len (int-map.filter (fn [key value] (int> value 0)) (int-map.singleton 1 2))) => 1
 (decl filter : (Int -> v -> Bool) -> IntMap v -> IntMap v)
 (define (filter pred table)
   (fold
@@ -113,6 +150,8 @@
     table
     table))
 
+; Merge maps, combining overlapping values in left-to-right argument order.
+; Example: (int-map.get 1 (int-map.union-with + (int-map.singleton 1 2) (int-map.singleton 1 2))) => (Some 4)
 (decl union-with : (v -> v -> v) -> IntMap v -> IntMap v -> IntMap v)
 (define (union-with combine left right)
   (fold (fn [acc key value] (insert-with combine key value acc)) right left))

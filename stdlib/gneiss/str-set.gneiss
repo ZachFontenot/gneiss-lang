@@ -22,25 +22,39 @@
 ; Exporting a record also exports its constructor. Keep its payload private so
 ; callers can name the set type while only this module can build its contents.
 (define-type Contents (Members (StrMap Unit) Int))
+; A persistent set; construct through public operations to preserve invariants.
+; Example: (str-set.len str-set.empty) => 0
 (define-record StrSet [contents : Contents])
 
+; Construct an empty persistent set.
+; Example: (str-set.len str-set.empty) => 0
 (decl empty : StrSet)
 (define empty (StrSet (Members map.empty 0)))
 
+; Construct a set with one member.
+; Example: (str-set.to-vec (str-set.singleton "a")) => ["a"]
 (decl singleton : String -> StrSet)
 (define (singleton key) (StrSet (Members (map.singleton key ()) 1)))
 
+; Return the cached number of members in constant time.
+; Example: (str-set.len (str-set.singleton "a")) => 1
 (decl len : StrSet -> Int)
 (define-fn len
   [((StrSet (Members _ size))) size])
 
+; Test whether the set is empty.
+; Example: (str-set.is-empty? str-set.empty) => true
 (decl is-empty? : StrSet -> Bool)
 (define (is-empty? set) (int= 0 (len set)))
 
+; Test membership in O(log N).
+; Example: (str-set.contains? "a" (str-set.singleton "a")) => true
 (decl contains? : String -> StrSet -> Bool)
 (define-fn contains?
   [(key (StrSet (Members members _))) (map.contains? key members)])
 
+; Insert a member, leaving existing membership unchanged.
+; Example: (str-set.len (str-set.insert "a" (str-set.singleton "a"))) => 1
 (decl insert : String -> StrSet -> StrSet)
 (define (insert key set)
   (let [(StrSet (Members members size)) set]
@@ -48,6 +62,8 @@
       set
       (StrSet (Members (map.insert key () members) (+ size 1))))))
 
+; Remove a member if present.
+; Example: (str-set.len (str-set.remove "a" (str-set.singleton "a"))) => 0
 (decl remove : String -> StrSet -> StrSet)
 (define (remove key set)
   (let [(StrSet (Members members size)) set]
@@ -55,18 +71,26 @@
       (StrSet (Members (map.remove key members) (- size 1)))
       set)))
 
+; Return members in ascending order.
+; Example: (str-set.to-vec (str-set.singleton "a")) => ["a"]
 (decl to-vec : StrSet -> [String])
 (define-fn to-vec
   [((StrSet (Members members _))) (map.keys members)])
 
+; Build a set, deduplicating equal members.
+; Example: (str-set.to-vec (str-set.from-vec ["a" "a"])) => ["a"]
 (decl from-vec : [String] -> StrSet)
 (define (from-vec keys) (vec-fold (fn [acc key] (insert key acc)) empty keys))
 
+; Fold members in ascending order with accumulator before member.
+; Example: (str-set.fold (fn [acc value] (+ acc 1)) 0 (str-set.singleton "a")) => 1
 (decl fold : (b -> String -> b) -> b -> StrSet -> b)
 (define-fn fold
   [(step initial (StrSet (Members members _)))
     (map.fold (fn [acc key _] (step acc key)) initial members)])
 
+; Keep members satisfying the predicate.
+; Example: (str-set.len (str-set.filter (fn [_] false) (str-set.singleton "a"))) => 0
 (decl filter : (String -> Bool) -> StrSet -> StrSet)
 (define (filter pred set)
   (fold
@@ -75,16 +99,24 @@
     set
     set))
 
+; Return members present in either set.
+; Example: (str-set.len (str-set.union (str-set.singleton "a") (str-set.singleton "a"))) => 1
 (decl union : StrSet -> StrSet -> StrSet)
 (define (union other set) (fold (fn [acc key] (insert key acc)) set other))
 
+; Return members present in both sets.
+; Example: (str-set.len (str-set.intersection (str-set.singleton "a") str-set.empty)) => 0
 (decl intersection : StrSet -> StrSet -> StrSet)
 (define (intersection other set) (filter (fn [key] (contains? key other)) set))
 
+; Remove the first set's members from the last set.
+; Example: (str-set.len (str-set.difference (str-set.singleton "a") (str-set.singleton "a"))) => 0
 (decl difference : StrSet -> StrSet -> StrSet)
 (define (difference excluded set)
   (fold (fn [acc key] (remove key acc)) set excluded))
 
+; Test whether the last set is a subset of the first set.
+; Example: (str-set.is-subset? (str-set.singleton "a") str-set.empty) => true
 (decl is-subset? : StrSet -> StrSet -> Bool)
 (define (is-subset? superset candidate)
   (and

@@ -10,36 +10,54 @@
   or-else
   ok-or)
 
+; Transform a present value, preserving None.
+; Example: (option.map (fn [x] (+ x 1)) (Some 2)) => (Some 3)
 (decl map : (a -> b) -> Option a -> Option b)
 (define-fn map
   [(f None) None]
   [(f (Some x)) (Some (f x))])
+; Chain a function that may return None.
+; Example: (option.and-then (fn [x] (Some (+ x 1))) (Some 2)) => (Some 3)
 (decl and-then : (a -> Option b) -> Option a -> Option b)
 (define-fn and-then
   [(f None) None]
   [(f (Some x)) (f x)])
+; Return the present value or the supplied default.
+; Example: (option.unwrap-or 0 None) => 0
 (decl unwrap-or : a -> Option a -> a)
 (define-fn unwrap-or
   [(fallback None) fallback]
   [(_ (Some x)) x])
+; Compute a default only when the option is None.
+; Example: (option.unwrap-or-else (fn [_] 7) None) => 7
 (decl unwrap-or-else : (Unit -> a) -> Option a -> a)
 (define-fn unwrap-or-else
   [(fallback None) (fallback ())]
   [(_ (Some x)) x])
+; Test whether a value is present.
+; Example: (option.is-some? (Some 1)) => true
 (decl is-some? : Option a -> Bool)
 (define-fn is-some?
   [(None) false]
   [((Some _)) true])
+; Test whether a value is absent.
+; Example: (option.is-none? None) => true
 (decl is-none? : Option a -> Bool)
 (define (is-none? x) (not (is-some? x)))
+; Keep a present value only when its predicate succeeds.
+; Example: (option.filter (fn [x] (int> x 0)) (Some -1)) => None
 (decl filter : (a -> Bool) -> Option a -> Option a)
 (define-fn filter
   [(_ None) None]
   [(pred (Some x)) (if (pred x) (Some x) None)])
+; Compute a fallback option only when absent.
+; Example: (option.or-else (fn [_] (Some 7)) None) => (Some 7)
 (decl or-else : (Unit -> Option a) -> Option a -> Option a)
 (define-fn or-else
   [(fallback None) (fallback ())]
   [(_ (Some x)) (Some x)])
+; Convert absence to an error with the supplied value.
+; Example: (option.ok-or "missing" (Some 3)) => (Ok 3)
 (decl ok-or : e -> Option a -> Result e a)
 (define-fn ok-or
   [(e None) (Err e)]

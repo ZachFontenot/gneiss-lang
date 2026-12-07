@@ -24,6 +24,8 @@
   [tree : Tree a]
   [size : Int])
 
+; A persistent min-heap carrying its comparator and cached size.
+; Example: (heap.peek (heap.from-vec ord.compare-int [3 1 2])) => (Some 1)
 (define-record (Heap a) [contents : Contents a])
 (define (heap-cmp value) (contents-cmp (heap-contents value)))
 (define (heap-tree value) (contents-tree (heap-contents value)))
@@ -50,20 +52,33 @@
             (node y other-left (meld cmp first other-right))
             (node x left (meld cmp right second)))])]))
 
+; Construct an empty heap with an explicit comparator.
+; Example: (heap.len (heap.empty ord.compare-int)) => 0
 (decl empty : (a -> a -> ord.Ordering) -> Heap a)
 (define (empty cmp) (Heap (Contents cmp Leaf 0)))
+; Construct a heap containing one element.
+; Example: (heap.peek (heap.singleton ord.compare-int 2)) => (Some 2)
 (decl singleton : (a -> a -> ord.Ordering) -> a -> Heap a)
 (define (singleton cmp x) (Heap (Contents cmp (Node 1 x Leaf Leaf) 1)))
+; Return the cached element count in constant time.
+; Example: (heap.len (heap.from-vec ord.compare-int [3 1])) => 2
 (decl len : Heap a -> Int)
 (define len heap-size)
+; Test whether a heap is empty.
+; Example: (heap.is-empty? (heap.empty ord.compare-int)) => true
 (decl is-empty? : Heap a -> Bool)
 (define (is-empty? h) (int= 0 (len h)))
+; Return the minimum element in O(1), without removing it.
+; Example: (heap.peek (heap.from-vec ord.compare-int [3 1])) => (Some 1)
 (decl peek : Heap a -> Option a)
 (define (peek h)
   (match (heap-tree h)
     [Leaf None]
     [(Node _ x _ _) (Some x)]))
 ; Both inputs must use the same ordering relation.
+
+; Merge heaps that use the same ordering.
+; Example: (heap.len (heap.merge (heap.singleton ord.compare-int 1) (heap.singleton ord.compare-int 2))) => 2
 (decl merge : Heap a -> Heap a -> Heap a)
 (define (merge first second)
   (let [cmp (heap-cmp second)]
@@ -72,13 +87,19 @@
         cmp
         (meld cmp (heap-tree first) (heap-tree second))
         (+ (len first) (len second))))))
+; Insert an element while preserving heap order.
+; Example: (heap.peek (heap.push 1 (heap.singleton ord.compare-int 3))) => (Some 1)
 (decl push : a -> Heap a -> Heap a)
 (define (push x h)
   (let [cmp (heap-cmp h)]
     (Heap
       (Contents cmp (meld cmp (Node 1 x Leaf Leaf) (heap-tree h)) (+ 1 (len h))))))
+; Construct a heap with the supplied comparator.
+; Example: (heap.to-sorted-vec (heap.from-vec ord.compare-int [3 1 2])) => [1 2 3]
 (decl from-vec : (a -> a -> ord.Ordering) -> [a] -> Heap a)
 (define (from-vec cmp xs) (vec-fold (fn [h x] (push x h)) (empty cmp) xs))
+; Remove the minimum, returning its value and remaining heap; empty returns None.
+; Example: (heap.pop (heap.empty ord.compare-int)) => None
 (decl pop : Heap a -> Option (Pair a (Heap a)))
 (define (pop h)
   (match (heap-tree h)
@@ -87,6 +108,8 @@
       (let [cmp (heap-cmp h)]
         (Some
           (Pair x (Heap (Contents cmp (meld cmp left right) (- (len h) 1))))))]))
+; Extract all elements in comparator order in O(N log N).
+; Example: (heap.to-sorted-vec (heap.from-vec ord.compare-int [3 1 2])) => [1 2 3]
 (decl to-sorted-vec : Heap a -> [a])
 (define (to-sorted-vec heap)
   (define (loop h out)

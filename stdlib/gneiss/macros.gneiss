@@ -1,6 +1,8 @@
 (module gneiss.macros)
 (export cond when unless let-ok let-some and* or*)
 
+; Evaluate the first matching branch; finish with :else.
+; Example: (cond [false 1] [:else 2]) => 2
 (define-syntax
   cond
   (syntax-rules
@@ -15,6 +17,8 @@
           body
           ...)
         (cond rest ...))]))
+; Run a body when the test is true, otherwise return Unit.
+; Example: (when false (io-println "hello")) => ()
 (define-syntax
   when
   (syntax-rules
@@ -25,6 +29,8 @@
           body
           ...)
         ())]))
+; Run a body when the test is false, otherwise return Unit.
+; Example: (unless true (io-println "hello")) => ()
 (define-syntax
   unless
   (syntax-rules
@@ -35,6 +41,8 @@
         (let []
           body
           ...))]))
+; Bind successful results in order, returning the first Err unchanged.
+; Example: (let-ok [x (Ok 2)] (Ok (+ x 1))) => (Ok 3)
 (define-syntax
   let-ok
   (syntax-rules
@@ -47,6 +55,8 @@
       (match expr
         [(Ok pat) (let-ok [rest ...] body ...)]
         [(Err err) (Err err)])]))
+; Bind present values in order, returning None on absence.
+; Example: (let-some [x (Some 2)] (Some (+ x 1))) => (Some 3)
 (define-syntax
   let-some
   (syntax-rules
@@ -59,6 +69,8 @@
       (match expr
         [(Some pat) (let-some [rest ...] body ...)]
         [None None])]))
+; Short-circuit conjunction over any number of Boolean expressions.
+; Example: (and* true false true) => false
 (define-syntax
   and*
   (syntax-rules
@@ -66,6 +78,8 @@
     [(and*) true]
     [(and* a) a]
     [(and* a b rest ...) (and a (and* b rest ...))]))
+; Short-circuit disjunction over any number of Boolean expressions.
+; Example: (or* false true false) => true
 (define-syntax
   or*
   (syntax-rules

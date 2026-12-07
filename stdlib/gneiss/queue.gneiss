@@ -19,33 +19,53 @@
   [rear : list.List a]
   [size : Int])
 
+; A persistent FIFO queue; linear consumption gives amortized O(1) push/pop.
+; Example: (queue.to-vec (queue.from-vec [1 2])) => [1 2]
 (define-record (Queue a) [contents : Contents a])
 (define (queue-front value) (contents-front (queue-contents value)))
 (define (queue-rear value) (contents-rear (queue-contents value)))
 (define (queue-size value) (contents-size (queue-contents value)))
+; Construct an empty FIFO queue.
+; Example: (queue.len queue.empty) => 0
 (decl empty : Queue a)
 (define empty (Queue (Contents list.Nil list.Nil 0)))
+; Construct a queue with one element.
+; Example: (queue.peek (queue.singleton 1)) => (Some 1)
 (decl singleton : a -> Queue a)
 (define (singleton x) (Queue (Contents (list.Cons x list.Nil) list.Nil 1)))
+; Return the cached element count in constant time.
+; Example: (queue.len (queue.from-vec [1 2])) => 2
 (decl len : Queue a -> Int)
 (define len queue-size)
+; Test whether the queue is empty.
+; Example: (queue.is-empty? queue.empty) => true
 (decl is-empty? : Queue a -> Bool)
 (define (is-empty? q) (int= (len q) 0))
+; Append one element at the back in O(1).
+; Example: (queue.to-vec (queue.push 3 (queue.from-vec [1 2]))) => [1 2 3]
 (decl push : a -> Queue a -> Queue a)
 (define (push x q)
   (if (is-empty? q)
     (singleton x)
     (Queue
       (Contents (queue-front q) (list.Cons x (queue-rear q)) (+ (len q) 1)))))
+; Append vector elements at the back in order.
+; Example: (queue.to-vec (queue.push-all [1 2] queue.empty)) => [1 2]
 (decl push-all : [a] -> Queue a -> Queue a)
 (define (push-all xs q) (vec-fold (fn [acc x] (push x acc)) q xs))
+; Construct a queue in vector order.
+; Example: (queue.peek (queue.from-vec [1 2])) => (Some 1)
 (decl from-vec : [a] -> Queue a)
 (define (from-vec xs) (push-all xs empty))
+; Return the front element without removing it.
+; Example: (queue.peek queue.empty) => None
 (decl peek : Queue a -> Option a)
 (define (peek q)
   (match (queue-front q)
     [list.Nil None]
     [(list.Cons x _) (Some x)]))
+; Return the front element and remaining queue; empty returns None.
+; Example: (queue.pop (queue.singleton 1)) => (Some (Pair 1 queue.empty))
 (decl pop : Queue a -> Option (Pair a (Queue a)))
 (define (pop q)
   (match (queue-front q)
@@ -69,6 +89,8 @@
           (Pair left middle) (read-chunk half queue)
           (Pair right rest) (read-chunk (- n half) middle)]
       (Pair (vec-concat left right) rest))))
+; Return elements in FIFO order.
+; Example: (queue.to-vec (queue.from-vec [1 2])) => [1 2]
 (decl to-vec : Queue a -> [a])
 (define (to-vec q)
   (if (is-empty? q)

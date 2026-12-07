@@ -1,0 +1,46 @@
+(module cookbook.text_and_bytes)
+(import gneiss.str as str)
+(import gneiss.char as char)
+(import gneiss.bytes as bytes)
+
+(define (main args)
+  (io-println (int->str (str.len "éλ😀")))
+  (io-println (int->str (str.char-len "éλ😀")))
+  (io-println (char.to-string (get 1 (str.chars "éλ😀"))))
+  (io-println
+    (~> " A,É,B "
+        str.trim
+        str.to-lower
+        (str.replace "," ":")))
+  (io-println (str.join " / " (str.split "," "a,b,c")))
+  (io-println
+    (~> str.builder-empty
+        (str.builder-push "hello")
+        (str.builder-push-char #\space)
+        (str.builder-push "λ")
+        str.builder-finish))
+  ; A two-byte kind, four-byte payload length, then UTF-8 payload bytes.
+  (let [payload (bytes.from-str "Hi")
+        frame (~> bytes.builder-empty
+                  (bytes.builder-push (bytes.from-u16-be 7))
+                  (bytes.builder-push (bytes.from-u32-be (bytes.len payload)))
+                  (bytes.builder-push payload)
+                  bytes.builder-finish)]
+    (io-println
+      (match (bytes.u16-be 0 frame)
+        [(Some n) (int->str n)]
+        [None "short header"]))
+    (io-println
+      (match (bytes.u32-be 2 frame)
+        [(Some n) (int->str n)]
+        [None "short length"]))
+    (io-println (bytes.hex-encode frame))
+    (io-println (bytes.base64-encode payload))
+    (io-println
+      (match (let-ok [hex (bytes.hex-decode "4869")
+                      decoded (bytes.base64-decode (bytes.base64-encode hex))
+                      text (bytes.to-str decoded)]
+               (Ok text))
+        [(Ok text) text]
+        [(Err message) message])))
+  0)

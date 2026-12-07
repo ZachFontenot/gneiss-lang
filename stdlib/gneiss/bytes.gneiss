@@ -45,57 +45,98 @@
   from-u32-le
   from-u64-le)
 
+; An empty immutable byte buffer.
+; Example: (bytes.len bytes.empty) => 0
 (decl empty : Bytes)
 (define empty (bytes-from-str ""))
+; Test whether a byte buffer is empty.
+; Example: (bytes.is-empty? bytes.empty) => true
 (decl is-empty? : Bytes -> Bool)
 (define (is-empty? contents) (int= 0 (bytes-len contents)))
+; Create one byte; values outside 0..255 trap.
+; Example: (bytes.hex-encode (bytes.singleton 255)) => "ff"
 (decl singleton : Int -> Bytes)
 (define singleton bytes-singleton)
+; Return the number of bytes.
+; Example: (bytes.len (bytes.from-str "é")) => 2
 (decl len : Bytes -> Int)
 (define len bytes-len)
+; Read a byte by zero-based offset; invalid offsets trap.
+; Example: (bytes.get 0 (bytes.from-str "A")) => 65
 (decl get : Int -> Bytes -> Int)
 (define get bytes-get)
+; Read a byte, returning None outside the buffer.
+; Example: (bytes.get-opt 1 (bytes.from-str "A")) => None
 (decl get-opt : Int -> Bytes -> Option Int)
 (define (get-opt i contents)
   (if (and (int>= i 0) (int< i (bytes-len contents)))
     (Some (bytes-get i contents))
     None))
+; Share a half-open byte range; invalid bounds trap.
+; Example: (bytes.to-str (bytes.slice 1 3 (bytes.from-str "abc"))) => (Ok "bc")
 (decl slice : Int -> Int -> Bytes -> Bytes)
 (define slice bytes-slice)
+; Append the second buffer after the first.
+; Example: (bytes.to-str (bytes.concat (bytes.from-str "a") (bytes.from-str "b"))) => (Ok "ab")
 (decl concat : Bytes -> Bytes -> Bytes)
 (define concat bytes-concat)
+; Join byte chunks in order.
+; Example: (bytes.len (bytes.concat-all [bytes.empty bytes.empty])) => 0
 (decl concat-all : [Bytes] -> Bytes)
 (define concat-all bytes-concat-many)
+; Copy a view into a buffer retaining only its visible bytes.
+; Example: (bytes.len (bytes.compact (bytes.from-str "abc"))) => 3
 (decl compact : Bytes -> Bytes)
 (define compact bytes-compact)
+; Compare visible byte contents.
+; Example: (bytes.eq? bytes.empty bytes.empty) => true
 (decl eq? : Bytes -> Bytes -> Bool)
 (define eq? bytes-eq)
+; Encode text as UTF-8 bytes.
+; Example: (bytes.hex-encode (bytes.from-str "é")) => "c3a9"
 (decl from-str : String -> Bytes)
 (define from-str bytes-from-str)
+; Decode UTF-8, returning Err for invalid text.
+; Example: (bytes.to-str (bytes.from-str "λ")) => (Ok "λ")
 (decl to-str : Bytes -> Result String String)
 (define to-str bytes-to-str)
 
+; Test for a binary prefix.
+; Example: (bytes.starts-with? (bytes.from-str "a") (bytes.from-str "ab")) => true
 (decl starts-with? : Bytes -> Bytes -> Bool)
 (define (starts-with? prefix contents)
   (let [width (bytes-len prefix)]
     (and
       (int<= width (bytes-len contents))
       (bytes-eq prefix (bytes-slice 0 width contents)))))
+; Test for a binary suffix.
+; Example: (bytes.ends-with? (bytes.from-str "b") (bytes.from-str "ab")) => true
 (decl ends-with? : Bytes -> Bytes -> Bool)
 (define (ends-with? suffix contents)
   (let [end (bytes-len contents)
         start (- end (bytes-len suffix))]
     (and (int>= start 0) (bytes-eq suffix (bytes-slice start end contents)))))
+; Find a byte at or after an offset; invalid byte or offset returns None.
+; Example: (bytes.index-of-byte-from 97 1 (bytes.from-str "aba")) => (Some 2)
 (decl index-of-byte-from : Int -> Int -> Bytes -> Option Int)
 (define index-of-byte-from bytes-index-of-byte)
+; Find the first occurrence of a byte.
+; Example: (bytes.index-of-byte 98 (bytes.from-str "abc")) => (Some 1)
 (decl index-of-byte : Int -> Bytes -> Option Int)
 (define (index-of-byte byte contents) (bytes-index-of-byte byte 0 contents))
+; Find a binary substring at or after a byte offset.
+; Example: (bytes.index-of-from (bytes.from-str "a") 1 (bytes.from-str "aba")) => (Some 2)
 (decl index-of-from : Bytes -> Int -> Bytes -> Option Int)
 (define index-of-from bytes-index-of)
+; Find the first binary substring, returning a byte offset.
+; Example: (bytes.index-of (bytes.from-str "b") (bytes.from-str "abc")) => (Some 1)
 (decl index-of : Bytes -> Bytes -> Option Int)
 (define (index-of needle contents) (bytes-index-of needle 0 contents))
 
 ; Keep empty fields, including the field after a trailing separator.
+
+; Split on a byte, retaining empty fields.
+; Example: (map bytes.len (bytes.split-byte 44 (bytes.from-str "a,b"))) => [1 1]
 (decl split-byte : Int -> Bytes -> [Bytes])
 (define (split-byte byte contents)
   (define (loop start fields)
@@ -110,6 +151,8 @@
           (+ end 1)
           (vec.builder-push (bytes-slice start end contents) fields))]))
   (loop 0 vec.builder-empty))
+; Split at the first binary separator, returning None when absent.
+; Example: (bytes.split-once (bytes.from-str ":") (bytes.from-str "abc")) => None
 (decl split-once : Bytes -> Bytes -> Option (Pair Bytes Bytes))
 (define (split-once separator contents)
   (match (index-of separator contents)
@@ -125,19 +168,31 @@
 
 ; Accumulate handles and copy the byte payloads only once, at finish.
 (define-type Contents (Chunks (vec.VecBuilder Bytes)))
+; Accumulate binary chunks without repeatedly copying a growing buffer.
+; Example: (bytes.builder-finish (bytes.builder-push-byte 65 bytes.builder-empty))
 (define-record BytesBuilder [contents : Contents])
+; Start an empty binary builder.
+; Example: (bytes.len (bytes.builder-finish bytes.builder-empty)) => 0
 (decl builder-empty : BytesBuilder)
 (define builder-empty (BytesBuilder (Chunks vec.builder-empty)))
+; Append a binary chunk to a builder.
+; Example: (bytes.builder-finish (bytes.builder-push (bytes.from-str "a") bytes.builder-empty))
 (decl builder-push : Bytes -> BytesBuilder -> BytesBuilder)
 (define (builder-push chunk builder)
   (let [(BytesBuilder (Chunks chunks)) builder]
     (BytesBuilder (Chunks (vec.builder-push chunk chunks)))))
+; Append the UTF-8 encoding of a string.
+; Example: (bytes.to-str (bytes.builder-finish (bytes.builder-push-str "a" bytes.builder-empty))) => (Ok "a")
 (decl builder-push-str : String -> BytesBuilder -> BytesBuilder)
 (define (builder-push-str text builder)
   (builder-push (bytes-from-str text) builder))
+; Append one byte; values outside 0..255 trap.
+; Example: (bytes.hex-encode (bytes.builder-finish (bytes.builder-push-byte 255 bytes.builder-empty))) => "ff"
 (decl builder-push-byte : Int -> BytesBuilder -> BytesBuilder)
 (define (builder-push-byte byte builder)
   (builder-push (bytes-singleton byte) builder))
+; Materialize binary chunks in insertion order.
+; Example: (bytes.len (bytes.builder-finish bytes.builder-empty)) => 0
 (decl builder-finish : BytesBuilder -> Bytes)
 (define (builder-finish builder)
   (let [(BytesBuilder (Chunks chunks)) builder]
@@ -182,6 +237,8 @@
           (loop (+ i 1))))))
   (loop 0))
 
+; Encode bytes as lowercase hexadecimal.
+; Example: (bytes.hex-encode (bytes.from-str "Hi")) => "4869"
 (decl hex-encode : Bytes -> String)
 (define (hex-encode contents)
   (define (digit i)
@@ -190,6 +247,8 @@
       (vec-get (bit-and 15 (bit-ushr shift byte)) hex-alphabet)))
   (chars->str (vec-from-fn (* 2 (bytes-len contents)) digit)))
 
+; Decode hexadecimal text or return a descriptive error.
+; Example: (bytes.hex-decode "4869") => (Ok (bytes.from-str "Hi"))
 (decl hex-decode : String -> Result String Bytes)
 (define (hex-decode text)
   (let [size (str-byte-len text)]
@@ -204,6 +263,8 @@
         [(Some _) (Err "invalid hex digit")]
         [None (Ok (pack (/ size 2) output-byte))]))))
 
+; Encode bytes as padded standard Base64.
+; Example: (bytes.base64-encode (bytes.from-str "Hi")) => "SGk="
 (decl base64-encode : Bytes -> String)
 (define (base64-encode contents)
   (let [size (bytes-len contents)]
@@ -236,6 +297,8 @@
     0
     (if (int= (str-byte-at (- size 2) text) 61) 2 1)))
 
+; Decode standard Base64 or return a descriptive error.
+; Example: (bytes.base64-decode "SGk=") => (Ok (bytes.from-str "Hi"))
 (decl base64-decode : String -> Result String Bytes)
 (define (base64-decode text)
   (let [size (str-byte-len text)]
@@ -278,16 +341,28 @@
   (if (or (int< offset 0) (int> offset (- (bytes-len contents) width)))
     None
     (loop 0 0)))
+; Read an unsigned 16-bit big-endian word at a byte offset; short input returns None.
+; Example: (bytes.u16-be 0 (bytes.from-u16-be 42)) => (Some 42)
 (decl u16-be : Int -> Bytes -> Option Int)
 (define u16-be (read-word 2 false))
+; Read an unsigned 32-bit big-endian word at a byte offset; short input returns None.
+; Example: (bytes.u32-be 0 (bytes.from-u32-be 42)) => (Some 42)
 (decl u32-be : Int -> Bytes -> Option Int)
 (define u32-be (read-word 4 false))
+; Read an unsigned 64-bit big-endian word at a byte offset; short input returns None. The result uses signed i64 bits.
+; Example: (bytes.u64-be 0 (bytes.from-u64-be 42)) => (Some 42)
 (decl u64-be : Int -> Bytes -> Option Int)
 (define u64-be (read-word 8 false))
+; Read an unsigned 16-bit little-endian word at a byte offset; short input returns None.
+; Example: (bytes.u16-le 0 (bytes.from-u16-le 42)) => (Some 42)
 (decl u16-le : Int -> Bytes -> Option Int)
 (define u16-le (read-word 2 true))
+; Read an unsigned 32-bit little-endian word at a byte offset; short input returns None.
+; Example: (bytes.u32-le 0 (bytes.from-u32-le 42)) => (Some 42)
 (decl u32-le : Int -> Bytes -> Option Int)
 (define u32-le (read-word 4 true))
+; Read an unsigned 64-bit little-endian word at a byte offset; short input returns None. The result uses signed i64 bits.
+; Example: (bytes.u64-le 0 (bytes.from-u64-le 42)) => (Some 42)
 (decl u64-le : Int -> Bytes -> Option Int)
 (define u64-le (read-word 8 true))
 
@@ -299,15 +374,27 @@
     (fn [i]
       (let [shift (* 8 (if little-endian? i (- (- width 1) i)))]
         (bit-and 255 (bit-ushr shift value))))))
+; Encode the low 16 bits in big-endian byte order.
+; Example: (bytes.u16-be 0 (bytes.from-u16-be 42)) => (Some 42)
 (decl from-u16-be : Int -> Bytes)
 (define from-u16-be (write-word 2 false))
+; Encode the low 32 bits in big-endian byte order.
+; Example: (bytes.u32-be 0 (bytes.from-u32-be 42)) => (Some 42)
 (decl from-u32-be : Int -> Bytes)
 (define from-u32-be (write-word 4 false))
+; Encode the low 64 bits in big-endian byte order.
+; Example: (bytes.u64-be 0 (bytes.from-u64-be 42)) => (Some 42)
 (decl from-u64-be : Int -> Bytes)
 (define from-u64-be (write-word 8 false))
+; Encode the low 16 bits in little-endian byte order.
+; Example: (bytes.u16-le 0 (bytes.from-u16-le 42)) => (Some 42)
 (decl from-u16-le : Int -> Bytes)
 (define from-u16-le (write-word 2 true))
+; Encode the low 32 bits in little-endian byte order.
+; Example: (bytes.u32-le 0 (bytes.from-u32-le 42)) => (Some 42)
 (decl from-u32-le : Int -> Bytes)
 (define from-u32-le (write-word 4 true))
+; Encode the low 64 bits in little-endian byte order.
+; Example: (bytes.u64-le 0 (bytes.from-u64-le 42)) => (Some 42)
 (decl from-u64-le : Int -> Bytes)
 (define from-u64-le (write-word 8 true))

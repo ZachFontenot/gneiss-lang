@@ -12,35 +12,47 @@
   is-eq?
   is-gt?)
 
+; Describe a comparison as Lt, Eq, or Gt.
+; Example: (ord.compare-int 1 2) => ord.Lt
 (define-type Ordering
   Lt
   Eq
   Gt)
 
+; Compare two integers in ascending order.
+; Example: (ord.compare-int 2 2) => ord.Eq
 (decl compare-int : Int -> Int -> Ordering)
 (define (compare-int a b)
   (if (int< a b)
     Lt
     (if (int= a b) Eq Gt)))
 
+; Compare two strings lexicographically.
+; Example: (ord.compare-str "a" "b") => ord.Lt
 (decl compare-str : String -> String -> Ordering)
 (define (compare-str a b)
   (if (str< a b)
     Lt
     (if (str= a b) Eq Gt)))
 
+; Compare Unicode scalar values.
+; Example: (ord.compare-char #\b #\a) => ord.Gt
 (decl compare-char : Char -> Char -> Ordering)
 (define (compare-char a b)
   (if (char< a b)
     Lt
     (if (char= a b) Eq Gt)))
 
+; Order false before true.
+; Example: (ord.compare-bool false true) => ord.Lt
 (decl compare-bool : Bool -> Bool -> Ordering)
 (define (compare-bool a b)
   (if (bool= a b)
     Eq
     (if a Gt Lt)))
 
+; Reverse a comparator's ordering.
+; Example: (ord.reverse ord.compare-int 1 2) => ord.Gt
 (decl reverse : (a -> a -> Ordering) -> a -> a -> Ordering)
 (define (reverse cmp a b)
   (match (cmp a b)
@@ -48,25 +60,35 @@
     [Eq Eq]
     [Gt Lt]))
 
+; Compare values after applying a projection.
+; Example: (ord.by str.len ord.compare-int "a" "bb") => ord.Lt
 (decl by : (a -> b) -> (b -> b -> Ordering) -> a -> a -> Ordering)
 (define (by proj cmp a b) (cmp (proj a) (proj b)))
 
+; Use a second comparator when the first reports Eq.
+; Example: (ord.then ord.compare-int ord.compare-int 1 2) => ord.Lt
 (decl then : (a -> a -> Ordering) -> (a -> a -> Ordering) -> a -> a -> Ordering)
 (define (then first second a b)
   (match (first a b)
     [Eq (second a b)]
     [other other]))
 
+; Test for Lt.
+; Example: (ord.is-lt? ord.Lt) => true
 (decl is-lt? : Ordering -> Bool)
 (define-fn is-lt?
   [(Lt) true]
   [(_) false])
 
+; Test for Eq.
+; Example: (ord.is-eq? ord.Eq) => true
 (decl is-eq? : Ordering -> Bool)
 (define-fn is-eq?
   [(Eq) true]
   [(_) false])
 
+; Test for Gt.
+; Example: (ord.is-gt? ord.Gt) => true
 (decl is-gt? : Ordering -> Bool)
 (define-fn is-gt?
   [(Gt) true]

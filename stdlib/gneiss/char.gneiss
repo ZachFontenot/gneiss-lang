@@ -26,16 +26,28 @@
         true
         (loop (+ i 1)))))
   (loop 0))
+; Return the Unicode scalar value as an integer.
+; Example: (char.to-int #\A) => 65
 (decl to-int : Char -> Int)
 (define to-int char->int)
+; Convert a valid Unicode scalar value; reject surrogates and out-of-range values.
+; Example: (char.from-int 65) => (Some #\A)
 (decl from-int : Int -> Option Char)
 (define from-int int->char)
+; Encode one Unicode scalar as UTF-8 text.
+; Example: (char.to-string #\λ) => "λ"
 (decl to-string : Char -> String)
 (define (to-string c) (chars->str [c]))
+; Compare Unicode scalar values for equality.
+; Example: (char.eq? #\a #\a) => true
 (decl eq? : Char -> Char -> Bool)
 (define eq? char=)
+; Compare Unicode scalar values numerically.
+; Example: (char.lt? #\a #\b) => true
 (decl lt? : Char -> Char -> Bool)
 (define lt? char<)
+; Lowercase ASCII letters; preserve all other scalars.
+; Example: (char.to-lower #\A) => #\a
 (decl to-lower : Char -> Char)
 (define (to-lower c)
   (if (between 65 90 c)
@@ -43,6 +55,8 @@
       [(Some lower) lower]
       [None c])
     c))
+; Uppercase ASCII letters; preserve all other scalars.
+; Example: (char.to-upper #\a) => #\A
 (decl to-upper : Char -> Char)
 (define (to-upper c)
   (if (between 97 122 c)
@@ -50,19 +64,33 @@
       [(Some upper) upper]
       [None c])
     c))
+; Test for an ASCII decimal digit.
+; Example: (char.is-ascii-digit? #\7) => true
 (decl is-ascii-digit? : Char -> Bool)
 (define (is-ascii-digit? c) (between 48 57 c))
+; Test for an ASCII uppercase letter.
+; Example: (char.is-ascii-upper? #\A) => true
 (decl is-ascii-upper? : Char -> Bool)
 (define (is-ascii-upper? c) (between 65 90 c))
+; Test for an ASCII lowercase letter.
+; Example: (char.is-ascii-lower? #\a) => true
 (decl is-ascii-lower? : Char -> Bool)
 (define (is-ascii-lower? c) (between 97 122 c))
+; Test for an ASCII letter.
+; Example: (char.is-ascii-alpha? #\z) => true
 (decl is-ascii-alpha? : Char -> Bool)
 (define (is-ascii-alpha? c) (or (is-ascii-upper? c) (is-ascii-lower? c)))
+; Test for an ASCII letter or digit.
+; Example: (char.is-ascii-alnum? #\9) => true
 (decl is-ascii-alnum? : Char -> Bool)
 (define (is-ascii-alnum? c) (or (is-ascii-alpha? c) (is-ascii-digit? c)))
+; Test for an ASCII hexadecimal digit.
+; Example: (char.is-ascii-hex? #\F) => true
 (decl is-ascii-hex? : Char -> Bool)
 (define (is-ascii-hex? c)
   (or (is-ascii-digit? c) (or (between 65 70 c) (between 97 102 c))))
+; Decode one ASCII hexadecimal digit.
+; Example: (char.hex-digit-value #\f) => (Some 15)
 (decl hex-digit-value : Char -> Option Int)
 (define (hex-digit-value c)
   (if (is-ascii-digit? c)
@@ -72,5 +100,7 @@
       (if (between 97 102 c)
         (Some (- (char->int c) 87))
         None))))
+; Test for space, tab, LF, or CR.
+; Example: (char.is-whitespace? #\space) => true
 (decl is-whitespace? : Char -> Bool)
 (define (is-whitespace? c) (in-string? " \t\n\r" c))

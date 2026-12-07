@@ -1,29 +1,43 @@
 (module gneiss.pair)
 (export make first second swap map-first map-second both)
 
+; Construct a pair of independent values.
+; Example: (pair.make 1 "a") => (Pair 1 "a")
 (decl make : a -> b -> Pair a b)
 (define make Pair)
 
+; Return the first component.
+; Example: (pair.first (Pair 1 "a")) => 1
 (decl first : Pair a b -> a)
 (define-fn first
   [((Pair a _)) a])
 
+; Return the second component.
+; Example: (pair.second (Pair 1 "a")) => "a"
 (decl second : Pair a b -> b)
 (define-fn second
   [((Pair _ b)) b])
 
+; Exchange the two components.
+; Example: (pair.swap (Pair 1 "a")) => (Pair "a" 1)
 (decl swap : Pair a b -> Pair b a)
 (define-fn swap
   [((Pair a b)) (Pair b a)])
 
+; Transform the first component.
+; Example: (pair.map-first (fn [x] (+ x 1)) (Pair 1 2)) => (Pair 2 2)
 (decl map-first : (a -> c) -> Pair a b -> Pair c b)
 (define-fn map-first
   [(f (Pair a b)) (Pair (f a) b)])
 
+; Transform the second component.
+; Example: (pair.map-second (fn [x] (+ x 1)) (Pair 1 2)) => (Pair 1 3)
 (decl map-second : (b -> c) -> Pair a b -> Pair a c)
 (define-fn map-second
   [(f (Pair a b)) (Pair a (f b))])
 
+; Transform each component with its own function.
+; Example: (pair.both int->str int->str (Pair 1 2)) => (Pair "1" "2")
 (decl both : (a -> c) -> (b -> d) -> Pair a b -> Pair c d)
 (define-fn both
   [(f g (Pair a b)) (Pair (f a) (g b))])

@@ -1,0 +1,50 @@
+(module cookbook.parsing)
+(import gneiss.parse as p)
+
+; Elm-style applicative construction, with the parser threaded last.
+(define coordinate
+  (~> (p.pure Pair)
+      (p.keep p.int)
+      (p.skip (p.char #\,))
+      (p.keep p.int)))
+
+; Build the recursive grammar only when a nested expression is parsed.
+(define (expression unit)
+  (p.alt
+    p.int
+    (p.between
+      (p.char #\u{28})
+      (p.char #\u{29})
+      (p.let-parse
+        [left (p.lazy expression) _ (p.char #\+) right (p.lazy expression)]
+        (+ left right)))))
+
+(define (render-int result)
+  (match result
+    [(Ok n) (int->str n)]
+    [(Err e) (p.format-error e)]))
+
+(define (main args)
+  (io-println
+    (match (p.parse-string coordinate "4,-2")
+      [(Ok (Pair x y)) (int->str (+ x y))]
+      [(Err e) (p.format-error e)]))
+  (io-println (render-int (p.parse-string (p.lazy expression) "(1+(2+3))")))
+  (let [branch (p.keep-right (p.string "ab") (p.string "c"))
+        committed (p.keep-right
+                    (p.string "ab")
+                    (p.keep-right p.commit (p.string "c")))]
+    (io-println
+      (match (p.parse-string (p.alt branch (p.string "abd")) "abd")
+        [(Ok text) text]
+        [(Err e) (p.format-error e)]))
+    (io-println
+      (match (p.parse-string (p.alt committed (p.string "abd")) "abd")
+        [(Ok text) text]
+        [(Err e) (p.format-error e)])))
+  (io-println
+    (render-int
+      (p.parse-string
+        (p.label "count" (p.keep-right (p.string "é\n") p.uint))
+        "é\nx")))
+  0)

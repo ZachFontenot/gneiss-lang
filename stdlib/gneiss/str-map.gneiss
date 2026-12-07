@@ -21,24 +21,38 @@
   fold
   union-with)
 
+; Construct an empty persistent map.
+; Example: (str-map.len str-map.empty) => 0
 (decl empty : StrMap v)
 (define empty str-map-empty)
 
+; Return key-value pairs in ascending key order.
+; Example: (str-map.entries (str-map.singleton "a" 2)) => [(Pair "a" 2)]
 (decl entries : StrMap v -> [Pair String v])
 (define entries str-map-entries)
 
+; Look up a key in O(log N), returning None when absent.
+; Example: (str-map.get "a" (str-map.singleton "a" 2)) => (Some 2)
 (decl get : String -> StrMap v -> Option v)
 (define get str-map-get)
 
+; Insert or replace one key in O(log N).
+; Example: (str-map.get "a" (str-map.insert "a" 3 str-map.empty)) => (Some 3)
 (decl insert : String -> v -> StrMap v -> StrMap v)
 (define insert str-map-insert)
 
+; Remove a key if present.
+; Example: (str-map.len (str-map.remove "a" (str-map.singleton "a" 2))) => 0
 (decl remove : String -> StrMap v -> StrMap v)
 (define remove str-map-remove)
 
+; Construct a map with one key and value.
+; Example: (str-map.get "a" (str-map.singleton "a" 2)) => (Some 2)
 (decl singleton : String -> v -> StrMap v)
 (define (singleton key value) (insert key value empty))
 
+; Build a map from key-value pairs; later duplicate keys replace earlier values.
+; Example: (str-map.get "a" (str-map.from-entries [(Pair "a" 2)])) => (Some 2)
 (decl from-entries : [Pair String v] -> StrMap v)
 (define (from-entries pairs)
   (vec-fold
@@ -48,6 +62,8 @@
     empty
     pairs))
 
+; Return keys in ascending order.
+; Example: (str-map.keys (str-map.singleton "a" 2)) => ["a"]
 (decl keys : StrMap v -> [String])
 (define (keys table)
   (vec-map
@@ -56,6 +72,8 @@
         key))
     (entries table)))
 
+; Return values in ascending key order.
+; Example: (str-map.values (str-map.singleton "a" 2)) => [2]
 (decl values : StrMap v -> [v])
 (define (values table)
   (vec-map
@@ -64,18 +82,28 @@
         value))
     (entries table)))
 
+; Return the cached number of entries in constant time.
+; Example: (str-map.len (str-map.singleton "a" 2)) => 1
 (decl len : StrMap v -> Int)
 (define len str-map-len)
 
+; Test whether the map has no entries.
+; Example: (str-map.is-empty? str-map.empty) => true
 (decl is-empty? : StrMap v -> Bool)
 (define (is-empty? table) (int= 0 (len table)))
 
+; Test for a key in O(log N).
+; Example: (str-map.contains? "a" (str-map.singleton "a" 2)) => true
 (decl contains? : String -> StrMap v -> Bool)
 (define (contains? key table) (option.is-some? (get key table)))
 
+; Look up a key, using the first argument as default.
+; Example: (str-map.get-or 0 "a" str-map.empty) => 0
 (decl get-or : v -> String -> StrMap v -> v)
 (define (get-or fallback key table) (option.unwrap-or fallback (get key table)))
 
+; Transform an optional value; None removes the key.
+; Example: (str-map.len (str-map.update "a" (fn [_] None) (str-map.singleton "a" 2))) => 0
 (decl update : String -> (Option v -> Option v) -> StrMap v -> StrMap v)
 (define (update key change table)
   (match (change (get key table))
@@ -83,6 +111,9 @@
     [(Some value) (insert key value table)]))
 
 ; On collision combine receives the incoming value, then the existing value.
+
+; Insert a value, combining incoming value then existing value on collision.
+; Example: (str-map.get "a" (str-map.insert-with + "a" 3 (str-map.singleton "a" 2))) => (Some 5)
 (decl insert-with : (v -> v -> v) -> String -> v -> StrMap v -> StrMap v)
 (define (insert-with combine key incoming table)
   (insert
@@ -92,6 +123,8 @@
       [(Some existing) (combine incoming existing)])
     table))
 
+; Fold in key order with callback arguments accumulator, key, value.
+; Example: (str-map.fold (fn [acc key value] (+ acc value)) 0 (str-map.singleton "a" 2)) => 2
 (decl fold : (b -> String -> v -> b) -> b -> StrMap v -> b)
 (define (fold step initial table)
   (vec-fold
@@ -101,10 +134,14 @@
     initial
     (entries table)))
 
+; Transform values while preserving keys.
+; Example: (str-map.values (str-map.map-values int->str (str-map.singleton "a" 2))) => ["2"]
 (decl map-values : (v -> w) -> StrMap v -> StrMap w)
 (define (map-values f table)
   (fold (fn [acc key value] (insert key (f value) acc)) empty table))
 
+; Keep entries whose key-value predicate succeeds.
+; Example: (str-map.len (str-map.filter (fn [key value] (int> value 0)) (str-map.singleton "a" 2))) => 1
 (decl filter : (String -> v -> Bool) -> StrMap v -> StrMap v)
 (define (filter pred table)
   (fold
@@ -113,6 +150,8 @@
     table
     table))
 
+; Merge maps, combining overlapping values in left-to-right argument order.
+; Example: (str-map.get "a" (str-map.union-with + (str-map.singleton "a" 2) (str-map.singleton "a" 2))) => (Some 4)
 (decl union-with : (v -> v -> v) -> StrMap v -> StrMap v -> StrMap v)
 (define (union-with combine left right)
   (fold (fn [acc key value] (insert-with combine key value acc)) right left))

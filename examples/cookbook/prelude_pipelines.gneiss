@@ -1,0 +1,39 @@
+(module cookbook.prelude_pipelines)
+(import gneiss.int as int)
+
+; User modules receive vector operations and control macros in the prelude.
+(define (main args)
+  (let [numbers (~> ["1" "bad" "2" "3"]
+                    (filter-map int.parse)
+                    (filter int.odd?)
+                    (map (fn [n] (* n 10))))
+        extended (push 50 numbers)]
+    (io-println (int->str (fold + 0 numbers)))
+    (io-println (int->str (len extended)))
+    (io-println (int->str (get 1 extended)))
+    (io-println
+      (match (get-opt 99 extended)
+        [None "outside"]
+        [(Some _) "inside"]))
+    (io-println
+      (cond
+        [(all? int.odd? [1 3 5]) "all odd"]
+        [:else "mixed"]))
+    (io-println (if (any? int.even? [1 2 3]) "has even" "no even"))
+    (io-println
+      (match (find int.even? [1 2 3])
+        [(Some n) (int->str n)]
+        [None "missing"])))
+  (io-println
+    (match (let-some [x (int.parse "4")
+                      y (int.parse "5")]
+             (Some (+ x y)))
+      [(Some n) (int->str n)]
+      [None "invalid number"]))
+  (io-println
+    (match (let-ok [x (Ok 6)
+                    y (Ok 7)]
+             (Ok (+ x y)))
+      [(Ok n) (int->str n)]
+      [(Err message) message]))
+  0)
