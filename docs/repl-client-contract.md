@@ -1,0 +1,126 @@
+# Standalone REPL client and shared command contract
+
+This contract extends [Stage 5–6](stage5-contract.md) and
+[project discovery](projects-contract.md). `gneiss serve` and its canonical
+newline-framed S-expression protocol are the authoritative standalone live kernel.
+The terminal `gneiss repl` and editor `emacs/gneiss-repl.el` are thin clients;
+future script and agent clients use the same protocol. Clients do not infer types,
+publish generations, migrate values, or bypass verification themselves.
+
+## Startup and transport
+
+```text
+gneiss repl [--sysroot <dir>] [--no-stdlib] [--no-cache] [--frontend self-hosted|seed] [--root <dir> | -I <dir>]... [--manifest <dir>] [<entry.gneiss>]
+gneiss repl --connect <loopback-addr:port>
+```
+
+Local startup uses exactly the server's project/sysroot/frontend discovery,
+entry loading, optional live-manifest restoration and persistence. It owns a
+`LiveServer` and dispatches canonical requests through `handle_line` using
+`LocalTransport`, without a subprocess. A readable broken explicit entry starts
+on `user` at generation 1 with Candidate #1 open and immediately prints its repair
+checklist. An unreadable explicit entry is a startup error.
+
+Remote attach uses `TcpTransport` (`BufReader<TcpStream>` plus a write stream).
+The address must be a numeric loopback socket address, including IPv6 loopback.
+Remote startup rejects every startup-only option: `--root`, `-I`, `--sysroot`,
+`--no-stdlib`, `--no-cache`, `--frontend`, `--manifest`, and an entry filename.
+Validation occurs before connection. Requests and responses retain the exact
+`(req <id> <op> ...)`, `(res <id> (ok ...))`, and `(res <id> (err ...))`
+protocol; response fields are parsed as S-expressions, never substring guesses.
+The terminal implementation adds no crate dependencies and forbids unsafe code.
+
+## Interactive input and output
+
+The active module initially follows the loaded session (or `user`). Named top-level
+forms `define`, `define-fn`, `decl`, `define-type`, and `define-record` publish with
+`define-form`; while a repair candidate is open they use `repair-define-form`.
+Ordinary expressions use `eval` in the active module. Captured stdout and stderr
+are printed, followed by `=> <value> : <ty>` on successful evaluation. Errors leave
+the session usable and do not masquerade as successful values.
+
+Terminal input accumulates balanced S-expressions using `sexp_scan`, respecting
+strings, character literals, and comments. Open delimiters or unfinished strings
+continue on the next line. An extra or mismatched closing delimiter prints a
+clear error and resets the buffer. Expression remainders in comma commands retain
+their exact whitespace, newlines, and string literals; they are never split and
+rejoined. Comma commands are recognized only at the start of a fresh input.
+
+When stdin is a TTY, terminal prompts are flushed before reading:
+`<module>[g<N>]> ` normally, `<module>[g<N> c#<id>]> ` with an open candidate,
+and `... ` while accumulating input. With non-TTY stdin, no prompts or startup
+banner are printed: command results, captured output, and errors remain deterministic.
+EOF with unfinished input reports that input as incomplete. EOF then performs the
+same ownership-sensitive cleanup as `,quit`.
+
+## Shared comma grammar
+
+Command names and fixed arguments are separated by whitespace. A required argument
+must be nonempty; unknown commands, missing arguments and unexpected fixed arguments
+produce clear errors. `<expr>`, `<extract>`, and `<construct>` below are source text,
+not shell arguments. `<path>` is the remaining path text (so spaces are preserved).
+
+| Input | Protocol and behavior |
+| --- | --- |
+| `,help` | Print a concise command summary. |
+| `,status` | `status`: show active generation, active module, roots count, and open candidates. |
+| `,module <name>` | Validate against `list-modules`, then switch evaluation module; unknown modules leave it unchanged. |
+| `,modules` | `list-modules`: list loaded modules. |
+| `,load <path>` | Read disk contents and send `load-module` with path/source; use `repair-edit` with edits while a candidate is open. Relative paths resolve against terminal cwd or Emacs session root. |
+| `,bind <name> <expr>` | `eval` with active module, exact expression source and `(bind-root "<name>")`. |
+| `,release <name>` | `release-root` with root name. |
+| `,roots` | `list-roots`: list names and types. |
+| `,inspect <root>` | `inspect-root`: show value/type, closure code-status, active-revision, calls-globals, captures, source excerpt, and retaining paths when present. |
+| `,doc <symbol>` | `describe-symbol`: show canonical name, kind, type, doc comment and location. |
+| `,gc` | `gc-revisions`: print reclaimed heap/revision/code/snapshot counts. |
+| `,repair` | `candidate-status`: show the current candidate checklist. In Emacs, open or refresh `*gneiss-repair*`. |
+| `,quit` | Local terminal / Emacs `gneiss-jack-in`: send `shutdown` then exit/disconnect. Remote terminal / Emacs `gneiss-connect`: disconnect without shutting down the server. |
+| `,shutdown` | Explicitly send `shutdown`, including over TCP, then exit/disconnect. |
+
+Emacs completes commands, module names after `,module`, and root names after
+`,inspect` and `,release`. Quitting or shutting down emits no new prompt into a
+closed/disconnected process.
+
+The terminal also exposes repair actions directly; Emacs exposes the equivalent
+actions through `*gneiss-repair*` and its guided replacement/migration buffers:
+
+| Terminal input | Protocol |
+| --- | --- |
+| `,repair commit` | `repair-retry` |
+| `,repair release <root>` | `repair-release-root` |
+| `,repair replace <root> <expr>` | One-step `repair-replace-root` in active module. |
+| `,repair migrate <root> <extract> => <construct>` | Two-step `repair-replace-root` with extract, expr, active module and `(bind "old")`. The separator is a top-level `=>`, outside strings/comments/delimiters. |
+| `,repair shelve` | `repair-shelve`, clear active candidate and remember its ID. |
+| `,repair discard` | `repair-discard`, clear active candidate. |
+| `,repair rebase [<id>]` | `repair-rebase`; default to active candidate, otherwise most recently shelved candidate. |
+
+Repair mutations carry candidate ID and the current expected generation as
+required by the wire protocol. Refresh state after publication and repair; failed
+commits preserve the candidate, active generation and roots atomically. Inspection
+and ordinary evaluation continue against the active generation during repair.
+
+## Acceptance
+
+- **R1:** A local piped session accumulates multiline forms, evaluates expressions,
+  prints captured output and values/types, and omits all prompts.
+- **R2:** Named definitions publish; status, modules, validated module switching,
+  docs and help work. A TTY session displays normal, continuation and candidate prompts.
+- **R3:** Bind preserves multi-space strings, roots retain state, closure inspection
+  exposes dispatch/captures/excerpt/retaining paths, release removes roots, and GC reports counts.
+- **R4:** Load reads an actual module from disk; candidate-open loads stage repair edits.
+- **R5:** An incompatible record edit opens a checklist; fixing its caller and
+  migrating a retained root with old-generation extraction commits coherently.
+  Shelve, rebase, one-step replace, release and discard use the same repair protocol.
+- **R6:** Client 1 attaches to a port-zero loopback server, binds a root and quits;
+  the server survives.
+- **R7:** Client 2 attaches to that same server and sees the retained root and
+  generation; explicit shutdown stops the server.
+- **R8:** Broken explicit entry startup exposes user/generation 1/Candidate #1
+  immediately. Local persistence remains server-owned. Emacs shared commands preserve
+  expressions and distinguish owned shutdown from remote disconnect.
+- **RN1:** Non-loopback attach addresses fail before opening a connection.
+- **RN2:** Every startup-only flag or filename combined with `--connect` fails cleanly.
+- **RN3:** Unknown comma commands and missing bind arguments report their reason;
+  subsequent valid expressions still succeed.
+- **RN4:** Extra/mismatched closing delimiters reset accumulated input and report
+  their offending source; subsequent valid forms still succeed.

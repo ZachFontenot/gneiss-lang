@@ -98,7 +98,7 @@ fn errors_and_usage_fail_cleanly() {
     let unknown = gneiss_command().arg("unknown").output().unwrap();
     assert_eq!(unknown.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&unknown.stderr).contains(
-        "unknown command \"unknown\"; expected check, run, emit-core, verify-core, run-core, serve, or fmt (--sysroot <dir>)"
+        "unknown command \"unknown\"; expected check, run, emit-core, verify-core, run-core, serve, repl, or fmt (--sysroot <dir>)"
     ));
 }
 

@@ -443,7 +443,9 @@ With prefix argument FORCE, select the module even if it is not loaded."
     (pop-to-buffer (process-buffer (gneiss-repl--session-process s)))))
 
 (defun gneiss-repl--prompt (s)
-  (format "%s[g%s]> " (gneiss-repl--session-module s) (gneiss-repl--session-generation s)))
+  (format "%s[g%s%s]> " (gneiss-repl--session-module s) (gneiss-repl--session-generation s)
+          (if (gneiss-repl--session-candidate s)
+              (format " c#%s" (gneiss-repl--session-candidate s)) "")))
 (defun gneiss-repl--refresh-prompt (s)
   (let ((p (gneiss-repl--session-process s)))
     (when (and p (buffer-live-p (process-buffer p)))
@@ -544,40 +546,120 @@ With prefix argument FORCE, select the module even if it is not loaded."
         (beginning-of-line)
         (insert-before-markers (propertize output 'field 'output 'rear-nonsticky t))))))
 
+(defconst gneiss-repl--help
+  ",help  ,status  ,modules  ,module <name>  ,load <path>
+,bind <name> <expr>  ,release <name>  ,roots  ,inspect <root>
+,doc <symbol>  ,gc  ,repair (opens checklist)  ,quit  ,shutdown"
+  "Concise shared comma-command summary.")
+
+(defun gneiss-repl--meta-argument (command argument)
+  "Require a nonempty ARGUMENT for COMMAND."
+  (when (string-empty-p (string-trim argument))
+    (user-error "Missing argument for ,%s" command))
+  argument)
+
+(defun gneiss-repl--meta-command (s input)
+  "Handle comma INPUT in S without rewriting expression text.
+Return `disconnected' when the command closes the connection."
+  (unless (string-match "\\`,\\([^ \t\n]+\\)\\(?:[ \t\n]+\\)?" input)
+    (user-error "Missing comma-command"))
+  (let* ((command (match-string 1 input))
+         (argument (substring input (match-end 0)))
+         (module (gneiss-repl--session-module s)))
+    (when (and (member command '("help" "status" "modules" "roots" "gc" "repair" "quit" "shutdown"))
+               (not (string-empty-p (string-trim argument))))
+      (user-error ",%s takes no arguments" command))
+    (when (member command '("module" "release" "inspect" "doc"))
+      (setq argument (string-trim argument))
+      (gneiss-repl--meta-argument command argument)
+      (when (string-match-p "[ \t\n]" argument)
+        (user-error ",%s requires exactly one argument" command)))
+    (pcase command
+      ("help" gneiss-repl--help)
+      ("status" (format "module %s\n%S" module (gneiss-repl-request-sync 'status nil s)))
+      ("module"
+       (gneiss-repl--meta-argument command argument)
+       (gneiss-repair--refresh-modules s)
+       (unless (assoc argument (gneiss-repl--session-module-list s))
+         (user-error "Unknown loaded module: %s" argument))
+       (setf (gneiss-repl--session-module s) argument)
+       argument)
+      ("bind"
+       (unless (string-match "\\`\\([^ \t\n]+\\)[ \t\n]+" argument)
+         (user-error "Usage: ,bind <name> <expr>"))
+       (let ((name (match-string 1 argument))
+             (expression (substring argument (match-end 0))))
+         (when (string-empty-p (string-trim expression))
+           (user-error "Usage: ,bind <name> <expr>"))
+         (let ((result (gneiss-repl-request-sync
+                        'eval `((module . ,module) (expr . ,expression) (bind-root . ,name)) s)))
+           (concat (gneiss-repl--eval-output result) (gneiss-repl--eval-result result)))))
+      ("load"
+       (let* ((path (expand-file-name (gneiss-repl--meta-argument command argument)
+                                      (gneiss-repl--session-root s)))
+              (source (with-temp-buffer (insert-file-contents path) (buffer-string))))
+         (gneiss-repl--publish-text
+          (if (gneiss-repl--session-candidate s)
+              (let* ((source-module (with-temp-buffer (insert source) (gneiss-live--module t)))
+                     (key (progn
+                            (gneiss-repair--refresh-modules s)
+                            (if (assoc source-module (gneiss-repl--session-module-list s))
+                                source-module
+                              ;; Broken startup sources may have no loaded module.
+                              path))))
+                (gneiss-repair--request 'repair-edit `((edits . ((,key ,source))))))
+            (gneiss-repl--publish s 'load-module `((path . ,path) (source . ,source)))))))
+      ("release"
+       (format "%S" (gneiss-repl-request-sync
+                      'release-root `((root . ,(gneiss-repl--meta-argument command argument))) s)))
+      ("inspect" (gneiss-live-inspect-root (gneiss-repl--meta-argument command argument)) "")
+      ("doc" (gneiss-live-describe-symbol (gneiss-repl--meta-argument command argument)) "")
+      ("repair" (gneiss-live-show-repair) "")
+      ((or "quit" "shutdown")
+       (when (equal command "shutdown")
+         (gneiss-repl-request-sync 'shutdown nil s)
+         ;; The explicit request already shut down an owned server too.
+         (setf (gneiss-repl--session-owned s) nil))
+       (let ((gneiss-repl--session s)) (gneiss-disconnect))
+       (when (eq gneiss-repl--session s) (setq gneiss-repl--session nil))
+       'disconnected)
+      (_ (format "%S" (gneiss-repl-request-sync
+                         (or (cdr (assoc command '(("roots" . list-roots)
+                                                   ("modules" . list-modules) ("gc" . gc-revisions))))
+                             (user-error "Unknown meta-command: %s" command)) nil s))))))
+
 (defun gneiss-repl--input-sender (process input)
   (let* ((s (process-get process 'gneiss-session))
          (module (gneiss-repl--session-module s))
-         (gneiss-repl--sending-input t))
+         (gneiss-repl--sending-input t)
+         disconnected)
     (condition-case err
         (let ((output
                (cond
-                ((string-prefix-p "," input)
-                 (let* ((parts (split-string (substring input 1) " +" t))
-                        (command (car parts)) (arg (mapconcat #'identity (cdr parts) " ")))
-                   (pcase command
-                     ("module" (setf (gneiss-repl--session-module s) arg) arg)
-                     ("inspect" (gneiss-live-inspect-root arg) "")
-                     ("doc" (gneiss-live-describe-symbol arg) "")
-                     (_ (format "%S" (gneiss-repl-request-sync
-                                      (or (cdr (assoc command '(("status" . status) ("roots" . list-roots)
-                                                                ("modules" . list-modules) ("gc" . gc-revisions))))
-                                          (user-error "Unknown meta-command: %s" command)) nil s))))))
+                ((string-prefix-p "," input) (gneiss-repl--meta-command s input))
                 ((gneiss-repl--top-level-form-p input)
                  (gneiss-repl--publish-text
-                  (gneiss-repl--publish s 'define-form `((module . ,module) (source . ,input)))))
+                  (if (gneiss-repl--session-candidate s)
+                      (gneiss-repair--request 'repair-define-form `((module . ,module) (source . ,input)))
+                    (gneiss-repl--publish s 'define-form `((module . ,module) (source . ,input))))))
                 (t
                  (let ((result (gneiss-repl-request-sync 'eval
                                                        `((module . ,module) (expr . ,input)) s)))
                    (concat (gneiss-repl--eval-output result) (gneiss-repl--eval-result result)))))))
-          (comint-output-filter process (concat output "\n")))
-      (gneiss-repl-error (comint-output-filter process (concat (gneiss-repl--format-error err) "\n")))
-      (error (comint-output-filter process (concat (error-message-string err) "\n"))))
-    (comint-output-filter process (gneiss-repl--prompt s))))
+          (if (eq output 'disconnected)
+              (setq disconnected t)
+            (comint-output-filter process (concat output "\n"))))
+      (gneiss-repl-error (when (process-live-p process)
+                          (comint-output-filter process (concat (gneiss-repl--format-error err) "\n"))))
+      (error (when (process-live-p process)
+               (comint-output-filter process (concat (error-message-string err) "\n")))))
+    (when (and (not disconnected) (process-live-p process))
+      (comint-output-filter process (gneiss-repl--prompt s)))))
 (define-derived-mode gneiss-repl-mode comint-mode "Gneiss-REPL"
   "Interactive Gneiss evaluation."
   :syntax-table gneiss-mode-syntax-table
   (setq-local font-lock-defaults '(gneiss-mode-font-lock-keywords))
-  (setq-local comint-prompt-regexp "^[^\n]*\\[g[0-9]+\\]> ")
+  (setq-local comint-prompt-regexp "^[^\n]*\\[g[0-9]+\\(?: c#[0-9]+\\)?\\]> ")
   (setq-local comint-input-sender #'gneiss-repl--input-sender)
   (setq-local syntax-propertize-function #'gneiss-mode--syntax-propertize-function)
   (add-hook 'syntax-propertize-extend-region-functions
@@ -844,7 +926,8 @@ Top-level definitions route to `define-form' (or the active repair candidate)."
         (funcall callback nil)))
       t)))
 (defconst gneiss-repl--meta-commands
-  '(",status" ",module" ",roots" ",modules" ",inspect" ",doc" ",gc")
+  '(",help" ",status" ",module" ",roots" ",modules" ",inspect" ",doc" ",gc"
+    ",bind" ",release" ",load" ",repair" ",quit" ",shutdown")
   "REPL comma meta-commands offered for completion.")
 (defun gneiss-live--completion-table (s module include-roots)
   "Return cached `(LABEL . FIELDS)' completion alist for MODULE in session S."
@@ -904,7 +987,7 @@ Top-level definitions route to `define-form' (or the active repair candidate)."
           (list start (point) modules :exclusive 'no
                 :annotation-function (lambda (_) " [module]")
                 :company-kind (lambda (_) 'module))))
-       ((string-match "\\`,inspect[ \t]+\\([^ \t]*\\)\\'" input)
+       ((string-match "\\`,\\(?:inspect\\|release\\)[ \t]+\\([^ \t]*\\)\\'" input)
         (let* ((start (+ limit (match-beginning 1)))
                (roots (condition-case nil
                           (mapcar (lambda (r) (gneiss-repl--field 'name (cdr r)))

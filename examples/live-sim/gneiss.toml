@@ -1,5 +1,0 @@
-# Informational project metadata. Gneiss discovers gneiss-project.sexp.
-[project]
-name = "live-sim"
-entry = "sim/engine.gneiss"
-roots = ["."]

@@ -28,36 +28,28 @@ continuing either branch never mutates the checkpoint.
 
 ## 1. Boot and accumulate
 
-Build the repository's `gneiss` executable and put it on PATH. Load the repository's
-`emacs/gneiss-mode.el` and `emacs/gneiss-repl.el`; enable `gneiss-mode` and
-`gneiss-live-mode`. Open `sim/engine.gneiss` and run `M-x gneiss-jack-in`.
-The discovered manifest is **`gneiss-project.sexp`**. `gneiss.toml` is informational;
-the current launcher does not read TOML. Set `gneiss-executable` or the configured
-sysroot if your executable is elsewhere. The self-hosted frontend is required
-because `gneiss.parse` exports a macro.
+Build the repository's `gneiss` executable and put it on PATH. From the
+repository root, start a terminal session:
 
-In `*gneiss-repl*`, enter `,module sim.engine`. Ordinary expressions evaluate in
-this module. This client revision has no `,bind` command, so evaluate these small
-Emacs Lisp helpers in `*scratch*` with `C-x C-e` (or select and `M-x eval-region`):
-
-```elisp
-(defun live-sim-bind (name expression)
-  (gneiss-repl-request-sync
-   'eval `((module . "sim.engine") (expr . ,expression) (bind-root . ,name))))
-(defun live-sim-eval (expression)
-  (gneiss-repl-request-sync 'eval `((module . "sim.engine") (expr . ,expression))))
+```sh
+cd examples/live-sim
+gneiss repl --frontend self-hosted
 ```
 
-Evaluate the following Lisp with the example directory as `default-directory`
-(e.g. in a scratch buffer after `M-x cd` to `examples/live-sim/`):
+The discovered **`gneiss-project.sexp`** supplies the entry and roots. The
+self-hosted frontend is required because `gneiss.parse` exports a macro. Set
+`--sysroot` if your executable needs a separate sysroot.
 
-```elisp
-(live-sim-bind
- "world"
- (format "(match (load-scenario %s) [(Ok value) value] [(Err message) (panic message)])"
-         (prin1-to-string
-          (with-temp-buffer (insert-file-contents "scenario.txt") (buffer-string)))))
-(live-sim-bind "world" "(run-ticks 1000 world)")
+Alternatively load `emacs/gneiss-mode.el` and `emacs/gneiss-repl.el`, enable
+`gneiss-mode` and `gneiss-live-mode`, open `sim/engine.gneiss`, and run
+`M-x gneiss-jack-in`. Set `gneiss-executable` or the configured sysroot if needed.
+All REPL commands below work in either the terminal or Emacs `*gneiss-repl*`.
+Paths are relative to the terminal working directory or Emacs session root.
+
+```scheme
+,module sim.engine
+,bind world (match (io-read-file "scenario.txt") [(Ok text) (match (load-scenario text) [(Ok value) value] [(Err message) (panic message)])] [(Err message) (panic message)])
+,bind world (run-ticks 1000 world)
 ```
 
 In the Gneiss REPL, `(summarize world)` returns:
@@ -70,14 +62,14 @@ These are retained heap values, not source expressions replayed on demand.
 
 ## 2. Checkpoint and branch
 
-Evaluate these Lisp calls:
+Enter:
 
-```elisp
-(live-sim-bind "world-snap" "world")
-(live-sim-bind "branch-a" "(run-ticks 100 world-snap)")
-(live-sim-bind "policy" "(m.world-policy world)")
-(live-sim-bind "following" "(m.world-follow world)")
-(live-sim-bind "named" "routing-cost")
+```scheme
+,bind world-snap world
+,bind branch-a (run-ticks 100 world-snap)
+,bind policy (m.world-policy world)
+,bind following (m.world-follow world)
+,bind named routing-cost
 ```
 
 `world-snap` and `world` initially reference the exact same immutable value: an
@@ -87,19 +79,20 @@ the global dispatch table. Following callbacks in either branch use the active r
 
 ## 3. Compatible edit without a restart
 
-In `sim/engine.gneiss`, change just the body of `routing-cost` and publish the
-form with `C-c C-c`:
+In `sim/engine.gneiss`, change just the body of `routing-cost`. In Emacs publish
+the form with `C-c C-c`; in the terminal enter this named declaration/definition
+pair directly in the active `sim.engine` module:
 
 ```scheme
 (decl routing-cost : Int -> Int -> Int)
 (define (routing-cost bias amount) (+ 10 (+ bias amount)))
 ```
 
-No root needs rebuilding. Evaluate in Lisp:
+No root needs rebuilding. Enter:
 
-```elisp
-(live-sim-bind "branch-b" "(run-ticks 100 world-snap)")
-(live-sim-bind "world" "(run-ticks 100 world)")
+```scheme
+,bind branch-b (run-ticks 100 world-snap)
+,bind world (run-ticks 100 world)
 ```
 
 REPL `(summarize branch-a)` has tick 1100, score 4400; `branch-b` and `world`
@@ -110,8 +103,8 @@ has tick 1000, score 4000 and its original inventories.
 ## 4. Understand retained behavior
 
 Run `,inspect world`, `,inspect policy`, `,inspect following`, and `,inspect named`.
-For a `current` closure to compare, evaluate Lisp
-`(live-sim-bind "current-policy" "(routing-cost 3)")`, then `,inspect current-policy`.
+For a `current` closure to compare, enter
+`,bind current-policy (routing-cost 3)`, then `,inspect current-policy`.
 These issue `inspect-root`; `C-c C-i` also opens inspection. The world preview
 includes inventories, pending heap and callbacks; use their heap IDs to inspect
 children with the protocol's `inspect-gc` operation when needed.
@@ -131,11 +124,15 @@ Retaining paths include both the standalone callback roots and paths through
 `world`/`world-snap`. A pinned closure may still call other globals; inspect both
 its code status and its global calls to understand what an edit will change.
 
-Before changing schema, release the comparison and inspection-only roots. In Lisp:
+Before changing schema, release the comparison and inspection-only roots:
 
-```elisp
-(dolist (name '("branch-a" "branch-b" "policy" "following" "named" "current-policy"))
-  (gneiss-repl-request-sync 'release-root `((root . ,name))))
+```scheme
+,release branch-a
+,release branch-b
+,release policy
+,release following
+,release named
+,release current-policy
 ```
 
 Keep `world` and `world-snap` for the repair demonstration.
@@ -143,8 +140,10 @@ Keep `world` and `world-snap` for the repair demonstration.
 ## 5. Evolve the schema and migrate the live world
 
 In `sim/model.gneiss` append `[region : String]` to `World`, after `policy`, and
-publish that record with `C-c C-c`. This proposes a candidate; it does not change
-the active generation. `*gneiss-repair*` lists `IncompatibleCaller` conditions
+publish that record with `C-c C-c` in Emacs. In the terminal, save the changed
+file and enter `,load sim/model.gneiss`. This proposes a candidate; it does not
+change the active generation. Enter `,repair` to see the checklist (in Emacs this
+opens `*gneiss-repair*`). It lists `IncompatibleCaller` conditions
 for affected constructor callers and `LiveValueObstacle` conditions naming
 **both `world` and `world-snap`**, with paths to the old nominal `World`.
 The checklist also includes `LiveClosureObstacle` for the following wrapper:
@@ -159,7 +158,15 @@ Fix all four constructor sites, adding `"north"` as the final argument to
 * `sim.engine`: `step`, `run-ticks`, and `restore`.
 * `sim.parser`: `parse-scenario` (its constructor ends `0 0 3 follow policy`).
 
-Publish each changed function with `C-c C-c`. To reduce repeated compilation,
+In the terminal, save the corrected files and load them into the open candidate:
+
+```scheme
+,load sim/engine.gneiss
+,load sim/parser.gneiss
+,repair
+```
+
+In Emacs, publish each changed function with `C-c C-c`. To reduce repeated compilation,
 publish all three engine changes together: select from `(decl step ...)` through
 the end of `restore`, then `C-c C-c`. This region contains only named declarations
 and definitions, including unchanged intermediate helpers. With a candidate open
@@ -167,8 +174,17 @@ this sends `repair-define-form`, rather than creating another publication. No de
 change. The `world-region` accessor need not be exported for this exercise:
 inspect it in its owning `sim.model` module after commit.
 
-In the repair buffer, move to `world-snap` with `n`/`p` and press `x` to stage its
-release. Move to `world` and press **`m`**. In the guided migration buffer use:
+In the terminal, stage the snapshot release and deliberately try a trapping
+migration:
+
+```scheme
+,repair release world-snap
+,repair migrate world (export-state world) => (let [_ (/ 1 0)] (restore old))
+,repair commit
+```
+
+In Emacs, move to `world-snap` in the repair buffer with `n`/`p` and press `x` to
+stage its release. Move to `world` and press **`m`**. In the guided migration buffer use:
 
 ```scheme
 ; --- extract (active generation) ---
@@ -186,7 +202,15 @@ or callbacks. `C-c C-c` stages `repair-replace-root`; in repair press `c` to att
 The generation, roots, inventories and queued events remain unchanged; even the
 staged snapshot release has not happened. The candidate stays open.
 
-Press `m` on `world` again and stage the valid two-step migration:
+For the valid terminal migration, enter:
+
+```scheme
+,repair migrate world (export-state world) => (restore old)
+,repair
+,repair commit
+```
+
+In Emacs, press `m` on `world` again and stage the valid two-step migration:
 
 ```scheme
 ; --- extract (active generation) ---
@@ -202,7 +226,8 @@ Extracting `world` itself would be non-portable because its nominal type changed
 extracting a function would also be rejected. Single-step replacement cannot
 read old record layouts through new accessors.
 
-When the checklist shows READY, press `c`. Publication and replacement happen
+When the checklist shows READY, commit with `,repair commit` in the terminal or
+press `c` in the Emacs repair buffer. Publication and replacement happen
 atomically in **base generation + 1**. No intermediate generation becomes visible.
 `world-snap` disappears; `world` is still tick 1100, events 1100, score 4900,
 inventories 285/295 and the same pending schedule. In the REPL:
@@ -215,7 +240,7 @@ inventories 285/295 and the same pending schedule. In the REPL:
 (summarize world)
 ```
 
-Then in Lisp `(live-sim-bind "world" "(run-ticks 100 world)")`.
+Then enter `,bind world (run-ticks 100 world)`.
 `(summarize world)` now reports tick 1200, events 1200, score **6300** and depots
 1:310,2:320. Both reconstructed callbacks include the new +10, so the next 50
 shipments earn 1400 in total.
@@ -224,6 +249,13 @@ Finally run `,gc` (`gc-revisions`). With the comparison roots released and the
 candidate committed, the old pinned policy revision, unreachable code chunks,
 and old snapshots can be reclaimed. Holding extra inspection or eval roots can
 keep them alive; inspect retaining paths before expecting collection.
+
+Finish with `,quit`. A local terminal session or Emacs `gneiss-jack-in` shuts down
+its owned server. To share a standalone kernel instead, start `gneiss serve
+--listen 127.0.0.1:4000 --frontend self-hosted` from this directory and attach with
+`gneiss repl --connect 127.0.0.1:4000` or Emacs `M-x gneiss-connect`. In attached
+sessions, `,quit` disconnects while preserving the server and live roots;
+`,shutdown` explicitly stops that server.
 
 ## Verification and timing
 

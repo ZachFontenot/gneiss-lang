@@ -1,3 +1,4 @@
+mod repl;
 mod sexp_scan;
 use gneiss::{
     cache,
@@ -27,20 +28,34 @@ use std::{
 fn execute() -> Result<i64, String> {
     let mut args = env::args().skip(1);
     let command = args.next().ok_or(
-        "usage: source commands accept --sysroot <dir> and --no-stdlib; gneiss fmt [--sysroot <dir>] [<file> | --check <file>... | --write <file>...]; gneiss check [--root <dir> | -I <dir>]... <file> | gneiss run [--root <dir> | -I <dir>]... <file> [-- args...] | gneiss emit-core [--root <dir> | -I <dir>]... <file> | gneiss verify-core <core-file> | gneiss run-core [--entry <def-id>] <core-file> [--entry <def-id>] [-- args...] | gneiss serve (--stdio | --listen <addr>) [--root <dir> | -I <dir>]... [--manifest <dir>] [<entry.gneiss>]",
+        "usage: source commands accept --sysroot <dir> and --no-stdlib; gneiss fmt [--sysroot <dir>] [<file> | --check <file>... | --write <file>...]; gneiss check [--root <dir> | -I <dir>]... <file> | gneiss run [--root <dir> | -I <dir>]... <file> [-- args...] | gneiss emit-core [--root <dir> | -I <dir>]... <file> | gneiss verify-core <core-file> | gneiss run-core [--entry <def-id>] <core-file> [--entry <def-id>] [-- args...] | gneiss repl [--connect <loopback-addr:port> | startup options] [<entry.gneiss>] | gneiss serve (--stdio | --listen <addr>) [--root <dir> | -I <dir>]... [--manifest <dir>] [<entry.gneiss>]",
     )?;
     if command == "fmt" {
         return execute_fmt(args);
     }
     if command == "serve" {
-        return execute_serve(args);
+        return execute_live(args, false);
+    }
+    if command == "repl" {
+        let args: Vec<_> = args.collect();
+        if args.iter().any(|arg| arg == "--connect") {
+            if args.len() != 2 || args[0] != "--connect" {
+                return Err("--connect rejects all startup flags and entry files; use repl --connect <loopback-addr:port>".into());
+            }
+            return repl::run(
+                Box::new(repl::TcpTransport::connect(&args[1])?),
+                false,
+                None,
+            );
+        }
+        return execute_live(args.into_iter(), true);
     }
     if command == "verify-core" || command == "run-core" {
         return execute_core(&command, args);
     }
     if command != "check" && command != "run" && command != "emit-core" {
         return Err(format!(
-            "unknown command {command:?}; expected check, run, emit-core, verify-core, run-core, serve, or fmt (--sysroot <dir>)"
+            "unknown command {command:?}; expected check, run, emit-core, verify-core, run-core, serve, repl, or fmt (--sysroot <dir>)"
         ));
     }
     let mut roots = Vec::new();
@@ -124,7 +139,7 @@ fn execute() -> Result<i64, String> {
     vm.run(&DefId(format!("{entry}.main")), &program_args)
         .map_err(|trap| render(Diagnostic::new(trap.span, trap.message).with_title("RUNTIME TRAP")))
 }
-fn execute_serve(mut args: impl Iterator<Item = String>) -> Result<i64, String> {
+fn execute_live(mut args: impl Iterator<Item = String>, terminal: bool) -> Result<i64, String> {
     let mut stdio = false;
     let mut listen = None;
     let mut roots = Vec::new();
@@ -177,7 +192,10 @@ fn execute_serve(mut args: impl Iterator<Item = String>) -> Result<i64, String> 
             }
         }
     }
-    if stdio == listen.is_some() {
+    if terminal && (stdio || listen.is_some()) {
+        return Err("repl does not accept --stdio or --listen".into());
+    }
+    if !terminal && stdio == listen.is_some() {
         return Err("serve requires exactly one of --stdio or --listen <addr>".into());
     }
     let sysroot = project::discover_sysroot(sysroot_path.as_deref())?;
@@ -196,6 +214,15 @@ fn execute_serve(mut args: impl Iterator<Item = String>) -> Result<i64, String> 
             .entry
             .map(|path| path.to_string_lossy().into_owned())
     });
+    let initial_module = if terminal {
+        entry
+            .as_ref()
+            .and_then(|path| fs::read_to_string(path).ok())
+            .and_then(|source| source_headers(&source).ok())
+            .map(|(name, _)| name)
+    } else {
+        None
+    };
     let frontend: Rc<dyn Frontend> = if frontend {
         Rc::new(SelfHostedFrontend::new(&sysroot, no_cache).map_err(|error| error.to_string())?)
     } else {
@@ -267,6 +294,9 @@ fn execute_serve(mut args: impl Iterator<Item = String>) -> Result<i64, String> 
         Some(manifest) => LiveServer::with_manifest(session, manifest),
         None => LiveServer::new(session),
     };
+    if terminal {
+        return repl::run(Box::new(repl::LocalTransport(server)), true, initial_module);
+    }
     if let Some(addr) = listen {
         server
             .serve_tcp(&addr, |address| {

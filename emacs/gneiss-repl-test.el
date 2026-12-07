@@ -311,6 +311,11 @@
               (while (re-search-forward "app\\[g[0-9]+\\]> " nil t)
                 (setq prompts (1+ prompts)))
               (should (= prompts 3))))
+          (with-current-buffer "*gneiss-repl*"
+            (gneiss-repl--input-sender process ",bind greeting \"two  spaces\"")
+            (should (equal (gneiss-repl-test--eval "greeting") "\"two  spaces\""))
+            (gneiss-repl--input-sender process ",release greeting")
+            (should-not (gneiss-repl-request-sync 'list-roots)))
           (should (equal (gneiss-repl-test--eval "(repl-inc 41)") "42"))
           (let ((result (gneiss-repl-request-sync
                          'eval '((module . "app")
@@ -665,12 +670,15 @@
             (gneiss-connect "127.0.0.1" port directory)
             (setq stream (gneiss-repl--session-process gneiss-repl--session))
             (should (equal (gneiss-repl-test--eval "(+ 20 22)" "user") "42"))
-            (gneiss-disconnect)
+            (with-current-buffer "*gneiss-repl*"
+              (gneiss-repl--input-sender stream ",quit"))
             (should-not (process-live-p stream))
             ;; Disconnecting a borrowed stream leaves its listener available.
             (should (process-live-p listener))
             (gneiss-connect "127.0.0.1" port directory)
-            (gneiss-repl-request-sync 'shutdown)
+            (with-current-buffer "*gneiss-repl*"
+              (gneiss-repl--input-sender (gneiss-repl--session-process gneiss-repl--session)
+                                         ",shutdown"))
             (gneiss-repl-test--wait (lambda () (not (process-live-p listener))) listener)
             (should (= (process-exit-status listener) 0))))
       (gneiss-repl-test--cleanup)
@@ -1450,6 +1458,151 @@
         (let ((error (should-error (gneiss-repl-request-sync 'eval '((expr . "42")) session)
                                    :type 'gneiss-repl-error)))
           (should (eq (cadr error) 'timeout)))))))
+
+(ert-deftest gneiss-repl-comma-bind-preserves-expression ()
+  (let ((session (gneiss-repl--make-session :module "app")) requests)
+    (cl-letf (((symbol-function 'gneiss-repl-request-sync)
+               (lambda (op fields &optional s)
+                 (push (list op fields s) requests)
+                 '((value "\"two  spaces\"") (ty "String") (stdout "hello") (stderr "")))))
+      (should (equal (gneiss-repl--meta-command session
+                       ",bind greeting (str-concat \"two  spaces\"\n  \"!\")")
+                     "hello\n=> \"two  spaces\" : String"))
+      (should (equal (car requests)
+                     `(eval ((module . "app") (expr . "(str-concat \"two  spaces\"\n  \"!\")")
+                             (bind-root . "greeting")) ,session))))
+    (dolist (input '(",bind" ",bind greeting" ",bind greeting  "))
+      (should (string-match-p "Usage: ,bind" (error-message-string
+                                              (should-error (gneiss-repl--meta-command session input)
+                                                            :type 'user-error)))))))
+
+(ert-deftest gneiss-repl-comma-release-help-module-repair ()
+  (let ((session (gneiss-repl--make-session :module "user" :generation 1)) requests repaired)
+    (cl-letf (((symbol-function 'gneiss-repl-request-sync)
+               (lambda (op fields &optional _s)
+                 (push (list op fields) requests)
+                 (pcase op
+                   ('list-modules '((module (name "user")) (module (name "app"))))
+                   ('release-root '((released "world")))
+                   ('status '((gen 1) (roots 0) (open-candidates ()))))))
+              ((symbol-function 'gneiss-live-show-repair) (lambda () (setq repaired t))))
+      (should (string-match-p ",bind <name> <expr>" (gneiss-repl--meta-command session ",help")))
+      (should (equal (gneiss-repl--meta-command session ",status")
+                     "module user\n((gen 1) (roots 0) (open-candidates nil))"))
+      (gneiss-repl--meta-command session ",release world")
+      (should (equal (car requests) '(release-root ((root . "world")))))
+      (gneiss-repl--meta-command session ",module app")
+      (should (equal (gneiss-repl--session-module session) "app"))
+      (should (string-match-p "Unknown loaded module: absent"
+                             (error-message-string (should-error
+                                                    (gneiss-repl--meta-command session ",module absent")
+                                                    :type 'user-error))))
+      (gneiss-repl--meta-command session ",repair")
+      (should repaired)
+      (should (string-match-p "Unknown meta-command: absent"
+                             (error-message-string (should-error
+                                                    (gneiss-repl--meta-command session ",absent")
+                                                    :type 'user-error)))))))
+
+(ert-deftest gneiss-repl-comma-load-disk-and-stage ()
+  (let* ((root (make-temp-file "gneiss-comma-load-" t))
+         (path (expand-file-name "edited.gneiss" root))
+         (source "(module app)\n(define answer 42)\n")
+         (session (gneiss-repl--make-session :root root :module-list '(("app" . "app.gneiss"))
+                                              :module-list-generation 0)) requests)
+    (unwind-protect
+        (progn
+          (write-region source nil path nil 'silent)
+          (cl-letf (((symbol-function 'gneiss-repl--publish)
+                     (lambda (s op fields) (push (list s op fields) requests) '(published (gen 2))))
+                    ((symbol-function 'gneiss-repair--request)
+                     (lambda (op fields) (push (list op fields) requests) '(updated (candidate 1) (conditions ())))))
+            (gneiss-repl--meta-command session ",load edited.gneiss")
+            (should (equal (car requests) `(,session load-module ((path . ,path) (source . ,source)))))
+            (setf (gneiss-repl--session-candidate session) 1)
+            (gneiss-repl--meta-command session ",load edited.gneiss")
+            (should (equal (car requests) `(repair-edit ((edits . (("app" ,source)))))))))
+      (delete-directory root t))))
+
+(ert-deftest gneiss-repl-comma-exit-owned-and-tcp ()
+  (dolist (owned '(nil t))
+    (dolist (command '(",quit" ",shutdown"))
+      (let* ((process (make-pipe-process :name "gneiss-comma-exit" :noquery t))
+             (session (gneiss-repl--make-session :process process :owned owned))
+             (gneiss-repl--session session)
+             requests outputs)
+        (unwind-protect
+            (cl-letf (((symbol-function 'gneiss-repl-request-sync)
+                       (lambda (op &optional _fields _s)
+                         (push op requests)
+                         (when (eq op 'shutdown) (delete-process process))))
+                      ((symbol-function 'comint-output-filter)
+                       (lambda (_process output) (push output outputs))))
+              (process-put process 'gneiss-session session)
+              (gneiss-repl--input-sender process command)
+              (should-not (process-live-p process))
+              (should-not gneiss-repl--session)
+              (should-not outputs)
+              (should (equal requests (and (or owned (equal command ",shutdown")) '(shutdown)))))
+          (when (process-live-p process) (delete-process process)))))))
+
+(ert-deftest gneiss-repl-comma-release-completion-and-candidate-prompt ()
+  (let ((session (gneiss-repl--make-session :candidate 9 :generation 3)))
+    (should (equal (gneiss-repl--prompt session) "user[g3 c#9]> "))
+    (with-temp-buffer
+      (insert ",release wo")
+      (cl-letf (((symbol-function 'gneiss-repl-request-sync)
+                 (lambda (&rest _) '((root (name "world"))))))
+        (let ((capf (gneiss-live--repl-meta-capf session (point-min))))
+          (should (equal (nth 2 capf) '("world")))
+          (should (equal (buffer-substring (car capf) (cadr capf)) "wo")))))))
+
+(ert-deftest gneiss-repl-input-stages-definition-with-open-candidate ()
+  (let* ((process (make-pipe-process :name "gneiss-comma-stage" :noquery t))
+         (session (gneiss-repl--make-session :process process :module "app" :candidate 4 :generation 2))
+         (input "(define answer 42)") staged outputs)
+    (unwind-protect
+        (cl-letf (((symbol-function 'gneiss-repair--request)
+                   (lambda (op fields)
+                     (setq staged (list op fields)) '(updated (candidate 4) (conditions ()))))
+                  ((symbol-function 'gneiss-repl--publish)
+                   (lambda (&rest _) (ert-fail "Open candidate must receive the definition")))
+                  ((symbol-function 'comint-output-filter)
+                   (lambda (_process output) (push output outputs))))
+          (process-put process 'gneiss-session session)
+          (gneiss-repl--input-sender process input)
+          (should (equal staged `(repair-define-form ((module . "app") (source . ,input)))))
+          (should (equal (car outputs) "app[g2 c#4]> ")))
+      (delete-process process))))
+
+(ert-deftest gneiss-repl-comma-single-name-arity ()
+  (let ((session (gneiss-repl--make-session)))
+    (dolist (command '("module" "release" "inspect" "doc"))
+      (should (string-match-p
+               "requires exactly one argument"
+               (error-message-string
+                (should-error (gneiss-repl--meta-command session (concat "," command " one two"))
+                              :type 'user-error)))))))
+
+(ert-deftest gneiss-repl-comma-load-broken-startup-path-fallback ()
+  (let* ((root (make-temp-file "gneiss-comma-broken-" t))
+         (path (expand-file-name "broken.gneiss" root))
+         (session (gneiss-repl--make-session :root root :candidate 1)) staged)
+    (unwind-protect
+        (cl-letf (((symbol-function 'gneiss-repl-request-sync)
+                   (lambda (op &rest _)
+                     (should (eq op 'list-modules))
+                     '((module (name "user") (path "user")))))
+                  ((symbol-function 'gneiss-repair--request)
+                   (lambda (op fields)
+                     (setq staged (list op fields)) '(updated (candidate 1) (conditions ())))))
+          ;; The startup module never loaded, so retain the original file key.
+          ;; Also let the server diagnose a replacement with no module header.
+          (dolist (source '("(module app)\n(define answer 42)\n" "(define answer"))
+            (write-region source nil path nil 'silent)
+            (gneiss-repl--meta-command session ",load broken.gneiss")
+            (should (equal staged `(repair-edit ((edits . ((,path ,source)))))))))
+      (delete-directory root t))))
 
 (provide 'gneiss-repl-test)
 ;;; gneiss-repl-test.el ends here
