@@ -91,6 +91,100 @@
         (should (equal (nth 2 error) "Request timed out")))
       (should (= (hash-table-count (gneiss-repl--session-pending session)) 0)))))
 
+(ert-deftest gneiss-repl-early-unwind-sends-interrupt ()
+  (dolist (reason '(timeout quit interrupt-timeout))
+    (let* ((process (make-pipe-process :name "gneiss-interrupt-test" :noquery t))
+           (session (gneiss-repl--make-session :process process))
+           (gneiss-repl-eval-timeout (unless (eq reason 'quit) 0))
+           (gneiss-repl-request-timeout 0)
+           sent caught)
+      (unwind-protect
+          (cl-letf (((symbol-function 'process-send-string)
+                     (lambda (_process text) (push (read text) sent)))
+                    ((symbol-function 'accept-process-output)
+                     (lambda (&rest _) (signal 'quit nil))))
+            (if (eq reason 'quit)
+                (condition-case nil
+                    (gneiss-repl-request-sync 'eval '((expr . "(spin 0)")) session)
+                  (quit (setq caught t)))
+              (let ((error (should-error
+                            (gneiss-repl-request-sync
+                             (if (eq reason 'interrupt-timeout) 'interrupt 'eval) nil session)
+                            :type 'gneiss-repl-error)))
+                (should (eq (cadr error) 'timeout))
+                (should (equal (nth 2 error) "Request timed out"))))
+            (when (eq reason 'quit) (should caught))
+            (should-not (gethash 1 (gneiss-repl--session-pending session)))
+            (if (eq reason 'interrupt-timeout)
+                (progn
+                  (should (equal sent '((req 1 interrupt))))
+                  (should-not (gneiss-repl--session-needs-reconciliation session)))
+              ;; No status/reconciliation request may precede the interrupt.
+              (should (equal (car sent) '(req 2 interrupt)))
+              (should (= (length sent) 2))
+              (should (gneiss-repl--session-needs-reconciliation session))
+              (should (= (hash-table-count (gneiss-repl--session-pending session)) 1))))
+        (delete-process process)))))
+
+(ert-deftest gneiss-repl-quit-restores-prompt ()
+  (let* ((process (make-pipe-process :name "gneiss-quit-test" :noquery t))
+         (session (gneiss-repl--make-session :process process))
+         output caught)
+    (unwind-protect
+        (progn
+          (process-put process 'gneiss-session session)
+          (cl-letf (((symbol-function 'gneiss-repl-request-sync)
+                     (lambda (&rest _) (signal 'quit nil)))
+                    ((symbol-function 'comint-output-filter)
+                     (lambda (_process text) (push text output))))
+            (condition-case nil
+                (gneiss-repl--input-sender process "(spin 0)")
+              (quit (setq caught t)))
+            (should caught)
+            (should (equal output (list (gneiss-repl--prompt session))))))
+      (delete-process process))))
+
+(ert-deftest gneiss-repl-stdio-interrupt-recovery ()
+  (let* ((directory (make-temp-file (format "gneiss-interrupt-%s-" (emacs-pid)) t))
+         (session (gneiss-repl--make-session :root directory :owned t))
+         (gneiss-repl-request-timeout 2)
+         (process (make-process
+                   :name "gneiss-interrupt-live"
+                   :command (list gneiss-repl-test--binary "serve" "--stdio"
+                                  "--frontend" "seed" "--no-stdlib")
+                   :connection-type 'pipe :coding 'utf-8-unix :noquery t)))
+    (unwind-protect
+        (progn
+          (gneiss-repl--attach session process)
+          (gneiss-repl-request-sync
+           'define-form '((module . "user") (source . "(define (spin n) (spin (+ n 1)))")))
+          (gneiss-repl-request-sync 'eval '((expr . "42") (bind-root . "saved")))
+          (let ((generation (gneiss-repl--session-generation session))
+                (gneiss-repl-eval-timeout 0.05))
+            (let ((error (should-error
+                          (gneiss-repl-request-sync 'eval '((expr . "(spin 0)") (bind-root . "saved")))
+                          :type 'gneiss-repl-error)))
+              (should (eq (cadr error) 'timeout)))
+            (gneiss-repl-request-sync
+             'define-form '((module . "user") (source . "(define answer 43)")))
+            (should (= (gneiss-repl--session-generation session) (1+ generation))))
+          (should (equal (gneiss-repl-test--eval "saved" "user") "42"))
+          (should (equal (gneiss-repl-test--eval "answer" "user") "43"))
+          ;; The explicit REPL key sends asynchronously while eval is pending.
+          (let (result)
+            (gneiss-repl-request 'eval '((expr . "(spin 0)")) (lambda (response) (setq result response)))
+            (with-current-buffer "*gneiss-repl*"
+              (should (eq (key-binding (kbd "C-c C-c")) #'gneiss-repl-interrupt))
+              (call-interactively (key-binding (kbd "C-c C-c"))))
+            (gneiss-repl-test--wait (lambda () result) process)
+            (should (eq (car result) 'err))
+            (should (eq (cadr result) 'runtime-trap))
+            (should (equal (nth 2 result) "execution interrupted")))
+          (should (equal (gneiss-repl-test--eval "saved" "user") "42")))
+      (gneiss-repl-test--cleanup)
+      (when (process-live-p process) (delete-process process))
+      (delete-directory directory t))))
+
 (ert-deftest gneiss-live-interactive-errors ()
   (let ((session (gneiss-repl--make-session :candidate 1 :base-gen 1))
         (diagnostic '(invalid-request "Expected Int" (title "TYPE MISMATCH")
@@ -1175,7 +1269,7 @@
                                          :type 'gneiss-repl-error)) 'timeout))
           (should (gneiss-repl--session-needs-reconciliation s))
           (gneiss-repl-request-sync 'list-roots nil s)
-          (should (equal (reverse requests) '(define-form status candidate-status list-roots)))
+          (should (equal (reverse requests) '(define-form interrupt status candidate-status list-roots)))
           (should (= (gneiss-repl--session-generation s) 7))
           (should (= (gneiss-repl--session-candidate s) 9))
           (should (= (gneiss-repl--session-base-gen s) 7))

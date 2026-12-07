@@ -205,6 +205,13 @@ fn source(text: &str) -> WireResult<&str> {
     }
 }
 pub fn handle(session: &mut LiveSession, line: &str) -> (String, bool) {
+    handle_with_interrupt(session, line, &mut false)
+}
+pub(super) fn handle_with_interrupt(
+    session: &mut LiveSession,
+    line: &str,
+    last_interrupted: &mut bool,
+) -> (String, bool) {
     if !bounded_nesting(line) {
         return (
             response(
@@ -235,7 +242,19 @@ pub fn handle(session: &mut LiveSession, line: &str) -> (String, bool) {
     session
         .vm
         .set_host_io(std::rc::Rc::new(crate::vm::host_io::LiveHostIo));
-    let result = dispatch(session, &request).map(|payload| {
+    let result = if request.op == "interrupt" {
+        if request.fields.is_empty() {
+            Ok(format!(
+                "(interrupted {})",
+                std::mem::take(last_interrupted)
+            ))
+        } else {
+            Err(invalid("interrupt takes no fields"))
+        }
+    } else {
+        dispatch(session, &request)
+    }
+    .map(|payload| {
         if matches!(
             request.op,
             "status" | "eval" | "call-root" | "candidate-status" | "type-at" | "list-module"

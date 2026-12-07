@@ -246,7 +246,7 @@ Canonical S-expressions (one complete S-expr per message, newline-delimited, usi
   - Well-known error codes: `parse-error`, `stale-generation`, `unknown-module`, `unknown-symbol`, `unknown-root`, `unknown-candidate`, `runtime-trap`, `invalid-request`.
 
 ### 6.2 Core Operations
-- **Session & eval:** `status`, `eval`, `call-root`, `list-roots`, `release-root`, `shutdown`
+- **Session & eval:** `status`, `eval`, `call-root`, `list-roots`, `release-root`, `interrupt`, `shutdown`
 - **Multi-granularity updates:** `define-form`, `undefine`, `load-module`, `load-project`, `apply-edits`
 - **Repair protocol:** `candidate-status`, `repair-define-form`, `repair-edit`, `repair-replace-root`, `repair-release-root`, `repair-retry`, `repair-rebase`, `repair-shelve`, `repair-discard`
 - **Editor / agent info layer:** `describe-symbol`, `type-at`, `find-references`, `list-modules`, `list-module`, `completions`
@@ -408,6 +408,31 @@ in the selected module scope, with `(arg "expression")` / `(expr "expression")`
 as single-argument alternatives. `apply-edits` overlays source pairs;
 `load-project` replaces the project source set. `shutdown` flushes its successful
 response before terminating the server.
+
+`(req <id> interrupt)` takes no fields and returns
+`(res <id> (ok (interrupted true|false)))`. On stdio and TCP, the reader signals
+cooperative VM cancellation out of band while a request is in flight, including
+when requests are pipelined before execution begins. The interrupted evaluation
+returns `runtime-trap` with message `"execution interrupted"`; active generation
+and existing live roots remain intact, including an interrupted `bind-root`.
+Responses remain in FIFO wire order: the evaluation trap precedes the interrupt
+acknowledgment. The acknowledgment consumes the interruption status and clears
+cancellation; an idle or repeated interrupt returns `false`. Later definitions
+and evaluations run normally without inheriting cancellation.
+
+Stream EOF, disconnect, or read failure also signals cancellation immediately,
+so an in-flight computation cannot survive as a CPU-burning zombie. Queued VM
+work on that closed connection is also cancelled when dispatched. TCP closes
+and joins its connection reader, resets cancellation, and accepts the next client
+with the same live session. Stdio shutdown flushes its response and returns even
+when the parent keeps stdin open. The synchronous `serve_stream` adapter retains
+its existing API; out-of-band reads belong to the stdio/TCP transports.
+
+Acceptance: pipeline an infinite eval, interrupt, definition and eval; assert the
+trap, `interrupted true`, subsequent success, an idle `false`, and unchanged saved
+root and generation across interruption. Disconnect TCP during an infinite eval,
+then reconnect and inspect/evaluate retained state promptly; repeat with explicit
+interrupt. Neither cancellation path publishes a partial root replacement.
 
 The CLI requires exactly one of `--stdio` or `--listen <loopback-address:port>`.
 Repeated `--root` / `-I` directories resolve an optional entry's complete module

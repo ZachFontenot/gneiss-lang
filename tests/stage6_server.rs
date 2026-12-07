@@ -1340,3 +1340,100 @@ fn l12_wire_migrates_record_with_explicit_extract_module_and_binding() {
     wire.ok("shutdown");
     process.finish();
 }
+
+const SPIN: &str = "(define (spin n) (spin (+ n 1)))";
+
+fn interrupt_setup(wire: &mut Wire) -> u64 {
+    wire.ok(&format!(
+        "define-form (module \"user\") (source {})",
+        quote(SPIN)
+    ));
+    wire.ok("eval (expr \"42\") (bind-root \"saved\")");
+    wire.ok("status").number("gen")
+}
+
+fn receive(wire: &Wire, id: i64) -> Response {
+    let response = Response::parse(
+        wire.responses
+            .recv_timeout(Duration::from_secs(2))
+            .expect("prompt cancellation response"),
+    );
+    assert_eq!(
+        number(&list(&response.tree)[1]),
+        id as u64,
+        "{}",
+        response.text
+    );
+    response
+}
+
+fn interrupt_recovery(wire: &mut Wire, generation: u64) {
+    // No delay: exercise cancellation even if the reader wins the startup race.
+    writeln!(
+        wire.writer,
+        "(req 100 eval (expr \"(spin 0)\") (bind-root \"saved\"))\n(req 101 interrupt)"
+    )
+    .unwrap();
+    writeln!(wire.writer, "(req 102 status)\n(req 103 eval (expr \"saved\"))\n(req 104 define-form (module \"user\") (source \"(define answer 43)\"))\n(req 105 eval (expr \"answer\"))").unwrap();
+    wire.writer.flush().unwrap();
+    let trapped = receive(wire, 100);
+    assert_eq!(trapped.error("runtime-trap"), "execution interrupted");
+    let span = trapped.field("span");
+    let start = number(find(span, "start").unwrap()) as usize;
+    let end = number(find(span, "end").unwrap()) as usize;
+    let source = format!("(module user)\n{SPIN}\n");
+    assert_eq!(&source[start..end], "spin", "{}", trapped.text);
+    receive(wire, 101).contains("(ok (interrupted true))");
+    receive(wire, 102).contains(&format!("(gen {generation})"));
+    assert_eq!(string(receive(wire, 103).field("value")), "42");
+    receive(wire, 104).contains("(ok");
+    assert_eq!(string(receive(wire, 105).field("value")), "43");
+    wire.ok("interrupt").contains("(interrupted false)");
+    wire.error("interrupt (unexpected true)", "invalid-request");
+}
+
+#[test]
+fn stdio_out_of_band_interrupt_preserves_state_and_shutdown_with_open_stdin() {
+    let _timing = Timing::new("stdio interrupt");
+    let mut process = Process::spawn(&["--stdio", "--frontend", "seed", "--no-stdlib"]);
+    let mut wire = process.wire();
+    let generation = interrupt_setup(&mut wire);
+    interrupt_recovery(&mut wire, generation);
+    wire.ok("shutdown");
+    // Keep wire.writer (stdin) open: a scoped reader would deadlock here.
+    process.finish();
+}
+
+#[test]
+fn tcp_eof_and_out_of_band_interrupt_preserve_session() {
+    let _timing = Timing::new("TCP EOF and interrupt");
+    let mut process = Process::spawn(&[
+        "--listen",
+        "127.0.0.1:0",
+        "--frontend",
+        "seed",
+        "--no-stdlib",
+    ]);
+    let ready = Response::parse(
+        lines(process.0.stdout.take().unwrap())
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap(),
+    );
+    let port = ready.number("port");
+    let mut wire = Wire::tcp(port);
+    let generation = interrupt_setup(&mut wire);
+    writeln!(
+        wire.writer,
+        "(req 99 eval (expr \"(spin 0)\") (bind-root \"saved\"))"
+    )
+    .unwrap();
+    wire.writer.flush().unwrap();
+    std::thread::sleep(Duration::from_millis(30));
+    drop(wire);
+    let mut wire = Wire::tcp(port);
+    wire.ok("status").contains(&format!("(gen {generation})"));
+    wire.eval("saved", "42");
+    interrupt_recovery(&mut wire, generation);
+    wire.ok("shutdown");
+    process.finish();
+}

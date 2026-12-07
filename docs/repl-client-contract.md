@@ -53,6 +53,23 @@ banner are printed: command results, captured output, and errors remain determin
 EOF with unfinished input reports that input as incomplete. EOF then performs the
 same ownership-sensitive cleanup as `,quit`.
 
+## Interruption
+
+The canonical zero-argument operation `(req <id> interrupt)` returns
+`(res <id> (ok (interrupted true|false)))`. Stdio/TCP signal cancellation out of
+band before completing an in-flight request; its VM evaluation traps with
+`runtime-trap` / `"execution interrupted"`, preserving the active generation and
+live roots. The interrupt acknowledgment follows in FIFO response order and
+resets cancellation, so the next request runs normally. Idle interrupts return
+`false`. EOF/disconnect also cancels in-flight work; a TCP server remains usable
+by the next connection with its retained session intact.
+
+In Emacs, `C-g` or a synchronous request timeout automatically sends an asynchronous
+interrupt while the process is live. `C-c C-c` in `gneiss-repl-mode` invokes
+`gneiss-repl-interrupt` explicitly. Quitting an eval restores a usable prompt;
+subsequent `define-form` and `eval` requests work immediately. Interrupt requests
+do not recursively interrupt themselves if their wait is abandoned.
+
 ## Shared comma grammar
 
 Command names and fixed arguments are separated by whitespace. A required argument

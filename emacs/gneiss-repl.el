@@ -232,7 +232,7 @@ Never save the buffer.  Server diagnostics leave its contents untouched."
   "Send OP with alist FIELDS; invoke CALLBACK with (ok PAYLOAD) or (err ...)."
   (let* ((s (or session (gneiss-repl--current)))
          (id (cl-incf (gneiss-repl--session-next-id s))))
-    (when (and (gneiss-repl--session-needs-reconciliation s) (not (eq op 'status)))
+    (when (and (gneiss-repl--session-needs-reconciliation s) (not (memq op '(status interrupt))))
       (gneiss-repl--reconcile s))
     (puthash id (lambda (response)
                   (when (eq (car response) 'ok)
@@ -263,9 +263,15 @@ Never save the buffer.  Server diagnostics leave its contents untouched."
             (signal 'gneiss-repl-error (cdr response))))
       (unless (or done (memq op '(status candidate-status type-at describe-symbol
                                         list-modules list-module list-roots inspect-root
-                                        find-references completions format-source)))
+                                        find-references completions format-source interrupt)))
         (setf (gneiss-repl--session-needs-reconciliation s) t))
-      (remhash id (gneiss-repl--session-pending s)))))
+      (remhash id (gneiss-repl--session-pending s))
+      (when (and (not done) (not (eq op 'interrupt))
+                 (process-live-p (gneiss-repl--session-process s)))
+        ;; Bypass reconciliation: its status request would wait behind the eval
+        ;; that this out-of-band request must first stop.  Preserve the quit or
+        ;; timeout even if the process exits while sending the interrupt.
+        (ignore-errors (gneiss-repl-request 'interrupt nil #'ignore s))))))
 (defun gneiss-repl--observe (s payload)
   (let* ((tag (car-safe payload))
          (fields (if (symbolp tag) (cdr payload) payload))
@@ -633,28 +639,41 @@ Return `disconnected' when the command closes the connection."
          (module (gneiss-repl--session-module s))
          (gneiss-repl--sending-input t)
          disconnected)
-    (condition-case err
-        (let ((output
-               (cond
-                ((string-prefix-p "," input) (gneiss-repl--meta-command s input))
-                ((gneiss-repl--top-level-form-p input)
-                 (gneiss-repl--publish-text
-                  (if (gneiss-repl--session-candidate s)
-                      (gneiss-repair--request 'repair-define-form `((module . ,module) (source . ,input)))
-                    (gneiss-repl--publish s 'define-form `((module . ,module) (source . ,input))))))
-                (t
-                 (let ((result (gneiss-repl-request-sync 'eval
-                                                       `((module . ,module) (expr . ,input)) s)))
-                   (concat (gneiss-repl--eval-output result) (gneiss-repl--eval-result result)))))))
-          (if (eq output 'disconnected)
-              (setq disconnected t)
-            (comint-output-filter process (concat output "\n"))))
-      (gneiss-repl-error (when (process-live-p process)
-                          (comint-output-filter process (concat (gneiss-repl--format-error err) "\n"))))
-      (error (when (process-live-p process)
-               (comint-output-filter process (concat (error-message-string err) "\n")))))
-    (when (and (not disconnected) (process-live-p process))
-      (comint-output-filter process (gneiss-repl--prompt s)))))
+    (unwind-protect
+        (condition-case err
+            (let ((output
+                   (cond
+                    ((string-prefix-p "," input) (gneiss-repl--meta-command s input))
+                    ((gneiss-repl--top-level-form-p input)
+                     (gneiss-repl--publish-text
+                      (if (gneiss-repl--session-candidate s)
+                          (gneiss-repair--request 'repair-define-form `((module . ,module) (source . ,input)))
+                        (gneiss-repl--publish s 'define-form `((module . ,module) (source . ,input))))))
+                    (t
+                     (let ((result (gneiss-repl-request-sync 'eval
+                                                             `((module . ,module) (expr . ,input)) s)))
+                       (concat (gneiss-repl--eval-output result) (gneiss-repl--eval-result result)))))))
+              (if (eq output 'disconnected)
+                  (setq disconnected t)
+                (comint-output-filter process (concat output "\n"))))
+          (gneiss-repl-error (when (process-live-p process)
+                               (comint-output-filter process (concat (gneiss-repl--format-error err) "\n"))))
+          (error (when (process-live-p process)
+                   (comint-output-filter process (concat (error-message-string err) "\n")))))
+      (when (and (not disconnected) (process-live-p process))
+        (comint-output-filter process (gneiss-repl--prompt s))))))
+(defun gneiss-repl-interrupt ()
+  "Request cooperative interruption of the current REPL computation."
+  (interactive)
+  (gneiss-repl-request 'interrupt nil #'ignore)
+  (message "Interrupt requested..."))
+
+(defvar gneiss-repl-mode-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map (kbd "C-c C-c") #'gneiss-repl-interrupt)
+    map)
+  "Keymap for `gneiss-repl-mode'.")
+
 (define-derived-mode gneiss-repl-mode comint-mode "Gneiss-REPL"
   "Interactive Gneiss evaluation."
   :syntax-table gneiss-mode-syntax-table
