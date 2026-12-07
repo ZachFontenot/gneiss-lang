@@ -1,0 +1,89 @@
+(module sim.parser)
+(import sim.model as m)
+(import gneiss.parse as p)
+(import gneiss.heap as heap)
+(import gneiss.int-map as im)
+(import gneiss.vec as vec)
+(export parse-scenario)
+
+; Parser construction happens at the load boundary, never on the event hot path.
+(define (agent-parser unit)
+  (~> (p.pure Pair)
+      (p.skip (p.string "depot "))
+      (p.keep p.uint)
+      (p.skip (p.string " stock "))
+      (p.keep (p.map m.Agent p.uint))
+      (p.skip p.newline)))
+
+(define (event-parser unit)
+  (p.let-parse
+    [_
+      (p.string "at ")
+      due
+      p.uint
+      _
+      (p.string " depot ")
+      agent
+      p.uint
+      _
+      (p.string " ")
+      kind
+      (p.alt
+        (p.map (fn [_] m.Restock) (p.string "restock "))
+        (p.map (fn [_] m.Ship) (p.string "ship ")))
+      amount
+      p.uint
+      _
+      (p.string " every ")
+      period
+      p.uint
+      _
+      p.newline]
+    (m.Event due agent kind amount period)))
+
+(decl
+  parse-scenario
+  :
+  (Int -> Int)
+  ->
+  (Int -> Int)
+  ->
+  String
+  ->
+  Result
+  String
+  m.World)
+(define (parse-scenario follow policy text)
+  (match (p.parse-string
+           (p.let-parse
+             [agents
+               (p.many1 (agent-parser ()))
+               events
+               (p.many1 (event-parser ()))]
+             (Pair agents events))
+           text)
+    [(Err error) (Err (p.format-error error))]
+    [(Ok (Pair agents events))
+      (let [table (im.from-entries agents)]
+        (if (and
+              (int= (im.len table) (vec.len agents))
+              (vec.all?
+                (fn [event]
+                  (and
+                    (im.contains? (m.event-agent event) table)
+                    (and
+                      (int> (m.event-period event) 0)
+                      (int> (m.event-due event) 0))))
+                events))
+          (Ok
+            (m.World
+              0
+              table
+              (heap.from-vec m.compare-event events)
+              0
+              0
+              3
+              follow
+              policy))
+          (Err
+            "scenario requires unique depots, known event depots and positive due/period")))]))

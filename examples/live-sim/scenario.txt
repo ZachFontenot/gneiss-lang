@@ -1,0 +1,6 @@
+depot 1 stock 10
+depot 2 stock 20
+at 1 depot 1 restock 3 every 4
+at 2 depot 1 ship 2 every 4
+at 3 depot 2 restock 4 every 4
+at 4 depot 2 ship 3 every 4

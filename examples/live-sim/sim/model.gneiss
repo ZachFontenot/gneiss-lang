@@ -1,0 +1,49 @@
+(module sim.model)
+(import gneiss.heap as heap)
+(import gneiss.ord as ord)
+(export
+  Agent
+  agent-stock
+  EventKind
+  Event
+  event-due
+  event-agent
+  event-kind
+  event-amount
+  event-period
+  World
+  world-tick
+  world-agents
+  world-pending
+  world-processed
+  world-score
+  world-bias
+  world-follow
+  world-policy
+  compare-event)
+
+(define-record Agent [stock : Int])
+(define-type EventKind
+  Restock
+  Ship)
+(define-record Event
+  [due : Int]
+  [agent : Int]
+  [kind : EventKind]
+  [amount : Int]
+  [period : Int])
+(define-record World
+  [tick : Int]
+  [agents : IntMap Agent]
+  [pending : heap.Heap Event]
+  [processed : Int]
+  [score : Int]
+  [bias : Int]
+  [follow : Int -> Int]
+  [policy : Int -> Int])
+
+(decl compare-event : Event -> Event -> ord.Ordering)
+(define (compare-event a b)
+  (match (ord.compare-int (event-due a) (event-due b))
+    [ord.Eq (ord.compare-int (event-agent a) (event-agent b))]
+    [order order]))

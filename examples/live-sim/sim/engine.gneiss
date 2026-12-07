@@ -1,0 +1,159 @@
+(module sim.engine)
+(import sim.model as m)
+(import sim.parser as parser)
+(import gneiss.heap as heap)
+(import gneiss.int-map as im)
+(import gneiss.str as str)
+(import gneiss.vec as vec)
+(export
+  load-scenario
+  step
+  run-ticks
+  summarize
+  routing-cost
+  restore
+  export-state)
+
+; Edit this body with C-c C-c. Its partially applied child is self-contained.
+(decl routing-cost : Int -> Int -> Int)
+(define (routing-cost bias amount) (+ bias amount))
+
+(decl load-scenario : String -> Result String m.World)
+(define (load-scenario text)
+  (parser.parse-scenario
+    (fn [amount] (routing-cost 0 amount))
+    (routing-cost 3)
+    text))
+
+(decl step : m.World -> m.World)
+(define (step world)
+  (match (heap.pop (m.world-pending world))
+    [None world]
+    [(Some (Pair event remaining))
+      (let [id (m.event-agent event)
+            agent (match (im.get id (m.world-agents world))
+                    [(Some found) found]
+                    [None (panic "event refers to unknown depot")])
+            stock (m.agent-stock agent)
+            amount (m.event-amount event)
+            shipped (match (m.event-kind event)
+                      [m.Restock 0]
+                      [m.Ship (if (int< stock amount) stock amount)])
+            next-stock (match (m.event-kind event)
+                         [m.Restock (+ stock amount)]
+                         [m.Ship (- stock shipped)])
+            gain (if (int= shipped 0)
+                   0
+                   (+
+                     ((m.world-follow world) shipped)
+                     ((m.world-policy world) shipped)))
+            next (m.Event
+                   (+ (m.event-due event) (m.event-period event))
+                   id
+                   (m.event-kind event)
+                   amount
+                   (m.event-period event))]
+        (m.World
+          (m.event-due event)
+          (im.insert id (m.Agent next-stock) (m.world-agents world))
+          (heap.push next remaining)
+          (+ 1 (m.world-processed world))
+          (+ gain (m.world-score world))
+          (m.world-bias world)
+          (m.world-follow world)
+          (m.world-policy world)))]))
+
+(define (advance-until target world)
+  (match (heap.peek (m.world-pending world))
+    [(Some event)
+      (if (int<= (m.event-due event) target)
+        (advance-until target (step world))
+        world)]
+    [None world]))
+
+(decl run-ticks : Int -> m.World -> m.World)
+(define (run-ticks count world)
+  (let [target (+ (m.world-tick world) (if (int< count 0) 0 count))
+        advanced (advance-until target world)]
+    (m.World
+      target
+      (m.world-agents advanced)
+      (m.world-pending advanced)
+      (m.world-processed advanced)
+      (m.world-score advanced)
+      (m.world-bias advanced)
+      (m.world-follow advanced)
+      (m.world-policy advanced))))
+
+(decl summarize : m.World -> String)
+(define (summarize world)
+  (str.join
+    ""
+    ["tick="
+      (int->str (m.world-tick world))
+      " events="
+      (int->str (m.world-processed world))
+      " score="
+      (int->str (m.world-score world))
+      " depots="
+      (str.join
+        ","
+        (vec.map
+          (fn [entry]
+            (let [(Pair id agent) entry]
+              (str.join "" [(int->str id) ":" (int->str (m.agent-stock agent))])))
+          (im.entries (m.world-agents world))))]))
+
+; Explicit portable checkpoint: counters, depots, and ALL queued events.
+; No nominal simulator values or callbacks cross the generation boundary.
+(decl export-state : m.World -> Pair [Int] (Pair [[Int]] [[Int]]))
+(define (export-state world)
+  (Pair
+    [(m.world-tick world)
+      (m.world-processed world)
+      (m.world-score world)
+      (m.world-bias world)]
+    (Pair
+      (vec.map
+        (fn [entry]
+          (let [(Pair id agent) entry]
+            [id (m.agent-stock agent)]))
+        (im.entries (m.world-agents world)))
+      (vec.map
+        (fn [event]
+          [(m.event-due event)
+            (m.event-agent event)
+            (match (m.event-kind event)
+              [m.Restock 0]
+              [m.Ship 1])
+            (m.event-amount event)
+            (m.event-period event)])
+        (heap.to-sorted-vec (m.world-pending world))))))
+
+; Rebuild behavior deliberately: a fresh following wrapper and pinned policy.
+(decl restore : Pair [Int] (Pair [[Int]] [[Int]]) -> m.World)
+(define (restore data)
+  (let [(Pair counters (Pair agents events)) data
+        bias (vec.get 3 counters)]
+    (m.World
+      (vec.get 0 counters)
+      (im.from-entries
+        (vec.map
+          (fn [row] (Pair (vec.get 0 row) (m.Agent (vec.get 1 row))))
+          agents))
+      (heap.from-vec
+        m.compare-event
+        (vec.map
+          (fn [row]
+            (m.Event
+              (vec.get 0 row)
+              (vec.get 1 row)
+              (if (int= 0 (vec.get 2 row)) m.Restock m.Ship)
+              (vec.get 3 row)
+              (vec.get 4 row)))
+          events))
+      (vec.get 1 counters)
+      (vec.get 2 counters)
+      bias
+      (fn [amount] (routing-cost 0 amount))
+      (routing-cost bias))))
