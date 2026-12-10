@@ -28,7 +28,7 @@ Remote startup rejects every startup-only option: `--root`, `-I`, `--sysroot`,
 Validation occurs before connection. Requests and responses retain the exact
 `(req <id> <op> ...)`, `(res <id> (ok ...))`, and `(res <id> (err ...))`
 protocol; response fields are parsed as S-expressions, never substring guesses.
-The terminal implementation adds no crate dependencies and forbids unsafe code.
+The terminal uses `rustyline` 19 for TTY editing and forbids unsafe code.
 
 ## Interactive input and output
 
@@ -39,19 +39,39 @@ Ordinary expressions use `eval` in the active module. Captured stdout and stderr
 are printed, followed by `=> <value> : <ty>` on successful evaluation. Errors leave
 the session usable and do not masquerade as successful values.
 
-Terminal input accumulates balanced S-expressions using `sexp_scan`, respecting
-strings, character literals, and comments. Open delimiters or unfinished strings
-continue on the next line. An extra or mismatched closing delimiter prints a
-clear error and resets the buffer. Expression remainders in comma commands retain
-their exact whitespace, newlines, and string literals; they are never split and
-rejoined. Comma commands are recognized only at the start of a fresh input.
+Terminal input validates balanced S-expressions using `sexp_scan`, respecting
+strings, multiline strings, character literals, and comments. Expression remainders
+in `,bind`, `,repair replace`, and `,repair migrate` retain exact source text.
+Other comma commands submit without expression validation.
 
-When stdin is a TTY, terminal prompts are flushed before reading:
-`<module>[g<N>]> ` normally, `<module>[g<N> c#<id>]> ` with an open candidate,
-and `... ` while accumulating input. With non-TTY stdin, no prompts or startup
-banner are printed: command results, captured output, and errors remain deterministic.
-EOF with unfinished input reports that input as incomplete. EOF then performs the
-same ownership-sensitive cleanup as `,quit`.
+TTY input uses a rustyline editor with arrow keys, Home/End, word navigation,
+Emacs Ctrl-A/E/K/U/W, Ctrl-R history search, and Ctrl-L clear. Unclosed delimiters
+and unfinished strings continue the same editable multiline entry; arrows can
+move within that draft. Extra/mismatched closing delimiters display an inline
+error and preserve the draft for correction. Ctrl-C cancels the draft and returns
+to a fresh prompt. Ctrl-D performs the same ownership-sensitive cleanup as
+`,quit`: shut down an owned local server, or disconnect from a remote server.
+Prompts are `<module>[g<N>]> ` or `<module>[g<N> c#<id>]> `.
+
+Completed entries, including multiline forms, are retained as whole history
+entries. Persistence is disabled when `GNEISS_NO_HISTORY` is nonempty and not
+`0`. Otherwise a nonempty `GNEISS_HISTORY_FILE` takes precedence over
+`$XDG_STATE_HOME/gneiss/repl_history`; the default is
+`~/Library/Application Support/gneiss/repl_history` on macOS and
+`~/.local/state/gneiss/repl_history` on other Unix systems. Missing/unreadable
+history and save errors are ignored; parent directories are created when saving.
+
+Tab completes comma commands, repair actions, loaded modules after `,module`,
+and live roots after `,inspect`, `,release`, and repair release/replace/migrate.
+Code completion includes active-module symbols, roots, and special forms, also
+inside bind/replacement/migration expressions. Qualified tokens match their exact
+prefix (`str.` excludes `str=` and `other.str.len`). Completion uses a local cache
+refreshed at startup and after submitted commands, never network I/O on Tab.
+
+Non-TTY stdin stays on the deterministic `BufRead` path: no prompts, startup
+banner, ANSI sequences, or history file I/O. Invalid delimiters report their
+source span and reset the piped buffer. EOF with unfinished piped input reports
+incomplete input, then performs the same ownership-sensitive cleanup as `,quit`.
 
 ## Interruption
 
@@ -121,7 +141,7 @@ and ordinary evaluation continue against the active generation during repair.
 - **R1:** A local piped session accumulates multiline forms, evaluates expressions,
   prints captured output and values/types, and omits all prompts.
 - **R2:** Named definitions publish; status, modules, validated module switching,
-  docs and help work. A TTY session displays normal, continuation and candidate prompts.
+  docs and help work. A TTY session displays normal and candidate prompts and edits multiline drafts.
 - **R3:** Bind preserves multi-space strings, roots retain state, closure inspection
   exposes dispatch/captures/excerpt/retaining paths, release removes roots, and GC reports counts.
 - **R4:** Load reads an actual module from disk; candidate-open loads stage repair edits.
@@ -139,5 +159,14 @@ and ordinary evaluation continue against the active generation during repair.
 - **RN2:** Every startup-only flag or filename combined with `--connect` fails cleanly.
 - **RN3:** Unknown comma commands and missing bind arguments report their reason;
   subsequent valid expressions still succeed.
-- **RN4:** Extra/mismatched closing delimiters reset accumulated input and report
+- **RN4:** In piped input, extra/mismatched closing delimiters reset the buffer and report
   their offending source; subsequent valid forms still succeed.
+- **R9:** TTY arrow editing and history recall preserve whole entries across sessions;
+  Ctrl-C resets a draft and Ctrl-D exits cleanly. Cached completion follows module,
+  generation and root changes.
+- **RN5:** TTY invalid closers preserve the draft; unclosed forms/strings and
+  multiline bind/migration expressions remain incomplete. Disabled history and
+  piped sessions never access a history file.
+
+The Unix PTY smoke test uses Python 3 standard-library PTY support, bounded reads,
+and guaranteed child reaping; history tests use isolated temporary directories.

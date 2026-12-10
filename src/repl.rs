@@ -6,10 +6,12 @@ use gneiss::{
     live::LiveServer,
     syntax::lexer::{self, Sexp, SexpKind},
 };
+use rustyline::{error::ReadlineError, validate::ValidationResult};
 use std::{
     fs,
     io::{self, BufRead, BufReader, IsTerminal, Write},
     net::{SocketAddr, TcpStream},
+    path::PathBuf,
 };
 
 pub(crate) trait Transport {
@@ -414,6 +416,217 @@ fn incomplete(message: &str) -> bool {
         "unclosed delimiter" | "unterminated string" | "unterminated multiline string"
     )
 }
+const COMMANDS: &[&str] = &[
+    ",help",
+    ",status",
+    ",module",
+    ",modules",
+    ",load",
+    ",bind",
+    ",release",
+    ",roots",
+    ",inspect",
+    ",doc",
+    ",gc",
+    ",repair",
+    ",quit",
+    ",shutdown",
+];
+const REPAIRS: &[&str] = &[
+    "commit", "release", "replace", "migrate", "shelve", "discard", "rebase",
+];
+const SPECIAL_FORMS: &[&str] = &[
+    "define",
+    "define-fn",
+    "decl",
+    "define-type",
+    "define-record",
+    "define-syntax",
+    "syntax-rules",
+    "let",
+    "fn",
+    "if",
+    "match",
+    "and",
+    "or",
+    "~>",
+];
+
+#[derive(Default)]
+struct ReplHelper {
+    modules: Vec<String>,
+    roots: Vec<String>,
+    symbols: Vec<String>,
+}
+impl rustyline::Helper for ReplHelper {}
+impl rustyline::highlight::Highlighter for ReplHelper {}
+impl rustyline::hint::Hinter for ReplHelper {
+    type Hint = String;
+}
+impl rustyline::validate::Validator for ReplHelper {
+    fn validate(
+        &self,
+        ctx: &mut rustyline::validate::ValidationContext<'_>,
+    ) -> rustyline::Result<ValidationResult> {
+        Ok(validate_input(ctx.input()))
+    }
+}
+
+// Share expression selection with the piped reader without rewriting source.
+fn expression_input(source: &str) -> &str {
+    let source = source.trim_start();
+    let Some(command) = source.strip_prefix(',') else {
+        return source;
+    };
+    let (name, args) = word(command);
+    match name {
+        "bind" => word(args).1,
+        "repair" => {
+            let (action, args) = word(args);
+            if matches!(action, "replace" | "migrate") {
+                word(args).1
+            } else {
+                ""
+            }
+        }
+        _ => "",
+    }
+}
+fn validate_input(source: &str) -> ValidationResult {
+    let expression = expression_input(source);
+    match sexp_scan::read(0, expression) {
+        Err(e) if incomplete(&e.message) => ValidationResult::Incomplete,
+        Err(e) => ValidationResult::Invalid(Some(format!(
+            "{} at {}..{}",
+            e.message, e.span.start, e.span.end
+        ))),
+        Ok(_) => ValidationResult::Valid(None),
+    }
+}
+impl rustyline::completion::Completer for ReplHelper {
+    type Candidate = String;
+    fn complete(
+        &self,
+        line: &str,
+        pos: usize,
+        _: &rustyline::Context<'_>,
+    ) -> rustyline::Result<(usize, Vec<String>)> {
+        let before = &line[..pos];
+        let start = before
+            .char_indices()
+            .rev()
+            .find(|(_, c)| c.is_whitespace() || "()[];\"".contains(*c))
+            .map_or(0, |(i, c)| i + c.len_utf8());
+        let prefix = &before[start..];
+        let words: Vec<_> = before[..start].split_whitespace().collect();
+        let mut choices: Vec<&str> = match words.as_slice() {
+            [] if prefix.starts_with(',') => COMMANDS.to_vec(),
+            [",repair"] => REPAIRS.to_vec(),
+            [",module"] => self.modules.iter().map(String::as_str).collect(),
+            [",inspect" | ",release"] | [",repair", "release" | "replace" | "migrate"] => {
+                self.roots.iter().map(String::as_str).collect()
+            }
+            _ => {
+                let code = !before.trim_start().starts_with(',')
+                    || matches!(
+                        words.as_slice(),
+                        [",doc"] | [",bind", _, ..] | [",repair", "replace" | "migrate", _, ..]
+                    );
+                if code {
+                    self.symbols
+                        .iter()
+                        .chain(&self.roots)
+                        .map(String::as_str)
+                        .chain(SPECIAL_FORMS.iter().copied())
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            }
+        };
+        // Literal prefix matching keeps qualified namespaces exact.
+        choices.retain(|name| name.starts_with(prefix));
+        choices.sort_unstable();
+        choices.dedup();
+        Ok((start, choices.into_iter().map(str::to_owned).collect()))
+    }
+}
+impl ReplHelper {
+    fn refresh(&mut self, client: &mut Client) {
+        fn names(response: Result<Vec<Sexp>, String>, key: &str) -> Vec<String> {
+            response
+                .unwrap_or_default()
+                .iter()
+                .flat_map(|s| list(s).iter())
+                .filter_map(|item| field(list(item), key))
+                .map(text)
+                .collect()
+        }
+        self.modules = names(client.request("list-modules", ""), "name");
+        self.roots = names(client.request("list-roots", ""), "name");
+        self.symbols = names(
+            client.request(
+                "completions",
+                &format!("(module {}) (prefix \"\")", quote(&client.module)),
+            ),
+            "label",
+        );
+    }
+}
+
+// Injection keeps environment-dependent precedence tests isolated from other tests.
+fn history_path(mut env: impl FnMut(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let mut nonempty = |name| env(name).filter(|s| !s.is_empty());
+    if nonempty("GNEISS_NO_HISTORY").is_some_and(|s| s != "0") {
+        return None;
+    }
+    if let Some(path) = nonempty("GNEISS_HISTORY_FILE") {
+        return Some(path.into());
+    }
+    let base = nonempty("XDG_STATE_HOME").map(PathBuf::from).or_else(|| {
+        nonempty("HOME").map(|home| {
+            PathBuf::from(home).join(if cfg!(target_os = "macos") {
+                "Library/Application Support"
+            } else {
+                ".local/state"
+            })
+        })
+    })?;
+    Some(base.join("gneiss/repl_history"))
+}
+struct TerminalInput {
+    editor: rustyline::Editor<ReplHelper, rustyline::history::DefaultHistory>,
+    history: Option<PathBuf>,
+}
+impl TerminalInput {
+    fn new(client: &mut Client, history: Option<PathBuf>) -> Result<Self, String> {
+        let config = rustyline::Config::builder()
+            .edit_mode(rustyline::EditMode::Emacs)
+            .build();
+        let mut editor = rustyline::Editor::with_config(config).map_err(|e| e.to_string())?;
+        let mut helper = ReplHelper::default();
+        helper.refresh(client);
+        editor.set_helper(Some(helper));
+        if let Some(path) = &history {
+            let _ = editor.load_history(path);
+        }
+        Ok(Self { editor, history })
+    }
+    fn save(&mut self) {
+        if let Some(path) = &self.history {
+            if let Some(parent) = path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = self.editor.save_history(path);
+        }
+    }
+}
+impl Drop for TerminalInput {
+    fn drop(&mut self) {
+        self.save();
+    }
+}
+
 pub(crate) fn run(
     transport: Box<dyn Transport>,
     owned: bool,
@@ -445,16 +658,36 @@ pub(crate) fn run(
         println!("{}", client.command("repair", owned)?.0);
     }
     let stdin = io::stdin();
-    let interactive = stdin.is_terminal();
+    let mut terminal = if stdin.is_terminal() {
+        Some(TerminalInput::new(
+            &mut client,
+            history_path(|name| std::env::var_os(name)),
+        )?)
+    } else {
+        None
+    };
     let mut reader = stdin.lock();
     let mut buffer = String::new();
     loop {
-        if interactive {
-            print!("{}", client.prompt(!buffer.is_empty()));
-            io::stdout().flush().map_err(|e| e.to_string())?;
-        }
         let mut line = String::new();
-        if reader.read_line(&mut line).map_err(|e| e.to_string())? == 0 {
+        let eof = if let Some(terminal) = &mut terminal {
+            match terminal.editor.readline(&client.prompt(false)) {
+                Ok(entry) => {
+                    let _ = terminal.editor.add_history_entry(entry.as_str());
+                    line = entry;
+                    false
+                }
+                Err(ReadlineError::Interrupted) => {
+                    buffer.clear();
+                    continue;
+                }
+                Err(ReadlineError::Eof) => true,
+                Err(error) => return Err(error.to_string()),
+            }
+        } else {
+            reader.read_line(&mut line).map_err(|e| e.to_string())? == 0
+        };
+        if eof {
             if !buffer.is_empty() {
                 println!("error: incomplete input at EOF");
             }
@@ -465,23 +698,7 @@ pub(crate) fn run(
         }
         buffer.push_str(&line);
         let source = buffer.trim_start();
-        let expression = if let Some(command) = source.strip_prefix(',') {
-            let (name, args) = word(command);
-            match name {
-                "bind" => word(args).1,
-                "repair" => {
-                    let (action, args) = word(args);
-                    if matches!(action, "replace" | "migrate") {
-                        word(args).1
-                    } else {
-                        ""
-                    }
-                }
-                _ => "",
-            }
-        } else {
-            source
-        };
+        let expression = expression_input(source);
         match sexp_scan::read(0, expression) {
             Err(e) if incomplete(&e.message) => continue,
             Err(e) => {
@@ -528,6 +745,13 @@ pub(crate) fn run(
             Err(error) => println!("error: {error}"),
         }
         client.refresh()?;
+        if let Some(terminal) = &mut terminal {
+            terminal
+                .editor
+                .helper_mut()
+                .expect("REPL helper")
+                .refresh(&mut client);
+        }
         buffer.clear();
     }
     Ok(0)
@@ -536,6 +760,164 @@ pub(crate) fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn validation_preserves_incomplete_and_invalid_drafts() {
+        for source in [
+            "(",
+            "\"unfinished",
+            "\"\"\"multiline",
+            ",bind x (+ 1\n",
+            ",repair replace x (",
+            ",repair migrate x (f x) => (Box\n",
+        ] {
+            assert!(
+                matches!(validate_input(source), ValidationResult::Incomplete),
+                "{source:?}"
+            );
+        }
+        for (source, expected) in [
+            (")", "mismatched closing delimiter at 0..1"),
+            ("([)]", "mismatched closing delimiter at 2..3"),
+        ] {
+            assert!(
+                matches!(validate_input(source), ValidationResult::Invalid(Some(message)) if message == expected)
+            );
+        }
+        for source in [
+            "(+ 1 2)",
+            ",help",
+            ",module user",
+            ",bind x (+ 1\n2)",
+            ",repair migrate x (f x) => (Box old)",
+            "(#\\) \"[\") ; )",
+        ] {
+            assert!(
+                matches!(validate_input(source), ValidationResult::Valid(None)),
+                "{source:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn completion_contexts_and_exact_namespaces() {
+        use rustyline::completion::Completer;
+        let helper = ReplHelper {
+            modules: vec!["user".into(), "app".into()],
+            roots: vec!["saved".into()],
+            symbols: vec![
+                "str.len".into(),
+                "str=".into(),
+                "other.str.len".into(),
+                "answer".into(),
+            ],
+        };
+        let history = rustyline::history::DefaultHistory::new();
+        let context = rustyline::Context::new(&history);
+        for (source, expected) in [
+            (",he", vec![",help"]),
+            (",repair ", REPAIRS.to_vec()),
+            (",module a", vec!["app"]),
+            (",inspect ", vec!["saved"]),
+            (",release s", vec!["saved"]),
+            (",repair migrate ", vec!["saved"]),
+            (",repair replace s", vec!["saved"]),
+            (",repair release ", vec!["saved"]),
+            ("(ans", vec!["answer"]),
+            ("(str.", vec!["str.len"]),
+            (",bind value (str.", vec!["str.len"]),
+            (",repair replace saved (str.", vec!["str.len"]),
+            (",repair migrate saved (f saved) => (str.", vec!["str.len"]),
+            (
+                "(defi",
+                vec![
+                    "define",
+                    "define-fn",
+                    "define-record",
+                    "define-syntax",
+                    "define-type",
+                ],
+            ),
+        ] {
+            let (start, actual) = helper.complete(source, source.len(), &context).unwrap();
+            let mut expected = expected;
+            expected.sort_unstable();
+            assert_eq!(actual, expected, "{source}");
+            assert!(actual.iter().all(|name| name.starts_with(&source[start..])));
+        }
+        let (start, actual) = helper.complete("(str.le trailing)", 7, &context).unwrap();
+        assert_eq!(start, 1);
+        assert_eq!(actual, ["str.len"]);
+    }
+
+    #[test]
+    fn history_environment_precedence() {
+        fn path(vars: &[(&str, &str)]) -> Option<PathBuf> {
+            history_path(|name| {
+                vars.iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| value.into())
+            })
+        }
+        assert_eq!(
+            path(&[
+                ("GNEISS_NO_HISTORY", "yes"),
+                ("GNEISS_HISTORY_FILE", "/custom")
+            ]),
+            None
+        );
+        assert_eq!(
+            path(&[
+                ("GNEISS_NO_HISTORY", "0"),
+                ("GNEISS_HISTORY_FILE", "/custom")
+            ]),
+            Some("/custom".into())
+        );
+        assert_eq!(
+            path(&[("GNEISS_HISTORY_FILE", ""), ("XDG_STATE_HOME", "/state")]),
+            Some("/state/gneiss/repl_history".into())
+        );
+        let fallback = if cfg!(target_os = "macos") {
+            "/home/Library/Application Support/gneiss/repl_history"
+        } else {
+            "/home/.local/state/gneiss/repl_history"
+        };
+        assert_eq!(path(&[("HOME", "/home")]), Some(fallback.into()));
+        assert_eq!(path(&[]), None);
+    }
+
+    #[test]
+    fn persistent_history_round_trip_keeps_multiline_entries() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        struct Temp(PathBuf);
+        impl Drop for Temp {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = Temp(std::env::temp_dir().join(format!(
+            "gneiss-history-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        )));
+        let path = dir.0.join("nested/history");
+        let mut terminal = TerminalInput {
+            editor: rustyline::Editor::new().unwrap(),
+            history: Some(path.clone()),
+        };
+        terminal.editor.add_history_entry("(+ 1\n 2)").unwrap();
+        terminal.editor.add_history_entry(",bind value 3").unwrap();
+        terminal.save();
+        let mut loaded =
+            rustyline::Editor::<ReplHelper, rustyline::history::DefaultHistory>::new().unwrap();
+        loaded.load_history(&path).unwrap();
+        assert_eq!(
+            loaded.history().iter().collect::<Vec<_>>(),
+            ["(+ 1\n 2)", ",bind value 3"]
+        );
+        drop(terminal);
+    }
+
     struct UnusedTransport;
     impl Transport for UnusedTransport {
         fn request(&mut self, _: &str) -> Result<String, String> {

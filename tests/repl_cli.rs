@@ -524,3 +524,117 @@ fn syntactically_broken_entry_can_be_reloaded_and_committed_from_disk() {
     contains(&text, "=> 42 : Int");
     assert!(!text.contains("error:"), "reload repair failed: {text}");
 }
+
+#[cfg(unix)]
+#[test]
+fn tty_editing_history_completion_and_interrupt() {
+    let dir = TempDir::new();
+    // Python's standard-library PTY support avoids unsafe test code and a
+    // platform-specific `script` command. Every read has a deadline; Popen's
+    // finally block reaps the REPL even when an assertion fails.
+    let script = r#"
+import os, pty, select, subprocess, sys, time
+history = os.path.join(sys.argv[2], 'history')
+def run(recall):
+    master, slave = pty.openpty()
+    env = dict(os.environ, TERM='xterm', GNEISS_HISTORY_FILE=history, GNEISS_NO_HISTORY='0')
+    child = subprocess.Popen([sys.argv[1], 'repl', '--frontend', 'seed', '--no-stdlib'], stdin=slave, stdout=slave, stderr=slave, env=env, cwd=sys.argv[2])
+    os.close(slave)
+    pending = b''
+    def until(marker):
+        nonlocal pending
+        data = pending
+        pending = b''
+        deadline = time.monotonic() + 3
+        while marker not in data:
+            remaining = deadline - time.monotonic()
+            assert remaining > 0, (marker, data)
+            assert select.select([master], [], [], remaining)[0], (marker, data)
+            data += os.read(master, 65536)
+            if b'\x1b[6n' in data:
+                os.write(master, b'\x1b[1;1R')
+                data = data.replace(b'\x1b[6n', b'')
+        end = data.index(marker) + len(marker)
+        pending = data[end:]
+        return data[:end]
+    try:
+        until(b'user[g1]> ')
+        if recall:
+            os.write(master, b'\x1b[A\x1b[A\r')
+            until(b'=> 42 : Int')
+            until(b'user[g1]> ')
+        else:
+            os.write(master, b'(+ 20 2)\x1b[D\x7f22\r')
+            until(b'=> 42 : Int')
+            until(b'user[g1]> ')
+            os.write(master, b'\x1b[A\r')
+            until(b'=> 42 : Int')
+            until(b'user[g1]> ')
+            os.write(master, b'(broken\x03')
+            until(b'user[g1]> ')
+            os.write(master, b',bi\t value 42\r')
+            until(b'=> 42 : Int')
+            until(b'user[g1]> ')
+            os.write(master, b',inspect val\t\r')
+            until(b'(root')
+            until(b'user[g1]> ')
+            os.write(master, b'(+ 20 22)\r')
+            until(b'=> 42 : Int')
+            until(b'user[g1]> ')
+        os.write(master, b'\x04' if recall else b',quit\r')
+        deadline = time.monotonic() + 3
+        while child.poll() is None:
+            assert time.monotonic() < deadline, 'REPL did not exit'
+            if select.select([master], [], [], 0.001)[0]:
+                try: os.read(master, 65536)
+                except OSError: pass
+        assert child.returncode == 0
+    finally:
+        if child.poll() is None: child.kill()
+        child.wait()
+        os.close(master)
+run(False)
+run(True)
+assert os.path.isfile(history)
+"#;
+    let started = Instant::now();
+    let output = Command::new("python3")
+        .args(["-c", script, env!("CARGO_BIN_EXE_gneiss")])
+        .arg(&dir.0)
+        .output()
+        .expect("Python 3 is required for the Unix PTY smoke test");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    eprintln!(
+        "PTY smoke elapsed: {:?} {}",
+        started.elapsed(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn piped_input_never_reads_or_writes_history() {
+    let dir = TempDir::new();
+    let history = dir.write("history", "untouched\n");
+    let mut child = Process(
+        command(&dir.0)
+            .arg("repl")
+            .args(LOCAL)
+            .env("GNEISS_HISTORY_FILE", &history)
+            .env("GNEISS_NO_HISTORY", "0")
+            .spawn()
+            .unwrap(),
+    );
+    child
+        .0
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"42\n,quit\n")
+        .unwrap();
+    child.finish();
+    assert_eq!(fs::read_to_string(history).unwrap(), "untouched\n");
+}

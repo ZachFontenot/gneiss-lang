@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+rustyline = "19"
 thiserror = "2"
 
 [lints.rust]
