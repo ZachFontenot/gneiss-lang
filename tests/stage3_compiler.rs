@@ -344,8 +344,28 @@ fn s3_p4_stdlib_inventory_has_differential_coverage() {
     // inventory explicit without duplicating the expensive fixed-point work.
     expected.extend(
         [
-            "ast", "cli", "core", "diag", "exhaust", "expand", "hash", "infer", "parser", "prims",
-            "resolve", "service", "sexp", "syntax", "uf",
+            "ast",
+            "cli",
+            "core",
+            "diag",
+            "exhaust",
+            "expand",
+            "hash",
+            "infer",
+            "parser",
+            "prims",
+            "resolve",
+            "service",
+            "sexp",
+            "syntax",
+            "uf",
+            "core_finish",
+            "definition_groups",
+            "prelude_source",
+            "records",
+            "scc",
+            "suggest",
+            "type_format",
         ]
         .map(|module| PathBuf::from(format!("compiler/gneiss/compiler/{module}.gneiss"))),
     );

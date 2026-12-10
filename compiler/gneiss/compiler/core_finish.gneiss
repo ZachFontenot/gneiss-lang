@@ -1,0 +1,484 @@
+(module gneiss.compiler.core_finish)
+(import gneiss.compiler.core as core)
+(import gneiss.compiler.prims as prims)
+(import gneiss.compiler.uf as uf)
+(import gneiss.vec as vec)
+(import gneiss.list as list)
+(export relocate-type relocate-body finalize-def deps-def deps-substitution)
+
+; Relocation is a single postorder Core pass, performed only when allocator
+; offsets changed. Dependency schemes are refreshed from the final global map.
+(define (relocate-type first offset ty)
+  (match ty
+    [(core.TyVar id) (core.TyVar (if (int>= id first) (+ id offset) id))]
+    [(core.TyFun a b)
+      (core.TyFun (relocate-type first offset a) (relocate-type first offset b))]
+    [(core.TyVec a) (core.TyVec (relocate-type first offset a))]
+    [(core.TyIntMap a) (core.TyIntMap (relocate-type first offset a))]
+    [(core.TyStrMap a) (core.TyStrMap (relocate-type first offset a))]
+    [(core.TyAdt id args)
+      (core.TyAdt id (vec-map (relocate-type first offset) args))]
+    [_ ty]))
+(define (relocate-binders ty-offset local-offset node)
+  (match node
+    [(core.Local id args sp) (core.Local (+ id local-offset) args sp)]
+    [(core.Lam id ty body sp) (core.Lam (+ id local-offset) ty body sp)]
+    [(core.Let id vars ty rhs body sp)
+      (core.Let (+ id local-offset) (vec-map (+ ty-offset) vars) ty rhs body sp)]
+    [(core.LetRec vars bindings body sp)
+      (core.LetRec
+        (vec-map (+ ty-offset) vars)
+        (vec-map
+          (fn [binding]
+            (core.core-rec-binding-with-id
+              (+ local-offset (core.core-rec-binding-id binding))
+              binding))
+          bindings)
+        body
+        sp)]
+    [(core.Case scrutinee ty result arms default sp)
+      (core.Case
+        scrutinee
+        ty
+        result
+        (vec-map
+          (fn [arm]
+            (match arm
+              [(core.ArmCtor id binders body)
+                (core.ArmCtor
+                  id
+                  (vec-map
+                    (fn [binder]
+                      (let [(Pair id ty) binder]
+                        (Pair (+ local-offset id) ty)))
+                    binders)
+                  body)]
+              [_ arm]))
+          arms)
+        default
+        sp)]
+    [_ node]))
+(define (relocate-body first ty-offset local-offset body)
+  (define (loop work results)
+    (match work
+      [list.Nil
+        (match results
+          [(list.Cons body _) body]
+          [_ (panic "missing relocated body")])]
+      [(list.Cons job rest)
+        (match job
+          [(FinalizeVisit node)
+            (let [children (finalize-children node)]
+              (loop
+                (vec-fold
+                  (fn [stack child] (list.Cons (FinalizeVisit child) stack))
+                  (list.Cons (FinalizeBuild node (vec-len children)) rest)
+                  (vec.rev children))
+                results))]
+          [(FinalizeBuild node count)
+            (let [(Pair children remaining) (finalize-take
+                                              count
+                                              results
+                                              list.Nil)
+                  types (vec-map
+                          (relocate-type first ty-offset)
+                          (finalize-node-types node))]
+              (loop
+                rest
+                (list.Cons
+                  (finalize-rebuild
+                    (relocate-binders ty-offset local-offset node)
+                    types
+                    children)
+                  remaining)))])]))
+  (loop (list.Cons (FinalizeVisit body) list.Nil) list.Nil))
+; Finalization walks each expression once, retaining only explicit quantifiers.
+(define-type FinalizeWork
+  (FinalizeVisit core.CoreExpr)
+  (FinalizeBuild core.CoreExpr Int))
+(define (finalize-children expr)
+  (match expr
+    [(core.Lam _ _ body _) [body]]
+    [(core.App f a _) [f a]]
+    [(core.Let _ _ _ rhs body _) [rhs body]]
+    [(core.LetRec _ bindings body _)
+      (vec.builder-finish
+        (vec.builder-push
+          body
+          (vec-fold
+            (fn [builder binding]
+              (vec.builder-push (core.core-rec-binding-rhs binding) builder))
+            vec.builder-empty
+            bindings)))]
+    [(core.If c t e _) [c t e]]
+    [(core.Case scrutinee _ _ arms default _)
+      (let [builder (vec-fold
+                      (fn [builder arm]
+                        (vec.builder-push
+                          (match arm
+                            [(core.ArmCtor _ _ body) body]
+                            [(core.ArmLit _ body) body])
+                          builder))
+                      (vec.builder-push scrutinee vec.builder-empty)
+                      arms)]
+        (vec.builder-finish
+          (match default
+            [None builder]
+            [(Some body) (vec.builder-push body builder)])))]
+    [(core.VecLit _ elems _) elems]
+    [_ []]))
+(define (finalize-take count results found)
+  (if (int= count 0)
+    (Pair (vec.from-list found) results)
+    (match results
+      [(list.Cons value rest)
+        (finalize-take (- count 1) rest (list.Cons value found))]
+      [list.Nil (panic "missing finalization result")])))
+(define (finalize-retained vars body)
+  (define (loop work retained)
+    (match work
+      [list.Nil retained]
+      [(list.Cons node rest)
+        (let [vars (match node
+                     [(core.Let _ vars _ _ _ _) vars]
+                     [(core.LetRec vars _ _ _) vars]
+                     [_ []])]
+          (loop
+            (vec-fold
+              (fn [stack child] (list.Cons child stack))
+              rest
+              (finalize-children node))
+            (vec-fold (fn [set id] (int-map-insert id true set)) retained vars)))]))
+  (loop
+    (list.Cons body list.Nil)
+    (vec-fold (fn [set id] (int-map-insert id true set)) int-map-empty vars)))
+(define (finalize-type retained store ty)
+  (let [(Pair zonked store) (uf.apply-type store ty)
+        defaults (vec-fold
+                   (fn [sub entry]
+                     (let [(Pair id _) entry]
+                       (match (int-map-get id retained)
+                         [(Some _) sub]
+                         [None
+                           (int-map-insert id (core.TyPrim core.PrimUnit) sub)])))
+                   int-map-empty
+                   (int-map-entries (core.free-ty-vars zonked int-map-empty)))]
+    (Pair (core.substitute defaults zonked) store)))
+(define (finalize-types retained store types)
+  (let [(Pair builder store) (vec-fold
+                               (fn [state ty]
+                                 (let [(Pair builder store) state
+                                       (Pair ty store) (finalize-type
+                                                         retained
+                                                         store
+                                                         ty)]
+                                   (Pair (vec.builder-push ty builder) store)))
+                               (Pair vec.builder-empty store)
+                               types)]
+    (Pair (vec.builder-finish builder) store)))
+; This is a shallow collection: no subtree is zonked at each ancestor.
+(define (finalize-node-types node)
+  (match node
+    [(core.Local _ args _) args]
+    [(core.Global _ args _) args]
+    [(core.Ctor _ args _) args]
+    [(core.Prim _ args _) args]
+    [(core.Lam _ ty _ _) [ty]]
+    [(core.Let _ _ ty _ _ _) [ty]]
+    [(core.LetRec _ bindings _ _) (vec-map core.core-rec-binding-ty bindings)]
+    [(core.Case _ scrutinee-ty result-ty arms _ _)
+      (vec.builder-finish
+        (vec-fold
+          (fn [builder arm]
+            (match arm
+              [(core.ArmCtor _ binders _)
+                (vec-fold
+                  (fn [builder binder]
+                    (let [(Pair _ ty) binder]
+                      (vec.builder-push ty builder)))
+                  builder
+                  binders)]
+              [_ builder]))
+          (vec.builder-push
+            result-ty
+            (vec.builder-push scrutinee-ty vec.builder-empty))
+          arms))]
+    [(core.VecLit ty _ _) [ty]]
+    [_ []]))
+(define (finalize-rebuild node types children)
+  (match node
+    [(core.Lit _ _) node]
+    [(core.Local id _ sp) (core.Local id types sp)]
+    [(core.Global id _ sp) (core.Global id types sp)]
+    [(core.Ctor id _ sp) (core.Ctor id types sp)]
+    [(core.Prim op _ sp) (core.Prim op types sp)]
+    [(core.Lam id _ _ sp)
+      (core.Lam id (vec-get 0 types) (vec-get 0 children) sp)]
+    [(core.App _ _ sp) (core.App (vec-get 0 children) (vec-get 1 children) sp)]
+    [(core.Let id vars _ _ _ sp)
+      (core.Let
+        id
+        vars
+        (vec-get 0 types)
+        (vec-get 0 children)
+        (vec-get 1 children)
+        sp)]
+    [(core.LetRec vars bindings _ sp)
+      (core.LetRec
+        vars
+        (vec.map-indexed
+          (fn [index binding]
+            (core.CoreRecBinding
+              (core.core-rec-binding-id binding)
+              (vec-get index types)
+              (vec-get index children)))
+          bindings)
+        (vec-get (vec-len bindings) children)
+        sp)]
+    [(core.If _ _ _ sp)
+      (core.If
+        (vec-get 0 children)
+        (vec-get 1 children)
+        (vec-get 2 children)
+        sp)]
+    [(core.Case _ _ _ arms default sp)
+      (let [(Pair rebuilt-arms _) (vec.fold-indexed
+                                    (fn [state index arm]
+                                      (let [(Pair builder offset) state
+                                            body (vec-get (+ index 1) children)]
+                                        (match arm
+                                          [(core.ArmLit lit _)
+                                            (Pair
+                                              (vec.builder-push
+                                                (core.ArmLit lit body)
+                                                builder)
+                                              offset)]
+                                          [(core.ArmCtor id binders _)
+                                            (Pair
+                                              (vec.builder-push
+                                                (core.ArmCtor
+                                                  id
+                                                  (vec.map-indexed
+                                                    (fn [index binder]
+                                                      (let [(Pair id _) binder]
+                                                        (Pair
+                                                          id
+                                                          (vec-get
+                                                            (+ offset index)
+                                                            types))))
+                                                    binders)
+                                                  body)
+                                                builder)
+                                              (+ offset (vec-len binders)))])))
+                                    (Pair vec.builder-empty 2)
+                                    arms)]
+        (core.Case
+          (vec-get 0 children)
+          (vec-get 0 types)
+          (vec-get 1 types)
+          (vec.builder-finish rebuilt-arms)
+          (match default
+            [None None]
+            [(Some _) (Some (vec-get (+ 1 (vec-len arms)) children))])
+          sp))]
+    [(core.VecLit _ _ sp) (core.VecLit (vec-get 0 types) children sp)]))
+(define (finalize-body schemes retained initial-store body)
+  (define (loop work results store)
+    (match work
+      [list.Nil
+        (match results
+          [(list.Cons result _) (Pair result store)]
+          [_ (panic "missing finalized body")])]
+      [(list.Cons job rest)
+        (match job
+          [(FinalizeVisit node)
+            (let [node (match node
+                         [(core.Global id args sp)
+                           (match (str-map-get id schemes)
+                             [(Some scheme)
+                               (core.Global
+                                 id
+                                 (vec-map
+                                   core.TyVar
+                                   (core.type-scheme-vars scheme))
+                                 sp)]
+                             [None node])]
+                         [_ node])
+                  children (finalize-children node)]
+              (loop
+                (vec-fold
+                  (fn [stack child] (list.Cons (FinalizeVisit child) stack))
+                  (list.Cons (FinalizeBuild node (vec-len children)) rest)
+                  (vec.rev children))
+                results
+                store))]
+          [(FinalizeBuild node count)
+            (let [(Pair children remaining) (finalize-take
+                                              count
+                                              results
+                                              list.Nil)
+                  (Pair types store) (finalize-types
+                                       retained
+                                       store
+                                       (finalize-node-types node))]
+              (loop
+                rest
+                (list.Cons (finalize-rebuild node types children) remaining)
+                store))])]))
+  (loop (list.Cons (FinalizeVisit body) list.Nil) list.Nil initial-store))
+(decl
+  finalize-def
+  :
+  StrMap
+  core.TypeScheme
+  ->
+  uf.Uf
+  ->
+  core.CoreDef
+  ->
+  Pair
+  core.CoreDef
+  uf.Uf)
+(define (finalize-def schemes store definition)
+  (let [scheme (core.core-def-scheme definition)
+        vars (core.type-scheme-vars scheme)
+        retained (finalize-retained vars (core.core-def-body definition))
+        (Pair ty store) (uf.apply-type store (core.type-scheme-body scheme))
+        (Pair body store) (finalize-body
+                            schemes
+                            retained
+                            store
+                            (core.core-def-body definition))]
+    (Pair
+      (core.CoreDef
+        (core.core-def-id definition)
+        (core.TypeScheme vars ty)
+        body
+        []
+        (core.core-def-span definition))
+      store)))
+
+; Dependency traversal includes signatures that are implicit in Core leaves.
+(define (deps-type ty initial)
+  (define (loop work found)
+    (match work
+      [list.Nil found]
+      [(list.Cons ty rest)
+        (match ty
+          [(core.TyAdt id args)
+            (loop
+              (vec-fold (fn [stack arg] (list.Cons arg stack)) rest args)
+              (str-map-insert id true found))]
+          [(core.TyFun a b) (loop (list.Cons a (list.Cons b rest)) found)]
+          [(core.TyVec a) (loop (list.Cons a rest) found)]
+          [(core.TyIntMap a) (loop (list.Cons a rest) found)]
+          [(core.TyStrMap a) (loop (list.Cons a rest) found)]
+          [_ (loop rest found)])]))
+  (loop (list.Cons ty list.Nil) initial))
+(define (deps-types types initial)
+  (vec-fold (fn [found ty] (deps-type ty found)) initial types))
+(define (deps-substitution vars args)
+  (vec.fold-indexed
+    (fn [sub index id] (int-map-insert id (vec-get index args) sub))
+    int-map-empty
+    vars))
+(define (deps-node declarations node initial)
+  (let [found (deps-types (finalize-node-types node) initial)]
+    (match node
+      [(core.Ctor id args _)
+        (let [type-id (core.ctor-id-ty id)
+              declaration (match (str-map-get type-id declarations)
+                            [(Some declaration) declaration]
+                            [None (panic "missing constructor declaration")])
+              ctor (vec-get
+                     (core.ctor-id-tag id)
+                     (core.core-type-decl-ctors declaration))
+              sub (deps-substitution
+                    (core.core-type-decl-params declaration)
+                    args)]
+          (vec-fold
+            (fn [found field] (deps-type (core.substitute sub field) found))
+            (str-map-insert type-id true found)
+            (core.core-ctor-decl-fields ctor)))]
+      [(core.Prim op args _)
+        (let [scheme (match (prims.prim-signature op)
+                       [(Some scheme) scheme]
+                       [None (panic "missing primitive signature")])
+              sub (deps-substitution (core.type-scheme-vars scheme) args)]
+          (deps-type (core.substitute sub (core.type-scheme-body scheme)) found))]
+      [(core.Case _ _ _ arms _ _)
+        (vec-fold
+          (fn [found arm]
+            (match arm
+              [(core.ArmCtor id _ _)
+                (str-map-insert (core.ctor-id-ty id) true found)]
+              [_ found]))
+          found
+          arms)]
+      [_ found])))
+(decl
+  deps-def
+  :
+  StrMap
+  core.CoreTypeDecl
+  ->
+  StrMap
+  core.TypeScheme
+  ->
+  core.CoreDef
+  ->
+  core.CoreDef)
+(define (deps-def declarations schemes definition)
+  (define (loop work globals types)
+    (match work
+      [list.Nil (Pair globals types)]
+      [(list.Cons node rest)
+        (loop
+          (vec-fold
+            (fn [stack child] (list.Cons child stack))
+            rest
+            (finalize-children node))
+          (match node
+            [(core.Global id _ _) (str-map-insert id true globals)]
+            [_ globals])
+          (deps-node declarations node types))]))
+  (let [(Pair globals types) (loop
+                               (list.Cons
+                                 (core.core-def-body definition)
+                                 list.Nil)
+                               str-map-empty
+                               (deps-type
+                                 (core.type-scheme-body
+                                   (core.core-def-scheme definition))
+                                 str-map-empty))
+        globals (str-map-entries globals)
+        types (vec-fold
+                (fn [types entry]
+                  (let [(Pair id _) entry
+                        scheme (match (str-map-get id schemes)
+                                 [(Some scheme) scheme]
+                                 [None (panic "missing dependency scheme")])]
+                    (deps-type (core.type-scheme-body scheme) types)))
+                types
+                globals)
+        builder (vec-fold
+                  (fn [builder entry]
+                    (let [(Pair id _) entry]
+                      (vec.builder-push (core.DepType id) builder)))
+                  vec.builder-empty
+                  (str-map-entries types))
+        builder (vec-fold
+                  (fn [builder entry]
+                    (let [(Pair id _) entry
+                          scheme (match (str-map-get id schemes)
+                                   [(Some scheme) scheme]
+                                   [None (panic "missing dependency scheme")])]
+                      (vec.builder-push (core.DepDef id scheme) builder)))
+                  builder
+                  globals)]
+    (core.CoreDef
+      (core.core-def-id definition)
+      (core.core-def-scheme definition)
+      (core.core-def-body definition)
+      (vec.builder-finish builder)
+      (core.core-def-span definition))))

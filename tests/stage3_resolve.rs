@@ -898,6 +898,13 @@ mod library_entries {
         compiler_sexp => "compiler/gneiss/compiler/sexp.gneiss",
         compiler_syntax => "compiler/gneiss/compiler/syntax.gneiss",
         compiler_uf => "compiler/gneiss/compiler/uf.gneiss",
+        compiler_core_finish => "compiler/gneiss/compiler/core_finish.gneiss",
+        compiler_definition_groups => "compiler/gneiss/compiler/definition_groups.gneiss",
+        compiler_prelude_source => "compiler/gneiss/compiler/prelude_source.gneiss",
+        compiler_records => "compiler/gneiss/compiler/records.gneiss",
+        compiler_scc => "compiler/gneiss/compiler/scc.gneiss",
+        compiler_suggest => "compiler/gneiss/compiler/suggest.gneiss",
+        compiler_type_format => "compiler/gneiss/compiler/type_format.gneiss",
     }
 
     #[test]

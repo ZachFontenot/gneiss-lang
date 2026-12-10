@@ -1,5 +1,6 @@
 (module gneiss.compiler.expand)
 (import gneiss.compiler.syntax as syntax)
+(import gneiss.compiler.prelude_source as prelude-source)
 (import gneiss.reader as reader)
 (import gneiss.span as span)
 (import gneiss.vec as vec)
@@ -1358,12 +1359,8 @@
     vec.builder-empty
     (fn [state nodes] (Ok (Pair state nodes)))))
 
-; Kept byte-for-byte in meaning with stdlib/gneiss/macros.gneiss. This constant
-; is read once at module initialization, never on the expansion hot path.
-(define prelude-source
-  "(define-syntax cond (syntax-rules [] [(cond [:else body ...]) (let [] body ...)] [(cond [test body ...] rest ...) (if test (let [] body ...) (cond rest ...))]))\n(define-syntax when (syntax-rules [] [(when test body ...) (if test (let [] body ...) ())]))\n(define-syntax unless (syntax-rules [] [(unless test body ...) (if test () (let [] body ...))]))\n(define-syntax let-ok (syntax-rules [] [(let-ok [] body ...) (let [] body ...)] [(let-ok [pat expr rest ...] body ...) (match expr [(Ok pat) (let-ok [rest ...] body ...)] [(Err err) (Err err)])]))\n(define-syntax let-some (syntax-rules [] [(let-some [] body ...) (let [] body ...)] [(let-some [pat expr rest ...] body ...) (match expr [(Some pat) (let-some [rest ...] body ...)] [None None])]))\n(define-syntax and* (syntax-rules [] [(and*) true] [(and* a) a] [(and* a b rest ...) (and a (and* b rest ...))]))\n(define-syntax or* (syntax-rules [] [(or*) false] [(or* a) a] [(or* a b rest ...) (or a (or* b rest ...))]))")
 (define prelude-macros-unscoped
-  (match (reader.read 0 prelude-source)
+  (match (reader.read 0 prelude-source.source)
     [(Err _) (panic "prelude macro reader invariant")]
     [(Ok forms)
       (vec-fold

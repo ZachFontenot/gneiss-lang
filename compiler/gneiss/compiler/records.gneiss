@@ -1,0 +1,104 @@
+(module gneiss.compiler.records)
+(import gneiss.compiler.ast as ast)
+(import gneiss.vec as vec)
+(import gneiss.str as str)
+(export record-prefix record-defs)
+
+(define (record-prefix name)
+  (str.builder-finish
+    (vec.fold-indexed
+      (fn [out i c]
+        (let [code (char->int c)
+              uppercase (and (int>= code 65) (int<= code 90))]
+          (str.builder-push-char
+            (if uppercase
+              (match (int->char (+ code 32))
+                [(Some c) c]
+                [None c])
+              c)
+            (if (and (int> i 0) uppercase)
+              (str.builder-push "-" out)
+              out))))
+      str.builder-empty
+      (str->chars name))))
+(define (record-defs declaration fields)
+  (let [sp (ast.type-decl-span declaration)
+        name (ast.type-decl-name declaration)
+        prefix (record-prefix name)
+        record-type (vec-fold
+                      (fn [ty name]
+                        (ast.Type
+                          (ast.TypeApp ty (ast.Type (ast.TypeName name) sp))
+                          sp))
+                      (ast.Type (ast.TypeName name) sp)
+                      (ast.type-decl-params declaration))
+        field-types (ast.ctor-decl-fields
+                      (vec-get 0 (ast.type-decl-ctors declaration)))
+        count (vec-len fields)]
+    (define (pattern i getter)
+      (ast.Pattern
+        (ast.PatCtor
+          name
+          (vec-from-fn
+            count
+            (fn [j]
+              (ast.Pattern
+                (if (bool= (int= i j) getter)
+                  (ast.PatBind (str-concat "$field" (int->str j)) None)
+                  ast.PatWild)
+                sp))))
+        sp))
+    (define (variable name) (ast.Expr (ast.ExprVar name) sp))
+    (define (body expr) (ast.Body [] [expr] sp))
+    (define (param name) (ast.Param name None sp None))
+    (define (arrow a b) (ast.Type (ast.TypeFun a b) sp))
+    (vec.builder-finish
+      (vec.fold-indexed
+        (fn [out i field]
+          (let [getter (ast.Expr
+                         (ast.ExprMatch
+                           (variable "$record")
+                           [(ast.Clause
+                              (pattern i true)
+                              (body
+                                (variable (str-concat "$field" (int->str i))))
+                              sp
+                              None)])
+                         sp)
+                ctor (vec.fold-indexed
+                       (fn [expr j _]
+                         (ast.Expr
+                           (ast.ExprApp
+                             expr
+                             (variable
+                               (if (int= i j)
+                                 "$new"
+                                 (str-concat "$field" (int->str j)))))
+                           sp))
+                       (variable name)
+                       fields)
+                setter (ast.Expr
+                         (ast.ExprMatch
+                           (variable "$record")
+                           [(ast.Clause (pattern i false) (body ctor) sp None)])
+                         sp)
+                field-type (vec-get i field-types)]
+            (vec.builder-push
+              (ast.Definition
+                (str.join "" [prefix "-with-" field])
+                (Some (arrow field-type (arrow record-type record-type)))
+                (ast.Expr
+                  (ast.ExprFn [(param "$new") (param "$record")] (body setter))
+                  sp)
+                sp
+                None)
+              (vec.builder-push
+                (ast.Definition
+                  (str.join "" [prefix "-" field])
+                  (Some (arrow record-type field-type))
+                  (ast.Expr (ast.ExprFn [(param "$record")] (body getter)) sp)
+                  sp
+                  None)
+                out))))
+        vec.builder-empty
+        fields))))

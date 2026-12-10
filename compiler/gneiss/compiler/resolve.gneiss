@@ -1,4 +1,7 @@
 (module gneiss.compiler.resolve)
+(import gneiss.compiler.scc as graph)
+(import gneiss.compiler.definition_groups as definition-groups)
+(import gneiss.compiler.records as records)
 (import gneiss.compiler.ast as ast)
 (import gneiss.compiler.core as core)
 (import gneiss.compiler.parser as parser)
@@ -74,11 +77,6 @@
     [(Some value) value]
     [None (panic (str-concat "missing resolver key " name))]))
 (define (fail sp message) (Err (span.Diagnostic sp message)))
-(define (indexed names)
-  (vec.fold-indexed
-    (fn [table i name] (str-map-insert name i table))
-    str-map-empty
-    names))
 (define (collect f xs)
   (define (loop i out)
     (if (int= i (vec-len xs))
@@ -88,72 +86,7 @@
         [(Ok value) (loop (+ i 1) (vec.builder-push value out))])))
   (loop 0 vec.builder-empty))
 
-; Iterative postorder DFS exactly preserves the oracle's neighbor order.
-(define-type DfsWork
-  (DfsEnter Int)
-  (DfsExit Int))
-(define (dfs vertex graph seen)
-  (define (loop work seen output)
-    (match work
-      [list.Nil (Pair seen (vec.builder-finish output))]
-      [(list.Cons job rest)
-        (match job
-          [(DfsExit v) (loop rest seen (vec.builder-push v output))]
-          [(DfsEnter v)
-            (if (ihas v seen)
-              (loop rest seen output)
-              (loop
-                (vec-fold
-                  (fn [stack w] (list.Cons (DfsEnter w) stack))
-                  (list.Cons (DfsExit v) rest)
-                  (vec.rev (vec-get v graph)))
-                (int-map-insert v true seen)
-                output))])]))
-  (loop (list.Cons (DfsEnter vertex) list.Nil) seen vec.builder-empty))
-(decl scc : [[Int]] -> [[Int]])
-(define (scc graph)
-  (let [(Pair _ order) (vec.fold-indexed
-                         (fn [state vertex _]
-                           (let [(Pair seen out) state
-                                 (Pair seen found) (dfs vertex graph seen)]
-                             (Pair seen (vec.builder-push-all found out))))
-                         (Pair int-map-empty vec.builder-empty)
-                         graph)
-        reverse-map (vec.fold-indexed
-                      (fn [table v edges]
-                        (vec-fold
-                          (fn [table w]
-                            (int-map-insert
-                              w
-                              (list.Cons
-                                v
-                                (match (int-map-get w table)
-                                  [None list.Nil]
-                                  [(Some xs) xs]))
-                              table))
-                          table
-                          edges))
-                      int-map-empty
-                      graph)
-        reversed (vec-from-fn
-                   (vec-len graph)
-                   (fn [v]
-                     (match (int-map-get v reverse-map)
-                       [None []]
-                       [(Some xs) (vec.from-list (list.rev xs))])))
-        (Pair _ output) (vec-fold
-                          (fn [state vertex]
-                            (let [(Pair seen out) state]
-                              (if (ihas vertex seen)
-                                state
-                                (let [(Pair seen group) (dfs
-                                                          vertex
-                                                          reversed
-                                                          seen)]
-                                  (Pair seen (list.Cons group out))))))
-                          (Pair int-map-empty list.Nil)
-                          (vec.rev (vec.builder-finish order)))]
-    (vec.from-list output)))
+(define scc graph.scc)
 
 (define (type-names-in initial fields)
   (define (loop work names)
@@ -329,317 +262,10 @@
                         "type application head must be a constructor")]))])])]))
   (loop (list.Cons (ResolveVisit ty) list.Nil) list.Nil))
 
-(define (pat-binders patterns bound)
-  (define (loop work bound)
-    (match work
-      [list.Nil bound]
-      [(list.Cons pattern rest)
-        (match (ast.pattern-kind pattern)
-          [(ast.PatBind name _) (loop rest (str-map-insert name true bound))]
-          [(ast.PatOr children)
-            (loop
-              (vec-fold
-                (fn [stack child] (list.Cons child stack))
-                rest
-                children)
-              bound)]
-          [(ast.PatCtor _ children)
-            (loop
-              (vec-fold
-                (fn [stack child] (list.Cons child stack))
-                rest
-                children)
-              bound)]
-          [_ (loop rest bound)])]))
-  (loop (vec.to-list patterns) bound))
-(define-type FreeWork
-  (FreeExpr ast.Expr (StrMap Bool))
-  (FreeBody ast.Body (StrMap Bool)))
-(define (push-exprs exprs bound work)
-  (vec-fold
-    (fn [stack expr] (list.Cons (FreeExpr expr bound) stack))
-    work
-    exprs))
-(define (free-expr expr)
-  (define (loop work names)
-    (match work
-      [list.Nil names]
-      [(list.Cons job rest)
-        (match job
-          [(FreeBody body bound)
-            (let [bound (vec-fold
-                          (fn [bound def]
-                            (str-map-insert
-                              (ast.definition-name def)
-                              true
-                              bound))
-                          bound
-                          (ast.body-defs body))]
-              (loop
-                (push-exprs
-                  (ast.body-exprs body)
-                  bound
-                  (vec-fold
-                    (fn [stack def]
-                      (list.Cons
-                        (FreeExpr (ast.definition-value def) bound)
-                        stack))
-                    rest
-                    (ast.body-defs body)))
-                names))]
-          [(FreeExpr expr bound)
-            (match (ast.expr-kind expr)
-              [(ast.ExprOrigin _ inner)
-                (loop (list.Cons (FreeExpr inner bound) rest) names)]
-              [(ast.ExprVar name)
-                (loop
-                  rest
-                  (if (has name bound)
-                    names
-                    (str-map-insert name true names)))]
-              [(ast.ExprLit _) (loop rest names)]
-              [(ast.ExprVec exprs) (loop (push-exprs exprs bound rest) names)]
-              [(ast.ExprPipeline exprs)
-                (loop (push-exprs exprs bound rest) names)]
-              [(ast.ExprApp a b)
-                (loop
-                  (list.Cons
-                    (FreeExpr a bound)
-                    (list.Cons (FreeExpr b bound) rest))
-                  names)]
-              [(ast.ExprAscribe expr _)
-                (loop (list.Cons (FreeExpr expr bound) rest) names)]
-              [(ast.ExprIf a b c)
-                (loop
-                  (list.Cons
-                    (FreeExpr a bound)
-                    (list.Cons
-                      (FreeExpr b bound)
-                      (list.Cons (FreeExpr c bound) rest)))
-                  names)]
-              [(ast.ExprFn params body)
-                (loop
-                  (list.Cons
-                    (FreeBody
-                      body
-                      (vec-fold
-                        (fn [bound param]
-                          (match (ast.param-pattern param)
-                            [None
-                              (str-map-insert (ast.param-name param) true bound)]
-                            [(Some pattern) (pat-binders [pattern] bound)]))
-                        bound
-                        params))
-                    rest)
-                  names)]
-              [(ast.ExprLet bindings body)
-                (let [(Pair bound work) (vec-fold
-                                          (fn [state binding]
-                                            (let [(Pair bound work) state
-                                                  (Pair pattern rhs) binding]
-                                              (Pair
-                                                (pat-binders [pattern] bound)
-                                                (list.Cons
-                                                  (FreeExpr rhs bound)
-                                                  work))))
-                                          (Pair bound rest)
-                                          bindings)]
-                  (loop (list.Cons (FreeBody body bound) work) names))]
-              [(ast.ExprMatch expr clauses)
-                (loop
-                  (vec-fold
-                    (fn [work clause]
-                      (list.Cons
-                        (FreeBody
-                          (ast.clause-body clause)
-                          (pat-binders [(ast.clause-pattern clause)] bound))
-                        (match (ast.clause-guard clause)
-                          [None work]
-                          [(Some guard)
-                            (list.Cons
-                              (FreeExpr
-                                guard
-                                (pat-binders
-                                  [(ast.clause-pattern clause)]
-                                  bound))
-                              work)])))
-                    (list.Cons (FreeExpr expr bound) rest)
-                    clauses)
-                  names)]
-              [(ast.ExprMatchFn clauses)
-                (loop
-                  (vec-fold
-                    (fn [work clause]
-                      (list.Cons
-                        (FreeBody
-                          (ast.fn-clause-body clause)
-                          (pat-binders (ast.fn-clause-patterns clause) bound))
-                        (match (ast.fn-clause-guard clause)
-                          [None work]
-                          [(Some guard)
-                            (list.Cons
-                              (FreeExpr
-                                guard
-                                (pat-binders
-                                  (ast.fn-clause-patterns clause)
-                                  bound))
-                              work)])))
-                    rest
-                    clauses)
-                  names)])])]))
-  (loop (list.Cons (FreeExpr expr str-map-empty) list.Nil) str-map-empty))
-(define (dependency-indices names indices)
-  (vec.filter-map
-    (fn [entry]
-      (let [(Pair name _) entry]
-        (str-map-get name indices)))
-    (str-map-entries names)))
-(decl groups : [ast.Definition] -> Result span.Diagnostic [[Int]])
-(define (groups defs) (groups-in "" defs))
-(define (groups-in owner defs)
-  (let [names (indexed (vec-map ast.definition-name defs))
-        indices (if (str= owner "")
-                  names
-                  (vec-fold
-                    (fn [out entry]
-                      (let [(Pair name index) entry]
-                        (str-map-insert
-                          (str.join "" ["$scope:" owner "." name])
-                          index
-                          out)))
-                    names
-                    (str-map-entries names)))]
-    (if (not (int= (vec-len (str-map-entries names)) (vec-len defs)))
-      (fail (ast.definition-span (vec-get 0 defs)) "duplicate definition")
-      (let [graph (vec-map
-                    (fn [def]
-                      (dependency-indices
-                        (free-expr (ast.definition-value def))
-                        indices))
-                    defs)
-            components (scc graph)]
-        (define (check i j)
-          (if (int= i (vec-len components))
-            (Ok components)
-            (let [group (vec-get i components)
-                  first (vec-get 0 group)]
-              (if (or
-                    (int> (vec-len group) 1)
-                    (vec.any? (int= first) (vec-get first graph)))
-                (if (int= j (vec-len group))
-                  (check (+ i 1) 0)
-                  (let [def (vec-get (vec-get j group) defs)]
-                    (match (ast.expr-kind
-                             (ast.unwrap-expr (ast.definition-value def)))
-                      [(ast.ExprFn _ _) (check i (+ j 1))]
-                      [(ast.ExprMatchFn _) (check i (+ j 1))]
-                      [_
-                        (fail
-                          (ast.definition-span def)
-                          (str-concat
-                            "recursive cycle contains non-function definition "
-                            (ast.definition-name def)))])))
-                (check (+ i 1) 0)))))
-        (check 0 0)))))
+(define groups definition-groups.groups)
+(define groups-in definition-groups.groups-in)
 
-(define (record-prefix name)
-  (str.builder-finish
-    (vec.fold-indexed
-      (fn [out i c]
-        (let [code (char->int c)
-              uppercase (and (int>= code 65) (int<= code 90))]
-          (str.builder-push-char
-            (if uppercase
-              (match (int->char (+ code 32))
-                [(Some c) c]
-                [None c])
-              c)
-            (if (and (int> i 0) uppercase)
-              (str.builder-push "-" out)
-              out))))
-      str.builder-empty
-      (str->chars name))))
-(define (record-defs declaration fields)
-  (let [sp (ast.type-decl-span declaration)
-        name (ast.type-decl-name declaration)
-        prefix (record-prefix name)
-        record-type (vec-fold
-                      (fn [ty name]
-                        (ast.Type
-                          (ast.TypeApp ty (ast.Type (ast.TypeName name) sp))
-                          sp))
-                      (ast.Type (ast.TypeName name) sp)
-                      (ast.type-decl-params declaration))
-        field-types (ast.ctor-decl-fields
-                      (vec-get 0 (ast.type-decl-ctors declaration)))
-        count (vec-len fields)]
-    (define (pattern i getter)
-      (ast.Pattern
-        (ast.PatCtor
-          name
-          (vec-from-fn
-            count
-            (fn [j]
-              (ast.Pattern
-                (if (bool= (int= i j) getter)
-                  (ast.PatBind (str-concat "$field" (int->str j)) None)
-                  ast.PatWild)
-                sp))))
-        sp))
-    (define (variable name) (ast.Expr (ast.ExprVar name) sp))
-    (define (body expr) (ast.Body [] [expr] sp))
-    (define (param name) (ast.Param name None sp None))
-    (define (arrow a b) (ast.Type (ast.TypeFun a b) sp))
-    (vec.builder-finish
-      (vec.fold-indexed
-        (fn [out i field]
-          (let [getter (ast.Expr
-                         (ast.ExprMatch
-                           (variable "$record")
-                           [(ast.Clause
-                              (pattern i true)
-                              (body
-                                (variable (str-concat "$field" (int->str i))))
-                              sp
-                              None)])
-                         sp)
-                ctor (vec.fold-indexed
-                       (fn [expr j _]
-                         (ast.Expr
-                           (ast.ExprApp
-                             expr
-                             (variable
-                               (if (int= i j)
-                                 "$new"
-                                 (str-concat "$field" (int->str j)))))
-                           sp))
-                       (variable name)
-                       fields)
-                setter (ast.Expr
-                         (ast.ExprMatch
-                           (variable "$record")
-                           [(ast.Clause (pattern i false) (body ctor) sp None)])
-                         sp)
-                field-type (vec-get i field-types)]
-            (vec.builder-push
-              (ast.Definition
-                (str.join "" [prefix "-with-" field])
-                (Some (arrow field-type (arrow record-type record-type)))
-                (ast.Expr
-                  (ast.ExprFn [(param "$new") (param "$record")] (body setter))
-                  sp)
-                sp
-                None)
-              (vec.builder-push
-                (ast.Definition
-                  (str.join "" [prefix "-" field])
-                  (Some (arrow record-type field-type))
-                  (ast.Expr (ast.ExprFn [(param "$record")] (body getter)) sp)
-                  sp
-                  None)
-                out))))
-        vec.builder-empty
-        fields))))
+(define record-prefix records.record-prefix)
 
 (define prelude-ctors
   (vec-fold
@@ -878,7 +504,7 @@
               [(Ok ctors) (loop (+ i 1) (str-map-insert name true types) ctors)]))))))
   (loop 0 str-map-empty str-map-empty))
 (define (canonical-declaration module-name declaration members types out)
-  (let [params (indexed (ast.type-decl-params declaration))
+  (let [params (graph.indexed (ast.type-decl-params declaration))
         fields (match (ast.type-decl-record-fields declaration)
                  [None "None"]
                  [(Some fields)
@@ -912,10 +538,10 @@
       out
       (ast.type-decl-ctors declaration))))
 (define (hash-types module-name declarations initial)
-  (let [indices (indexed (vec-map ast.type-decl-name declarations))
+  (let [indices (graph.indexed (vec-map ast.type-decl-name declarations))
         graph (vec-map
                 (fn [declaration]
-                  (dependency-indices
+                  (graph.dependency-indices
                     (vec-fold
                       (fn [names ctor]
                         (type-names-in names (ast.ctor-decl-fields ctor)))
@@ -983,7 +609,7 @@
             ctors (ast.type-decl-ctors declaration)
             entry (get name types)
             id (type-entry-id entry)
-            vars (indexed (ast.type-decl-params declaration))]
+            vars (graph.indexed (ast.type-decl-params declaration))]
         (if (int> (vec-len ctors) 65535)
           (fail sp "too many constructors")
           (match (collect
@@ -1005,7 +631,9 @@
                                                 declaration)
                                          [None []]
                                          [(Some fields)
-                                           (record-defs declaration fields)])
+                                           (records.record-defs
+                                             declaration
+                                             fields)])
                     bundle (vec.builder-finish
                              (vec.builder-push-all
                                (vec-map ast.definition-name record-definitions)

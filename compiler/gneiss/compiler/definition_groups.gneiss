@@ -1,0 +1,221 @@
+(module gneiss.compiler.definition_groups)
+(import gneiss.compiler.ast as ast)
+(import gneiss.compiler.scc as scc)
+(import gneiss.span as span)
+(import gneiss.vec as vec)
+(import gneiss.list as list)
+(import gneiss.str as str)
+(export groups groups-in)
+
+(define (has name table)
+  (match (str-map-get name table)
+    [None false]
+    [(Some _) true]))
+(define (fail sp message) (Err (span.Diagnostic sp message)))
+
+(define (pat-binders patterns bound)
+  (define (loop work bound)
+    (match work
+      [list.Nil bound]
+      [(list.Cons pattern rest)
+        (match (ast.pattern-kind pattern)
+          [(ast.PatBind name _) (loop rest (str-map-insert name true bound))]
+          [(ast.PatOr children)
+            (loop
+              (vec-fold
+                (fn [stack child] (list.Cons child stack))
+                rest
+                children)
+              bound)]
+          [(ast.PatCtor _ children)
+            (loop
+              (vec-fold
+                (fn [stack child] (list.Cons child stack))
+                rest
+                children)
+              bound)]
+          [_ (loop rest bound)])]))
+  (loop (vec.to-list patterns) bound))
+(define-type FreeWork
+  (FreeExpr ast.Expr (StrMap Bool))
+  (FreeBody ast.Body (StrMap Bool)))
+(define (push-exprs exprs bound work)
+  (vec-fold
+    (fn [stack expr] (list.Cons (FreeExpr expr bound) stack))
+    work
+    exprs))
+(define (free-expr expr)
+  (define (loop work names)
+    (match work
+      [list.Nil names]
+      [(list.Cons job rest)
+        (match job
+          [(FreeBody body bound)
+            (let [bound (vec-fold
+                          (fn [bound def]
+                            (str-map-insert
+                              (ast.definition-name def)
+                              true
+                              bound))
+                          bound
+                          (ast.body-defs body))]
+              (loop
+                (push-exprs
+                  (ast.body-exprs body)
+                  bound
+                  (vec-fold
+                    (fn [stack def]
+                      (list.Cons
+                        (FreeExpr (ast.definition-value def) bound)
+                        stack))
+                    rest
+                    (ast.body-defs body)))
+                names))]
+          [(FreeExpr expr bound)
+            (match (ast.expr-kind expr)
+              [(ast.ExprOrigin _ inner)
+                (loop (list.Cons (FreeExpr inner bound) rest) names)]
+              [(ast.ExprVar name)
+                (loop
+                  rest
+                  (if (has name bound)
+                    names
+                    (str-map-insert name true names)))]
+              [(ast.ExprLit _) (loop rest names)]
+              [(ast.ExprVec exprs) (loop (push-exprs exprs bound rest) names)]
+              [(ast.ExprPipeline exprs)
+                (loop (push-exprs exprs bound rest) names)]
+              [(ast.ExprApp a b)
+                (loop
+                  (list.Cons
+                    (FreeExpr a bound)
+                    (list.Cons (FreeExpr b bound) rest))
+                  names)]
+              [(ast.ExprAscribe expr _)
+                (loop (list.Cons (FreeExpr expr bound) rest) names)]
+              [(ast.ExprIf a b c)
+                (loop
+                  (list.Cons
+                    (FreeExpr a bound)
+                    (list.Cons
+                      (FreeExpr b bound)
+                      (list.Cons (FreeExpr c bound) rest)))
+                  names)]
+              [(ast.ExprFn params body)
+                (loop
+                  (list.Cons
+                    (FreeBody
+                      body
+                      (vec-fold
+                        (fn [bound param]
+                          (match (ast.param-pattern param)
+                            [None
+                              (str-map-insert (ast.param-name param) true bound)]
+                            [(Some pattern) (pat-binders [pattern] bound)]))
+                        bound
+                        params))
+                    rest)
+                  names)]
+              [(ast.ExprLet bindings body)
+                (let [(Pair bound work) (vec-fold
+                                          (fn [state binding]
+                                            (let [(Pair bound work) state
+                                                  (Pair pattern rhs) binding]
+                                              (Pair
+                                                (pat-binders [pattern] bound)
+                                                (list.Cons
+                                                  (FreeExpr rhs bound)
+                                                  work))))
+                                          (Pair bound rest)
+                                          bindings)]
+                  (loop (list.Cons (FreeBody body bound) work) names))]
+              [(ast.ExprMatch expr clauses)
+                (loop
+                  (vec-fold
+                    (fn [work clause]
+                      (list.Cons
+                        (FreeBody
+                          (ast.clause-body clause)
+                          (pat-binders [(ast.clause-pattern clause)] bound))
+                        (match (ast.clause-guard clause)
+                          [None work]
+                          [(Some guard)
+                            (list.Cons
+                              (FreeExpr
+                                guard
+                                (pat-binders
+                                  [(ast.clause-pattern clause)]
+                                  bound))
+                              work)])))
+                    (list.Cons (FreeExpr expr bound) rest)
+                    clauses)
+                  names)]
+              [(ast.ExprMatchFn clauses)
+                (loop
+                  (vec-fold
+                    (fn [work clause]
+                      (list.Cons
+                        (FreeBody
+                          (ast.fn-clause-body clause)
+                          (pat-binders (ast.fn-clause-patterns clause) bound))
+                        (match (ast.fn-clause-guard clause)
+                          [None work]
+                          [(Some guard)
+                            (list.Cons
+                              (FreeExpr
+                                guard
+                                (pat-binders
+                                  (ast.fn-clause-patterns clause)
+                                  bound))
+                              work)])))
+                    rest
+                    clauses)
+                  names)])])]))
+  (loop (list.Cons (FreeExpr expr str-map-empty) list.Nil) str-map-empty))
+(decl groups : [ast.Definition] -> Result span.Diagnostic [[Int]])
+(define (groups defs) (groups-in "" defs))
+(define (groups-in owner defs)
+  (let [names (scc.indexed (vec-map ast.definition-name defs))
+        indices (if (str= owner "")
+                  names
+                  (vec-fold
+                    (fn [out entry]
+                      (let [(Pair name index) entry]
+                        (str-map-insert
+                          (str.join "" ["$scope:" owner "." name])
+                          index
+                          out)))
+                    names
+                    (str-map-entries names)))]
+    (if (not (int= (vec-len (str-map-entries names)) (vec-len defs)))
+      (fail (ast.definition-span (vec-get 0 defs)) "duplicate definition")
+      (let [graph (vec-map
+                    (fn [def]
+                      (scc.dependency-indices
+                        (free-expr (ast.definition-value def))
+                        indices))
+                    defs)
+            components (scc.scc graph)]
+        (define (check i j)
+          (if (int= i (vec-len components))
+            (Ok components)
+            (let [group (vec-get i components)
+                  first (vec-get 0 group)]
+              (if (or
+                    (int> (vec-len group) 1)
+                    (vec.any? (int= first) (vec-get first graph)))
+                (if (int= j (vec-len group))
+                  (check (+ i 1) 0)
+                  (let [def (vec-get (vec-get j group) defs)]
+                    (match (ast.expr-kind
+                             (ast.unwrap-expr (ast.definition-value def)))
+                      [(ast.ExprFn _ _) (check i (+ j 1))]
+                      [(ast.ExprMatchFn _) (check i (+ j 1))]
+                      [_
+                        (fail
+                          (ast.definition-span def)
+                          (str-concat
+                            "recursive cycle contains non-function definition "
+                            (ast.definition-name def)))])))
+                (check (+ i 1) 0)))))
+        (check 0 0)))))

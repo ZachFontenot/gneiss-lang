@@ -168,6 +168,83 @@ fn canonical(nodes: &[Sexp]) -> String {
     }
     out
 }
+// The service initializes under SandboxHostIo and pure compiler entrypoints can
+// receive only user sources. Keep a generated Stage 0 string in the import graph
+// instead of reading the stdlib at runtime or maintaining a second macro body.
+#[test]
+fn prelude_macro_source_is_generated_from_stdlib() {
+    const GENERATOR: &str = r#"(module generate)
+(import gneiss.reader as reader)
+(import gneiss.span as span)
+(import gneiss.str as str)
+(import gneiss.vec as vec)
+(define (compact source node)
+  (match (reader.sexp-kind node)
+    [(reader.SexpList delimiter children)
+      (let [contents (str.join " " (vec.map (compact source) children))]
+        (match delimiter
+          [reader.Paren (str.join "" ["(" contents ")"])]
+          [reader.Bracket (str.join "" ["[" contents "]"])]))]
+    [_ (let [location (reader.sexp-span node)]
+      (str-slice-bytes (span.span-start location) (span.span-end location) source))]))
+(define (macro-source source form)
+  (match (reader.sexp-kind form)
+    [(reader.SexpList reader.Paren children)
+      (match (reader.sexp-kind (vec-get 0 children))
+        [(reader.SexpAtom head)
+          (match head
+            ["module" None]
+            ["export" None]
+            ["define-syntax" (Some (compact source form))]
+            [_ (panic "unexpected prelude form")])]
+        [_ (panic "unexpected prelude head")])]
+    [_ (panic "unexpected prelude form")]))
+(define (main args)
+  (let [source (vec-get 0 args)]
+    (match (reader.read 0 source)
+      [(Err _) (panic "invalid prelude source")]
+      [(Ok forms)
+        (io-print (str.join "\n" (vec.filter-map (macro-source source) forms)))
+        0])))"#;
+    let source = fs::read_to_string(root().join("stdlib/gneiss/macros.gneiss")).unwrap();
+    let temp = Temp::new();
+    let mut vm =
+        Vm::new(compile::compile(&checked(&temp.write("generate.gneiss", GENERATOR))).unwrap());
+    assert_eq!(
+        vm.run(&DefId("generate.main".into()), &[source]).unwrap(),
+        0
+    );
+    let prelude = vm.stdout;
+    assert_eq!(
+        prelude.lines().count(),
+        7,
+        "preserve all seven implicit macros"
+    );
+    // Escape source text, including literal spellings, without altering the
+    // compact expansion spans. These escapes are shared by Rust and Stage 0.
+    let quoted = prelude
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+        .replace('\t', "\\t");
+    let expected = format!(
+        "(module gneiss.compiler.prelude_source)\n\
+         (export source)\n\n\
+         ; Generated from stdlib/gneiss/macros.gneiss; do not edit this copy.\n\
+         ; Regenerate: GNEISS_UPDATE_PRELUDE=1 cargo test --test stage2_tools\n\
+         ; prelude_macro_source_is_generated_from_stdlib\n\
+         ; Embedded for pure in-memory callers and the sandboxed live compiler.\n\
+         (define source\n  \"{quoted}\")\n"
+    );
+    let path = root().join("compiler/gneiss/compiler/prelude_source.gneiss");
+    if std::env::var("GNEISS_UPDATE_PRELUDE").as_deref() == Ok("1") {
+        fs::write(&path, &expected).unwrap();
+    }
+    assert_eq!(fs::read_to_string(&path).unwrap(), expected,
+        "regenerate with GNEISS_UPDATE_PRELUDE=1 cargo test --test stage2_tools prelude_macro_source_is_generated_from_stdlib");
+}
+
 #[test]
 fn all_tools_modules_cross_the_trust_boundary() {
     // tests/stdlib.rs owns the full stdlib trust-boundary inventory.

@@ -1,0 +1,115 @@
+(module gneiss.compiler.suggest)
+(import gneiss.compiler.diag as diag)
+(import gneiss.str as str)
+(import gneiss.vec as vec)
+(export unknown builtin-type-names)
+
+; Identifier edit distance visits only five diagonals (distance <= 2). The
+; strings remain intact: qualified candidates use a byte start offset. Short
+; names use a tighter cutoff to avoid unrelated single-letter symbol hints.
+(define suggestion-initial [3 3 0 1 2])
+(define builtin-type-names
+  ["Bool" "Bytes" "Int" "String" "Char" "Unit" "IntMap" "StrMap" "Vec"])
+(define (min-int a b)
+  (if (int< a b) a b))
+(define (bounded-distance name candidate start)
+  (let [width (- (str-byte-len candidate) start)
+        height (str-byte-len name)
+        max-len (if (int> width height) width height)
+        limit (if (int<= max-len 1)
+                0
+                (if (int<= max-len 3) 1 2))]
+    (define (rows row previous)
+      (if (int= row height)
+        (let [distance (vec-get (- (+ width 2) height) previous)]
+          (if (int<= distance limit) (Some distance) None))
+        (let [next-row (+ row 1)]
+          (define (diagonals diagonal left useful output)
+            (if (int= diagonal 5)
+              (if useful
+                (rows next-row (vec.builder-finish output))
+                None)
+              (let [column (- (+ next-row diagonal) 2)
+                    distance (if (or (int< column 0) (int> column width))
+                               3
+                               (if (int= column 0)
+                                 next-row
+                                 (min-int
+                                   (+
+                                     (vec-get diagonal previous)
+                                     (if (int=
+                                           (str-byte-at row name)
+                                           (str-byte-at
+                                             (+ start (- column 1))
+                                             candidate))
+                                       0
+                                       1))
+                                   (min-int
+                                     (if (int< diagonal 4)
+                                       (+ 1 (vec-get (+ diagonal 1) previous))
+                                       4)
+                                     (if (int> diagonal 0) (+ 1 left) 3)))))]
+                (diagonals
+                  (+ diagonal 1)
+                  distance
+                  (or useful (int<= distance limit))
+                  (vec.builder-push distance output)))))
+          (diagonals 0 3 false vec.builder-empty))))
+    (if (or (int> (- width height) limit) (int> (- height width) limit))
+      None
+      (rows 0 suggestion-initial))))
+(define-record Suggestion
+  [distance : Int]
+  [qualified : Bool]
+  [name : String])
+(define (suggestion name candidates)
+  (define qualified? (str.contains-char? #\. name))
+  (define (short-start candidate)
+    (define (scan index start)
+      (if (int= index (str-byte-len candidate))
+        start
+        (scan
+          (+ index 1)
+          (if (int= (str-byte-at index candidate) 46)
+            (+ index 1)
+            start))))
+    (if qualified? 0 (scan 0 0)))
+  (define (better? distance qualified candidate best)
+    (or
+      (int< distance (suggestion-distance best))
+      (and
+        (int= distance (suggestion-distance best))
+        (or
+          (and (not qualified) (suggestion-qualified best))
+          (and
+            (if qualified
+              (suggestion-qualified best)
+              (not (suggestion-qualified best)))
+            (str< candidate (suggestion-name best)))))))
+  (vec-fold
+    (fn [best candidate]
+      (let [start (short-start candidate)]
+        (match (bounded-distance name candidate start)
+          [None best]
+          [(Some distance)
+            (let [qualified (int> start 0)]
+              (if (match best
+                    [None true]
+                    [(Some best) (better? distance qualified candidate best)])
+                (Some (Suggestion distance qualified candidate))
+                best))])))
+    None
+    candidates))
+(define (unknown sp title kind name candidates state)
+  (let [error (diag.with-title
+                title
+                (diag.diagnostic
+                  sp
+                  (str.join "" ["unknown " kind " `" name "`"])))]
+    (Err
+      (match (suggestion name candidates)
+        [None error]
+        [(Some best)
+          (diag.with-hint
+            (str.join "" ["Did you mean `" (suggestion-name best) "`?"])
+            error)]))))

@@ -1,0 +1,349 @@
+(module gneiss.compiler.type_format)
+(import gneiss.compiler.core as core)
+(import gneiss.compiler.diag as diag)
+(import gneiss.span as span)
+(import gneiss.str as str)
+(import gneiss.vec as vec)
+(import gneiss.list as list)
+(import gneiss.option as option)
+(export
+  classify
+  describe-pair
+  describe-pair-named
+  Expectation
+  mismatch-diagnostic)
+
+(define (has name table) (option.is-some? (str-map-get name table)))
+(define (get name table)
+  (option.unwrap-or-else
+    (fn [_] (panic (str-concat "missing inference key " name)))
+    (str-map-get name table)))
+(define (classify error)
+  (let [message (diag.rich-diagnostic-message error)
+        title (if (str.starts-with? "unknown value" message)
+                "UNKNOWN VALUE"
+                (if (str.starts-with? "unknown type" message)
+                  "UNKNOWN TYPE"
+                  (if (str.starts-with? "unknown constructor" message)
+                    "UNKNOWN CONSTRUCTOR"
+                    (if (str.starts-with? "non-exhaustive" message)
+                      "NON-EXHAUSTIVE MATCH"
+                      (if (str.starts-with? "unreachable" message)
+                        "UNREACHABLE PATTERN"
+                        (if (str.starts-with? "infinite type" message)
+                          "INFINITE TYPE"
+                          (if (str.contains? "pattern" message)
+                            "INVALID PATTERN"
+                            "ANNOTATION MISMATCH")))))))]
+    (let [error (diag.with-title title error)]
+      (if (str= title "NON-EXHAUSTIVE MATCH")
+        (diag.with-hint
+          "Add a matching clause or a wildcard `_` fallback."
+          error)
+        error))))
+(define-type DescriptionWork
+  (Describe core.CoreType Int)
+  (DescribeText String))
+(define (short-type-name name)
+  (let [segments (str.split-char #\. name)]
+    (vec-get (- (vec-len segments) 1) segments)))
+; Collect names for just the types participating in this diagnostic.
+(define (diagnostic-type-names left right types)
+  (define (collect pending names)
+    (match pending
+      [list.Nil names]
+      [(list.Cons ty rest)
+        (match ty
+          [(core.TyAdt id args)
+            (let [name (short-type-name
+                         (core.core-type-decl-name (get id types)))
+                  previous (option.unwrap-or
+                             str-map-empty
+                             (str-map-get name names))]
+              (collect
+                (vec-fold (fn [stack ty] (list.Cons ty stack)) rest args)
+                (str-map-insert name (str-map-insert id true previous) names)))]
+          [(core.TyFun a b) (collect (list.Cons a (list.Cons b rest)) names)]
+          [(core.TyVec ty) (collect (list.Cons ty rest) names)]
+          [(core.TyIntMap ty) (collect (list.Cons ty rest) names)]
+          [(core.TyStrMap ty) (collect (list.Cons ty rest) names)]
+          [_ (collect rest names)])]))
+  (vec-fold
+    (fn [output entry]
+      (let [(Pair short ids) entry
+            qualified (int> (vec-len (str-map-entries ids)) 1)]
+        (vec-fold
+          (fn [output entry]
+            (let [(Pair id _) entry]
+              (str-map-insert
+                id
+                (if qualified
+                  (core.core-type-decl-name (get id types))
+                  short)
+                output)))
+          output
+          (str-map-entries ids))))
+    str-map-empty
+    (str-map-entries
+      (collect (list.Cons left (list.Cons right list.Nil)) str-map-empty))))
+
+(define (describe-pair left right types)
+  (describe-pair-named left right types int-map-empty))
+(define (describe-pair-named left right types annotations)
+  (define initial-names
+    (vec-fold
+      (fn [names entry]
+        (let [(Pair id _) entry]
+          (match (int-map-get id annotations)
+            [None names]
+            [(Some name) (int-map-insert id name names)])))
+      int-map-empty
+      (int-map-entries
+        (core.free-ty-vars right (core.free-ty-vars left int-map-empty)))))
+  (define reserved
+    (vec-fold
+      (fn [reserved entry]
+        (let [(Pair _ name) entry]
+          (str-map-insert name true reserved)))
+      str-map-empty
+      (int-map-entries initial-names)))
+  (define type-names (diagnostic-type-names left right types))
+  (define (var-name index)
+    (if (int< index 26)
+      (chars->str [(option.unwrap-or #\a (int->char (+ 97 index)))])
+      (str-concat "t" (int->str (- index 25)))))
+  (define (available-name count)
+    (let [name (var-name count)]
+      (if (has name reserved)
+        (available-name (+ count 1))
+        (Pair name (+ count 1)))))
+  (define (loop work names count output)
+    (match work
+      [list.Nil (Pair (str.builder-finish output) (Pair names count))]
+      [(list.Cons job rest)
+        (match job
+          [(DescribeText text)
+            (loop rest names count (str.builder-push text output))]
+          [(Describe ty precedence)
+            (define (compound priority prefix children)
+              (let [wrapped (int> precedence priority)
+                    next (if wrapped
+                           (list.Cons (DescribeText ")") rest)
+                           rest)
+                    start (if wrapped (str.builder-push "(" output) output)]
+                (loop
+                  (children next)
+                  names
+                  count
+                  (str.builder-push prefix start))))
+            (match ty
+              [(core.TyVar id)
+                (match (int-map-get id names)
+                  [(Some name)
+                    (loop rest names count (str.builder-push name output))]
+                  [None
+                    (let [(Pair name next) (available-name count)]
+                      (loop
+                        rest
+                        (int-map-insert id name names)
+                        next
+                        (str.builder-push name output)))])]
+              [(core.TyPrim primitive)
+                (loop
+                  rest
+                  names
+                  count
+                  (str.builder-push (core.prim-type-name primitive) output))]
+              [(core.TyFun a b)
+                (compound
+                  0
+                  ""
+                  (fn [next]
+                    (list.Cons
+                      (Describe a 1)
+                      (list.Cons
+                        (DescribeText " -> ")
+                        (list.Cons (Describe b 0) next)))))]
+              [(core.TyAdt id args)
+                (compound
+                  (if (int= 0 (vec-len args)) 2 1)
+                  (get id type-names)
+                  (fn [next]
+                    (vec-fold
+                      (fn [stack arg]
+                        (list.Cons
+                          (DescribeText " ")
+                          (list.Cons (Describe arg 2) stack)))
+                      next
+                      (vec.rev args))))]
+              [(core.TyVec child)
+                (loop
+                  (list.Cons
+                    (Describe child 0)
+                    (list.Cons (DescribeText "]") rest))
+                  names
+                  count
+                  (str.builder-push "[" output))]
+              [(core.TyIntMap child)
+                (compound
+                  1
+                  "IntMap "
+                  (fn [next] (list.Cons (Describe child 2) next)))]
+              [(core.TyStrMap child)
+                (compound
+                  1
+                  "StrMap "
+                  (fn [next] (list.Cons (Describe child 2) next)))])])]))
+  (let [(Pair left (Pair names count)) (loop
+                                         (list.Cons (Describe left 0) list.Nil)
+                                         initial-names
+                                         0
+                                         str.builder-empty)
+        (Pair right _) (loop
+                         (list.Cons (Describe right 0) list.Nil)
+                         names
+                         count
+                         str.builder-empty)]
+    (Pair left right)))
+; Context supplied by inference for precise mismatch messages and notes.
+(define-type Expectation
+  General
+  (Argument (Option String) Int (Option span.Span))
+  Condition
+  (IfBranches span.Span)
+  (MatchBranch Int span.Span)
+  Pattern
+  (Declaration String span.Span)
+  (Element Int span.Span)
+  Sequence)
+(define (ordinal index)
+  (str-concat
+    (int->str index)
+    (if (and (int>= (mod index 100) 11) (int<= (mod index 100) 13))
+      "th"
+      (match (mod index 10)
+        [1 "st"]
+        [2 "nd"]
+        [3 "rd"]
+        [_ "th"]))))
+(define (mismatch-diagnostic sp expected actual context)
+  (let [label (str.join "" ["expected `" expected "`, got `" actual "`"])
+        message (match context
+                  [General
+                    (str.join
+                      ""
+                      ["type mismatch: cannot unify `"
+                        expected
+                        "` with `"
+                        actual
+                        "`"])]
+                  [(Argument name index _)
+                    (str.join
+                      ""
+                      ["The "
+                        (ordinal index)
+                        " argument to "
+                        (match name
+                          [(Some name) (str.join "" ["`" name "`"])]
+                          [None "this function"])
+                        " has the wrong type: "
+                        label])]
+                  [Condition
+                    (str.join
+                      ""
+                      ["The condition of `if` must be `Bool`, got `" actual "`"])]
+                  [(IfBranches _)
+                    (str.join
+                      ""
+                      ["The branches of `if` disagree: `then` has type `"
+                        expected
+                        "`, `else` has type `"
+                        actual
+                        "`"])]
+                  [(MatchBranch index _)
+                    (str.join
+                      ""
+                      ["Branch "
+                        (int->str index)
+                        " of `match` has type `"
+                        actual
+                        "`, expected `"
+                        expected
+                        "`"])]
+                  [Pattern
+                    (str.join
+                      ""
+                      ["Pattern has type `"
+                        actual
+                        "`, which does not match scrutinee type `"
+                        expected
+                        "`"])]
+                  [(Declaration name _)
+                    (str.join
+                      ""
+                      ["Declaration type mismatch. Definition `"
+                        name
+                        "` does not match its `decl`: declared `"
+                        expected
+                        "`, inferred `"
+                        actual
+                        "`"])]
+                  [(Element index _)
+                    (str.join
+                      ""
+                      ["Element "
+                        (int->str index)
+                        " of vector has type `"
+                        actual
+                        "`, expected `"
+                        expected
+                        "`"])]
+                  [Sequence
+                    (str.join
+                      ""
+                      ["Non-final expression in body must have type `Unit`, got `"
+                        actual
+                        "`"])])
+        error (diag.with-label
+                label
+                (diag.with-title "TYPE MISMATCH" (diag.diagnostic sp message)))]
+    (match context
+      [(Argument _ _ declaration)
+        (let [error (match declaration
+                      [None error]
+                      [(Some note)
+                        (diag.with-note
+                          note
+                          (str.join
+                            ""
+                            ["This argument expects `" expected "` here"])
+                          error)])
+              hint (diag.conversion-hint expected actual)]
+          (match hint
+            [None error]
+            [(Some hint) (diag.with-hint hint error)]))]
+      [(IfBranches note)
+        (diag.with-note
+          note
+          (str.join "" ["The `then` branch has type `" expected "`"])
+          error)]
+      [(MatchBranch _ note)
+        (diag.with-note
+          note
+          (str.join "" ["Branch 1 has type `" expected "`"])
+          error)]
+      [(Declaration _ note)
+        (diag.with-note
+          note
+          (str.join "" ["Declared here as `" expected "`"])
+          error)]
+      [(Element _ note)
+        (diag.with-note
+          note
+          (str.join "" ["Element 1 has type `" expected "`"])
+          error)]
+      [Sequence
+        (diag.with-hint
+          "Bind its value with `let`, or remove it if unused."
+          error)]
+      [_ error])))

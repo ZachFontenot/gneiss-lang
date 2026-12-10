@@ -1,0 +1,87 @@
+(module gneiss.compiler.scc)
+(import gneiss.vec as vec)
+(import gneiss.list as list)
+(export scc indexed dependency-indices)
+
+(define (ihas name table)
+  (match (int-map-get name table)
+    [None false]
+    [(Some _) true]))
+(define (indexed names)
+  (vec.fold-indexed
+    (fn [table i name] (str-map-insert name i table))
+    str-map-empty
+    names))
+(define (dependency-indices names indices)
+  (vec.filter-map
+    (fn [entry]
+      (let [(Pair name _) entry]
+        (str-map-get name indices)))
+    (str-map-entries names)))
+
+; Iterative postorder DFS exactly preserves the oracle's neighbor order.
+(define-type DfsWork
+  (DfsEnter Int)
+  (DfsExit Int))
+(define (dfs vertex graph seen)
+  (define (loop work seen output)
+    (match work
+      [list.Nil (Pair seen (vec.builder-finish output))]
+      [(list.Cons job rest)
+        (match job
+          [(DfsExit v) (loop rest seen (vec.builder-push v output))]
+          [(DfsEnter v)
+            (if (ihas v seen)
+              (loop rest seen output)
+              (loop
+                (vec-fold
+                  (fn [stack w] (list.Cons (DfsEnter w) stack))
+                  (list.Cons (DfsExit v) rest)
+                  (vec.rev (vec-get v graph)))
+                (int-map-insert v true seen)
+                output))])]))
+  (loop (list.Cons (DfsEnter vertex) list.Nil) seen vec.builder-empty))
+(decl scc : [[Int]] -> [[Int]])
+(define (scc graph)
+  (let [(Pair _ order) (vec.fold-indexed
+                         (fn [state vertex _]
+                           (let [(Pair seen out) state
+                                 (Pair seen found) (dfs vertex graph seen)]
+                             (Pair seen (vec.builder-push-all found out))))
+                         (Pair int-map-empty vec.builder-empty)
+                         graph)
+        reverse-map (vec.fold-indexed
+                      (fn [table v edges]
+                        (vec-fold
+                          (fn [table w]
+                            (int-map-insert
+                              w
+                              (list.Cons
+                                v
+                                (match (int-map-get w table)
+                                  [None list.Nil]
+                                  [(Some xs) xs]))
+                              table))
+                          table
+                          edges))
+                      int-map-empty
+                      graph)
+        reversed (vec-from-fn
+                   (vec-len graph)
+                   (fn [v]
+                     (match (int-map-get v reverse-map)
+                       [None []]
+                       [(Some xs) (vec.from-list (list.rev xs))])))
+        (Pair _ output) (vec-fold
+                          (fn [state vertex]
+                            (let [(Pair seen out) state]
+                              (if (ihas vertex seen)
+                                state
+                                (let [(Pair seen group) (dfs
+                                                          vertex
+                                                          reversed
+                                                          seen)]
+                                  (Pair seen (list.Cons group out))))))
+                          (Pair int-map-empty list.Nil)
+                          (vec.rev (vec.builder-finish order)))]
+    (vec.from-list output)))
