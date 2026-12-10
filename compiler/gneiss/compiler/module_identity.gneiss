@@ -1,0 +1,314 @@
+(module gneiss.compiler.module_identity)
+(import gneiss.compiler.core as core)
+(import gneiss.compiler.diag as diag)
+(import gneiss.compiler.hash as hash)
+(import gneiss.compiler.scc as graph)
+(import gneiss.span as span)
+(import gneiss.str as str)
+(import gneiss.vec as vec)
+(import gneiss.list as list)
+(export
+  Path
+  encode-path
+  qualified-type
+  NominalDecl
+  Allocation
+  Registry
+  Origin
+  empty-registry
+  register-key
+  allocate
+  allocate-with
+  encode-field)
+
+(define-type Path
+  (Root String String)
+  (Member Path String)
+  (Apply Path [Path]))
+(define-type PathWork
+  (PathNode Path)
+  (PathText String))
+(define (s text)
+  (str-concat (int->str (str-byte-len text)) (str-concat ":" text)))
+(define (list-head size) (str-concat (int->str size) "["))
+
+; A work stack emits each path node once, including deeply nested owners.
+(define (encode-path path)
+  (define (loop work out)
+    (match work
+      [list.Nil (str.builder-finish out)]
+      [(list.Cons job rest)
+        (match job
+          [(PathText text) (loop rest (str.builder-push text out))]
+          [(PathNode path)
+            (match path
+              [(Root file name)
+                (loop
+                  rest
+                  (str.builder-push
+                    (s name)
+                    (str.builder-push (s file) (str.builder-push "R" out))))]
+              [(Member parent name)
+                (loop
+                  (list.Cons
+                    (PathNode parent)
+                    (list.Cons (PathText (s name)) rest))
+                  (str.builder-push "M" out))]
+              [(Apply functor args)
+                (loop
+                  (list.Cons
+                    (PathNode functor)
+                    (list.Cons
+                      (PathText (list-head (vec-len args)))
+                      (vec-fold
+                        (fn [work arg] (list.Cons (PathNode arg) work))
+                        (list.Cons (PathText "]") rest)
+                        (vec.rev args))))
+                  (str.builder-push "A" out))])])]))
+  (loop (list.Cons (PathNode path) list.Nil) str.builder-empty))
+(define (qualified-type owner name)
+  (str-concat (s (encode-path owner)) (s name)))
+
+; Before allocation, local TyAdt names are QualifiedType keys. External names
+; are either keys in the completed allocation map or existing HEX16 Core IDs.
+(define-record NominalDecl
+  [owner : Path]
+  [name : String]
+  [arity : Int]
+  [record-fields : Option [String]]
+  [constructors : [Pair String [core.CoreType]]]
+  [span : span.Span])
+(define-record Origin
+  [key : String]
+  [span : span.Span])
+(define-record Registry [entries : StrMap Origin])
+(define-record Allocation
+  [ids : StrMap String]
+  [registry : Registry])
+(define empty-registry (Registry str-map-empty))
+
+; Explicit ID injection is the collision test seam. Production calls this same
+; check with the unchanged hash.hash->hex16 allocator. Legacy/prelude owners
+; register their original full key and ID here before new module allocation.
+(define (register-key id key location registry)
+  (let [entries (registry-entries registry)]
+    (match (str-map-get id entries)
+      [None (Ok (Registry (str-map-insert id (Origin key location) entries)))]
+      [(Some previous)
+        (if (str= key (origin-key previous))
+          (Ok registry)
+          (Err
+            (diag.with-note
+              (origin-span previous)
+              (str-concat
+                "previous nominal allocation key: "
+                (origin-key previous))
+              (diag.with-note
+                location
+                (str-concat "new nominal allocation key: " key)
+                (diag.diagnostic location "nominal TypeId collision")))))])))
+
+(define-type TypeWork
+  (TypeNode core.CoreType)
+  (TypeText String))
+(define (push-types types rest)
+  (vec-fold (fn [work ty] (list.Cons (TypeNode ty) work)) rest (vec.rev types)))
+(define (push-arguments args rest)
+  (list.Cons
+    (TypeText (list-head (vec-len args)))
+    (push-types args (list.Cons (TypeText "]") rest))))
+(define (encode-field members allocated ty)
+  (define (loop work out)
+    (match work
+      [list.Nil (str.builder-finish out)]
+      [(list.Cons job rest)
+        (match job
+          [(TypeText text) (loop rest (str.builder-push text out))]
+          [(TypeNode ty)
+            (match ty
+              [(core.TyVar index)
+                (loop
+                  rest
+                  (str.builder-push
+                    ";"
+                    (str.builder-push
+                      (int->str index)
+                      (str.builder-push "v" out))))]
+              [(core.TyPrim primitive)
+                (loop
+                  rest
+                  (str.builder-push
+                    "0[]"
+                    (str.builder-push
+                      (s (core.prim-type-name primitive))
+                      (str.builder-push "b" out))))]
+              [(core.TyVec element)
+                (loop
+                  (list.Cons (TypeNode element) (list.Cons (TypeText "]") rest))
+                  (str.builder-push "b3:Vec1[" out))]
+              [(core.TyIntMap element)
+                (loop
+                  (list.Cons (TypeNode element) (list.Cons (TypeText "]") rest))
+                  (str.builder-push "b6:IntMap1[" out))]
+              [(core.TyStrMap element)
+                (loop
+                  (list.Cons (TypeNode element) (list.Cons (TypeText "]") rest))
+                  (str.builder-push "b6:StrMap1[" out))]
+              [(core.TyFun arg result)
+                (loop
+                  (list.Cons (TypeNode arg) (list.Cons (TypeNode result) rest))
+                  (str.builder-push "f" out))]
+              [(core.TyAdt name args)
+                (let [head (match (str-map-get name members)
+                             [(Some index)
+                               (str-concat
+                                 "r"
+                                 (str-concat (int->str index) ";"))]
+                             [None
+                               (str-concat
+                                 "d"
+                                 (match (str-map-get name allocated)
+                                   [(Some id) id]
+                                   [None name]))])]
+                  (loop (push-arguments args rest) (str.builder-push head out)))])])]))
+  (loop (list.Cons (TypeNode ty) list.Nil) str.builder-empty))
+
+(define (decl-key declaration)
+  (qualified-type
+    (nominal-decl-owner declaration)
+    (nominal-decl-name declaration)))
+(define (encode-declaration members allocated declaration out)
+  (let [out (str.builder-push
+              ";"
+              (str.builder-push
+                (int->str (nominal-decl-arity declaration))
+                (str.builder-push (decl-key declaration) out)))
+        out (match (nominal-decl-record-fields declaration)
+              [None (str.builder-push "n" out)]
+              [(Some fields)
+                (str.builder-push
+                  "]"
+                  (vec-fold
+                    (fn [out field] (str.builder-push (s field) out))
+                    (str.builder-push
+                      (list-head (vec-len fields))
+                      (str.builder-push "y" out))
+                    fields))])
+        ctors (nominal-decl-constructors declaration)]
+    (str.builder-push
+      "]"
+      (vec-fold
+        (fn [out ctor]
+          (let [(Pair name fields) ctor]
+            (str.builder-push
+              "]"
+              (vec-fold
+                (fn [out field]
+                  (str.builder-push (encode-field members allocated field) out))
+                (str.builder-push
+                  (list-head (vec-len fields))
+                  (str.builder-push (s name) out))
+                fields))))
+        (str.builder-push (list-head (vec-len ctors)) out)
+        ctors))))
+
+(define (dependencies indices declaration)
+  (define (loop work found)
+    (match work
+      [list.Nil
+        (vec-map
+          (fn [entry]
+            (let [(Pair index _) entry]
+              index))
+          (int-map-entries found))]
+      [(list.Cons ty rest)
+        (match ty
+          [(core.TyFun arg result)
+            (loop (list.Cons arg (list.Cons result rest)) found)]
+          [(core.TyVec element) (loop (list.Cons element rest) found)]
+          [(core.TyIntMap element) (loop (list.Cons element rest) found)]
+          [(core.TyStrMap element) (loop (list.Cons element rest) found)]
+          [(core.TyAdt name args)
+            (loop
+              (vec-fold (fn [work arg] (list.Cons arg work)) rest args)
+              (match (str-map-get name indices)
+                [None found]
+                [(Some index) (int-map-insert index true found)]))]
+          [_ (loop rest found)])]))
+  (loop
+    (vec-fold
+      (fn [work ctor]
+        (let [(Pair _ fields) ctor]
+          (vec-fold (fn [work field] (list.Cons field work)) work fields)))
+      list.Nil
+      (nominal-decl-constructors declaration))
+    int-map-empty))
+
+(define (allocate-group allocator declarations group state)
+  (let [sorted-map (vec-fold
+                     (fn [table index]
+                       (let [declaration (vec-get index declarations)]
+                         (str-map-insert
+                           (decl-key declaration)
+                           declaration
+                           table)))
+                     str-map-empty
+                     group)
+        sorted (str-map-entries sorted-map)
+        members (vec.fold-indexed
+                  (fn [table index entry]
+                    (let [(Pair key _) entry]
+                      (str-map-insert key index table)))
+                  str-map-empty
+                  sorted)
+        allocated (allocation-ids state)
+        layout (str.builder-finish
+                 (str.builder-push
+                   "]"
+                   (vec-fold
+                     (fn [out entry]
+                       (let [(Pair _ declaration) entry]
+                         (encode-declaration members allocated declaration out)))
+                     (str.builder-push
+                       (list-head (vec-len sorted))
+                       str.builder-empty)
+                     sorted)))]
+    (define (loop index state)
+      (if (int= index (vec-len sorted))
+        (Ok state)
+        (let [(Pair name declaration) (vec-get index sorted)
+              key (str-concat
+                    "gneiss.static-modules.type.v1:"
+                    (str-concat layout name))
+              id (allocator key)]
+          (match (register-key
+                   id
+                   key
+                   (nominal-decl-span declaration)
+                   (allocation-registry state))
+            [(Err error) (Err error)]
+            [(Ok registry)
+              (loop
+                (+ index 1)
+                (Allocation
+                  (str-map-insert name id (allocation-ids state))
+                  registry))]))))
+    (loop 0 state)))
+
+; The injected allocator changes only hashing, never SCC order or serialization.
+(define (allocate-with allocator registry initial declarations)
+  (let [indices (graph.indexed (vec-map decl-key declarations))
+        groups (graph.scc (vec-map (dependencies indices) declarations))]
+    (define (loop index state)
+      (if (int= index (vec-len groups))
+        (Ok state)
+        (match (allocate-group
+                 allocator
+                 declarations
+                 (vec-get index groups)
+                 state)
+          [(Err error) (Err error)]
+          [(Ok state) (loop (+ index 1) state)])))
+    (loop 0 (Allocation initial registry))))
+(define (allocate registry initial declarations)
+  (allocate-with hash.hash->hex16 registry initial declarations))

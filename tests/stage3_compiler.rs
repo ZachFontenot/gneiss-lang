@@ -366,6 +366,14 @@ fn s3_p4_stdlib_inventory_has_differential_coverage() {
             "scc",
             "suggest",
             "type_format",
+            "module_identity",
+            "module_alloc",
+            "module_rewrite",
+            "module_sig",
+            "modules",
+            "module_capability",
+            "module_checks",
+            "module_interfaces",
         ]
         .map(|module| PathBuf::from(format!("compiler/gneiss/compiler/{module}.gneiss"))),
     );

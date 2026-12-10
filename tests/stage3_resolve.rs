@@ -378,7 +378,9 @@ impl Canon for resolve::Program {
                         })
                         .collect(),
                 ),
-                // Stage 0 has no macro expansion provenance or macro environments.
+                // Stage 0 has no macro provenance, macro environments, or
+                // static-module signature obligations.
+                Node::V(vec![]),
                 Node::V(vec![]),
                 Node::V(vec![]),
             ],
@@ -482,6 +484,11 @@ const RESOLVER_HARNESS: &str = r#"(module test)
 (define parent r.path-parent)
 (define join r.path-join)
 (define (load path roots) (report (r.load-with-roots path [roots])))
+(define (load-rich path roots)
+ (let [(Pair sources outcome) (r.load-with-roots path [roots])]
+  (match outcome
+   [(Err diagnostic) (r.enrich-error sources diagnostic)]
+   [(Ok _) (panic "expected load failure")])))
 (define (load-roots path first second) (report (r.load-with-roots path [first second])))
 (define (load-three-roots path first second third) (report (r.load-with-roots path [first second third])))
 (define (groups text)
@@ -905,6 +912,14 @@ mod library_entries {
         compiler_scc => "compiler/gneiss/compiler/scc.gneiss",
         compiler_suggest => "compiler/gneiss/compiler/suggest.gneiss",
         compiler_type_format => "compiler/gneiss/compiler/type_format.gneiss",
+        compiler_module_alloc => "compiler/gneiss/compiler/module_alloc.gneiss",
+        compiler_module_identity => "compiler/gneiss/compiler/module_identity.gneiss",
+        compiler_module_rewrite => "compiler/gneiss/compiler/module_rewrite.gneiss",
+        compiler_module_sig => "compiler/gneiss/compiler/module_sig.gneiss",
+        compiler_modules => "compiler/gneiss/compiler/modules.gneiss",
+        compiler_module_capability => "compiler/gneiss/compiler/module_capability.gneiss",
+        compiler_module_checks => "compiler/gneiss/compiler/module_checks.gneiss",
+        compiler_module_interfaces => "compiler/gneiss/compiler/module_interfaces.gneiss",
     }
 
     #[test]
@@ -1173,6 +1188,44 @@ fn in_memory_project_errors_match_seed_reason_and_exact_span() {
                 vec![error.span.canon(), error.message.canon()],
             ),
             "in-memory error",
+        );
+    }
+}
+
+#[test]
+fn static_module_file_cycle_preserves_entry_dfs_and_related_origins() {
+    let temp = Temp::new();
+    let entry_source = "(module z)\n(import a as a)\n(define-struct Z)";
+    let dependency_source = "(module a)\n; λ\n(import z as z)";
+    let entry = temp.write("z.gneiss", entry_source);
+    temp.write("a.gneiss", dependency_source);
+    let actual = resolver().call(
+        "load-rich",
+        &[
+            entry.to_str().unwrap().into(),
+            temp.0.to_str().unwrap().into(),
+        ],
+    );
+    let Node::C(tag, fields) = actual else {
+        panic!("expected rich diagnostic")
+    };
+    assert_eq!(tag, "RichDiagnostic");
+    assert_eq!(fields[1], Node::S("cyclic module dependency".into()));
+    let start = dependency_source.find("z as z").unwrap();
+    assert_eq!(fields[0], Span::new(1, start, start + 1).canon());
+    let Node::V(notes) = &fields[4] else {
+        panic!("expected notes")
+    };
+    for (file, source, header) in [
+        (0, entry_source, "(module z)"),
+        (1, dependency_source, "(module a)"),
+    ] {
+        let start = source.find(header).unwrap();
+        let expected = Span::new(file, start, start + header.len()).canon();
+        assert!(
+            notes.iter().any(|note| matches!(note, Node::C(name, fields)
+            if name == "SecondarySpan" && fields[0] == expected)),
+            "missing {header}: {notes:?}"
         );
     }
 }

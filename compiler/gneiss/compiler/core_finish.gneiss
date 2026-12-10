@@ -1,10 +1,17 @@
 (module gneiss.compiler.core_finish)
 (import gneiss.compiler.core as core)
+(import gneiss.compiler.module_capability as capability)
 (import gneiss.compiler.prims as prims)
 (import gneiss.compiler.uf as uf)
 (import gneiss.vec as vec)
 (import gneiss.list as list)
-(export relocate-type relocate-body finalize-def deps-def deps-substitution)
+(export
+  relocate-type
+  relocate-body
+  finalize-def
+  deps-def
+  deps-substitution
+  publish-program)
 
 ; Relocation is a single postorder Core pass, performed only when allocator
 ; offsets changed. Dependency schemes are refreshed from the final global map.
@@ -482,3 +489,51 @@
       (core.core-def-body definition)
       (vec.builder-finish builder)
       (core.core-def-span definition))))
+
+; Capabilities survive in inference caches. Only publication erases them, then
+; refreshes exact dependencies against the erased global signatures.
+(define (publish-program declarations schemes program)
+  (let [representations (capability.registry
+                          (vec-map
+                            (fn [entry]
+                              (let [(Pair _ declaration) entry]
+                                declaration))
+                            (str-map-entries declarations)))]
+    (if (int= (vec-len (str-map-entries representations)) 0)
+      program
+      (let [declarations (vec-fold
+                           (fn [out entry]
+                             (let [(Pair id declaration) entry]
+                               (if (capability.opaque? id)
+                                 out
+                                 (str-map-insert
+                                   id
+                                   (capability.erase-declaration
+                                     representations
+                                     declaration)
+                                   out))))
+                           str-map-empty
+                           (str-map-entries declarations))
+            schemes (vec-fold
+                      (fn [out entry]
+                        (let [(Pair id scheme) entry]
+                          (str-map-insert
+                            id
+                            (capability.erase-scheme representations scheme)
+                            out)))
+                      str-map-empty
+                      (str-map-entries schemes))]
+        (core.CoreProgram
+          (vec-map
+            (capability.erase-declaration representations)
+            (vec.filter
+              (fn [declaration]
+                (not (capability.opaque? (core.core-type-decl-id declaration))))
+              (core.core-program-types program)))
+          (vec-map
+            (fn [definition]
+              (deps-def
+                declarations
+                schemes
+                (capability.erase-definition representations definition)))
+            (core.core-program-defs program)))))))

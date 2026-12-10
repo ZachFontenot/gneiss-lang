@@ -1,0 +1,755 @@
+(module gneiss.compiler.module_sig)
+(import gneiss.compiler.ast as ast)
+(import gneiss.span as span)
+(import gneiss.vec as vec)
+(import gneiss.list as list)
+(import gneiss.str as str)
+(export
+  normalize
+  normalize-type
+  normalize-aliases
+  match-signature
+  match-types
+  components
+  check-equation)
+
+(define (fail location message) (Err (span.Diagnostic location message)))
+(define (has name table)
+  (match (str-map-get name table)
+    [None false]
+    [(Some _) true]))
+(define (collect f items)
+  (define (loop index out)
+    (if (int= index (vec-len items))
+      (Ok (vec.builder-finish out))
+      (match (f (vec-get index items))
+        [(Err error) (Err error)]
+        [(Ok value) (loop (+ index 1) (vec.builder-push value out))])))
+  (loop 0 vec.builder-empty))
+(define (variable? name)
+  (and
+    (int> (str-byte-len name) 0)
+    (and
+      (int>= (str-byte-at 0 name) 97)
+      (and (int<= (str-byte-at 0 name) 122) (not (str.contains? "." name))))))
+(define (parameter-map parameters)
+  (vec.fold-indexed
+    (fn [table index name] (str-map-insert name index table))
+    str-map-empty
+    parameters))
+; Type aliases bind only their explicit parameters. No HM generalization occurs.
+(define (check-equation parameters equation)
+  (let [bound (parameter-map parameters)]
+    (define (loop work)
+      (match work
+        [list.Nil (Ok ())]
+        [(list.Cons node rest)
+          (match (ast.type-kind node)
+            [(ast.TypeName name)
+              (if (and (variable? name) (not (has name bound)))
+                (fail (ast.type-span node) "unbound type parameter")
+                (loop rest))]
+            [(ast.TypeApp a b) (loop (list.Cons a (list.Cons b rest)))]
+            [(ast.TypeFun a b) (loop (list.Cons a (list.Cons b rest)))])]))
+    (loop (list.Cons equation list.Nil))))
+(define (type-head node args)
+  (match (ast.type-kind node)
+    [(ast.TypeApp a b) (type-head a (list.Cons b args))]
+    [_ (Pair node (vec.from-list args))]))
+(define (substitute substitutions node)
+  (match (ast.type-kind node)
+    [(ast.TypeName name)
+      (match (str-map-get name substitutions)
+        [None node]
+        [(Some value) value])]
+    [(ast.TypeApp a b)
+      (ast.Type
+        (ast.TypeApp (substitute substitutions a) (substitute substitutions b))
+        (ast.type-span node))]
+    [(ast.TypeFun a b)
+      (ast.Type
+        (ast.TypeFun (substitute substitutions a) (substitute substitutions b))
+        (ast.type-span node))]))
+(define (hidden-component? component)
+  (match (ast.type-component-equation component)
+    [None false]
+    [(Some equation)
+      (let [(Pair head _) (type-head equation list.Nil)]
+        (match (ast.type-kind head)
+          [(ast.TypeName name) (str.starts-with? "$hidden:" name)]
+          [_ false]))]))
+; Work stacks keep alias chains and nested arrows bounded. Cached templates
+; are normalized before argument substitution, so each alias equation is visited
+; once per boundary even when several components share a long dependency chain.
+(define-type NormalizeWork
+  (NormalizeVisit ast.Type)
+  (NormalizeFunction span.Span)
+  (NormalizeApply ast.Type Int span.Span)
+  (NormalizeAlias String ast.TypeComponent [ast.Type]))
+(define (take-types count values output)
+  (if (int= count 0)
+    (Pair (vec.from-list output) values)
+    (match values
+      [(list.Cons value rest)
+        (take-types (- count 1) rest (list.Cons value output))]
+      [_ (panic "signature normalization stack")])))
+(define (instantiate component arguments equation)
+  (if (int= (vec-len arguments) 0)
+    equation
+    (substitute
+      (vec.fold-indexed
+        (fn [table index parameter]
+          (str-map-insert parameter (vec-get index arguments) table))
+        str-map-empty
+        (ast.type-head-params (ast.type-component-head component)))
+      equation)))
+(define (normalize-cached aliases initial-active initial-cache node)
+  (define (loop work values active cache)
+    (match work
+      [list.Nil
+        (match values
+          [(list.Cons value _) (Ok (Pair value cache))]
+          [_ (panic "signature normalization result")])]
+      [(list.Cons job rest)
+        (match job
+          [(NormalizeVisit node)
+            (match (ast.type-kind node)
+              [(ast.TypeFun a b)
+                (loop
+                  (list.Cons
+                    (NormalizeVisit a)
+                    (list.Cons
+                      (NormalizeVisit b)
+                      (list.Cons (NormalizeFunction (ast.type-span node)) rest)))
+                  values
+                  active
+                  cache)]
+              [_
+                (let [(Pair head arguments) (type-head node list.Nil)]
+                  (loop
+                    (vec-fold
+                      (fn [work argument]
+                        (list.Cons (NormalizeVisit argument) work))
+                      (list.Cons
+                        (NormalizeApply
+                          head
+                          (vec-len arguments)
+                          (ast.type-span node))
+                        rest)
+                      (vec.rev arguments))
+                    values
+                    active
+                    cache))])]
+          [(NormalizeFunction location)
+            (match values
+              [(list.Cons b (list.Cons a tail))
+                (loop
+                  rest
+                  (list.Cons (ast.Type (ast.TypeFun a b) location) tail)
+                  active
+                  cache)]
+              [_ (panic "signature normalization function")])]
+          [(NormalizeAlias name component arguments)
+            (match values
+              [(list.Cons equation tail)
+                (loop
+                  rest
+                  (list.Cons (instantiate component arguments equation) tail)
+                  (str-map-remove name active)
+                  (str-map-insert name equation cache))]
+              [_ (panic "signature normalization alias")])]
+          [(NormalizeApply head count location)
+            (let [(Pair arguments tail) (take-types count values list.Nil)]
+              (define (unchanged ignored)
+                (loop
+                  rest
+                  (list.Cons
+                    (vec-fold
+                      (fn [head argument]
+                        (ast.Type (ast.TypeApp head argument) location))
+                      head
+                      arguments)
+                    tail)
+                  active
+                  cache))
+              (match (ast.type-kind head)
+                [(ast.TypeName name)
+                  (match (str-map-get name aliases)
+                    [None (unchanged ())]
+                    [(Some component)
+                      (if (hidden-component? component)
+                        (fail (ast.type-span head) "member is not exposed")
+                        (if (not
+                              (int=
+                                count
+                                (vec-len
+                                  (ast.type-head-params
+                                    (ast.type-component-head component)))))
+                          (fail
+                            (ast.type-span head)
+                            "type constructor arity mismatch")
+                          (match (ast.type-component-equation component)
+                            [None (unchanged ())]
+                            [(Some equation)
+                              (if (has name active)
+                                (fail
+                                  (ast.type-span head)
+                                  "cyclic type equation")
+                                (match (str-map-get name cache)
+                                  [(Some equation)
+                                    (loop
+                                      rest
+                                      (list.Cons
+                                        (instantiate
+                                          component
+                                          arguments
+                                          equation)
+                                        tail)
+                                      active
+                                      cache)]
+                                  [None
+                                    (loop
+                                      (list.Cons
+                                        (NormalizeVisit equation)
+                                        (list.Cons
+                                          (NormalizeAlias
+                                            name
+                                            component
+                                            arguments)
+                                          rest))
+                                      tail
+                                      (str-map-insert name true active)
+                                      cache)]))])))])]
+                [_ (fail (ast.type-span head) "expected type constructor")]))])]))
+  (loop
+    (list.Cons (NormalizeVisit node) list.Nil)
+    list.Nil
+    initial-active
+    initial-cache))
+(define (normalize-type-in aliases active node)
+  (match (normalize-cached aliases active str-map-empty node)
+    [(Err error) (Err error)]
+    [(Ok (Pair value _)) (Ok value)]))
+(define (normalize-type aliases node)
+  (match (normalize-type-in aliases str-map-empty node)
+    [(Err error) (Err error)]
+    [(Ok normalized) (Ok (ast.type-with-span (ast.type-span node) normalized))]))
+(define (normalize-aliases aliases names)
+  (define (loop index cache)
+    (if (int= index (vec-len names))
+      (Ok
+        (vec-fold
+          (fn [aliases entry]
+            (let [(Pair name equation) entry]
+              (match (str-map-get name aliases)
+                [None aliases]
+                [(Some component)
+                  (str-map-insert
+                    name
+                    (ast.type-component-with-equation (Some equation) component)
+                    aliases)])))
+          aliases
+          (str-map-entries cache)))
+      (let [name (vec-get index names)]
+        (match (str-map-get name aliases)
+          [None (loop (+ index 1) cache)]
+          [(Some component)
+            (if (or (has name cache) (hidden-component? component))
+              (loop (+ index 1) cache)
+              (match (ast.type-component-equation component)
+                [None (loop (+ index 1) cache)]
+                [(Some equation)
+                  (match (normalize-cached
+                           aliases
+                           (str-map-insert name true str-map-empty)
+                           cache
+                           equation)
+                    [(Err error) (Err error)]
+                    [(Ok (Pair equation cache))
+                      (loop (+ index 1) (str-map-insert name equation cache))])]))]))))
+  (loop 0 str-map-empty))
+
+(define (join prefix name)
+  (if (str= prefix "")
+    name
+    (str.join "" [prefix "." name])))
+(define (components-in prefix items table)
+  (vec-fold
+    (fn [table item]
+      (match item
+        [(ast.SigType component)
+          (str-map-insert
+            (join
+              prefix
+              (ast.type-head-name (ast.type-component-head component)))
+            component
+            table)]
+        [(ast.SigStruct name signature _)
+          (match (ast.sig-expr-kind signature)
+            [(ast.SigBody nested)
+              (components-in (join prefix name) nested table)]
+            [_ table])]
+        [_ table]))
+    table
+    items))
+(define (components items) (components-in "" items str-map-empty))
+
+; Index the signature once, apply sharing left to right with logarithmic
+; lookup, and rebuild the ordered signature only after all replacements pass.
+(define (replace-components prefix replacements items)
+  (vec-map
+    (fn [item]
+      (match item
+        [(ast.SigType component)
+          (match (str-map-get
+                   (join
+                     prefix
+                     (ast.type-head-name (ast.type-component-head component)))
+                   replacements)
+            [None item]
+            [(Some replacement) (ast.SigType replacement)])]
+        [(ast.SigStruct name signature location)
+          (match (ast.sig-expr-kind signature)
+            [(ast.SigBody nested)
+              (ast.SigStruct
+                name
+                (ast.SigExpr
+                  (ast.SigBody
+                    (replace-components (join prefix name) replacements nested))
+                  (ast.sig-expr-span signature))
+                location)]
+            [_ item])]
+        [_ item]))
+    items))
+(define (refine-many refinements items)
+  (define (loop index table)
+    (if (int= index (vec-len refinements))
+      (Ok (replace-components "" table items))
+      (let [refinement (vec-get index refinements)
+            head (ast.refinement-head refinement)
+            name (ast.type-head-name head)
+            location (ast.type-head-span head)]
+        (match (check-equation
+                 (ast.type-head-params head)
+                 (ast.refinement-equation refinement))
+          [(Err error) (Err error)]
+          [(Ok _)
+            (match (str-map-get name table)
+              [None (fail location "unknown signature type component")]
+              [(Some component)
+                (match (ast.type-component-equation component)
+                  [(Some _)
+                    (fail location "cannot refine manifest type component")]
+                  [None
+                    (if (not
+                          (int=
+                            (vec-len (ast.type-head-params head))
+                            (vec-len
+                              (ast.type-head-params
+                                (ast.type-component-head component)))))
+                      (fail location "type component arity mismatch")
+                      (loop
+                        (+ index 1)
+                        (str-map-insert
+                          name
+                          (ast.TypeComponent
+                            (ast.type-head-with-name
+                              (ast.type-head-name
+                                (ast.type-component-head component))
+                              head)
+                            (Some (ast.refinement-equation refinement))
+                            (ast.type-component-span component))
+                          table)))])])]))))
+  (loop 0 (components items)))
+
+(define (normalize-in environment active signature)
+  (match (ast.sig-expr-kind signature)
+    [(ast.SigPath name)
+      (if (has name active)
+        (fail (ast.sig-expr-span signature) "cyclic module dependency")
+        (match (str-map-get name environment)
+          [None (fail (ast.sig-expr-span signature) "unknown signature")]
+          [(Some target)
+            (normalize-in environment (str-map-insert name true active) target)]))]
+    [(ast.SigBody items)
+      (collect
+        (fn [item]
+          (match item
+            [(ast.SigStruct name nested location)
+              (match (normalize-in environment active nested)
+                [(Err error) (Err error)]
+                [(Ok body)
+                  (Ok
+                    (ast.SigStruct
+                      name
+                      (ast.SigExpr
+                        (ast.SigBody body)
+                        (ast.sig-expr-span nested))
+                      location))])]
+            [(ast.SigType component)
+              (match (ast.type-component-equation component)
+                [None (Ok item)]
+                [(Some equation)
+                  (match (check-equation
+                           (ast.type-head-params
+                             (ast.type-component-head component))
+                           equation)
+                    [(Err error) (Err error)]
+                    [(Ok _) (Ok item)])])]
+            [_ (Ok item)]))
+        items)]
+    [(ast.SigWhere base refinements)
+      (match (normalize-in environment active base)
+        [(Err error) (Err error)]
+        [(Ok items) (refine-many refinements items)])]))
+
+(define (check-members items)
+  (define (loop index names values)
+    (if (int= index (vec-len items))
+      (Ok ())
+      (match (vec-get index items)
+        [(ast.SigType component)
+          (let [head (ast.type-component-head component)
+                name (ast.type-head-name head)]
+            (if (has name names)
+              (fail (ast.type-head-span head) "duplicate signature component")
+              (loop (+ index 1) (str-map-insert name true names) values)))]
+        [(ast.SigValue declaration)
+          (let [name (ast.value-decl-name declaration)]
+            (if (has name values)
+              (fail
+                (ast.value-decl-span declaration)
+                "duplicate signature value")
+              (loop (+ index 1) names (str-map-insert name true values))))]
+        [(ast.SigStruct name _ location)
+          (if (has name names)
+            (fail location "duplicate module name")
+            (loop (+ index 1) (str-map-insert name true names) values))])))
+  (loop 0 str-map-empty str-map-empty))
+; A signature is qualified once at the boundary. Nested checks then share
+; one flat component index instead of rebuilding every descendant subtree.
+(define (scope-parents prefix items parents)
+  (vec-fold
+    (fn [parents item]
+      (match item
+        [(ast.SigStruct name signature _)
+          (match (ast.sig-expr-kind signature)
+            [(ast.SigBody nested)
+              (let [child (join prefix name)]
+                (scope-parents
+                  child
+                  nested
+                  (str-map-insert child prefix parents)))]
+            [_ parents])]
+        [_ parents]))
+    parents
+    items))
+(define (qualified-name prefix parents aliases name)
+  (let [candidate (join prefix name)]
+    (if (has candidate aliases)
+      candidate
+      (match (str-map-get prefix parents)
+        [None name]
+        [(Some parent) (qualified-name parent parents aliases name)]))))
+(define (qualify-type prefix parents aliases node)
+  (match (ast.type-kind node)
+    [(ast.TypeName name)
+      (ast.type-with-kind
+        (ast.TypeName (qualified-name prefix parents aliases name))
+        node)]
+    [(ast.TypeApp a b)
+      (ast.type-with-kind
+        (ast.TypeApp
+          (qualify-type prefix parents aliases a)
+          (qualify-type prefix parents aliases b))
+        node)]
+    [(ast.TypeFun a b)
+      (ast.type-with-kind
+        (ast.TypeFun
+          (qualify-type prefix parents aliases a)
+          (qualify-type prefix parents aliases b))
+        node)]))
+(define (qualify-items prefix parents aliases items)
+  (vec-map
+    (fn [item]
+      (match item
+        [(ast.SigType component)
+          (ast.SigType
+            (ast.type-component-with-equation
+              (match (ast.type-component-equation component)
+                [None None]
+                [(Some equation)
+                  (Some (qualify-type prefix parents aliases equation))])
+              component))]
+        [(ast.SigValue value)
+          (ast.SigValue
+            (ast.value-decl-with-annotation
+              (qualify-type
+                prefix
+                parents
+                aliases
+                (ast.value-decl-annotation value))
+              value))]
+        [(ast.SigStruct name signature location)
+          (match (ast.sig-expr-kind signature)
+            [(ast.SigBody nested)
+              (ast.SigStruct
+                name
+                (ast.SigExpr
+                  (ast.SigBody
+                    (qualify-items (join prefix name) parents aliases nested))
+                  (ast.sig-expr-span signature))
+                location)]
+            [_ item])]))
+    items))
+(define (qualified-items items)
+  (qualify-items
+    ""
+    (scope-parents "" items str-map-empty)
+    (components items)
+    items))
+(define (component-order prefix items output)
+  (vec-fold
+    (fn [output item]
+      (match item
+        [(ast.SigType component)
+          (vec.builder-push
+            (join
+              prefix
+              (ast.type-head-name (ast.type-component-head component)))
+            output)]
+        [(ast.SigStruct name signature _)
+          (match (ast.sig-expr-kind signature)
+            [(ast.SigBody nested)
+              (component-order (join prefix name) nested output)]
+            [_ output])]
+        [_ output]))
+    output
+    items))
+(define (validate-in aliases items)
+  (define (loop index)
+    (if (int= index (vec-len items))
+      (Ok ())
+      (let [result (match (vec-get index items)
+                     [(ast.SigType _) (Ok ())]
+                     [(ast.SigValue value)
+                       (match (normalize-type
+                                aliases
+                                (ast.value-decl-annotation value))
+                         [(Err error) (Err error)]
+                         [(Ok _) (Ok ())])]
+                     [(ast.SigStruct _ signature _)
+                       (match (ast.sig-expr-kind signature)
+                         [(ast.SigBody nested) (validate-in aliases nested)]
+                         [_ (Ok ())])])]
+        (match result
+          [(Err error) (Err error)]
+          [(Ok _) (loop (+ index 1))]))))
+  (loop 0))
+(define (check-member-tree items)
+  (define (loop work)
+    (match work
+      [list.Nil (Ok ())]
+      [(list.Cons items rest)
+        (match (check-members items)
+          [(Err error) (Err error)]
+          [(Ok _)
+            (loop
+              (vec-fold
+                (fn [work item]
+                  (match item
+                    [(ast.SigStruct _ signature _)
+                      (match (ast.sig-expr-kind signature)
+                        [(ast.SigBody nested) (list.Cons nested work)]
+                        [_ work])]
+                    [_ work]))
+                rest
+                (vec.rev items)))])]))
+  (loop (list.Cons items list.Nil)))
+(define (validate items)
+  (match (check-member-tree items)
+    [(Err error) (Err error)]
+    [(Ok _)
+      (let [qualified (qualified-items items)]
+        (match (normalize-aliases
+                 (components qualified)
+                 (vec.builder-finish
+                   (component-order "" qualified vec.builder-empty)))
+          [(Err error) (Err error)]
+          [(Ok aliases)
+            (match (validate-in aliases qualified)
+              [(Err error) (Err error)]
+              [(Ok _) (Ok items)])]))]))
+(define (normalize environment signature)
+  (match (normalize-in environment str-map-empty signature)
+    [(Err error) (Err error)]
+    [(Ok items) (validate items)]))
+
+; Alpha-normalize scheme variables by first occurrence, independent of spelling.
+(define (canonical-type node)
+  (define (loop work variables out)
+    (match work
+      [list.Nil (str.builder-finish out)]
+      [(list.Cons job rest)
+        (match job
+          [(Left text) (loop rest variables (str.builder-push text out))]
+          [(Right node)
+            (match (ast.type-kind node)
+              [(ast.TypeName name)
+                (if (variable? name)
+                  (let [index (match (str-map-get name variables)
+                                [(Some index) index]
+                                [None (str-map-len variables)])]
+                    (loop
+                      rest
+                      (str-map-insert name index variables)
+                      (str.builder-push (str-concat "v" (int->str index)) out)))
+                  (loop
+                    rest
+                    variables
+                    (str.builder-push
+                      (str.join
+                        ""
+                        ["n" (int->str (str-byte-len name)) ":" name])
+                      out)))]
+              [(ast.TypeApp a b)
+                (loop
+                  (list.Cons
+                    (Right a)
+                    (list.Cons
+                      (Left " ")
+                      (list.Cons (Right b) (list.Cons (Left ")") rest))))
+                  variables
+                  (str.builder-push "(" out))]
+              [(ast.TypeFun a b)
+                (loop
+                  (list.Cons
+                    (Right a)
+                    (list.Cons
+                      (Left " ")
+                      (list.Cons (Right b) (list.Cons (Left ")") rest))))
+                  variables
+                  (str.builder-push "(->" out))])])]))
+  (loop (list.Cons (Right node) list.Nil) str-map-empty str.builder-empty))
+(define-type TypeWork
+  (Left String)
+  (Right ast.Type))
+(define (item-name item)
+  (match item
+    [(ast.SigType component)
+      (ast.type-head-name (ast.type-component-head component))]
+    [(ast.SigValue value) (ast.value-decl-name value)]
+    [(ast.SigStruct name _ _) name]))
+(define (same-types aliases a b)
+  (match (normalize-type aliases a)
+    [(Err error) (Err error)]
+    [(Ok a)
+      (match (normalize-type aliases b)
+        [(Err error) (Err error)]
+        [(Ok b) (Ok (str= (canonical-type a) (canonical-type b)))])]))
+(define (equation-parameters component equation)
+  (substitute
+    (vec.fold-indexed
+      (fn [table index name]
+        (str-map-insert
+          name
+          (ast.Type
+            (ast.TypeName (str-concat "@parameter:" (int->str index)))
+            (ast.type-span equation))
+          table))
+      str-map-empty
+      (ast.type-head-params (ast.type-component-head component)))
+    equation))
+(define (match-signature-in aliases implementation requested fallback values?)
+  (let [members (vec-fold
+                  (fn [table item] (str-map-insert (item-name item) item table))
+                  str-map-empty
+                  implementation)]
+    (define (loop index)
+      (if (int= index (vec-len requested))
+        (Ok ())
+        (let [requirement (vec-get index requested)]
+          (if (and
+                (not values?)
+                (match requirement
+                  [(ast.SigValue _) true]
+                  [_ false]))
+            (loop (+ index 1))
+            (match (str-map-get (item-name requirement) members)
+              [None (fail fallback "signature component is missing")]
+              [(Some actual)
+                (match (Pair actual requirement)
+                  [(Pair (ast.SigType actual) (ast.SigType required))
+                    (if (not
+                          (int=
+                            (vec-len
+                              (ast.type-head-params
+                                (ast.type-component-head actual)))
+                            (vec-len
+                              (ast.type-head-params
+                                (ast.type-component-head required)))))
+                      (fail fallback "type component arity mismatch")
+                      (match (ast.type-component-equation required)
+                        [None (loop (+ index 1))]
+                        [(Some expected)
+                          (match (ast.type-component-equation actual)
+                            [None
+                              (fail fallback "manifest type equation mismatch")]
+                            [(Some found)
+                              (match (same-types
+                                       aliases
+                                       (equation-parameters actual found)
+                                       (equation-parameters required expected))
+                                [(Err error) (Err error)]
+                                [(Ok same)
+                                  (if same
+                                    (loop (+ index 1))
+                                    (fail
+                                      fallback
+                                      "manifest type equation mismatch"))])])]))]
+                  [(Pair (ast.SigValue actual) (ast.SigValue required))
+                    (match (same-types
+                             aliases
+                             (ast.value-decl-annotation actual)
+                             (ast.value-decl-annotation required))
+                      [(Err error) (Err error)]
+                      [(Ok same)
+                        (if same
+                          (loop (+ index 1))
+                          (fail
+                            (ast.value-decl-span actual)
+                            "signature value scheme mismatch"))])]
+                  [(Pair
+                     (ast.SigStruct _ actual _)
+                     (ast.SigStruct _ required _))
+                    (match (Pair
+                             (ast.sig-expr-kind actual)
+                             (ast.sig-expr-kind required))
+                      [(Pair (ast.SigBody actual) (ast.SigBody required))
+                        (match (match-signature-in
+                                 aliases
+                                 actual
+                                 required
+                                 fallback
+                                 values?)
+                          [(Err error) (Err error)]
+                          [(Ok _) (loop (+ index 1))])]
+                      [_
+                        (fail fallback "signature structure is not normalized")])]
+                  [_ (fail fallback "signature component namespace mismatch")])])))))
+    (loop 0)))
+
+(define (match-boundary values? implementation requested fallback)
+  (let [implementation (qualified-items implementation)
+        requested (qualified-items requested)]
+    (match (normalize-aliases
+             (components implementation)
+             (vec.builder-finish
+               (component-order "" implementation vec.builder-empty)))
+      [(Err error) (Err error)]
+      [(Ok aliases)
+        (match-signature-in aliases implementation requested fallback values?)])))
+(define (match-signature implementation requested fallback)
+  (match-boundary true implementation requested fallback))
+(define (match-types implementation requested fallback)
+  (match-boundary false implementation requested fallback))

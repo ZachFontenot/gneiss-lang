@@ -950,7 +950,7 @@
 ; Static module syntax is retained independently of ordinary value/type groups.
 (define (component-name s continuation)
   (if (upper (atom-text s))
-    (continuation (atom-text s))
+    (type-name s continuation)
     (error s "expected UpperCase type component name")))
 (define (static-path nested s message continuation)
   (atom

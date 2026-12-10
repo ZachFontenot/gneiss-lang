@@ -847,3 +847,42 @@ above the 0.25s review signal for the same distinct compilation workload describ
 above; parser execution stays below that signal. The final tree preserves the
 starting contents of the protected examples/README and leaves Core, VM, formal,
 conformance tests and fixtures unchanged.
+
+## Static module Slice 2 coverage
+
+`modules_slice2` owns source-level signature, structure, projection, sealing,
+import/export, initialization-order and warm-cache behavior. It shares one real
+self-hosted frontend on a dedicated owner thread; individual requests report
+execution time separately from that shared initialization. One fresh frontend
+comparison deliberately owns the cold/warm equivalence check. These cold compiler
+builds exceed the two-second debug review signal; ordinary module requests remain
+small and do not repeat compiler construction per fixture.
+
+`modules_identity` owns exact canonical path/key bytes, SCC ordering, layout
+propagation, legacy allocation registration and the injected collision seam.
+Its helper-level scaling checks count VM instructions for alias normalization,
+sharing refinements, nested matching and dependency collection: quadrupling input
+size must avoid the
+quadratic growth that repeated subtree scans would introduce. Surface admission
+and execution remain covered through the compiler service, Core verifier and VM
+in `modules_slice2`; the internal seam does not replace that coverage.
+
+The existing bootstrap test owns byte-identical Stage 1 → 2 → 3 output, and the
+Stage 2 tool test owns canonical formatting of every added compiler module.
+Resolver differentials retain Stage 0's empty signature-obligation list while
+checking the unchanged legacy nominal identities and ordinary source behavior.
+
+The serial debug timing audit found 70 cases above two seconds. The new surface
+suite's two owners were shared frontend initialization (2.41 s) and the deliberate
+fresh-service comparison (2.44 s); measured module requests were 1–109 ms. The
+remaining flagged cases retain their compiler graph, bootstrap, CLI, project,
+and live-server coverage. No timing limits or existing assertions were relaxed.
+At 32 versus 128 inputs, the new deterministic counters grew about 4× for alias
+chains, refinements, nested matching, dependency collection, and empty nested
+structure elaboration. The latter used 113,296 versus 453,328 VM instructions.
+
+Final verification passed all 619 tests with default test parallelism, including
+both bootstrap gates and canonical self-formatting, plus
+`cargo clippy --all-targets -- -D warnings`. The 26 source-level Slice 2 tests
+share the frontend; parallel test durations include queue and startup waits, so
+the serial audit above separates those costs from individual module requests.

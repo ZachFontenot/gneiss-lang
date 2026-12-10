@@ -1,0 +1,307 @@
+(module gneiss.compiler.module_rewrite)
+(import gneiss.compiler.ast as ast)
+(import gneiss.compiler.module_sig as signatures)
+(import gneiss.vec as vec)
+(import gneiss.list as list)
+(import gneiss.result as result)
+(import gneiss.str as str)
+(import gneiss.span as span)
+(export rewrite-definition rewrite-type-decl rewrite-expr)
+
+; Global names change only at occurrences which are not shadowed by a local
+; binder. The scope is threaded with the traversal, never recomputed by a
+; free-variable pass over a subtree.
+(define (rename names name)
+  (match (str-map-get name names)
+    [None name]
+    [(Some target) target]))
+(define (reference names locals name)
+  (match (str-map-get name locals)
+    [(Some _) name]
+    [None (rename names name)]))
+(define (exposed name location)
+  (if (str.starts-with? "$hidden:" name)
+    (Err (span.Diagnostic location "member is not exposed"))
+    (Ok name)))
+(define (collect f values)
+  (define (loop index output)
+    (if (int= index (vec-len values))
+      (Ok (vec.builder-finish output))
+      (match (f (vec-get index values))
+        [(Err error) (Err error)]
+        [(Ok value) (loop (+ index 1) (vec.builder-push value output))])))
+  (loop 0 vec.builder-empty))
+(define (optional f value)
+  (match value
+    [None (Ok None)]
+    [(Some value) (result.map Some (f value))]))
+(define (annotation types value)
+  (optional (signatures.normalize-type types) value))
+
+; Pattern rewriting simultaneously gathers binders. Constructor references do
+; not depend on value binders, so both namespaces stay separate.
+(define (pattern names types locals syntax)
+  (let [location (ast.pattern-span syntax)]
+    (match (ast.pattern-kind syntax)
+      [ast.PatWild (Ok (Pair syntax locals))]
+      [(ast.PatLit _) (Ok (Pair syntax locals))]
+      [(ast.PatBind name declared)
+        (result.map
+          (fn [declared]
+            (Pair
+              (ast.Pattern (ast.PatBind name declared) location)
+              (str-map-insert name true locals)))
+          (annotation types declared))]
+      [(ast.PatCtor name arguments)
+        (result.and-then
+          (fn [target]
+            (result.map
+              (fn [answer]
+                (let [(Pair arguments bound) answer]
+                  (Pair
+                    (ast.Pattern (ast.PatCtor target arguments) location)
+                    bound)))
+              (patterns names types locals arguments)))
+          (exposed (rename names name) location))]
+      [(ast.PatOr alternatives)
+        (result.map
+          (fn [answer]
+            (let [(Pair alternatives bound) answer]
+              (Pair (ast.Pattern (ast.PatOr alternatives) location) bound)))
+          (patterns names types locals alternatives))])))
+(define (patterns names types locals syntax)
+  (define (loop index locals output)
+    (if (int= index (vec-len syntax))
+      (Ok (Pair (vec.builder-finish output) locals))
+      (match (pattern names types locals (vec-get index syntax))
+        [(Err error) (Err error)]
+        [(Ok (Pair value locals))
+          (loop (+ index 1) locals (vec.builder-push value output))])))
+  (loop 0 locals vec.builder-empty))
+(define (parameters names types locals syntax)
+  (define (loop index locals output)
+    (if (int= index (vec-len syntax))
+      (Ok (Pair (vec.builder-finish output) locals))
+      (let [parameter (vec-get index syntax)]
+        (result.and-then
+          (fn [declared]
+            (result.and-then
+              (fn [answer]
+                (let [(Pair rewritten locals) answer]
+                  (loop
+                    (+ index 1)
+                    locals
+                    (vec.builder-push
+                      (ast.Param
+                        (ast.param-name parameter)
+                        declared
+                        (ast.param-span parameter)
+                        rewritten)
+                      output))))
+              (match (ast.param-pattern parameter)
+                [None
+                  (Ok
+                    (Pair
+                      None
+                      (str-map-insert (ast.param-name parameter) true locals)))]
+                [(Some syntax)
+                  (result.map
+                    (fn [answer]
+                      (let [(Pair syntax locals) answer]
+                        (Pair (Some syntax) locals)))
+                    (pattern names types locals syntax))])))
+          (annotation types (ast.param-annotation parameter))))))
+  (loop 0 locals vec.builder-empty))
+(define (definition names types locals global? syntax)
+  (result.and-then
+    (fn [declared]
+      (result.map
+        (fn [value]
+          (ast.Definition
+            (if global?
+              (rename names (ast.definition-name syntax))
+              (ast.definition-name syntax))
+            declared
+            value
+            (ast.definition-span syntax)
+            (ast.definition-decl-span syntax)))
+        (expression names types locals (ast.definition-value syntax))))
+    (annotation types (ast.definition-annotation syntax))))
+(define (body names types locals syntax)
+  (let [locals (vec-fold
+                 (fn [locals syntax]
+                   (str-map-insert (ast.definition-name syntax) true locals))
+                 locals
+                 (ast.body-defs syntax))]
+    (result.and-then
+      (fn [definitions]
+        (result.map
+          (fn [expressions]
+            (ast.Body definitions expressions (ast.body-span syntax)))
+          (collect (expression names types locals) (ast.body-exprs syntax))))
+      (collect (definition names types locals false) (ast.body-defs syntax)))))
+(define (clause names types locals syntax)
+  (result.and-then
+    (fn [answer]
+      (let [(Pair syntax-pattern locals) answer]
+        (result.and-then
+          (fn [contents]
+            (result.map
+              (fn [guard]
+                (ast.Clause
+                  syntax-pattern
+                  contents
+                  (ast.clause-span syntax)
+                  guard))
+              (optional
+                (expression names types locals)
+                (ast.clause-guard syntax))))
+          (body names types locals (ast.clause-body syntax)))))
+    (pattern names types locals (ast.clause-pattern syntax))))
+(define (fn-clause names types locals syntax)
+  (result.and-then
+    (fn [answer]
+      (let [(Pair syntax-patterns locals) answer]
+        (result.and-then
+          (fn [contents]
+            (result.map
+              (fn [guard]
+                (ast.FnClause
+                  syntax-patterns
+                  contents
+                  (ast.fn-clause-span syntax)
+                  guard))
+              (optional
+                (expression names types locals)
+                (ast.fn-clause-guard syntax))))
+          (body names types locals (ast.fn-clause-body syntax)))))
+    (patterns names types locals (ast.fn-clause-patterns syntax))))
+(define (bindings names types locals syntax contents)
+  (define (loop index locals output)
+    (if (int= index (vec-len syntax))
+      (result.map
+        (fn [contents] (ast.ExprLet (vec.builder-finish output) contents))
+        (body names types locals contents))
+      (let [(Pair syntax-pattern syntax-value) (vec-get index syntax)]
+        (result.and-then
+          (fn [value]
+            (result.and-then
+              (fn [answer]
+                (let [(Pair rewritten locals) answer]
+                  (loop
+                    (+ index 1)
+                    locals
+                    (vec.builder-push (Pair rewritten value) output))))
+              (pattern names types locals syntax-pattern)))
+          (expression names types locals syntax-value)))))
+  (loop 0 locals vec.builder-empty))
+
+; Application spines are the common deep AST shape; preserve every application
+; span while walking the spine iteratively rather than growing the VM stack.
+(define (application names types locals syntax)
+  (define (unroll syntax arguments)
+    (match (ast.expr-kind syntax)
+      [(ast.ExprApp function argument)
+        (unroll
+          function
+          (list.Cons (Pair argument (ast.expr-span syntax)) arguments))]
+      [_ (Pair syntax arguments)]))
+  (define (rebuild value remaining)
+    (match remaining
+      [list.Nil (Ok value)]
+      [(list.Cons (Pair syntax location) rest)
+        (result.and-then
+          (fn [argument]
+            (rebuild (ast.Expr (ast.ExprApp value argument) location) rest))
+          (expression names types locals syntax))]))
+  (let [(Pair head arguments) (unroll syntax list.Nil)]
+    (result.and-then
+      (fn [head] (rebuild head arguments))
+      (expression names types locals head))))
+(define (expression names types locals syntax)
+  (let [location (ast.expr-span syntax)]
+    (result.map
+      (fn [kind] (ast.Expr kind location))
+      (match (ast.expr-kind syntax)
+        [(ast.ExprOrigin origins inner)
+          (result.map
+            (ast.ExprOrigin origins)
+            (expression names types locals inner))]
+        [(ast.ExprLit literal) (Ok (ast.ExprLit literal))]
+        [(ast.ExprVar name)
+          (result.map
+            ast.ExprVar
+            (exposed (reference names locals name) location))]
+        [(ast.ExprVec values)
+          (result.map
+            ast.ExprVec
+            (collect (expression names types locals) values))]
+        [(ast.ExprFn syntax-parameters contents)
+          (result.and-then
+            (fn [answer]
+              (let [(Pair parameters locals) answer]
+                (result.map
+                  (ast.ExprFn parameters)
+                  (body names types locals contents))))
+            (parameters names types locals syntax-parameters))]
+        [(ast.ExprMatchFn clauses)
+          (result.map
+            ast.ExprMatchFn
+            (collect (fn-clause names types locals) clauses))]
+        [(ast.ExprApp _ _)
+          (result.map ast.expr-kind (application names types locals syntax))]
+        [(ast.ExprLet syntax-bindings contents)
+          (bindings names types locals syntax-bindings contents)]
+        [(ast.ExprIf condition yes no)
+          (result.and-then
+            (fn [condition]
+              (result.and-then
+                (fn [yes]
+                  (result.map
+                    (ast.ExprIf condition yes)
+                    (expression names types locals no)))
+                (expression names types locals yes)))
+            (expression names types locals condition))]
+        [(ast.ExprMatch scrutinee clauses)
+          (result.and-then
+            (fn [scrutinee]
+              (result.map
+                (ast.ExprMatch scrutinee)
+                (collect (clause names types locals) clauses)))
+            (expression names types locals scrutinee))]
+        [(ast.ExprPipeline stages)
+          (result.map
+            ast.ExprPipeline
+            (collect (expression names types locals) stages))]
+        [(ast.ExprAscribe value declared)
+          (result.and-then
+            (fn [value]
+              (result.map
+                (ast.ExprAscribe value)
+                (signatures.normalize-type types declared)))
+            (expression names types locals value))]))))
+(define (rewrite-definition names types syntax)
+  (definition names types str-map-empty true syntax))
+(define (rewrite-expr names types syntax)
+  (expression names types str-map-empty syntax))
+(define (rewrite-type-decl names types syntax)
+  (result.map
+    (fn [constructors]
+      (ast.TypeDecl
+        (rename names (ast.type-decl-name syntax))
+        (ast.type-decl-params syntax)
+        constructors
+        (ast.type-decl-record-fields syntax)
+        (ast.type-decl-span syntax)))
+    (collect
+      (fn [constructor]
+        (result.map
+          (fn [fields]
+            (ast.CtorDecl
+              (rename names (ast.ctor-decl-name constructor))
+              fields
+              (ast.ctor-decl-span constructor)))
+          (collect
+            (signatures.normalize-type types)
+            (ast.ctor-decl-fields constructor))))
+      (ast.type-decl-ctors syntax))))

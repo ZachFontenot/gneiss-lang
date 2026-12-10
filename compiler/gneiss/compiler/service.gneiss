@@ -3,6 +3,7 @@
 (import gneiss.compiler.expand as expand)
 (import gneiss.compiler.syntax as syntax)
 (import gneiss.compiler.core as core)
+(import gneiss.compiler.module_capability as capability)
 (import gneiss.compiler.diag as diag)
 (import gneiss.compiler.parser as parser)
 (import gneiss.compiler.resolve as resolve)
@@ -61,6 +62,7 @@
 (define (value-doc value)
   (match value
     [(resolve.ValGlobal id) (sexp.tag "global" [(sexp.string id)])]
+    [(resolve.ValView id _) (sexp.tag "global" [(sexp.string id)])]
     [(resolve.ValPrim name) (sexp.tag "prim" [(sexp.string name)])]
     [(resolve.ValCtor (core.CtorId id tag))
       (sexp.tag "ctor" [(sexp.string id) (sexp.number tag)])]))
@@ -483,9 +485,16 @@
                                                "types"
                                                [(pairs
                                                   type-entry-doc
-                                                  (public-scope-entries
-                                                    (resolve.resolved-module-types
-                                                      scope)))])
+                                                  (vec.filter
+                                                    (fn [entry]
+                                                      (let [(Pair _ ty) entry]
+                                                        (not
+                                                          (capability.opaque?
+                                                            (resolve.type-entry-id
+                                                              ty)))))
+                                                    (public-scope-entries
+                                                      (resolve.resolved-module-types
+                                                        scope))))])
                                              (sexp.tag
                                                "exports"
                                                [(strings exports)])
@@ -924,7 +933,8 @@
                                                         (resolve.resolved-program-origins
                                                           resolved)
                                                         (resolve.resolved-program-macros
-                                                          resolved))]
+                                                          resolved)
+                                                        [])]
                                           (match (result.map-err
                                                    (fn [error]
                                                      (diag.with-origins

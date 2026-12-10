@@ -2,6 +2,8 @@
 (import gneiss.compiler.suggest as suggest)
 (import gneiss.compiler.type_format as type_format)
 (import gneiss.compiler.core_finish as core_finish)
+(import gneiss.compiler.module_capability as capability)
+(import gneiss.compiler.module_checks as module-checks)
 (import gneiss.compiler.ast as ast)
 (import gneiss.compiler.syntax as syntax)
 (import gneiss.compiler.core as core)
@@ -28,6 +30,7 @@
 (define-type Target
   (TargetLocal Int)
   (TargetGlobal String)
+  (TargetView String [Int])
   (TargetCtor core.CtorId)
   (TargetPrim String))
 (define-record Binding
@@ -243,14 +246,18 @@
       [(Pair (core.TyVar _) _) (Err (conflict "rigid" a b state))]
       [(Pair _ (core.TyVar _)) (Err (conflict "rigid" b a state))]
       [_
-        (let [(Pair a store) (uf.apply-type (state-store state) left)
+        (let [abstract? (or (capability.contains? a) (capability.contains? b))
+              (Pair a store) (uf.apply-type (state-store state) left)
               (Pair b _) (uf.apply-type store right)
               (Pair expected actual) (type_format.describe-pair-named
                                        a
                                        b
                                        (state-types state)
                                        (state-annotation-names state))]
-          (Err (type_format.mismatch-diagnostic sp expected actual context)))]))
+          (Err
+            (if abstract?
+              (diag.diagnostic sp "abstract type equation is not exposed")
+              (type_format.mismatch-diagnostic sp expected actual context))))]))
   (define (bind-variable id ty rest state)
     (let [(Pair occurs store) (uf.occurs? id ty (state-store state))
           state (state-with-store store state)]
@@ -329,6 +336,11 @@
             (match (binding-target binding)
               [(TargetLocal id) (core.Local id args sp)]
               [(TargetGlobal id) (core.Global id args sp)]
+              [(TargetView id indices)
+                (core.Global
+                  id
+                  (vec-map (fn [index] (vec-get index args)) indices)
+                  sp)]
               [(TargetCtor id) (core.Ctor id args sp)]
               [(TargetPrim op) (core.Prim op args sp)])
             ty))))))
@@ -945,7 +957,16 @@
               (fn [answer]
                 (let [(Pair value inferred) answer]
                   (then
-                    (at-expression value-syntax (unify annotated inferred sp))
+                    (at-expression
+                      value-syntax
+                      (unify
+                        annotated
+                        inferred
+                        (if (or
+                              (capability.contains? annotated)
+                              (capability.contains? inferred))
+                          (ast.expr-span value-syntax)
+                          sp)))
                     (fn [_] (pure (Pair value annotated)))))))))]
       [(ast.ExprLet bindings contents)
         (let-bindings bindings 0 contents env scope)]
@@ -1587,7 +1608,73 @@
         (fn [ty field] (core.TyFun field ty))
         (core.TyAdt (core.ctor-id-ty id) (vec-map core.TyVar vars))
         (vec.rev (core.core-ctor-decl-fields ctor))))))
-(define (module-env source known types declarations)
+(define (known-capabilities schemes)
+  (vec-fold
+    (fn [out entry]
+      (let [(Pair id scheme) entry]
+        (str-map-insert
+          id
+          (capability.type-capabilities (core.type-scheme-body scheme))
+          out)))
+    str-map-empty
+    (str-map-entries schemes)))
+(define (source-capabilities modules schemes)
+  (vec-fold
+    (fn [out source]
+      (vec-fold
+        (fn [out definition]
+          (match (ast.definition-annotation definition)
+            [None out]
+            [(Some annotation)
+              (str-map-insert
+                (str.join
+                  ""
+                  [(resolve.resolved-module-name source)
+                    "."
+                    (ast.definition-name definition)])
+                (capability.annotation-capabilities annotation)
+                out)]))
+        out
+        (resolve.resolved-module-defs source)))
+    (known-capabilities schemes)
+    modules))
+(define (check-capabilities checks initial)
+  (vec-fold
+    (fn [out check]
+      (str-map-insert
+        (module-checks.check-target check)
+        (capability.type-capabilities
+          (core.type-scheme-body (module-checks.check-required check)))
+        out))
+    initial
+    checks))
+(define (view-schemes modules)
+  (vec-fold
+    (fn [out source]
+      (vec-fold
+        (fn [out entry]
+          (let [(Pair name value) entry]
+            (match value
+              [(resolve.ValView _ scheme) (str-map-insert name scheme out)]
+              [_ out])))
+        out
+        (str-map-entries (resolve.resolved-module-values source))))
+    str-map-empty
+    modules))
+(define (schemes-with-views aliases known)
+  (vec-fold
+    (fn [out entry]
+      (let [(Pair name scheme) entry]
+        (str-map-insert name scheme out)))
+    known
+    (str-map-entries aliases)))
+(define (module-env
+          source
+          known
+          types
+          declarations
+          representations
+          target-capabilities)
   (Env
     (vec-fold
       (fn [bindings entry]
@@ -1604,6 +1691,31 @@
                       scheme
                       (str-map-get id declarations))
                     bindings)])]
+            [(resolve.ValView id scheme)
+              (str-map-insert
+                name
+                (Binding
+                  (TargetView
+                    id
+                    (let [indices (vec.fold-indexed
+                                    (fn [out index variable]
+                                      (int-map-insert variable index out))
+                                    int-map-empty
+                                    (core.type-scheme-vars scheme))]
+                      (vec-map
+                        (fn [variable]
+                          (match (int-map-get variable indices)
+                            [(Some index) index]
+                            [None (panic "view variable is not quantified")]))
+                        (capability.runtime-variables
+                          representations
+                          (option.unwrap-or
+                            str-map-empty
+                            (str-map-get id target-capabilities))
+                          scheme))))
+                  scheme
+                  (str-map-get id declarations))
+                bindings)]
             [(resolve.ValCtor id)
               (str-map-insert
                 name
@@ -1665,7 +1777,13 @@
                 str-map-empty
                 type-decls)
         source (resolve.ResolvedModule owner [] values type-names)
-        env (module-env source globals types str-map-empty)
+        env (module-env
+              source
+              globals
+              types
+              str-map-empty
+              (capability.registry type-decls)
+              (known-capabilities globals))
         next-ty (initial-next-ty globals type-decls)]
     (PreparedInfer owner types type-names env globals next-ty)))
 (decl
@@ -1749,11 +1867,14 @@
                                         (group-items group)))
                                     (Pair known vec.builder-empty)
                                     groups)]
-          (core.CoreProgram
-            []
-            (vec-map
-              (core_finish.deps-def types known)
-              (vec.builder-finish output)))))
+          (core_finish.publish-program
+            types
+            known
+            (core.CoreProgram
+              []
+              (vec-map
+                (core_finish.deps-def types known)
+                (vec.builder-finish output))))))
       (definitions [eval-def] env str-map-empty (Some owner) false state))))
 (decl
   infer-with-globals
@@ -1834,7 +1955,13 @@
                     types))
                 str-map-empty
                 (resolve.resolved-program-types program))
+        representations (capability.registry
+                          (resolve.resolved-program-types program))
         modules (resolve.resolved-program-modules program)
+        target-capabilities (check-capabilities
+                              (resolve.resolved-program-checks program)
+                              (source-capabilities modules globals))
+        validation-aliases (view-schemes modules)
         declarations (vec-fold
                        (fn [declarations source]
                          (vec-fold
@@ -1869,14 +1996,22 @@
                                out)))
                          str-map-empty
                          (str-map-entries compiled))]
-          (Ok
-            (Pair
-              (core.CoreProgram
-                (resolve.resolved-program-types program)
-                (vec-map
-                  (refresh-dependency-schemes known)
-                  (vec.builder-finish output)))
-              compiled)))
+          (result.and-then
+            (fn [_]
+              (Ok
+                (Pair
+                  (core_finish.publish-program
+                    types
+                    known
+                    (core.CoreProgram
+                      (resolve.resolved-program-types program)
+                      (vec-map
+                        (refresh-dependency-schemes known)
+                        (vec.builder-finish output))))
+                  compiled)))
+            (module-checks.validate
+              (resolve.resolved-program-checks program)
+              (schemes-with-views validation-aliases known))))
         (let [source (vec-get index modules)
               name (resolve.resolved-module-name source)
               first-ty (uf.uf-next-ty (state-store state))
@@ -1905,7 +2040,13 @@
             [None
               (match (definitions
                        (resolve.resolved-module-defs source)
-                       (module-env source known types declarations)
+                       (module-env
+                         source
+                         known
+                         types
+                         declarations
+                         representations
+                         target-capabilities)
                        str-map-empty
                        (Some name)
                        (str= name (resolve.resolved-program-entry program))

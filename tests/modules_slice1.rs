@@ -93,7 +93,7 @@ fn harness() -> &'static Harness {
 (import gneiss.reader as reader)
 (import gneiss.vec as vec)
 (define (parse source) (p.parse 37 source))
-(define (resolve source) (let [(Pair _ result) (r.resolve-source source)] result))
+(define (resolve source) (let [(Pair _ result) (r.resolve-source source)] (match result [(Ok _) (Ok ())] [(Err error) (Err error)])))
 (define (expanded source)
   (match (reader.read 37 source)
     [(Err error) (panic "reader")]
@@ -343,11 +343,11 @@ fn module_parse_errors_report_reasons_and_exact_offending_spans() {
 }
 #[test]
 fn module_forms_reach_explicit_resolution_boundary() {
-    for form in [
-        "(define-sig S)",
-        "(define-struct M)",
-        "(define-functor (F [K : S]))",
-    ] {
+    for form in ["(define-sig S)", "(define-struct M)"] {
+        run("resolve", &format!("(module test)\n{form}")).fields("Ok");
+    }
+    {
+        let form = "(define-functor (F [K : S]))";
         let source = format!("(module test)\n{form}");
         let result = run("resolve", &source);
         let diagnostic = result.fields("Err")[0].fields("Diagnostic");
@@ -358,7 +358,7 @@ fn module_forms_reach_explicit_resolution_boundary() {
         assert_eq!(diagnostic[0], expected);
         assert_eq!(
             diagnostic[1],
-            Node::S("static module elaboration is not implemented yet".into())
+            Node::S("static functors are not implemented yet".into())
         );
     }
 }

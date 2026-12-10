@@ -1,0 +1,203 @@
+(module gneiss.compiler.module_capability)
+(import gneiss.compiler.core as core)
+(import gneiss.compiler.ast as ast)
+(import gneiss.vec as vec)
+(import gneiss.list as list)
+(import gneiss.str as str)
+(export
+  opaque?
+  contains?
+  registry
+  erase-type
+  erase-scheme
+  runtime-variables
+  annotation-capabilities
+  type-capabilities
+  erase-definition
+  erase-declaration)
+
+; These names are elaborator capabilities, never nominal Core identities.
+; A private metadata declaration stores its first-order representation template
+; in one inaccessible field. Publication strips the metadata after checking.
+(define (opaque? id) (str.starts-with? "$opaque:" id))
+(define (contains? ty)
+  (define (loop work)
+    (match work
+      [list.Nil false]
+      [(list.Cons ty rest)
+        (match ty
+          [(core.TyAdt id arguments)
+            (if (opaque? id)
+              true
+              (loop (vec-fold (fn [out ty] (list.Cons ty out)) rest arguments)))]
+          [(core.TyFun argument result)
+            (loop (list.Cons argument (list.Cons result rest)))]
+          [(core.TyVec element) (loop (list.Cons element rest))]
+          [(core.TyIntMap element) (loop (list.Cons element rest))]
+          [(core.TyStrMap element) (loop (list.Cons element rest))]
+          [_ (loop rest)])]))
+  (loop (list.Cons ty list.Nil)))
+(define (registry declarations)
+  (vec-fold
+    (fn [representations declaration]
+      (let [id (core.core-type-decl-id declaration)]
+        (if (opaque? id)
+          (str-map-insert
+            id
+            (core.TypeScheme
+              (core.core-type-decl-params declaration)
+              (vec-get
+                0
+                (core.core-ctor-decl-fields
+                  (vec-get 0 (core.core-type-decl-ctors declaration)))))
+            representations)
+          representations)))
+    str-map-empty
+    declarations))
+(define (option-preserved? id preserved)
+  (match (str-map-get id preserved)
+    [(Some _) true]
+    [None false]))
+(define (erase-type-preserving representations preserved ty)
+  (match ty
+    [(core.TyAdt id arguments)
+      (let [arguments (vec-map
+                        (erase-type-preserving representations preserved)
+                        arguments)]
+        (match (if (option-preserved? id preserved)
+                 None
+                 (str-map-get id representations))
+          [None (core.TyAdt id arguments)]
+          [(Some representation)
+            (let [substitution (vec.fold-indexed
+                                 (fn [sub index variable]
+                                   (int-map-insert
+                                     variable
+                                     (vec-get index arguments)
+                                     sub))
+                                 int-map-empty
+                                 (core.type-scheme-vars representation))]
+              (erase-type-preserving
+                representations
+                preserved
+                (core.substitute
+                  substitution
+                  (core.type-scheme-body representation))))]))]
+    [(core.TyFun argument result)
+      (core.TyFun
+        (erase-type-preserving representations preserved argument)
+        (erase-type-preserving representations preserved result))]
+    [(core.TyVec element)
+      (core.TyVec (erase-type-preserving representations preserved element))]
+    [(core.TyIntMap element)
+      (core.TyIntMap (erase-type-preserving representations preserved element))]
+    [(core.TyStrMap element)
+      (core.TyStrMap (erase-type-preserving representations preserved element))]
+    [_ ty]))
+(define (erase-type representations ty)
+  (erase-type-preserving representations str-map-empty ty))
+(define (erase-scheme representations scheme)
+  (core.TypeScheme
+    (core.type-scheme-vars scheme)
+    (erase-type representations (core.type-scheme-body scheme))))
+(define (erase-definition representations definition)
+  (core.CoreDef
+    (core.core-def-id definition)
+    (erase-scheme representations (core.core-def-scheme definition))
+    (core.map-expr-types
+      (erase-type representations)
+      (core.core-def-body definition))
+    []
+    (core.core-def-span definition)))
+(define (erase-declaration representations declaration)
+  (core.core-type-decl-with-ctors
+    (vec-map
+      (fn [constructor]
+        (core.core-ctor-decl-with-fields
+          (vec-map
+            (erase-type representations)
+            (core.core-ctor-decl-fields constructor))
+          constructor))
+      (core.core-type-decl-ctors declaration))
+    declaration))
+
+; Quantifier order is an emission detail, not alpha-equivalence. Alias expansion
+; can permute first occurrences (T a b = Pair b a). Keep the public static body,
+; but instantiate in the order of the implementation's erased declaration.
+(define (runtime-variables representations preserved scheme)
+  (define (loop work seen output)
+    (match work
+      [list.Nil (vec.builder-finish output)]
+      [(list.Cons ty rest)
+        (match ty
+          [(core.TyVar variable)
+            (match (int-map-get variable seen)
+              [(Some _) (loop rest seen output)]
+              [None
+                (loop
+                  rest
+                  (int-map-insert variable true seen)
+                  (vec.builder-push variable output))])]
+          [(core.TyAdt _ arguments)
+            (loop
+              (vec-fold
+                (fn [out ty] (list.Cons ty out))
+                rest
+                (vec.rev arguments))
+              seen
+              output)]
+          [(core.TyFun argument result)
+            (loop (list.Cons argument (list.Cons result rest)) seen output)]
+          [(core.TyVec element) (loop (list.Cons element rest) seen output)]
+          [(core.TyIntMap element) (loop (list.Cons element rest) seen output)]
+          [(core.TyStrMap element) (loop (list.Cons element rest) seen output)]
+          [_ (loop rest seen output)])]))
+  (loop
+    (list.Cons
+      (erase-type-preserving
+        representations
+        preserved
+        (core.type-scheme-body scheme))
+      list.Nil)
+    int-map-empty
+    vec.builder-empty))
+
+; The actual target's annotation can already contain opaque components from
+; another view. Those components are retained when determining its quantifier
+; order; only newly hidden equations are expanded.
+(define (annotation-capabilities annotation)
+  (define (loop work found)
+    (match work
+      [list.Nil found]
+      [(list.Cons ty rest)
+        (match (ast.type-kind ty)
+          [(ast.TypeName name)
+            (loop
+              rest
+              (if (opaque? name)
+                (str-map-insert name true found)
+                found))]
+          [(ast.TypeFun left right)
+            (loop (list.Cons left (list.Cons right rest)) found)]
+          [(ast.TypeApp left right)
+            (loop (list.Cons left (list.Cons right rest)) found)])]))
+  (loop (list.Cons annotation list.Nil) str-map-empty))
+(define (type-capabilities ty)
+  (define (loop work found)
+    (match work
+      [list.Nil found]
+      [(list.Cons ty rest)
+        (match ty
+          [(core.TyAdt id arguments)
+            (loop
+              (vec-fold (fn [out ty] (list.Cons ty out)) rest arguments)
+              (if (opaque? id)
+                (str-map-insert id true found)
+                found))]
+          [(core.TyFun argument result)
+            (loop (list.Cons argument (list.Cons result rest)) found)]
+          [(core.TyVec element) (loop (list.Cons element rest) found)]
+          [(core.TyIntMap element) (loop (list.Cons element rest) found)]
+          [(core.TyStrMap element) (loop (list.Cons element rest) found)]
+          [_ (loop rest found)])]))
+  (loop (list.Cons ty list.Nil) str-map-empty))

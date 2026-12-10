@@ -1,0 +1,201 @@
+(module gneiss.compiler.module_interfaces)
+(import gneiss.compiler.ast as ast)
+(import gneiss.compiler.core as core)
+(import gneiss.compiler.modules as modules)
+(import gneiss.compiler.module_checks as module-checks)
+(import gneiss.compiler.scc as graph)
+(import gneiss.span as span)
+(import gneiss.vec as vec)
+(import gneiss.list as list)
+(import gneiss.str as str)
+(import gneiss.result as result)
+(export Interface capabilities checks lexical-types)
+
+; Resolver-owned entries and references remain abstract here. Constructor and
+; type-resolution callbacks keep this interface adapter acyclic and share the
+; ordinary resolver's existing type parser.
+(define-record (Interface t v)
+  [types : StrMap t]
+  [values : StrMap v]
+  [declarations : [core.CoreTypeDecl]])
+(define (has name table)
+  (match (str-map-get name table)
+    [None false]
+    [(Some _) true]))
+(define (get name table)
+  (match (str-map-get name table)
+    [(Some value) value]
+    [None (panic (str-concat "missing interface key " name))]))
+(define (fail location message) (Err (span.Diagnostic location message)))
+(define (collect f values)
+  (define (loop index output)
+    (if (int= index (vec-len values))
+      (Ok (vec.builder-finish output))
+      (match (f (vec-get index values))
+        [(Err error) (Err error)]
+        [(Ok value) (loop (+ index 1) (vec.builder-push value output))])))
+  (loop 0 vec.builder-empty))
+(define (target-name target)
+  (if (str.starts-with? "$scope:" target)
+    (str-slice-bytes 7 (str-byte-len target) target)
+    target))
+(define (interface-variables annotation)
+  (define (loop work names next)
+    (match work
+      [list.Nil names]
+      [(list.Cons node rest)
+        (match (ast.type-kind node)
+          [(ast.TypeName name)
+            (if (and
+                  (int> (str-byte-len name) 0)
+                  (and
+                    (int>= (str-byte-at 0 name) 97)
+                    (and
+                      (int<= (str-byte-at 0 name) 122)
+                      (not (str.contains-char? #\. name)))))
+              (if (has name names)
+                (loop rest names next)
+                (loop rest (str-map-insert name next names) (+ next 1)))
+              (loop rest names next))]
+          [(ast.TypeApp left right)
+            (loop (list.Cons left (list.Cons right rest)) names next)]
+          [(ast.TypeFun left right)
+            (loop (list.Cons left (list.Cons right rest)) names next)])]))
+  (loop (list.Cons annotation list.Nil) str-map-empty 0))
+(define (capabilities
+          make-type-entry
+          make-view
+          resolve-type
+          environment
+          initial-types
+          initial-values)
+  (let [(Pair representations schemes) (modules.capabilities environment)
+        names (vec-fold
+                (fn [out entry]
+                  (let [(Pair name component) entry]
+                    (str-map-insert
+                      name
+                      (make-type-entry
+                        name
+                        (vec-len
+                          (ast.type-head-params
+                            (ast.type-component-head component))))
+                      out)))
+                initial-types
+                (str-map-entries representations))]
+    (result.and-then
+      (fn [metadata]
+        (result.map
+          (fn [bindings]
+            (Interface
+              names
+              (vec-fold
+                (fn [out entry]
+                  (let [(Pair name value) entry]
+                    (str-map-insert name value out)))
+                initial-values
+                bindings)
+              metadata))
+          (collect
+            (fn [entry]
+              (let [(Pair name (Pair target annotation)) entry
+                    vars (interface-variables annotation)]
+                (result.map
+                  (fn [ty]
+                    (Pair
+                      name
+                      (make-view
+                        (target-name target)
+                        (core.TypeScheme
+                          (vec.range 0 (vec-len (str-map-entries vars)))
+                          ty))))
+                  (resolve-type annotation names vars))))
+            (str-map-entries schemes))))
+      (collect
+        (fn [entry]
+          (let [(Pair name component) entry
+                parameters (ast.type-head-params
+                             (ast.type-component-head component))
+                location (ast.type-component-span component)]
+            (match (ast.type-component-equation component)
+              [None (fail location "missing opaque representation")]
+              [(Some equation)
+                (result.map
+                  (fn [representation]
+                    (core.CoreTypeDecl
+                      name
+                      name
+                      (vec.range 0 (vec-len parameters))
+                      [(core.CoreCtorDecl
+                         (core.CtorId name 0)
+                         "$erasure"
+                         [representation])]
+                      location))
+                  (resolve-type equation names (graph.indexed parameters)))])))
+        (str-map-entries representations)))))
+(define (checks resolve-type environment names)
+  (result.map
+    (fn [checks]
+      (vec-fold
+        (fn [out entry]
+          (let [(Pair key value) entry]
+            (str-map-insert key value out)))
+        str-map-empty
+        checks))
+    (collect
+      (fn [entry]
+        (let [(Pair key check) entry
+              annotation (modules.ast-check-required check)
+              vars (interface-variables annotation)]
+          (result.map
+            (fn [required]
+              (Pair
+                key
+                (module-checks.Check
+                  (target-name (modules.ast-check-target check))
+                  (core.TypeScheme
+                    (vec.range 0 (vec-len (str-map-entries vars)))
+                    required)
+                  (modules.ast-check-implementation-span check)
+                  (modules.ast-check-requirement-span check))))
+            (resolve-type annotation names vars))))
+      (str-map-entries (modules.checks environment)))))
+(define (lexical-types arity source imported-types imported-names)
+  (define (alias name arity location)
+    (let [parameters (vec-map
+                       (fn [index] (str-concat "p" (int->str index)))
+                       (vec.range 0 arity))]
+      (ast.TypeComponent
+        (ast.TypeHead name parameters location)
+        (Some
+          (vec-fold
+            (fn [out parameter]
+              (ast.Type
+                (ast.TypeApp out (ast.Type (ast.TypeName parameter) location))
+                location))
+            (ast.Type
+              (ast.TypeName
+                (str.join "" ["$scope:" (ast.module-name source) "." name]))
+              location)
+            parameters))
+        location)))
+  (vec-fold
+    (fn [out declaration]
+      (str-map-insert
+        (ast.type-decl-name declaration)
+        (alias
+          (ast.type-decl-name declaration)
+          (vec-len (ast.type-decl-params declaration))
+          (ast.type-decl-span declaration))
+        out))
+    (vec-fold
+      (fn [out entry]
+        (let [(Pair name _) entry
+              ty (get name imported-types)]
+          (str-map-insert
+            name
+            (alias name (arity ty) (ast.module-span source))
+            out)))
+      str-map-empty
+      (str-map-entries imported-names))
+    (ast.module-types source)))

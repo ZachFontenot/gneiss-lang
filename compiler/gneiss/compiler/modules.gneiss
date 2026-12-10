@@ -1,0 +1,2299 @@
+(module gneiss.compiler.modules)
+(import gneiss.compiler.ast as ast)
+(import gneiss.compiler.module_sig as signatures)
+(import gneiss.compiler.module_rewrite as rewrite)
+(import gneiss.compiler.module_identity as identity)
+(import gneiss.compiler.records as records)
+(import gneiss.span as span)
+(import gneiss.str as str)
+(import gneiss.vec as vec)
+(import gneiss.result as result)
+(import gneiss.list as list)
+(import gneiss.ord as ord)
+(export
+  View
+  AstCheck
+  checks
+  make-environment
+  Environment
+  Output
+  empty-environment
+  elaborate
+  import-environment
+  merge-environment
+  capabilities
+  diagnostic-notes
+  reference-cache)
+
+(define-record View
+  [owner : identity.Path]
+  [items : [ast.SigItem]]
+  [values : StrMap String]
+  [types : StrMap ast.TypeComponent]
+  [nested : StrMap View]
+  [representations : StrMap ast.TypeComponent]
+  [schemes : StrMap (Pair String ast.Type)]
+  [checks : StrMap AstCheck]
+  [locations : StrMap span.Span]
+  [flat-values : StrMap String]
+  [flat-types : StrMap ast.TypeComponent])
+(define-record Environment
+  [signatures : StrMap ast.SigExpr]
+  [structures : StrMap View]
+  [values : StrMap String]
+  [types : StrMap ast.TypeComponent])
+(define empty-environment
+  (Environment str-map-empty str-map-empty str-map-empty str-map-empty))
+(define-record Output
+  [source : ast.Module]
+  [environment : Environment]
+  [owners : StrMap identity.Path])
+(define-record Build
+  [types : vec.VecBuilder ast.TypeDecl]
+  [defs : vec.VecBuilder ast.Definition]
+  [owners : StrMap identity.Path]
+  [orders : StrMap [String]]
+  [schedule : vec.VecBuilder String])
+(define (merge left right)
+  (vec-fold
+    (fn [out entry]
+      (let [(Pair name value) entry]
+        (str-map-insert name value out)))
+    left
+    (str-map-entries right)))
+(define (merge-environment left right)
+  (Environment
+    (merge (environment-signatures left) (environment-signatures right))
+    (merge (environment-structures left) (environment-structures right))
+    (merge (environment-values left) (environment-values right))
+    (merge (environment-types left) (environment-types right))))
+(define (has name table)
+  (match (str-map-get name table)
+    [None false]
+    [(Some _) true]))
+(define (fail location message) (Err (span.Diagnostic location message)))
+(define (collect f xs)
+  (define (loop i out)
+    (if (int= i (vec-len xs))
+      (Ok (vec.builder-finish out))
+      (result.and-then
+        (fn [value] (loop (+ i 1) (vec.builder-push value out)))
+        (f (vec-get i xs)))))
+  (loop 0 vec.builder-empty))
+(define (join prefix name)
+  (if (str= prefix "")
+    name
+    (str.join "" [prefix "." name])))
+(define (canonical file name) (str.join "" ["$scope:" file "." name]))
+(define (component name params equation location)
+  (ast.TypeComponent
+    (ast.TypeHead name params location)
+    (Some equation)
+    location))
+(define (named-type name location) (ast.Type (ast.TypeName name) location))
+(define (applied name params location)
+  (vec-fold
+    (fn [out parameter]
+      (ast.Type (ast.TypeApp out (named-type parameter location)) location))
+    (named-type name location)
+    params))
+(define (import-environment declaration source)
+  (define selected-names
+    (match (ast.import-mode declaration)
+      [(ast.Qualified _) None]
+      [(ast.Selective names)
+        (Some
+          (vec-fold
+            (fn [table name] (str-map-insert name true table))
+            str-map-empty
+            names))]))
+  (define (selected name)
+    (match selected-names
+      [None true]
+      [(Some names) (has name names)]))
+  (define (rename name)
+    (match (ast.import-mode declaration)
+      [(ast.Selective _) name]
+      [(ast.Qualified alias)
+        (join
+          (match alias
+            [None (ast.import-path declaration)]
+            [(Some value) value])
+          name)]))
+  (define (table source)
+    (vec-fold
+      (fn [out entry]
+        (let [(Pair name value) entry]
+          (if (selected name)
+            (str-map-insert (rename name) value out)
+            out)))
+      str-map-empty
+      (str-map-entries source)))
+  (make-environment
+    (table (environment-signatures source))
+    (table (environment-structures source))))
+; Public paths are flattened only in the lexical name tables. Views never emit
+; declarations, and their targets keep definition-site names across imports.
+(define (prefix-bindings prefix source target)
+  (vec-fold
+    (fn [out entry]
+      (let [(Pair name value) entry]
+        (str-map-insert (join prefix name) value out)))
+    target
+    (str-map-entries source)))
+(define (view-bindings prefix view values types)
+  (Pair
+    (prefix-bindings prefix (view-flat-values view) values)
+    (prefix-bindings prefix (view-flat-types view) types)))
+; Relative export tables are built once from direct members and child caches.
+; Installing a view never traverses its nested structure tree, including empty
+; shells. Work for nonempty views is proportional to the paths actually exposed.
+(define (make-view
+          owner
+          items
+          values
+          types
+          nested
+          representations
+          schemes
+          checks
+          locations)
+  (let [(Pair flat-values flat-types) (vec-fold
+                                        (fn [state entry]
+                                          (let [(Pair values types) state
+                                                (Pair name child) entry]
+                                            (view-bindings
+                                              name
+                                              child
+                                              values
+                                              types)))
+                                        (Pair values types)
+                                        (str-map-entries nested))]
+    (View
+      owner
+      items
+      values
+      types
+      nested
+      representations
+      schemes
+      checks
+      locations
+      flat-values
+      flat-types)))
+(define (bindings environment)
+  (Pair (environment-values environment) (environment-types environment)))
+(define (make-environment signatures structures)
+  (let [(Pair values types) (vec-fold
+                              (fn [state entry]
+                                (let [(Pair values types) state
+                                      (Pair name view) entry]
+                                  (view-bindings name view values types)))
+                              (Pair str-map-empty str-map-empty)
+                              (str-map-entries structures))]
+    (Environment signatures structures values types)))
+(define (add-structure name view environment)
+  (let [(Pair values types) (view-bindings
+                              name
+                              view
+                              (environment-values environment)
+                              (environment-types environment))]
+    (Environment
+      (environment-signatures environment)
+      (str-map-insert name view (environment-structures environment))
+      values
+      types)))
+(define (capabilities environment)
+  (define (loop work representations schemes)
+    (match work
+      [list.Nil (Pair representations schemes)]
+      [(list.Cons view rest)
+        (loop
+          (vec-fold
+            (fn [rest entry]
+              (let [(Pair _ child) entry]
+                (list.Cons child rest)))
+            rest
+            (str-map-entries (view-nested view)))
+          (merge representations (view-representations view))
+          (merge schemes (view-schemes view)))]))
+  (loop
+    (vec-fold
+      (fn [rest entry]
+        (let [(Pair _ view) entry]
+          (list.Cons view rest)))
+      list.Nil
+      (str-map-entries (environment-structures environment)))
+    str-map-empty
+    str-map-empty))
+(define (lookup-view name environment location)
+  ; Longest enclosing prefix is found by traversing path segments once.
+  (let [parts (str.split "." name)]
+    (define (find index prefix)
+      (if (int= index (vec-len parts))
+        (fail location "unknown structure")
+        (let [prefix (join prefix (vec-get index parts))]
+          (match (str-map-get prefix (environment-structures environment))
+            [None (find (+ index 1) prefix)]
+            [(Some view)
+              (define (nested index view)
+                (if (int= index (vec-len parts))
+                  (Ok view)
+                  (match (str-map-get (vec-get index parts) (view-nested view))
+                    [None (fail location "member is not exposed")]
+                    [(Some child) (nested (+ index 1) child)])))
+              (nested (+ index 1) view)]))))
+    (find 0 "")))
+(define-record AstCheck
+  [target : String]
+  [required : ast.Type]
+  [implementation-span : span.Span]
+  [requirement-span : span.Span])
+(define (checks environment)
+  (define (loop work output)
+    (match work
+      [list.Nil output]
+      [(list.Cons view rest)
+        (loop
+          (vec-fold
+            (fn [rest entry]
+              (let [(Pair _ child) entry]
+                (list.Cons child rest)))
+            rest
+            (str-map-entries (view-nested view)))
+          (merge output (view-checks view)))]))
+  (loop
+    (vec-fold
+      (fn [rest entry]
+        (let [(Pair _ view) entry]
+          (list.Cons view rest)))
+      list.Nil
+      (str-map-entries (environment-structures environment)))
+    str-map-empty))
+(define (projection-checks view requested inherited path output)
+  (let [realizations (merge inherited (view-types view))]
+    (define (loop index output)
+      (if (int= index (vec-len requested))
+        (Ok output)
+        (match (vec-get index requested)
+          [(ast.SigValue requirement)
+            (let [name (ast.value-decl-name requirement)]
+              (match (str-map-get name (view-values view))
+                [None
+                  (fail
+                    (ast.value-decl-span requirement)
+                    "missing signature value")]
+                [(Some target)
+                  (if (str.starts-with? "$hidden:" target)
+                    (fail
+                      (ast.value-decl-span requirement)
+                      "member is not exposed")
+                    (result.and-then
+                      (fn [required]
+                        (let [location (match (str-map-get
+                                                name
+                                                (view-locations view))
+                                         [None
+                                           (ast.value-decl-span requirement)]
+                                         [(Some location) location])]
+                          (loop
+                            (+ index 1)
+                            (str-map-insert
+                              (join path name)
+                              (AstCheck
+                                target
+                                required
+                                location
+                                (ast.value-decl-span requirement))
+                              output))))
+                      (signatures.normalize-type
+                        realizations
+                        (ast.value-decl-annotation requirement))))]))]
+          [(ast.SigStruct name signature location)
+            (match (Pair
+                     (str-map-get name (view-nested view))
+                     (ast.sig-expr-kind signature))
+              [(Pair (Some child) (ast.SigBody items))
+                (result.and-then
+                  (loop (+ index 1))
+                  (projection-checks
+                    child
+                    items
+                    realizations
+                    (join path name)
+                    output))]
+              [_ (fail location "missing signature structure")])]
+          [_ (loop (+ index 1) output)])))
+    (loop 0 output)))
+(define (hidden-types view)
+  (vec-fold
+    (fn [out entry]
+      (let [(Pair name item) entry
+            head (ast.type-component-head item)]
+        (str-map-insert
+          name
+          (component
+            name
+            (ast.type-head-params head)
+            (applied
+              (str-concat "$hidden:" name)
+              (ast.type-head-params head)
+              (ast.type-head-span head))
+            (ast.type-component-span item))
+          out)))
+    str-map-empty
+    (str-map-entries (view-types view))))
+(define (hidden-view view)
+  (make-view
+    (view-owner view)
+    []
+    (vec-fold
+      (fn [out entry]
+        (let [(Pair name _) entry]
+          (str-map-insert name (str-concat "$hidden:" name) out)))
+      str-map-empty
+      (str-map-entries (view-values view)))
+    (hidden-types view)
+    (vec-fold
+      (fn [out entry]
+        (let [(Pair name child) entry]
+          (str-map-insert name (hidden-view child) out)))
+      str-map-empty
+      (str-map-entries (view-nested view)))
+    (view-representations view)
+    (view-schemes view)
+    (view-checks view)
+    (view-locations view)))
+(define (project-in view requested sealed path location checked)
+  (result.and-then
+    (fn [_]
+      (define (type-components index types representations)
+        (if (int= index (vec-len requested))
+          (Ok (Pair types representations))
+          (match (vec-get index requested)
+            [(ast.SigType item)
+              (let [head (ast.type-component-head item)
+                    name (ast.type-head-name head)]
+                (match (str-map-get name (view-types view))
+                  [None (fail location "missing signature type component")]
+                  [(Some implementation)
+                    (if sealed
+                      (match (ast.type-component-equation item)
+                        [(Some _)
+                          (type-components
+                            (+ index 1)
+                            (str-map-insert name item types)
+                            representations)]
+                        [None
+                          (let [opaque (str.join
+                                         ""
+                                         ["$opaque:"
+                                           (identity.encode-path
+                                             (view-owner view))
+                                           ":"
+                                           name])
+                                public (component
+                                         name
+                                         (ast.type-head-params head)
+                                         (applied
+                                           opaque
+                                           (ast.type-head-params head)
+                                           (ast.type-head-span head))
+                                         (ast.type-component-span item))]
+                            (type-components
+                              (+ index 1)
+                              (str-map-insert name public types)
+                              (if (has opaque representations)
+                                representations
+                                (str-map-insert
+                                  opaque
+                                  implementation
+                                  representations))))])
+                      (type-components
+                        (+ index 1)
+                        (str-map-insert name implementation types)
+                        representations))]))]
+            [_ (type-components (+ index 1) types representations)])))
+      (result.and-then
+        (fn [answer]
+          (let [(Pair types representations) answer
+                hidden (hidden-view view)]
+            (define (loop index values nested schemes interface)
+              (if (int= index (vec-len requested))
+                (Ok
+                  (make-view
+                    (view-owner view)
+                    (vec.builder-finish interface)
+                    values
+                    types
+                    nested
+                    representations
+                    schemes
+                    (view-checks view)
+                    (view-locations view)))
+                (match (vec-get index requested)
+                  [(ast.SigType item)
+                    (let [name (ast.type-head-name
+                                 (ast.type-component-head item))]
+                      (match (str-map-get name types)
+                        [None
+                          (fail location "missing signature type component")]
+                        [(Some public)
+                          (loop
+                            (+ index 1)
+                            values
+                            nested
+                            schemes
+                            (vec.builder-push (ast.SigType public) interface))]))]
+                  [(ast.SigValue item)
+                    (let [name (ast.value-decl-name item)]
+                      (match (str-map-get name (view-values view))
+                        [None (fail location "missing signature value")]
+                        [(Some target)
+                          (result.and-then
+                            (fn [annotation]
+                              (let [public (ast.value-decl-with-annotation
+                                             annotation
+                                             item)
+                                    key (str.join "" ["$view:" path "." name])
+                                    target (match (str-map-get
+                                                    target
+                                                    (view-schemes view))
+                                             [None target]
+                                             [(Some pair)
+                                               (let [(Pair target _) pair]
+                                                 target)])]
+                                (loop
+                                  (+ index 1)
+                                  (str-map-insert
+                                    name
+                                    (if sealed key target)
+                                    values)
+                                  nested
+                                  (if sealed
+                                    (str-map-insert
+                                      key
+                                      (Pair target annotation)
+                                      schemes)
+                                    schemes)
+                                  (vec.builder-push
+                                    (ast.SigValue public)
+                                    interface))))
+                            (signatures.normalize-type
+                              types
+                              (ast.value-decl-annotation item)))]))]
+                  [(ast.SigStruct name signature sp)
+                    (match (Pair
+                             (str-map-get name (view-nested view))
+                             (ast.sig-expr-kind signature))
+                      [(Pair (Some child) (ast.SigBody items))
+                        (result.and-then
+                          (fn [child]
+                            (loop
+                              (+ index 1)
+                              values
+                              (str-map-insert name child nested)
+                              schemes
+                              (vec.builder-push
+                                (ast.SigStruct
+                                  name
+                                  (ast.SigExpr
+                                    (ast.SigBody (view-items child))
+                                    (ast.sig-expr-span signature))
+                                  sp)
+                                interface)))
+                          (result.and-then
+                            (fn [items]
+                              (project-in
+                                child
+                                items
+                                sealed
+                                (join path name)
+                                location
+                                true))
+                            (qualify-signature types items)))]
+                      [_ (fail sp "missing signature structure")])])))
+            (loop
+              0
+              (view-values hidden)
+              (view-nested hidden)
+              (view-schemes view)
+              vec.builder-empty)))
+        (type-components 0 (hidden-types view) (view-representations view))))
+    (if checked
+      (Ok ())
+      (signatures.match-types (view-items view) requested location))))
+(define (project view requested sealed path location)
+  (result.and-then
+    (fn [_]
+      (result.and-then
+        (fn [checks]
+          (result.map
+            (view-with-checks checks)
+            (project-in view requested sealed path location true)))
+        (projection-checks view requested str-map-empty path (view-checks view))))
+    (signatures.match-types (view-items view) requested location)))
+
+; Source declarations retain full-form spans. Scan only their header tokens;
+; comments and arbitrary whitespace may occur between the head and its name.
+(define (header-name-location has-head name location source)
+  (let [end (span.span-end location)]
+    (define (comment index)
+      (if (or (int>= index end) (int= (str-byte-at index source) 10))
+        index
+        (comment (+ index 1))))
+    (define (trivia index)
+      (if (int>= index end)
+        index
+        (let [byte (str-byte-at index source)]
+          (if (or
+                (int= byte 32)
+                (or (int= byte 9) (or (int= byte 10) (int= byte 13))))
+            (trivia (+ index 1))
+            (if (int= byte 59)
+              (trivia (comment (+ index 1)))
+              index)))))
+    (define (token-end index)
+      (if (int>= index end)
+        index
+        (let [byte (str-byte-at index source)]
+          (if (or
+                (int= byte 32)
+                (or
+                  (int= byte 9)
+                  (or
+                    (int= byte 10)
+                    (or (int= byte 13) (or (int= byte 59) (int= byte 40))))))
+            index
+            (token-end (+ index 1))))))
+    (let [start (trivia
+                  (if (int= (str-byte-at (span.span-start location) source) 40)
+                    (+ 1 (span.span-start location))
+                    (span.span-start location)))
+          start (if has-head (trivia (token-end start)) start)
+          start (if (and (int< start end) (int= (str-byte-at start source) 40))
+                  (trivia (+ start 1))
+                  start)
+          stop (+ start (str-byte-len name))]
+      (if (and (int<= stop end) (str= name (str-slice-bytes start stop source)))
+        (span.Span (span.span-file-id location) start stop)
+        location))))
+
+(define (name-location name location source)
+  (header-name-location true name location source))
+; One work-stack traversal collects module references in lexical occurrence order.
+; Value and type binders cannot shadow a qualified module path.
+(define-type ReferenceWork
+  (ReferenceName String span.Span Bool)
+  (ReferenceType ast.Type)
+  (ReferenceExpr ast.Expr)
+  (ReferencePattern ast.Pattern)
+  (ReferenceBody ast.Body)
+  (ReferenceDefinition ast.Definition)
+  (ReferenceSignature ast.SigExpr)
+  (ReferenceSigItem ast.SigItem)
+  (ReferenceStruct ast.StructDef)
+  (ReferenceStructItem ast.StructItem)
+  (ReferenceTypeDecl ast.TypeDecl))
+(define (push-work constructor values rest)
+  (vec-fold
+    (fn [rest value] (list.Cons (constructor value) rest))
+    rest
+    (vec.rev values)))
+(define (optional-type annotation rest)
+  (match annotation
+    [None rest]
+    [(Some value) (list.Cons (ReferenceType value) rest)]))
+(define (reference-work declaration)
+  (match declaration
+    [(ast.TopSig _ items _) (push-work ReferenceSigItem items list.Nil)]
+    [(ast.TopStruct structure) (list.Cons (ReferenceStruct structure) list.Nil)]
+    [(ast.TopFunctor _ _ _ _ _) list.Nil]))
+(define (references-work-mode descend initial)
+  (define (loop work out)
+    (match work
+      [list.Nil (vec.builder-finish out)]
+      [(list.Cons job rest)
+        (match job
+          [(ReferenceName name location bare)
+            (let [parts (str.split "." name)]
+              (loop
+                rest
+                (if (or bare (int> (vec-len parts) 1))
+                  (vec.builder-push (Pair (vec-get 0 parts) location) out)
+                  out)))]
+          [(ReferenceType node)
+            (match (ast.type-kind node)
+              [(ast.TypeName name)
+                (loop
+                  (list.Cons
+                    (ReferenceName name (ast.type-span node) false)
+                    rest)
+                  out)]
+              [(ast.TypeApp a b)
+                (loop
+                  (list.Cons
+                    (ReferenceType a)
+                    (list.Cons (ReferenceType b) rest))
+                  out)]
+              [(ast.TypeFun a b)
+                (loop
+                  (list.Cons
+                    (ReferenceType a)
+                    (list.Cons (ReferenceType b) rest))
+                  out)])]
+          [(ReferenceDefinition node)
+            (loop
+              (optional-type
+                (ast.definition-annotation node)
+                (list.Cons (ReferenceExpr (ast.definition-value node)) rest))
+              out)]
+          [(ReferenceBody node)
+            (loop
+              (push-work
+                ReferenceDefinition
+                (ast.body-defs node)
+                (push-work ReferenceExpr (ast.body-exprs node) rest))
+              out)]
+          [(ReferencePattern node)
+            (match (ast.pattern-kind node)
+              [(ast.PatBind _ annotation)
+                (loop (optional-type annotation rest) out)]
+              [(ast.PatCtor name args)
+                (loop
+                  (list.Cons
+                    (ReferenceName name (ast.pattern-span node) false)
+                    (push-work ReferencePattern args rest))
+                  out)]
+              [(ast.PatOr patterns)
+                (loop (push-work ReferencePattern patterns rest) out)]
+              [_ (loop rest out)])]
+          [(ReferenceExpr node)
+            (match (ast.expr-kind node)
+              [(ast.ExprOrigin _ inner)
+                (loop (list.Cons (ReferenceExpr inner) rest) out)]
+              [(ast.ExprLit _) (loop rest out)]
+              [(ast.ExprVar name)
+                (loop
+                  (list.Cons
+                    (ReferenceName name (ast.expr-span node) false)
+                    rest)
+                  out)]
+              [(ast.ExprVec values)
+                (loop (push-work ReferenceExpr values rest) out)]
+              [(ast.ExprPipeline values)
+                (loop (push-work ReferenceExpr values rest) out)]
+              [(ast.ExprApp a b)
+                (loop
+                  (list.Cons
+                    (ReferenceExpr a)
+                    (list.Cons (ReferenceExpr b) rest))
+                  out)]
+              [(ast.ExprIf a b c)
+                (loop
+                  (list.Cons
+                    (ReferenceExpr a)
+                    (list.Cons
+                      (ReferenceExpr b)
+                      (list.Cons (ReferenceExpr c) rest)))
+                  out)]
+              [(ast.ExprAscribe value annotation)
+                (loop
+                  (list.Cons
+                    (ReferenceExpr value)
+                    (list.Cons (ReferenceType annotation) rest))
+                  out)]
+              [(ast.ExprFn parameters body)
+                (loop
+                  (vec-fold
+                    (fn [rest parameter]
+                      (optional-type
+                        (ast.param-annotation parameter)
+                        (match (ast.param-pattern parameter)
+                          [None rest]
+                          [(Some pattern)
+                            (list.Cons (ReferencePattern pattern) rest)])))
+                    (list.Cons (ReferenceBody body) rest)
+                    (vec.rev parameters))
+                  out)]
+              [(ast.ExprMatchFn clauses)
+                (loop
+                  (vec-fold
+                    (fn [rest clause]
+                      (push-work
+                        ReferencePattern
+                        (ast.fn-clause-patterns clause)
+                        (match (ast.fn-clause-guard clause)
+                          [None
+                            (list.Cons
+                              (ReferenceBody (ast.fn-clause-body clause))
+                              rest)]
+                          [(Some guard)
+                            (list.Cons
+                              (ReferenceExpr guard)
+                              (list.Cons
+                                (ReferenceBody (ast.fn-clause-body clause))
+                                rest))])))
+                    rest
+                    (vec.rev clauses))
+                  out)]
+              [(ast.ExprMatch value clauses)
+                (loop
+                  (list.Cons
+                    (ReferenceExpr value)
+                    (vec-fold
+                      (fn [rest clause]
+                        (list.Cons
+                          (ReferencePattern (ast.clause-pattern clause))
+                          (match (ast.clause-guard clause)
+                            [None
+                              (list.Cons
+                                (ReferenceBody (ast.clause-body clause))
+                                rest)]
+                            [(Some guard)
+                              (list.Cons
+                                (ReferenceExpr guard)
+                                (list.Cons
+                                  (ReferenceBody (ast.clause-body clause))
+                                  rest))])))
+                      rest
+                      (vec.rev clauses)))
+                  out)]
+              [(ast.ExprLet bindings body)
+                (loop
+                  (vec-fold
+                    (fn [rest binding]
+                      (let [(Pair pattern value) binding]
+                        (list.Cons
+                          (ReferencePattern pattern)
+                          (list.Cons (ReferenceExpr value) rest))))
+                    (list.Cons (ReferenceBody body) rest)
+                    (vec.rev bindings))
+                  out)])]
+          [(ReferenceTypeDecl declaration)
+            (loop
+              (vec-fold
+                (fn [rest constructor]
+                  (push-work
+                    ReferenceType
+                    (ast.ctor-decl-fields constructor)
+                    rest))
+                rest
+                (vec.rev (ast.type-decl-ctors declaration)))
+              out)]
+          [(ReferenceSignature node)
+            (match (ast.sig-expr-kind node)
+              [(ast.SigPath name)
+                (loop
+                  (list.Cons
+                    (ReferenceName name (ast.sig-expr-span node) true)
+                    rest)
+                  out)]
+              [(ast.SigBody items)
+                (loop (push-work ReferenceSigItem items rest) out)]
+              [(ast.SigWhere base refinements)
+                (loop
+                  (list.Cons
+                    (ReferenceSignature base)
+                    (vec-fold
+                      (fn [rest refinement]
+                        (list.Cons
+                          (ReferenceType (ast.refinement-equation refinement))
+                          rest))
+                      rest
+                      (vec.rev refinements)))
+                  out)])]
+          [(ReferenceSigItem item)
+            (match item
+              [(ast.SigType component)
+                (loop
+                  (optional-type (ast.type-component-equation component) rest)
+                  out)]
+              [(ast.SigValue declaration)
+                (loop
+                  (list.Cons
+                    (ReferenceType (ast.value-decl-annotation declaration))
+                    rest)
+                  out)]
+              [(ast.SigStruct _ signature _)
+                (loop (list.Cons (ReferenceSignature signature) rest) out)])]
+          [(ReferenceStruct node)
+            (let [rest (match (ast.struct-def-rhs node)
+                         [(ast.StructBody items)
+                           (push-work ReferenceStructItem items rest)]
+                         [(ast.StructExpr expression)
+                           (match (ast.mod-expr-kind expression)
+                             [(ast.ModPath name)
+                               (list.Cons
+                                 (ReferenceName
+                                   name
+                                   (ast.mod-expr-span expression)
+                                   true)
+                                 rest)]
+                             [(ast.ModApply name arguments)
+                               (list.Cons
+                                 (ReferenceName
+                                   name
+                                   (ast.mod-expr-span expression)
+                                   true)
+                                 (vec-fold
+                                   (fn [rest argument]
+                                     (list.Cons
+                                       (ReferenceName
+                                         (ast.module-path-name argument)
+                                         (ast.module-path-span argument)
+                                         true)
+                                       rest))
+                                   rest
+                                   (vec.rev arguments)))])])]
+              (loop
+                (match (ast.struct-def-ascription node)
+                  [None rest]
+                  [(Some annotation)
+                    (list.Cons
+                      (ReferenceSignature (ast.ascription-signature annotation))
+                      rest)])
+                out))]
+          [(ReferenceStructItem item)
+            (match item
+              [(ast.StructType declaration)
+                (loop (list.Cons (ReferenceTypeDecl declaration) rest) out)]
+              [(ast.StructAlias component)
+                (loop
+                  (optional-type (ast.type-component-equation component) rest)
+                  out)]
+              [(ast.StructValueDecl declaration)
+                (loop
+                  (list.Cons
+                    (ReferenceType (ast.value-decl-annotation declaration))
+                    rest)
+                  out)]
+              [(ast.StructValue definition)
+                (loop (list.Cons (ReferenceDefinition definition) rest) out)]
+              [(ast.StructNested structure)
+                (loop
+                  (if descend
+                    (list.Cons (ReferenceStruct structure) rest)
+                    rest)
+                  out)])])]))
+  (loop initial vec.builder-empty))
+(define (references-work initial) (references-work-mode true initial))
+(define (references declaration) (references-work (reference-work declaration)))
+
+(define-type ReferenceCacheWork
+  (CacheTop ast.TopDecl)
+  (CacheDefinition ast.Definition)
+  (CacheStructure ast.StructDef (StrMap Int) (IntMap Int))
+  (CacheItem ast.StructItem (StrMap Int) (IntMap Int) Int))
+(define (struct-item-span item)
+  (match item
+    [(ast.StructType declaration) (ast.type-decl-span declaration)]
+    [(ast.StructAlias component) (ast.type-component-span component)]
+    [(ast.StructValueDecl declaration) (ast.value-decl-span declaration)]
+    [(ast.StructValue definition) (ast.definition-span definition)]
+    [(ast.StructNested structure) (ast.struct-def-span structure)]))
+(define (cached-references cache location)
+  (match (int-map-get (span.span-start location) cache)
+    [None []]
+    [(Some references) references]))
+; A reference belongs to the unit active at the scope declaring its module
+; prefix. Persistent scope maps send deep references directly to that unit;
+; no ancestor rescans or repeated child-summary propagation is needed.
+(define (reference-cache source)
+  (let [roots (vec-fold
+                (fn [table declaration]
+                  (str-map-insert (top-name declaration) -1 table))
+                str-map-empty
+                (ast.module-modules source))]
+    (define (record-reference lexical active cache reference)
+      (let [(Pair name location) reference]
+        (match (str-map-get name lexical)
+          [None cache]
+          [(Some scope)
+            (match (int-map-get scope active)
+              [None cache]
+              [(Some owner)
+                (int-map-insert
+                  owner
+                  (vec.builder-push
+                    reference
+                    (match (int-map-get owner cache)
+                      [None vec.builder-empty]
+                      [(Some output) output]))
+                  cache)])])))
+    (define (record-work lexical active cache work)
+      (vec-fold
+        (record-reference lexical active)
+        cache
+        (references-work-mode false work)))
+    (define (loop work cache)
+      (match work
+        [list.Nil
+          (vec-fold
+            (fn [table entry]
+              (let [(Pair key output) entry]
+                (int-map-insert key (vec.builder-finish output) table)))
+            int-map-empty
+            (int-map-entries cache))]
+        [(list.Cons job rest)
+          (match job
+            [(CacheTop declaration)
+              (let [active (int-map-insert
+                             -1
+                             (span.span-start (ast.top-decl-span declaration))
+                             int-map-empty)]
+                (match declaration
+                  [(ast.TopStruct structure)
+                    (loop
+                      (list.Cons (CacheStructure structure roots active) rest)
+                      cache)]
+                  [_
+                    (loop
+                      rest
+                      (record-work
+                        roots
+                        active
+                        cache
+                        (reference-work declaration)))]))]
+            [(CacheDefinition definition)
+              (loop
+                rest
+                (record-work
+                  roots
+                  (int-map-insert
+                    -1
+                    (span.span-start (ast.definition-span definition))
+                    int-map-empty)
+                  cache
+                  (list.Cons (ReferenceDefinition definition) list.Nil)))]
+            [(CacheStructure structure lexical active)
+              (let [cache (match (ast.struct-def-ascription structure)
+                            [None cache]
+                            [(Some annotation)
+                              (record-work
+                                lexical
+                                active
+                                cache
+                                (list.Cons
+                                  (ReferenceSignature
+                                    (ast.ascription-signature annotation))
+                                  list.Nil))])]
+                (match (ast.struct-def-rhs structure)
+                  [(ast.StructExpr expression)
+                    (let [references (match (ast.mod-expr-kind expression)
+                                       [(ast.ModPath name)
+                                         (list.Cons
+                                           (ReferenceName
+                                             name
+                                             (ast.mod-expr-span expression)
+                                             true)
+                                           list.Nil)]
+                                       [(ast.ModApply name arguments)
+                                         (list.Cons
+                                           (ReferenceName
+                                             name
+                                             (ast.mod-expr-span expression)
+                                             true)
+                                           (vec-fold
+                                             (fn [work argument]
+                                               (list.Cons
+                                                 (ReferenceName
+                                                   (ast.module-path-name
+                                                     argument)
+                                                   (ast.module-path-span
+                                                     argument)
+                                                   true)
+                                                 work))
+                                             list.Nil
+                                             (vec.rev arguments)))])]
+                      (loop rest (record-work lexical active cache references)))]
+                  [(ast.StructBody items)
+                    (let [scope (span.span-start
+                                  (ast.struct-def-span structure))
+                          lexical (vec-fold
+                                    (fn [table item]
+                                      (match item
+                                        [(ast.StructNested nested)
+                                          (str-map-insert
+                                            (ast.struct-def-name nested)
+                                            scope
+                                            table)]
+                                        [_ table]))
+                                    lexical
+                                    items)]
+                      (loop
+                        (vec-fold
+                          (fn [rest item]
+                            (list.Cons
+                              (CacheItem item lexical active scope)
+                              rest))
+                          rest
+                          (vec.rev items))
+                        cache))]))]
+            [(CacheItem item lexical active scope)
+              (let [active (int-map-insert
+                             scope
+                             (span.span-start (struct-item-span item))
+                             active)]
+                (match item
+                  [(ast.StructNested structure)
+                    (loop
+                      (list.Cons (CacheStructure structure lexical active) rest)
+                      cache)]
+                  [_
+                    (loop
+                      rest
+                      (record-work
+                        lexical
+                        active
+                        cache
+                        (list.Cons (ReferenceStructItem item) list.Nil)))]))])]))
+    (loop
+      (push-work
+        CacheTop
+        (ast.module-modules source)
+        (push-work CacheDefinition (ast.module-defs source) list.Nil))
+      int-map-empty)))
+
+(define (known-signature-type? aliases components name)
+  (or
+    (has name aliases)
+    (or
+      (has name components)
+      (or
+        (str.starts-with? "$scope:" name)
+        (or
+          (str.starts-with? "$opaque:" name)
+          (or
+            (and
+              (int> (str-byte-len name) 0)
+              (and
+                (int>= (str-byte-at 0 name) 97)
+                (and
+                  (int<= (str-byte-at 0 name) 122)
+                  (not (str.contains? "." name)))))
+            (match name
+              ["Int" true]
+              ["Bool" true]
+              ["Char" true]
+              ["String" true]
+              ["Bytes" true]
+              ["Unit" true]
+              ["Vec" true]
+              ["IntMap" true]
+              ["StrMap" true]
+              ["Option" true]
+              ["Result" true]
+              ["Pair" true]
+              [_ false])))))))
+(define (signature-type aliases components syntax)
+  (define (check work)
+    (match work
+      [list.Nil (signatures.normalize-type aliases syntax)]
+      [(list.Cons node rest)
+        (match (ast.type-kind node)
+          [(ast.TypeName name)
+            (if (known-signature-type? aliases components name)
+              (check rest)
+              (fail
+                (ast.type-span node)
+                (str-concat "unknown type or unbound type variable " name)))]
+          [(ast.TypeApp a b) (check (list.Cons a (list.Cons b rest)))]
+          [(ast.TypeFun a b) (check (list.Cons a (list.Cons b rest)))])]))
+  (check (list.Cons syntax list.Nil)))
+(define (qualify-signature-in aliases components items)
+  (let [components (vec-fold
+                     (fn [table item]
+                       (match item
+                         [(ast.SigType component)
+                           (str-map-insert
+                             (ast.type-head-name
+                               (ast.type-component-head component))
+                             component
+                             table)]
+                         [_ table]))
+                     components
+                     items)
+        aliases (vec-fold
+                  (fn [aliases item]
+                    (match item
+                      [(ast.SigType component)
+                        (str-map-remove
+                          (ast.type-head-name
+                            (ast.type-component-head component))
+                          aliases)]
+                      [_ aliases]))
+                  aliases
+                  items)]
+    (collect
+      (fn [item]
+        (match item
+          [(ast.SigType component)
+            (match (ast.type-component-equation component)
+              [None (Ok item)]
+              [(Some equation)
+                (result.map
+                  (fn [equation]
+                    (ast.SigType
+                      (ast.type-component-with-equation
+                        (Some equation)
+                        component)))
+                  (signature-type aliases components equation))])]
+          [(ast.SigValue declaration)
+            (result.map
+              (fn [annotation]
+                (ast.SigValue
+                  (ast.value-decl-with-annotation annotation declaration)))
+              (signature-type
+                aliases
+                components
+                (ast.value-decl-annotation declaration)))]
+          [(ast.SigStruct name signature location)
+            (match (ast.sig-expr-kind signature)
+              [(ast.SigBody nested)
+                (result.map
+                  (fn [nested]
+                    (ast.SigStruct
+                      name
+                      (ast.SigExpr
+                        (ast.SigBody nested)
+                        (ast.sig-expr-span signature))
+                      location))
+                  (qualify-signature-in aliases components nested))]
+              [_ (fail location "signature structure is not normalized")])]))
+      items)))
+(define (qualify-signature aliases items)
+  (qualify-signature-in aliases (signatures.components items) items))
+(define (signature-types environment lexical-types)
+  (let [(Pair _ module-types) (bindings environment)]
+    (merge lexical-types module-types)))
+(define (normalize-signature environment aliases syntax)
+  (result.and-then
+    (qualify-signature aliases)
+    (signatures.normalize environment syntax)))
+
+(define (group-key prefix) (str-concat "$group:" prefix))
+(define (record-helper-names declaration fields)
+  (let [prefix (records.record-prefix (ast.type-decl-name declaration))]
+    (vec.builder-finish
+      (vec-fold
+        (fn [out field]
+          (vec.builder-push
+            (str.join "" [prefix "-with-" field])
+            (vec.builder-push (str.join "" [prefix "-" field]) out)))
+        vec.builder-empty
+        fields))))
+; Ordering is a tree of declaration names, not copied child fragments. A single
+; final work-stack traversal emits each definition once.
+(define (body-order reference-cache prefix items nested)
+  (define (child name emitted output)
+    (if (has name emitted)
+      (Pair emitted output)
+      (match (str-map-get name nested)
+        [None (Pair emitted output)]
+        [(Some declaration)
+          (let [emitted (str-map-insert name true emitted)
+                (Pair emitted output) (dependencies
+                                        (cached-references
+                                          reference-cache
+                                          (ast.struct-def-span declaration))
+                                        emitted
+                                        output)]
+            (Pair
+              emitted
+              (match (ast.struct-def-rhs declaration)
+                [(ast.StructBody _)
+                  (vec.builder-push (group-key (join prefix name)) output)]
+                [_ output])))])))
+  (define (dependencies references emitted output)
+    (vec-fold
+      (fn [state reference]
+        (let [(Pair emitted output) state
+              (Pair name _) reference]
+          (child name emitted output)))
+      (Pair emitted output)
+      references))
+  (let [(Pair _ output) (vec-fold
+                          (fn [state item]
+                            (let [(Pair emitted output) state]
+                              (match item
+                                [(ast.StructNested declaration)
+                                  (child
+                                    (ast.struct-def-name declaration)
+                                    emitted
+                                    output)]
+                                [_
+                                  (let [(Pair emitted output) (dependencies
+                                                                (cached-references
+                                                                  reference-cache
+                                                                  (struct-item-span
+                                                                    item))
+                                                                emitted
+                                                                output)]
+                                    (Pair
+                                      emitted
+                                      (match item
+                                        [(ast.StructValue definition)
+                                          (vec.builder-push
+                                            (join
+                                              prefix
+                                              (ast.definition-name definition))
+                                            output)]
+                                        [(ast.StructType declaration)
+                                          (match (ast.type-decl-record-fields
+                                                   declaration)
+                                            [None output]
+                                            [(Some fields)
+                                              (vec-fold
+                                                (fn [output name]
+                                                  (vec.builder-push
+                                                    (join prefix name)
+                                                    output))
+                                                output
+                                                (record-helper-names
+                                                  declaration
+                                                  fields))])]
+                                        [_ output])))])))
+                          (Pair str-map-empty vec.builder-empty)
+                          items)]
+    (vec.builder-finish output)))
+(define (ordered-definitions build)
+  (let [definitions (vec-fold
+                      (fn [table definition]
+                        (str-map-insert
+                          (ast.definition-name definition)
+                          definition
+                          table))
+                      str-map-empty
+                      (vec.builder-finish (build-defs build)))]
+    (define (loop work output)
+      (match work
+        [list.Nil (vec.builder-finish output)]
+        [(list.Cons name rest)
+          (if (str.starts-with? "$group:" name)
+            (match (str-map-get name (build-orders build))
+              [None (panic "missing structure initialization order")]
+              [(Some entries)
+                (loop (push-work (fn [name] name) entries rest) output)])
+            (match (str-map-get name definitions)
+              [None (panic "missing definition in initialization order")]
+              [(Some definition)
+                (loop rest (vec.builder-push definition output))]))]))
+    (loop
+      (vec.to-list (vec.builder-finish (build-schedule build)))
+      vec.builder-empty)))
+
+(define-type SourceUnit
+  (SourceModule ast.TopDecl)
+  (SourceDefinition ast.Definition))
+(define (source-unit-span unit)
+  (match unit
+    [(SourceModule declaration) (ast.top-decl-span declaration)]
+    [(SourceDefinition definition) (ast.definition-span definition)]))
+(define (source-units source)
+  (if (int= (vec-len (ast.module-modules source)) 0)
+    (vec.map SourceDefinition (ast.module-defs source))
+    (vec.sort-by
+      (fn [a b]
+        (ord.compare-int
+          (span.span-start (source-unit-span a))
+          (span.span-start (source-unit-span b))))
+      (vec.builder-finish
+        (vec.builder-push-all
+          (vec.map SourceDefinition (ast.module-defs source))
+          (vec.builder-push-all
+            (vec.map SourceModule (ast.module-modules source))
+            vec.builder-empty))))))
+
+(define (elaborate source initial text lexical-types)
+  (let [file (ast.module-name source)
+        declarations (ast.module-modules source)
+        units (source-units source)
+        reference-cache (reference-cache source)
+        constructors (vec-fold
+                       (fn [table declaration]
+                         (vec-fold
+                           (fn [table constructor]
+                             (str-map-insert
+                               (ast.ctor-decl-name constructor)
+                               true
+                               table))
+                           table
+                           (ast.type-decl-ctors declaration)))
+                       str-map-empty
+                       (ast.module-types source))]
+    (define (decl-name declaration)
+      (match declaration
+        [(ast.TopSig name _ _) name]
+        [(ast.TopStruct item) (ast.struct-def-name item)]
+        [(ast.TopFunctor name _ _ _ _) name]))
+    (define (check-file-types index)
+      (if (int= index (vec-len (ast.module-types source)))
+        (collect-declarations 0 str-map-empty)
+        (let [declaration (vec-get index (ast.module-types source))
+              name (ast.type-decl-name declaration)]
+          (define (module-name? name)
+            (or
+              (has name (environment-signatures initial))
+              (has name (environment-structures initial))))
+          (define (constructors cursor)
+            (if (int= cursor (vec-len (ast.type-decl-ctors declaration)))
+              (check-file-types (+ index 1))
+              (let [constructor (vec-get
+                                  cursor
+                                  (ast.type-decl-ctors declaration))
+                    name (ast.ctor-decl-name constructor)]
+                (if (module-name? name)
+                  (fail
+                    (header-name-location
+                      false
+                      name
+                      (ast.ctor-decl-span constructor)
+                      text)
+                    "duplicate module name")
+                  (constructors (+ cursor 1))))))
+          (if (module-name? name)
+            (fail
+              (name-location name (ast.type-decl-span declaration) text)
+              "duplicate module name")
+            (constructors 0)))))
+    (define (collect-declarations i table)
+      (if (int= i (vec-len declarations))
+        (Ok table)
+        (let [declaration (vec-get i declarations)
+              name (decl-name declaration)]
+          (if (or
+                (or
+                  (has name table)
+                  (or (has name lexical-types) (has name constructors)))
+                (or
+                  (has name (environment-signatures initial))
+                  (has name (environment-structures initial))))
+            (fail
+              (name-location name (ast.top-decl-span declaration) text)
+              "duplicate module name")
+            (collect-declarations
+              (+ i 1)
+              (str-map-insert name declaration table))))))
+    (define (body-view
+              prefix
+              owner
+              items
+              environment
+              lexical-values
+              lexical-types
+              build)
+      (let [(Pair inherited-values inherited-types) (bindings environment)
+            inherited-values (merge inherited-values lexical-values)
+            inherited-types (merge inherited-types lexical-types)]
+        (define (gather i values types declarations definitions aliases nested)
+          (if (int= i (vec-len items))
+            (Ok
+              (Pair
+                (Pair values types)
+                (Pair declarations (Pair definitions (Pair aliases nested)))))
+            (match (vec-get i items)
+              [(ast.StructValueDecl item)
+                (let [name (ast.value-decl-name item)]
+                  (if (has name declarations)
+                    (fail (ast.value-decl-span item) "duplicate declaration")
+                    (gather
+                      (+ i 1)
+                      values
+                      types
+                      (str-map-insert
+                        name
+                        (ast.value-decl-with-span
+                          (name-location name (ast.value-decl-span item) text)
+                          item)
+                        declarations)
+                      definitions
+                      aliases
+                      nested)))]
+              [(ast.StructValue item)
+                (let [name (ast.definition-name item)]
+                  (if (has name definitions)
+                    (fail (ast.definition-span item) "duplicate definition")
+                    (gather
+                      (+ i 1)
+                      (str-map-insert
+                        name
+                        (canonical file (join prefix name))
+                        values)
+                      types
+                      declarations
+                      (str-map-insert name item definitions)
+                      aliases
+                      nested)))]
+              [(ast.StructAlias item)
+                (let [name (ast.type-head-name (ast.type-component-head item))]
+                  (if (or (has name types) (has name nested))
+                    (fail
+                      (ast.type-head-span (ast.type-component-head item))
+                      "duplicate type name")
+                    (gather
+                      (+ i 1)
+                      values
+                      (str-map-insert name item types)
+                      declarations
+                      definitions
+                      (vec.builder-push item aliases)
+                      nested)))]
+              [(ast.StructType item)
+                (let [name (ast.type-decl-name item)
+                      params (ast.type-decl-params item)
+                      location (ast.type-decl-span item)
+                      helpers (match (ast.type-decl-record-fields item)
+                                [None []]
+                                [(Some fields)
+                                  (records.record-defs item fields)])]
+                  (define (constructors index values)
+                    (if (int= index (vec-len (ast.type-decl-ctors item)))
+                      (Ok values)
+                      (let [constructor (vec-get
+                                          index
+                                          (ast.type-decl-ctors item))
+                            name (ast.ctor-decl-name constructor)]
+                        (if (or (has name values) (has name nested))
+                          (fail
+                            (name-location
+                              name
+                              (ast.ctor-decl-span constructor)
+                              text)
+                            "duplicate constructor name")
+                          (constructors
+                            (+ index 1)
+                            (str-map-insert
+                              name
+                              (canonical file (join prefix name))
+                              values))))))
+                  (define (members index values definitions)
+                    (if (int= index (vec-len helpers))
+                      (Ok (Pair values definitions))
+                      (let [helper (vec-get index helpers)
+                            name (ast.definition-name helper)]
+                        (if (has name definitions)
+                          (fail location "duplicate definition")
+                          (members
+                            (+ index 1)
+                            (str-map-insert
+                              name
+                              (canonical file (join prefix name))
+                              values)
+                            (str-map-insert name helper definitions))))))
+                  (if (or (has name types) (has name nested))
+                    (fail location "duplicate type name")
+                    (result.and-then
+                      (fn [values]
+                        (result.and-then
+                          (fn [answer]
+                            (let [(Pair values definitions) answer]
+                              (gather
+                                (+ i 1)
+                                values
+                                (str-map-insert
+                                  name
+                                  (component
+                                    name
+                                    params
+                                    (applied
+                                      (canonical file (join prefix name))
+                                      params
+                                      location)
+                                    location)
+                                  types)
+                                declarations
+                                definitions
+                                aliases
+                                nested)))
+                          (members 0 values definitions)))
+                      (constructors 0 values))))]
+              [(ast.StructNested item)
+                (let [name (ast.struct-def-name item)]
+                  (if (or
+                        (has name nested)
+                        (or (has name types) (has name values)))
+                    (fail
+                      (name-location name (ast.struct-def-span item) text)
+                      "duplicate module name")
+                    (gather
+                      (+ i 1)
+                      values
+                      types
+                      declarations
+                      definitions
+                      aliases
+                      (str-map-insert name item nested))))])))
+        (result.and-then
+          (fn [collected]
+            (let [(Pair
+                    (Pair values types)
+                    (Pair declarations (Pair definitions (Pair aliases nested)))) collected
+                  local-values (merge inherited-values values)
+                  local-types (merge inherited-types types)]
+              (define (validate-declarations index entries)
+                (if (int= index (vec-len entries))
+                  (Ok ())
+                  (let [(Pair name declaration) (vec-get index entries)]
+                    (match (str-map-get name definitions)
+                      [None
+                        (fail
+                          (ast.type-span
+                            (ast.value-decl-annotation declaration))
+                          (str-concat "orphaned decl " name))]
+                      [(Some definition)
+                        (match (ast.definition-annotation definition)
+                          [(Some _)
+                            (fail
+                              (ast.definition-span definition)
+                              "both decl and inline annotation")]
+                          [None (validate-declarations (+ index 1) entries)])]))))
+              (define (ensure-child
+                        name
+                        location
+                        active
+                        environment
+                        children
+                        build)
+                (if (has name children)
+                  (Ok (Pair (Pair environment children) build))
+                  (if (has name active)
+                    (fail location "cyclic module dependency")
+                    (match (str-map-get name nested)
+                      [None (Ok (Pair (Pair environment children) build))]
+                      [(Some child)
+                        (let [active (str-map-insert name true active)
+                              dependencies (cached-references
+                                             reference-cache
+                                             (ast.struct-def-span child))]
+                          (define (requires index environment children build)
+                            (if (int= index (vec-len dependencies))
+                              (result.map
+                                (fn [answer]
+                                  (let [(Pair view build) answer]
+                                    (Pair
+                                      (Pair
+                                        (add-structure name view environment)
+                                        (str-map-insert name view children))
+                                      build)))
+                                (structure
+                                  child
+                                  (join prefix name)
+                                  (identity.Member owner name)
+                                  environment
+                                  local-values
+                                  local-types
+                                  build))
+                              (let [(Pair target reference-span) (vec-get
+                                                                   index
+                                                                   dependencies)]
+                                (result.and-then
+                                  (fn [answer]
+                                    (let [(Pair
+                                            (Pair environment children)
+                                            build) answer]
+                                      (requires
+                                        (+ index 1)
+                                        environment
+                                        children
+                                        build)))
+                                  (ensure-child
+                                    target
+                                    reference-span
+                                    active
+                                    environment
+                                    children
+                                    build)))))
+                          (requires 0 environment children build))]))))
+              (define (children index environment completed build)
+                (if (int= index (vec-len items))
+                  (Ok (Pair (Pair environment completed) build))
+                  (match (vec-get index items)
+                    [(ast.StructNested child)
+                      (result.and-then
+                        (fn [answer]
+                          (let [(Pair (Pair environment completed) build) answer]
+                            (children (+ index 1) environment completed build)))
+                        (ensure-child
+                          (ast.struct-def-name child)
+                          (ast.struct-def-span child)
+                          str-map-empty
+                          environment
+                          completed
+                          build))]
+                    [_ (children (+ index 1) environment completed build)])))
+              (define (finish-children answer)
+                (let [(Pair (Pair environment nested-out) build) answer
+                      (Pair child-values child-types) (bindings environment)
+                      all-values (merge
+                                   (merge inherited-values child-values)
+                                   values)
+                      all-types (merge
+                                  (merge inherited-types child-types)
+                                  types)]
+                  (define (normalize-component all-types entry)
+                    (let [(Pair name item) entry
+                          parameters (ast.type-head-params
+                                       (ast.type-component-head item))]
+                      (result.and-then
+                        (fn [_]
+                          (result.map
+                            (fn [equation]
+                              (Pair
+                                name
+                                (ast.type-component-with-equation
+                                  (Some equation)
+                                  item)))
+                            (signatures.normalize-type
+                              all-types
+                              (applied
+                                name
+                                parameters
+                                (ast.type-component-span item)))))
+                        (match (ast.type-component-equation item)
+                          [None (Ok ())]
+                          [(Some equation)
+                            (signatures.check-equation parameters equation)]))))
+                  (define (emit all-types normalized)
+                    (let [types (vec-fold
+                                  (fn [out entry]
+                                    (let [(Pair name item) entry]
+                                      (str-map-insert name item out)))
+                                  str-map-empty
+                                  normalized)
+                          all-types (merge all-types types)]
+                      (define (definition-entry definition)
+                        (let [name (ast.definition-name definition)
+                              declared (str-map-get name declarations)
+                              definition (match declared
+                                           [None definition]
+                                           [(Some item)
+                                             (ast.definition-with-decl-span
+                                               (Some (ast.value-decl-span item))
+                                               (ast.definition-with-annotation
+                                                 (Some
+                                                   (ast.value-decl-annotation
+                                                     item))
+                                                 definition))])]
+                          (result.map
+                            (fn [rewritten]
+                              (ast.definition-with-name
+                                (join prefix name)
+                                rewritten))
+                            (rewrite.rewrite-definition
+                              all-values
+                              all-types
+                              definition))))
+                      (define (emit-definitions
+                                index
+                                definitions
+                                build
+                                interface)
+                        (if (int= index (vec-len definitions))
+                          (Ok (Pair build interface))
+                          (let [definition (vec-get index definitions)]
+                            (result.and-then
+                              (fn [rewritten]
+                                (let [interface (match (ast.definition-annotation
+                                                         rewritten)
+                                                  [None interface]
+                                                  [(Some annotation)
+                                                    (vec.builder-push
+                                                      (ast.SigValue
+                                                        (ast.ValueDecl
+                                                          (ast.definition-name
+                                                            definition)
+                                                          annotation
+                                                          (match (ast.definition-decl-span
+                                                                   rewritten)
+                                                            [None
+                                                              (ast.definition-span
+                                                                rewritten)]
+                                                            [(Some location)
+                                                              location])))
+                                                      interface)])]
+                                  (emit-definitions
+                                    (+ index 1)
+                                    definitions
+                                    (build-with-defs
+                                      (vec.builder-push
+                                        rewritten
+                                        (build-defs build))
+                                      build)
+                                    interface)))
+                              (definition-entry definition)))))
+                      (define (emit-items index build interface)
+                        (if (int= index (vec-len items))
+                          (Ok
+                            (Pair
+                              (make-view
+                                owner
+                                (vec.builder-finish interface)
+                                values
+                                types
+                                nested-out
+                                str-map-empty
+                                str-map-empty
+                                str-map-empty
+                                (vec-fold
+                                  (fn [out entry]
+                                    (let [(Pair name definition) entry]
+                                      (str-map-insert
+                                        name
+                                        (match (str-map-get name declarations)
+                                          [(Some declaration)
+                                            (ast.value-decl-span declaration)]
+                                          [None
+                                            (name-location
+                                              name
+                                              (ast.definition-span definition)
+                                              text)])
+                                        out)))
+                                  str-map-empty
+                                  (str-map-entries definitions)))
+                              (build-with-orders
+                                (str-map-insert
+                                  (group-key prefix)
+                                  (body-order
+                                    reference-cache
+                                    prefix
+                                    items
+                                    nested)
+                                  (build-orders build))
+                                build)))
+                          (match (vec-get index items)
+                            [(ast.StructType item)
+                              (result.and-then
+                                (fn [rewritten]
+                                  (let [name (ast.type-decl-name item)
+                                        flat (join prefix name)
+                                        rewritten (ast.type-decl-with-name
+                                                    flat
+                                                    rewritten)
+                                        rewritten (ast.type-decl-with-ctors
+                                                    (vec.map-indexed
+                                                      (fn [index ctor]
+                                                        (ast.ctor-decl-with-name
+                                                          (join
+                                                            prefix
+                                                            (ast.ctor-decl-name
+                                                              (vec-get
+                                                                index
+                                                                (ast.type-decl-ctors
+                                                                  item))))
+                                                          ctor))
+                                                      (ast.type-decl-ctors
+                                                        rewritten))
+                                                    rewritten)
+                                        build (Build
+                                                (vec.builder-push
+                                                  rewritten
+                                                  (build-types build))
+                                                (build-defs build)
+                                                (str-map-insert
+                                                  flat
+                                                  owner
+                                                  (build-owners build))
+                                                (build-orders build)
+                                                (build-schedule build))]
+                                    (result.and-then
+                                      (fn [answer]
+                                        (let [(Pair build interface) answer]
+                                          (emit-items
+                                            (+ index 1)
+                                            build
+                                            interface)))
+                                      (emit-definitions
+                                        0
+                                        (match (ast.type-decl-record-fields
+                                                 item)
+                                          [None []]
+                                          [(Some fields)
+                                            (records.record-defs item fields)])
+                                        build
+                                        interface))))
+                                (rewrite.rewrite-type-decl
+                                  all-values
+                                  all-types
+                                  item))]
+                            [(ast.StructValue definition)
+                              (result.and-then
+                                (fn [answer]
+                                  (let [(Pair build interface) answer]
+                                    (emit-items (+ index 1) build interface)))
+                                (emit-definitions
+                                  0
+                                  [definition]
+                                  build
+                                  interface))]
+                            [(ast.StructNested child)
+                              (match (str-map-get
+                                       (ast.struct-def-name child)
+                                       nested-out)
+                                [None
+                                  (fail
+                                    (ast.struct-def-span child)
+                                    "unknown structure")]
+                                [(Some view)
+                                  (emit-items
+                                    (+ index 1)
+                                    build
+                                    (vec.builder-push
+                                      (ast.SigStruct
+                                        (ast.struct-def-name child)
+                                        (ast.SigExpr
+                                          (ast.SigBody (view-items view))
+                                          (ast.struct-def-span child))
+                                        (ast.struct-def-span child))
+                                      interface))])]
+                            [_ (emit-items (+ index 1) build interface)])))
+                      (emit-items
+                        0
+                        build
+                        (vec-fold
+                          (fn [out entry]
+                            (let [(Pair _ item) entry]
+                              (vec.builder-push (ast.SigType item) out)))
+                          vec.builder-empty
+                          (str-map-entries types)))))
+                  (let [ordered-components (vec.filter-map
+                                             (fn [item]
+                                               (let [name (match item
+                                                            [(ast.StructType
+                                                               declaration)
+                                                              (Some
+                                                                (ast.type-decl-name
+                                                                  declaration))]
+                                                            [(ast.StructAlias
+                                                               component)
+                                                              (Some
+                                                                (ast.type-head-name
+                                                                  (ast.type-component-head
+                                                                    component)))]
+                                                            [_ None])]
+                                                 (match name
+                                                   [None None]
+                                                   [(Some name)
+                                                     (match (str-map-get
+                                                              name
+                                                              types)
+                                                       [None None]
+                                                       [(Some item)
+                                                         (Some (Pair name item))])])))
+                                             items)]
+                    (result.and-then
+                      (fn [normalized-aliases]
+                        (result.and-then
+                          (emit normalized-aliases)
+                          (collect
+                            (normalize-component normalized-aliases)
+                            ordered-components)))
+                      (signatures.normalize-aliases
+                        all-types
+                        (vec.map
+                          (fn [entry]
+                            (let [(Pair name _) entry]
+                              name))
+                          ordered-components))))))
+              (result.and-then
+                (fn [_]
+                  (result.and-then
+                    finish-children
+                    (children 0 environment str-map-empty build)))
+                (validate-declarations 0 (str-map-entries declarations)))))
+          (gather
+            0
+            str-map-empty
+            str-map-empty
+            str-map-empty
+            str-map-empty
+            vec.builder-empty
+            str-map-empty))))
+    (define (structure
+              declaration
+              prefix
+              owner
+              environment
+              lexical-values
+              lexical-types
+              build)
+      (result.and-then
+        (fn [answer]
+          (let [(Pair view build) answer]
+            (match (ast.struct-def-ascription declaration)
+              [None (Ok answer)]
+              [(Some annotation)
+                (result.and-then
+                  (fn [requested]
+                    (result.map
+                      (fn [view] (Pair view build))
+                      (project
+                        view
+                        requested
+                        (ast.ascription-sealed annotation)
+                        (join file prefix)
+                        (match (ast.struct-def-rhs declaration)
+                          [(ast.StructExpr expression)
+                            (ast.mod-expr-span expression)]
+                          [_ (ast.struct-def-span declaration)]))))
+                  (normalize-signature
+                    (environment-signatures environment)
+                    (signature-types environment lexical-types)
+                    (ast.ascription-signature annotation)))])))
+        (match (ast.struct-def-rhs declaration)
+          [(ast.StructBody items)
+            (body-view
+              prefix
+              owner
+              items
+              environment
+              lexical-values
+              lexical-types
+              build)]
+          [(ast.StructExpr expression)
+            (match (ast.mod-expr-kind expression)
+              [(ast.ModPath name)
+                (result.map
+                  (fn [view] (Pair view build))
+                  (lookup-view name environment (ast.mod-expr-span expression)))]
+              [(ast.ModApply _ _)
+                (fail
+                  (ast.mod-expr-span expression)
+                  "static functors are not implemented yet")])])))
+    (result.and-then
+      (fn [table]
+        (define (ensure name location active environment build)
+          (if (or
+                (has name (environment-signatures environment))
+                (has name (environment-structures environment)))
+            (Ok (Pair environment build))
+            (if (has name active)
+              (fail location "cyclic module dependency")
+              (match (str-map-get name table)
+                [None (Ok (Pair environment build))]
+                [(Some declaration)
+                  (let [active (str-map-insert name true active)]
+                    (define (finish environment build)
+                      (match declaration
+                        [(ast.TopSig name items sp)
+                          (result.map
+                            (fn [items]
+                              (Pair
+                                (environment-with-signatures
+                                  (str-map-insert
+                                    name
+                                    (ast.SigExpr (ast.SigBody items) sp)
+                                    (environment-signatures environment))
+                                  environment)
+                                build))
+                            (normalize-signature
+                              (environment-signatures environment)
+                              (signature-types environment lexical-types)
+                              (ast.SigExpr (ast.SigBody items) sp)))]
+                        [(ast.TopStruct item)
+                          (result.map
+                            (fn [answer]
+                              (let [(Pair view build) answer]
+                                (Pair
+                                  (add-structure name view environment)
+                                  (match (ast.struct-def-rhs item)
+                                    [(ast.StructBody _)
+                                      (build-with-schedule
+                                        (vec.builder-push
+                                          (group-key name)
+                                          (build-schedule build))
+                                        build)]
+                                    [_ build]))))
+                            (structure
+                              item
+                              name
+                              (identity.Root file name)
+                              environment
+                              str-map-empty
+                              lexical-types
+                              build))]
+                        [(ast.TopFunctor _ _ _ _ sp)
+                          (fail sp "static functors are not implemented yet")]))
+                    (define (dependencies index references environment build)
+                      (if (int= index (vec-len references))
+                        (finish environment build)
+                        (let [(Pair target reference-span) (vec-get
+                                                             index
+                                                             references)]
+                          (result.and-then
+                            (fn [answer]
+                              (let [(Pair environment build) answer]
+                                (dependencies
+                                  (+ index 1)
+                                  references
+                                  environment
+                                  build)))
+                            (ensure
+                              target
+                              reference-span
+                              active
+                              environment
+                              build)))))
+                    (dependencies
+                      0
+                      (cached-references
+                        reference-cache
+                        (ast.top-decl-span declaration))
+                      environment
+                      build))]))))
+        (define (loop index environment build)
+          (if (int= index (vec-len units))
+            (let [(Pair values types) (bindings environment)]
+              (result.and-then
+                (fn [ordinary-types]
+                  (result.map
+                    (fn [definitions]
+                      (Output
+                        (ast.module-with-modules
+                          []
+                          (ast.module-with-defs
+                            definitions
+                            (ast.module-with-types
+                              (vec.builder-finish
+                                (vec.builder-push-all
+                                  (vec.builder-finish (build-types build))
+                                  (vec.builder-push-all
+                                    ordinary-types
+                                    vec.builder-empty)))
+                              source)))
+                        environment
+                        (build-owners build)))
+                    (collect
+                      (fn [definition]
+                        (result.map
+                          (ast.definition-with-name
+                            (ast.definition-name definition))
+                          (rewrite.rewrite-definition values types definition)))
+                      (ordered-definitions build))))
+                (collect
+                  (rewrite.rewrite-type-decl values types)
+                  (ast.module-types source))))
+            (match (vec-get index units)
+              [(SourceModule declaration)
+                (result.and-then
+                  (fn [answer]
+                    (let [(Pair environment build) answer]
+                      (loop (+ index 1) environment build)))
+                  (ensure
+                    (decl-name declaration)
+                    (ast.top-decl-span declaration)
+                    str-map-empty
+                    environment
+                    build))]
+              [(SourceDefinition definition)
+                (let [dependencies (cached-references
+                                     reference-cache
+                                     (ast.definition-span definition))]
+                  (define (requires cursor environment build)
+                    (if (int= cursor (vec-len dependencies))
+                      (loop
+                        (+ index 1)
+                        environment
+                        (build-with-schedule
+                          (vec.builder-push
+                            (ast.definition-name definition)
+                            (build-schedule build))
+                          (build-with-defs
+                            (vec.builder-push definition (build-defs build))
+                            build)))
+                      (let [(Pair name location) (vec-get cursor dependencies)]
+                        (result.and-then
+                          (fn [answer]
+                            (let [(Pair environment build) answer]
+                              (requires (+ cursor 1) environment build)))
+                          (ensure name location str-map-empty environment build)))))
+                  (requires 0 environment build))])))
+        (loop
+          0
+          initial
+          (Build
+            vec.builder-empty
+            vec.builder-empty
+            str-map-empty
+            str-map-empty
+            vec.builder-empty)))
+      (check-file-types 0))))
+
+(define (same-span a b)
+  (and
+    (int= (span.span-file-id a) (span.span-file-id b))
+    (and
+      (int= (span.span-start a) (span.span-start b))
+      (int= (span.span-end a) (span.span-end b)))))
+(define (top-name declaration)
+  (match declaration
+    [(ast.TopSig name _ _) name]
+    [(ast.TopStruct item) (ast.struct-def-name item)]
+    [(ast.TopFunctor name _ _ _ _) name]))
+(define (cycle-notes source text error)
+  (let [declarations (ast.module-modules source)
+        location (span.diagnostic-span error)
+        closing (str-slice-bytes
+                  (span.span-start location)
+                  (span.span-end location)
+                  text)
+        target (vec-get 0 (str.split "." closing))
+        table (vec-fold
+                (fn [table declaration]
+                  (str-map-insert (top-name declaration) declaration table))
+                str-map-empty
+                declarations)]
+    (define (owner index)
+      (if (int= index (vec-len declarations))
+        None
+        (let [declaration (vec-get index declarations)]
+          (if (vec.any?
+                (fn [reference]
+                  (let [(Pair _ at) reference]
+                    (same-span at location)))
+                (references declaration))
+            (Some (top-name declaration))
+            (owner (+ index 1))))))
+    (define (path current goal seen)
+      (if (has current seen)
+        None
+        (match (str-map-get current table)
+          [None None]
+          [(Some declaration)
+            (let [note (Pair
+                         (ast.top-decl-span declaration)
+                         "module dependency participates in this cycle")]
+              (if (str= current goal)
+                (Some (list.Cons note list.Nil))
+                (let [dependencies (references declaration)
+                      seen (str-map-insert current true seen)]
+                  (define (search index)
+                    (if (int= index (vec-len dependencies))
+                      None
+                      (let [(Pair next _) (vec-get index dependencies)]
+                        (match (path next goal seen)
+                          [None (search (+ index 1))]
+                          [(Some found) (Some (list.Cons note found))]))))
+                  (search 0))))])))
+    (match (owner 0)
+      [None []]
+      [(Some owner)
+        (match (path target owner str-map-empty)
+          [None []]
+          [(Some notes) (vec.from-list notes)])])))
+(define (value-notes source text error)
+  (let [location (span.diagnostic-span error)
+        name (str-slice-bytes
+               (span.span-start location)
+               (span.span-end location)
+               text)
+        declarations (ast.module-modules source)
+        signatures (vec-fold
+                     (fn [table declaration]
+                       (match declaration
+                         [(ast.TopSig name items location)
+                           (str-map-insert
+                             name
+                             (ast.SigExpr (ast.SigBody items) location)
+                             table)]
+                         [_ table]))
+                     str-map-empty
+                     declarations)]
+    (define (structures work out)
+      (match work
+        [list.Nil (vec.builder-finish out)]
+        [(list.Cons (Pair path structure) rest)
+          (let [rest (match (ast.struct-def-rhs structure)
+                       [(ast.StructBody items)
+                         (vec-fold
+                           (fn [rest item]
+                             (match item
+                               [(ast.StructNested child)
+                                 (list.Cons
+                                   (Pair
+                                     (join path (ast.struct-def-name child))
+                                     child)
+                                   rest)]
+                               [_ rest]))
+                           rest
+                           (vec.rev items))]
+                       [_ rest])]
+            (structures rest (vec.builder-push (Pair path structure) out)))]))
+    (let [all (structures
+                (vec-fold
+                  (fn [rest declaration]
+                    (match declaration
+                      [(ast.TopStruct structure)
+                        (list.Cons
+                          (Pair (ast.struct-def-name structure) structure)
+                          rest)]
+                      [_ rest]))
+                  list.Nil
+                  (vec.rev declarations))
+                vec.builder-empty)
+          implementation (vec-fold
+                           (fn [found entry]
+                             (let [(Pair path structure) entry
+                                   at (ast.struct-def-span structure)]
+                               (if (and
+                                     (int<=
+                                       (span.span-start at)
+                                       (span.span-start location))
+                                     (int>=
+                                       (span.span-end at)
+                                       (span.span-end location)))
+                                 path
+                                 found)))
+                           ""
+                           all)]
+      (define (required-items work out)
+        (match work
+          [list.Nil out]
+          [(list.Cons item rest)
+            (match item
+              [(ast.SigValue declaration)
+                (required-items
+                  rest
+                  (if (str= name (ast.value-decl-name declaration))
+                    (vec.builder-push
+                      (Pair
+                        (ast.value-decl-span declaration)
+                        "required value scheme is declared here")
+                      out)
+                    out))]
+              [(ast.SigStruct _ signature _)
+                (match (ast.sig-expr-kind signature)
+                  [(ast.SigBody items)
+                    (required-items (push-work (fn [item] item) items rest) out)]
+                  [_ (required-items rest out)])]
+              [_ (required-items rest out)])]))
+      (vec.builder-finish
+        (vec-fold
+          (fn [out entry]
+            (let [(Pair path structure) entry
+                  relevant (or
+                             (str= path implementation)
+                             (match (ast.struct-def-rhs structure)
+                               [(ast.StructExpr expression)
+                                 (match (ast.mod-expr-kind expression)
+                                   [(ast.ModPath target)
+                                     (str= target implementation)]
+                                   [_ false])]
+                               [_ false]))]
+              (if relevant
+                (match (ast.struct-def-ascription structure)
+                  [None out]
+                  [(Some annotation)
+                    (match (signatures.normalize
+                             signatures
+                             (ast.ascription-signature annotation))
+                      [(Err _) out]
+                      [(Ok items) (required-items (vec.to-list items) out)])])
+                out)))
+          vec.builder-empty
+          all)))))
+(define (diagnostic-notes source text error)
+  (match (span.diagnostic-message error)
+    ["cyclic module dependency" (cycle-notes source text error)]
+    ["signature value scheme mismatch" (value-notes source text error)]
+    [_ []]))

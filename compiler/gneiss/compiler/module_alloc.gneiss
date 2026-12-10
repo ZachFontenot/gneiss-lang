@@ -1,0 +1,208 @@
+(module gneiss.compiler.module_alloc)
+(import gneiss.compiler.ast as ast)
+(import gneiss.compiler.scc as graph)
+(import gneiss.list as list)
+(import gneiss.compiler.module_identity as identity)
+(import gneiss.compiler.diag as diag)
+(import gneiss.span as span)
+(import gneiss.vec as vec)
+(import gneiss.str as str)
+(import gneiss.result as result)
+(export local-name prepare register-origins plain-error prelude-registry groups)
+
+; Flattened names retain their original final token. Scan bytes once and copy
+; only that token; nested owners are already canonical Path trees.
+(define (local-name name)
+  (define (loop index start)
+    (if (int= index (str-byte-len name))
+      (str-slice-bytes start index name)
+      (loop
+        (+ index 1)
+        (if (int= (str-byte-at index name) 46)
+          (+ index 1)
+          start))))
+  (loop 0 0))
+(define (collect f values)
+  (define (loop index out)
+    (if (int= index (vec-len values))
+      (Ok (vec.builder-finish out))
+      (match (f (vec-get index values))
+        [(Err error) (Err error)]
+        [(Ok value) (loop (+ index 1) (vec.builder-push value out))])))
+  (loop 0 vec.builder-empty))
+(define (plain-error error)
+  (span.Diagnostic
+    (diag.rich-diagnostic-span error)
+    (diag.rich-diagnostic-message error)))
+
+; resolve-field is supplied by resolve so this helper remains acyclic.
+(define (prepare resolve-field owners declarations)
+  (collect
+    (fn [declaration]
+      (let [name (ast.type-decl-name declaration)]
+        (match (str-map-get name owners)
+          [None
+            (Err
+              (span.Diagnostic
+                (ast.type-decl-span declaration)
+                "missing nominal module owner"))]
+          [(Some owner)
+            (result.map
+              (fn [constructors]
+                (identity.NominalDecl
+                  owner
+                  (local-name name)
+                  (vec-len (ast.type-decl-params declaration))
+                  (ast.type-decl-record-fields declaration)
+                  constructors
+                  (ast.type-decl-span declaration)))
+              (collect
+                (fn [constructor]
+                  (result.map
+                    (Pair (local-name (ast.ctor-decl-name constructor)))
+                    (collect
+                      (resolve-field declaration)
+                      (ast.ctor-decl-fields constructor))))
+                (ast.type-decl-ctors declaration)))])))
+    declarations))
+(define (register-origins origins registry)
+  (define (loop index registry)
+    (if (int= index (vec-len origins))
+      (Ok registry)
+      (let [(Pair id origin) (vec-get index origins)]
+        (match (identity.register-key
+                 id
+                 (identity.origin-key origin)
+                 (identity.origin-span origin)
+                 registry)
+          [(Err error) (Err (plain-error error))]
+          [(Ok registry) (loop (+ index 1) registry)]))))
+  (loop 0 registry))
+
+; Prelude IDs are fixed constants rather than hashes. Their full origin keys
+; still occupy the same checked finite allocation domain as hashed identities.
+(define prelude-registry
+  (identity.Registry
+    (str-map-insert
+      "0000000000000001"
+      (identity.Origin "gneiss.prelude.Option" (span.Span 0 0 0))
+      (str-map-insert
+        "0000000000000002"
+        (identity.Origin "gneiss.prelude.Result" (span.Span 0 0 0))
+        (str-map-insert
+          "0000000000000003"
+          (identity.Origin "gneiss.prelude.Pair" (span.Span 0 0 0))
+          str-map-empty)))))
+
+; Field references are collected once in syntax order, retaining the token that
+; closes a mixed declaration-group cycle for a deterministic diagnostic.
+(define (references declaration)
+  (define (loop work out)
+    (match work
+      [list.Nil (vec.builder-finish out)]
+      [(list.Cons ty rest)
+        (match (ast.type-kind ty)
+          [(ast.TypeName name)
+            (loop rest (vec.builder-push (Pair name (ast.type-span ty)) out))]
+          [(ast.TypeApp left right)
+            (loop (list.Cons left (list.Cons right rest)) out)]
+          [(ast.TypeFun left right)
+            (loop (list.Cons left (list.Cons right rest)) out)])]))
+  (loop
+    (vec-fold
+      (fn [work ctor]
+        (vec-fold
+          (fn [work field] (list.Cons field work))
+          work
+          (vec.rev (ast.ctor-decl-fields ctor))))
+      list.Nil
+      (vec.rev (ast.type-decl-ctors declaration)))
+    vec.builder-empty))
+(define-type CycleWork
+  (CycleEnter Int span.Span Int)
+  (CycleExit Int))
+(define (cycle-location owners declarations refs)
+  (let [indices (graph.indexed (vec-map ast.type-decl-name declarations))
+        owner-keys (vec-map (owner-key owners) declarations)]
+    (define (loop work active)
+      (match work
+        [list.Nil (ast.type-decl-span (vec-get 0 declarations))]
+        [(list.Cons job rest)
+          (match job
+            [(CycleExit index) (loop rest (int-map-insert index -1 active))]
+            [(CycleEnter index location boundaries)
+              (match (int-map-get index active)
+                [(Some previous)
+                  (if (and (int>= previous 0) (not (int= previous boundaries)))
+                    location
+                    (loop rest active))]
+                [None
+                  (loop
+                    (vec-fold
+                      (fn [work reference]
+                        (let [(Pair name location) reference]
+                          (match (str-map-get name indices)
+                            [None work]
+                            [(Some next)
+                              (list.Cons
+                                (CycleEnter
+                                  next
+                                  location
+                                  (if (str=
+                                        (vec-get index owner-keys)
+                                        (vec-get next owner-keys))
+                                    boundaries
+                                    (+ boundaries 1)))
+                                work)])))
+                      (list.Cons (CycleExit index) rest)
+                      (vec.rev (vec-get index refs)))
+                    (int-map-insert index boundaries active))])])]))
+    (loop
+      (list.Cons
+        (CycleEnter 0 (ast.type-decl-span (vec-get 0 declarations)) 0)
+        list.Nil)
+      int-map-empty)))
+(define (owner-key owners declaration)
+  (match (str-map-get (ast.type-decl-name declaration) owners)
+    [None ""]
+    [(Some owner) (identity.encode-path owner)]))
+(define (groups owners declarations)
+  (let [indices (graph.indexed (vec-map ast.type-decl-name declarations))
+        refs (vec-map references declarations)
+        edges (vec-map
+                (fn [references]
+                  (vec-map
+                    (fn [entry]
+                      (let [(Pair index _) entry]
+                        index))
+                    (int-map-entries
+                      (vec-fold
+                        (fn [found reference]
+                          (let [(Pair name _) reference]
+                            (match (str-map-get name indices)
+                              [None found]
+                              [(Some index) (int-map-insert index true found)])))
+                        int-map-empty
+                        references))))
+                refs)
+        groups (graph.scc edges)]
+    (collect
+      (fn [group]
+        (let [ordered (vec.sort-ints group)
+              members (vec-map
+                        (fn [index] (vec-get index declarations))
+                        ordered)
+              owner (owner-key owners (vec-get 0 members))]
+          (if (vec.any?
+                (fn [declaration]
+                  (not (str= owner (owner-key owners declaration))))
+                members)
+            (Err
+              (span.Diagnostic
+                (cycle-location
+                  owners
+                  members
+                  (vec-map (fn [index] (vec-get index refs)) ordered))
+                "cyclic module dependency"))
+            (Ok members))))
+      groups)))

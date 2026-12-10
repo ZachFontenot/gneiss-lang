@@ -1,0 +1,110 @@
+(module gneiss.compiler.module_checks)
+(import gneiss.compiler.core as core)
+(import gneiss.compiler.diag as diag)
+(import gneiss.span as span)
+(import gneiss.vec as vec)
+(import gneiss.list as list)
+(export Check validate equal-schemes?)
+
+; A projection can expose an inferred implementation value. Delay its equality
+; obligation until ordinary HM checking has established the implementation's
+; scheme; checking against the requirement as an annotation would specialize a
+; more general implementation and incorrectly turn equality into subsumption.
+(define-record Check
+  [target : String]
+  [required : core.TypeScheme]
+  [implementation-span : span.Span]
+  [requirement-span : span.Span])
+(define (member? id names)
+  (match (int-map-get id names)
+    [None false]
+    [(Some _) true]))
+(define (bound-vars scheme)
+  (vec-fold
+    (fn [out variable] (int-map-insert variable true out))
+    int-map-empty
+    (core.type-scheme-vars scheme)))
+(define (equal-schemes? left right)
+  (let [left-bound (bound-vars left)
+        right-bound (bound-vars right)]
+    (define (loop work forward backward)
+      (match work
+        [list.Nil true]
+        [(list.Cons (Pair left right) rest)
+          (match (Pair left right)
+            [(Pair (core.TyVar a) (core.TyVar b))
+              (if (bool= (member? a left-bound) (member? b right-bound))
+                (if (member? a left-bound)
+                  (match (int-map-get a forward)
+                    [(Some existing)
+                      (if (int= existing b)
+                        (loop rest forward backward)
+                        false)]
+                    [None
+                      (if (member? b backward)
+                        false
+                        (loop
+                          rest
+                          (int-map-insert a b forward)
+                          (int-map-insert b a backward)))])
+                  (if (int= a b) (loop rest forward backward) false))
+                false)]
+            [(Pair (core.TyPrim a) (core.TyPrim b))
+              (if (str= (core.prim-type-name a) (core.prim-type-name b))
+                (loop rest forward backward)
+                false)]
+            [(Pair (core.TyFun a b) (core.TyFun c d))
+              (loop
+                (list.Cons (Pair a c) (list.Cons (Pair b d) rest))
+                forward
+                backward)]
+            [(Pair (core.TyVec a) (core.TyVec b))
+              (loop (list.Cons (Pair a b) rest) forward backward)]
+            [(Pair (core.TyIntMap a) (core.TyIntMap b))
+              (loop (list.Cons (Pair a b) rest) forward backward)]
+            [(Pair (core.TyStrMap a) (core.TyStrMap b))
+              (loop (list.Cons (Pair a b) rest) forward backward)]
+            [(Pair (core.TyAdt a arguments) (core.TyAdt b other))
+              (if (and (str= a b) (int= (vec-len arguments) (vec-len other)))
+                (loop
+                  (vec.fold-indexed
+                    (fn [out index argument]
+                      (list.Cons (Pair argument (vec-get index other)) out))
+                    rest
+                    arguments)
+                  forward
+                  backward)
+                false)]
+            [_ false])]))
+    (if (int=
+          (vec-len (core.type-scheme-vars left))
+          (vec-len (core.type-scheme-vars right)))
+      (loop
+        (list.Cons
+          (Pair (core.type-scheme-body left) (core.type-scheme-body right))
+          list.Nil)
+        int-map-empty
+        int-map-empty)
+      false)))
+(define (validate checks schemes)
+  (define (loop index)
+    (if (int= index (vec-len checks))
+      (Ok ())
+      (let [check (vec-get index checks)]
+        (match (str-map-get (check-target check) schemes)
+          [None
+            (Err
+              (diag.diagnostic
+                (check-implementation-span check)
+                "signature value implementation is missing"))]
+          [(Some implementation)
+            (if (equal-schemes? implementation (check-required check))
+              (loop (+ index 1))
+              (Err
+                (diag.with-note
+                  (check-requirement-span check)
+                  "Required value scheme declared here"
+                  (diag.diagnostic
+                    (check-implementation-span check)
+                    "signature value scheme mismatch"))))]))))
+  (loop 0))
