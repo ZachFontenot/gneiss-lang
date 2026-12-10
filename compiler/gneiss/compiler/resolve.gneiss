@@ -758,6 +758,12 @@
               (fail module-span (str-concat "unknown export " name))))))
       (loop 0 empty-exports)]))
 (define (resolve-module source-module exports scopes expanded)
+  (if (int> (vec-len (ast.module-modules source-module)) 0)
+    (fail
+      (ast.top-decl-span (vec-get 0 (ast.module-modules source-module)))
+      "static module elaboration is not implemented yet")
+    (resolve-ordinary-module source-module exports scopes expanded)))
+(define (resolve-ordinary-module source-module exports scopes expanded)
   (let [source-module (if expanded
                         (normalize-local-types source-module)
                         source-module)]

@@ -358,8 +358,39 @@
   (should (gneiss-repl--top-level-form-p "; doc\n(decl f : Int -> Int)\n(define (f x) x)"))
   (should (gneiss-repl--top-level-form-p "(define-type Color Red Blue)"))
   (should (gneiss-repl--top-level-form-p "(define-record Point [x : Int])"))
+  (dolist (form '("(define-sig Ord (type T))"
+                  "(define-struct IntOrd (define compare -))"
+                  "(define-functor (MakeMap [K : Ord]) (define empty 0))"
+                  "(define-syntax identity (syntax-rules [] [(identity x) x]))"))
+    (should (gneiss-repl--top-level-form-p (concat "; Attached docs\n" form))))
   (should-not (gneiss-repl--top-level-form-p "(+ 1 2)"))
   (should-not (gneiss-repl--top-level-form-p "(let [x 1] x)")))
+
+(ert-deftest gneiss-live-module-members-send-enclosing-file-form ()
+  (dolist (example
+           '(("(define-sig Ord\n  (type T)\n  (decl compare : T -> T -> Int))"
+              "type T" "decl compare")
+             ("(define-struct IntOrd\n  (type T = Int)\n  (decl compare : T -> T -> Int)\n  (define (compare x y) (- x y)))"
+              "type T" "decl compare" "(- x y)")
+             ("(define-functor (MakeMap [K : Ord])\n  (define-struct Inner\n    (decl compare : K.T -> K.T -> Int)\n    (define (compare x y) (K.compare x y))))"
+              "K : Ord" "decl compare" "(K.compare x y)")))
+    (with-temp-buffer
+      (gneiss-mode)
+      (use-local-map gneiss-live-mode-map)
+      (let* ((form (car example))
+             (expected (concat "; Module docs λ\n; Second line\n" form)))
+        (insert "(module app)\n(define sibling 42)\n\n" expected
+                "\n\n; Following docs\n(define other 0)\n")
+        (dolist (needle (cdr example))
+          (goto-char (point-min))
+          (search-forward needle)
+          (let (sent)
+            (cl-letf (((symbol-function 'gneiss-live--send-definition)
+                       (lambda (source repair)
+                         (should-not repair)
+                         (setq sent source))))
+              (call-interactively (key-binding (kbd "C-c C-c"))))
+            (should (equal sent expected))))))))
 
 (ert-deftest gneiss-repl-stdio-live-development ()
   (should (file-executable-p gneiss-repl-test--binary))

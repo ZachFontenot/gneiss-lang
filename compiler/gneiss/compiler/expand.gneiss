@@ -445,6 +445,12 @@
         ["define-fn" false]
         ["define-type" false]
         ["define-record" false]
+        ["define-sig" false]
+        ["define-struct" false]
+        ["define-functor" false]
+        ["sig" false]
+        ["struct" false]
+        ["type" false]
         ["decl" false]
         ["fn" false]
         ["let" false]
@@ -1292,6 +1298,9 @@
                     (fn [state children]
                       (continuation state (with-children node children))))))]
             ["define-syntax" (continuation state node)]
+            ["define-sig" (continuation state node)]
+            ["define-struct" (continuation state node)]
+            ["define-functor" (continuation state node)]
             [_
               (expand-items
                 env

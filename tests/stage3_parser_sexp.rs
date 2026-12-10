@@ -207,16 +207,22 @@ record!(
 );
 record!(ast::CtorDecl, "CtorDecl", name, fields, span);
 record!(ast::Import, "Import", module, mode, span);
-record!(
-    ast::Module,
-    "Module",
-    name,
-    imports,
-    exports,
-    types,
-    defs,
-    span
-);
+impl Canon for ast::Module {
+    fn canon(&self) -> Node {
+        c(
+            "Module",
+            vec![
+                self.name.canon(),
+                self.imports.canon(),
+                self.exports.canon(),
+                self.types.canon(),
+                self.defs.canon(),
+                self.span.canon(),
+                Node::V(vec![]),
+            ],
+        )
+    }
+}
 impl Canon for ast::TypeKind {
     fn canon(&self) -> Node {
         match self {

@@ -59,6 +59,12 @@
     [_ ""]))
 (define (reserved n)
   (match n
+    ["define-sig" true]
+    ["define-struct" true]
+    ["define-functor" true]
+    ["sig" true]
+    ["struct" true]
+    ["type" true]
     ["module" true]
     ["import" true]
     ["as" true]
@@ -160,6 +166,16 @@
         (go (+ i 1) (+ i 1) (vec.builder-push (str-slice-bytes start i n) out))
         (go (+ i 1) start out))))
   (go 0 0 vec.builder-empty))
+(define (reference-path? name)
+  (let [parts (segments name)]
+    (define (go index seen-upper)
+      (if (int= index (- (vec-len parts) 1))
+        true
+        (let [part (vec-get index parts)]
+          (if (upper part)
+            (go (+ index 1) true)
+            (and (not seen-upper) (go (+ index 1) false))))))
+    (go 0 false)))
 (define (ctor-name n)
   (let [ss (segments n)]
     (upper (vec-get (- (vec-len ss) 1) ss))))
@@ -192,7 +208,9 @@
     [(reader.SexpAtom n)
       (if (or (reserved n) (or (str= n "_") (str= n ":")))
         (error s "expected type")
-        (continuation (ast.Type (ast.TypeName n) (reader.sexp-span s))))]
+        (if (reference-path? n)
+          (continuation (ast.Type (ast.TypeName n) (reader.sexp-span s)))
+          (error s "invalid qualified path")))]
     [(reader.SexpList reader.Paren xs)
       (parse-type xs (reader.sexp-span s) continuation)]
     [(reader.SexpList reader.Bracket xs)
@@ -311,7 +329,9 @@
         (if (ctor-name n)
           (if is-let
             (error s "let requires a binding or constructor destructuring")
-            (finish (ast.PatCtor n []) continuation))
+            (if (reference-path? n)
+              (finish (ast.PatCtor n []) continuation)
+              (error s "invalid qualified path")))
           (named
             false
             s
@@ -345,7 +365,7 @@
                       (fn [x k] (pattern-inner x false k))
                       xs
                       (fn [ps] (finish (ast.PatOr ps) continuation))))
-                  (if (ctor-name n)
+                  (if (and (ctor-name n) (reference-path? n))
                     (collect-from
                       1
                       (fn [x k] (pattern-inner x is-let k))
@@ -405,7 +425,9 @@
     [(reader.SexpAtom n)
       (if (or (reserved n) (or (str= n "_") (str= n ":")))
         (error s "expected expression")
-        (finish (ast.ExprVar n) continuation))]
+        (if (reference-path? n)
+          (finish (ast.ExprVar n) continuation)
+          (error s "invalid qualified path")))]
     [(reader.SexpList reader.Bracket xs)
       (collect expr xs (fn [es] (finish (ast.ExprVec es) continuation)))]
     [(reader.SexpList reader.Paren xs)
@@ -925,8 +947,390 @@
                          (continuation (ast.Import n mode (reader.sexp-span s))))
                         (ast.Qualified (Some alias)))))
                   (error s "malformed import"))))))))))
+; Static module syntax is retained independently of ordinary value/type groups.
+(define (component-name s continuation)
+  (if (upper (atom-text s))
+    (continuation (atom-text s))
+    (error s "expected UpperCase type component name")))
+(define (static-path nested s message continuation)
+  (atom
+    s
+    (fn [name]
+      (let [parts (segments name)]
+        (define (go index seen-upper)
+          (if (int= index (vec-len parts))
+            seen-upper
+            (let [part (vec-get index parts)]
+              (if (upper part)
+                (and
+                  (or nested (int= index (- (vec-len parts) 1)))
+                  (go (+ index 1) true))
+                (and
+                  (not seen-upper)
+                  (and
+                    (lower part)
+                    (and (not (reserved part)) (go (+ index 1) false))))))))
+        (if (and (not (str.starts-with? "/" name)) (go 0 false))
+          (continuation name)
+          (error s message))))))
+(define (type-parameters xs continuation)
+  (define (go index seen out)
+    (if (int= index (vec-len xs))
+      (continuation (vec.builder-finish out))
+      (named
+        false
+        (vec-get index xs)
+        (fn [name]
+          (match (str-map-get name seen)
+            [(Some _) (error (vec-get index xs) "duplicate type parameter")]
+            [None
+              (go
+                (+ index 1)
+                (str-map-insert name true seen)
+                (vec.builder-push name out))])))))
+  (go 1 str-map-empty vec.builder-empty))
+(define (component-head qualified s continuation)
+  (define (name node next)
+    (if qualified
+      (let [n (atom-text node)]
+        (if (vec.all? upper (segments n))
+          (next n)
+          (error node "expected UpperCase type component name")))
+      (component-name node next)))
+  (match (node-kind s)
+    [(reader.SexpList reader.Paren xs)
+      (if (int< (vec-len xs) 2)
+        (error s "parameterized type needs parameters")
+        (name
+          (vec-get 0 xs)
+          (fn [n]
+            (type-parameters
+              xs
+              (fn [params]
+                (continuation (ast.TypeHead n params (reader.sexp-span s))))))))]
+    [_
+      (name s (fn [n] (continuation (ast.TypeHead n [] (reader.sexp-span s)))))]))
+(define (component-type abstract? s xs continuation)
+  (if (int< (vec-len xs) 2)
+    (error s "expected type component head")
+    (component-head
+      false
+      (vec-get 1 xs)
+      (fn [h]
+        (if (int= (vec-len xs) 2)
+          (if abstract?
+            (continuation (ast.TypeComponent h None (reader.sexp-span s)))
+            (error s "structure type aliases require a manifest equation"))
+          (if (not (str= "=" (atom-text (vec-get 2 xs))))
+            (error (vec-get 2 xs) "expected = in manifest type equation")
+            (parse-type-range
+              xs
+              3
+              (vec-len xs)
+              (reader.sexp-span s)
+              (fn [rhs]
+                (continuation
+                  (ast.TypeComponent h (Some rhs) (reader.sexp-span s)))))))))))
+(define (value-decl s xs continuation)
+  (if (or (int< (vec-len xs) 4) (not (str= ":" (atom-text (vec-get 2 xs)))))
+    (error s "expected (decl name : Type)")
+    (named
+      false
+      (vec-get 1 xs)
+      (fn [n]
+        (parse-type-range
+          xs
+          3
+          (vec-len xs)
+          (reader.sexp-span s)
+          (fn [t] (continuation (ast.ValueDecl n t (reader.sexp-span s)))))))))
+(define (signature-item s continuation)
+  (items
+    true
+    s
+    (fn [xs]
+      (match (head s)
+        ["type"
+          (component-type true s xs (fn [t] (continuation (ast.SigType t))))]
+        ["decl" (value-decl s xs (fn [d] (continuation (ast.SigValue d))))]
+        ["struct"
+          (if (or
+                (not (int= (vec-len xs) 4))
+                (not (str= ":" (atom-text (vec-get 2 xs)))))
+            (error s "expected (struct Name : SigExpr)")
+            (named
+              true
+              (vec-get 1 xs)
+              (fn [n]
+                (signature-expr
+                  (vec-get 3 xs)
+                  (fn [sigexpr]
+                    (continuation
+                      (ast.SigStruct n sigexpr (reader.sexp-span s))))))))]
+        [_ (error s "expected signature item")]))))
+(define (sharing-vector s continuation)
+  (items
+    false
+    s
+    (fn [xs]
+      (define (go index out)
+        (if (int= index (vec-len xs))
+          (continuation (vec.builder-finish out))
+          (if (int= (+ index 1) (vec-len xs))
+            (error
+              (vec-get index xs)
+              "missing sharing equation right-hand side")
+            (component-head
+              true
+              (vec-get index xs)
+              (fn [h]
+                (type-atom
+                  (vec-get (+ index 1) xs)
+                  (fn [rhs]
+                    (go
+                      (+ index 2)
+                      (vec.builder-push (ast.Refinement h rhs) out)))))))))
+      (if (int= 0 (vec-len xs))
+        (error s "sharing vector must not be empty")
+        (go 0 vec.builder-empty)))))
+(define (signature-expr s continuation)
+  (match (node-kind s)
+    [(reader.SexpAtom _)
+      (static-path
+        false
+        s
+        "expected signature path"
+        (fn [n]
+          (continuation (ast.SigExpr (ast.SigPath n) (reader.sexp-span s)))))]
+    [(reader.SexpList reader.Paren xs)
+      (if (str= (head s) "sig")
+        (collect-from
+          1
+          signature-item
+          xs
+          (fn [body]
+            (continuation (ast.SigExpr (ast.SigBody body) (reader.sexp-span s)))))
+        (if (and
+              (int= (vec-len xs) 3)
+              (match (node-kind (vec-get 1 xs))
+                [(reader.SexpKeyword "where") true]
+                [_ false]))
+          (signature-expr
+            (vec-get 0 xs)
+            (fn [base]
+              (sharing-vector
+                (vec-get 2 xs)
+                (fn [equations]
+                  (continuation
+                    (ast.SigExpr
+                      (ast.SigWhere base equations)
+                      (reader.sexp-span s)))))))
+          (error s "expected signature expression")))]
+    [_ (error s "expected signature expression")]))
+(define (ascription xs start continuation)
+  (if (int= start (vec-len xs))
+    (continuation None start)
+    (let [node (vec-get start xs)
+          sealed (match (node-kind (vec-get start xs))
+                   [(reader.SexpKeyword "seal") true]
+                   [_ false])]
+      (if (or sealed (str= ":" (atom-text node)))
+        (if (int= (+ start 1) (vec-len xs))
+          (error node "missing signature ascription")
+          (signature-expr
+            (vec-get (+ start 1) xs)
+            (fn [sigexpr]
+              (continuation (Some (ast.Ascription sealed sigexpr)) (+ start 2)))))
+        (continuation None start)))))
+(define (module-expression s continuation)
+  (match (node-kind s)
+    [(reader.SexpAtom _)
+      (static-path
+        true
+        s
+        "expected module path argument"
+        (fn [n]
+          (continuation (ast.ModExpr (ast.ModPath n) (reader.sexp-span s)))))]
+    [(reader.SexpList reader.Paren xs)
+      (if (int< (vec-len xs) 2)
+        (error s "functor application requires module path arguments")
+        (static-path
+          false
+          (vec-get 0 xs)
+          "expected functor path"
+          (fn [n]
+            (collect-from
+              1
+              (fn [arg next]
+                (match (node-kind arg)
+                  [(reader.SexpAtom _)
+                    (static-path
+                      true
+                      arg
+                      "expected module path argument"
+                      (fn [name]
+                        (next (ast.ModulePath name (reader.sexp-span arg)))))]
+                  [_ (error arg "expected module path argument")]))
+              xs
+              (fn [args]
+                (continuation
+                  (ast.ModExpr (ast.ModApply n args) (reader.sexp-span s))))))))]
+    [_ (error s "expected module expression")]))
+(define (structure-item s continuation)
+  (items
+    true
+    s
+    (fn [xs]
+      (match (head s)
+        ["define-sig" (error s "signature definitions are file-top-level only")]
+        ["define-functor"
+          (error s "functor definitions are file-top-level only")]
+        ["type"
+          (component-type
+            false
+            s
+            xs
+            (fn [t] (continuation (ast.StructAlias t))))]
+        ["decl"
+          (value-decl s xs (fn [d] (continuation (ast.StructValueDecl d))))]
+        ["define-type" (type-decl s (fn [t] (continuation (ast.StructType t))))]
+        ["define-record"
+          (type-decl s (fn [t] (continuation (ast.StructType t))))]
+        ["define-struct"
+          (structure-def s xs (fn [d] (continuation (ast.StructNested d))))]
+        [_
+          (if (or (str= (head s) "define") (str= (head s) "define-fn"))
+            (if (int< (vec-len xs) 3)
+              (error s "incomplete definition")
+              (definition s xs (fn [d] (continuation (ast.StructValue d)))))
+            (error
+              s
+              "expected structure item; cannot mix module expression and body"))]))))
+(define (structure-def s xs continuation)
+  (if (int< (vec-len xs) 2)
+    (error s "expected structure name")
+    (named
+      true
+      (vec-get 1 xs)
+      (fn [n]
+        (ascription
+          xs
+          2
+          (fn [annotation start]
+            (define (finish rhs)
+              (continuation
+                (ast.StructDef n annotation rhs (reader.sexp-span s))))
+            (if (int= start (vec-len xs))
+              (finish (ast.StructBody []))
+              (let [first (vec-get start xs)
+                    application? (let [h (head (vec-get start xs))]
+                                   (and (int> (str-byte-len h) 0) (ctor-name h)))
+                    path? (match (node-kind (vec-get start xs))
+                            [(reader.SexpAtom _) true]
+                            [_ false])]
+                (if (or path? application?)
+                  (if (int= (+ start 1) (vec-len xs))
+                    (module-expression
+                      first
+                      (fn [rhs] (finish (ast.StructExpr rhs))))
+                    (error
+                      (vec-get (+ start 1) xs)
+                      "cannot mix module expression and structure body"))
+                  (collect-from
+                    start
+                    structure-item
+                    xs
+                    (fn [body] (finish (ast.StructBody body)))))))))))))
+(define (functor-parameters s continuation)
+  (items
+    true
+    s
+    (fn [xs]
+      (if (int< (vec-len xs) 2)
+        (error s "functor requires at least one parameter")
+        (named
+          true
+          (vec-get 0 xs)
+          (fn [name]
+            (define (go index seen out)
+              (if (int= index (vec-len xs))
+                (continuation name (vec.builder-finish out))
+                (let [parameter (vec-get index xs)]
+                  (items
+                    false
+                    parameter
+                    (fn [parts]
+                      (if (or
+                            (not (int= (vec-len parts) 3))
+                            (not (str= ":" (atom-text (vec-get 1 parts)))))
+                        (error parameter "expected [Param : SigExpr]")
+                        (named
+                          true
+                          (vec-get 0 parts)
+                          (fn [n]
+                            (match (str-map-get n seen)
+                              [(Some _)
+                                (error
+                                  (vec-get 0 parts)
+                                  "duplicate functor parameter")]
+                              [None
+                                (signature-expr
+                                  (vec-get 2 parts)
+                                  (fn [sigexpr]
+                                    (go
+                                      (+ index 1)
+                                      (str-map-insert n true seen)
+                                      (vec.builder-push
+                                        (ast.FunctorParam
+                                          n
+                                          sigexpr
+                                          (reader.sexp-span parameter))
+                                        out))))])))))))))
+            (go 1 str-map-empty vec.builder-empty)))))))
+(define (static-declaration s continuation)
+  (items
+    true
+    s
+    (fn [xs]
+      (if (int< (vec-len xs) 2)
+        (error s "missing module declaration name")
+        (match (head s)
+          ["define-sig"
+            (named
+              true
+              (vec-get 1 xs)
+              (fn [n]
+                (collect-from
+                  2
+                  signature-item
+                  xs
+                  (fn [body]
+                    (continuation (ast.TopSig n body (reader.sexp-span s)))))))]
+          ["define-struct"
+            (structure-def s xs (fn [d] (continuation (ast.TopStruct d))))]
+          [_
+            (functor-parameters
+              (vec-get 1 xs)
+              (fn [n params]
+                (ascription
+                  xs
+                  2
+                  (fn [annotation start]
+                    (collect-from
+                      start
+                      structure-item
+                      xs
+                      (fn [body]
+                        (continuation
+                          (ast.TopFunctor
+                            n
+                            params
+                            annotation
+                            body
+                            (reader.sexp-span s)))))))))])))))
+
 (define (parse-forms-cps file forms continuation)
-  (define (go i phase name imports exports types defs sp continuation)
+  (define (go i phase name imports exports types defs modules sp continuation)
     (if (int= i (vec-len forms))
       (definitions
         (vec.builder-finish defs)
@@ -938,7 +1342,8 @@
               exports
               (vec.builder-finish types)
               ds
-              sp))))
+              sp
+              (vec.builder-finish modules)))))
       (let [s (vec-get i forms)
             h (head s)]
         (if (str= h "module")
@@ -959,6 +1364,7 @@
                       exports
                       types
                       defs
+                      modules
                       sp
                       continuation))))))
           (if (str= h "import")
@@ -975,6 +1381,7 @@
                     exports
                     types
                     defs
+                    modules
                     sp
                     continuation))))
             (if (str= h "export")
@@ -1000,6 +1407,7 @@
                           (Some ns)
                           types
                           defs
+                          modules
                           sp
                           continuation))))))
               (if (or (str= h "define-type") (str= h "define-record"))
@@ -1014,6 +1422,7 @@
                       exports
                       (vec.builder-push t types)
                       defs
+                      modules
                       sp
                       continuation)))
                 (if (definition-head h)
@@ -1025,9 +1434,27 @@
                     exports
                     types
                     (vec.builder-push s defs)
+                    modules
                     sp
                     continuation)
-                  (error s "expected top-level declaration")))))))))
+                  (if (or
+                        (str= h "define-sig")
+                        (or (str= h "define-struct") (str= h "define-functor")))
+                    (static-declaration
+                      s
+                      (fn [declaration]
+                        (go
+                          (+ i 1)
+                          2
+                          name
+                          imports
+                          exports
+                          types
+                          defs
+                          (vec.builder-push declaration modules)
+                          sp
+                          continuation)))
+                    (error s "expected top-level declaration"))))))))))
   (let [sp (if (int= 0 (vec-len forms))
              (span.Span file 0 0)
              (reader.sexp-span (vec-get 0 forms)))]
@@ -1041,6 +1468,7 @@
         "main"
         vec.builder-empty
         None
+        vec.builder-empty
         vec.builder-empty
         vec.builder-empty
         sp

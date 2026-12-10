@@ -20,7 +20,24 @@
   CtorDecl
   Import
   ImportMode
-  Module)
+  Module
+  TypeHead
+  TypeComponent
+  ValueDecl
+  SigExpr
+  SigExprKind
+  SigItem
+  Refinement
+  Ascription
+  ModulePath
+  ModExpr
+  ModExprKind
+  StructDef
+  StructRhs
+  StructItem
+  FunctorParam
+  TopDecl
+  top-decl-span)
 (define-record Type
   [kind : TypeKind]
   [span : span.Span])
@@ -102,7 +119,8 @@
   [exports : Option [String]]
   [types : [TypeDecl]]
   [defs : [Definition]]
-  [span : span.Span])
+  [span : span.Span]
+  [modules : [TopDecl]])
 
 ; Expansion wrappers preserve occurrence identity without changing ordinary
 ; Stage 0 expression shapes or source spans.
@@ -114,3 +132,70 @@
   (match (expr-kind expression)
     [(ExprOrigin origins _) origins]
     [_ []]))
+
+; Surface module syntax carries spans until semantic elaboration is available.
+(define-record TypeHead
+  [name : String]
+  [params : [String]]
+  [span : span.Span])
+(define-record TypeComponent
+  [head : TypeHead]
+  [equation : Option Type]
+  [span : span.Span])
+(define-record ValueDecl
+  [name : String]
+  [annotation : Type]
+  [span : span.Span])
+(define-record SigExpr
+  [kind : SigExprKind]
+  [span : span.Span])
+(define-type SigExprKind
+  (SigPath String)
+  (SigBody [SigItem])
+  (SigWhere SigExpr [Refinement]))
+(define-type SigItem
+  (SigType TypeComponent)
+  (SigValue ValueDecl)
+  (SigStruct String SigExpr span.Span))
+(define-record Refinement
+  [head : TypeHead]
+  [equation : Type])
+(define-record Ascription
+  [sealed : Bool]
+  [signature : SigExpr])
+(define-record ModulePath
+  [name : String]
+  [span : span.Span])
+(define-record ModExpr
+  [kind : ModExprKind]
+  [span : span.Span])
+(define-type ModExprKind
+  (ModPath String)
+  (ModApply String [ModulePath]))
+(define-record StructDef
+  [name : String]
+  [ascription : Option Ascription]
+  [rhs : StructRhs]
+  [span : span.Span])
+(define-type StructRhs
+  (StructBody [StructItem])
+  (StructExpr ModExpr))
+(define-type StructItem
+  (StructType TypeDecl)
+  (StructAlias TypeComponent)
+  (StructValueDecl ValueDecl)
+  (StructValue Definition)
+  (StructNested StructDef))
+(define-record FunctorParam
+  [name : String]
+  [signature : SigExpr]
+  [span : span.Span])
+(define-type TopDecl
+  (TopSig String [SigItem] span.Span)
+  (TopStruct StructDef)
+  (TopFunctor String [FunctorParam] (Option Ascription) [StructItem] span.Span))
+(define (top-decl-span declaration)
+  (match declaration
+    [(TopSig _ _ location) location]
+    [(TopStruct structure) (struct-def-span structure)]
+    [(TopFunctor _ _ _ _ location) location]))

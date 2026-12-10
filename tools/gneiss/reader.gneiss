@@ -349,7 +349,7 @@
       (not first)
       (let [c (scalar s i)]
         (if (char= c #\.)
-          (and (not first) (and (not upper) (segment (+ i 1) true false)))
+          (and (not first) (segment (+ i 1) true false))
           (if first
             (if (char.is-ascii-upper? c)
               (segment (+ i 1) false true)

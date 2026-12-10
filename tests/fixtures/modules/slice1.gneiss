@@ -1,0 +1,73 @@
+(module app.ordered)
+(import gneiss.ord as ord)
+(export Ord MapSig Bind IntOrd RevIntOrd IntOrdAlias MakeMap IntMap AliasMap
+  ReverseMap PublicMap OpaqueIntMap OptionBind)
+
+(define-sig Ord
+  (type T)
+  (decl compare : T -> T -> ord.Ordering))
+
+(define-sig MapSig
+  (type Key)
+  (type (Map v))
+  (decl empty : Map v)
+  (decl singleton : Key -> v -> Map v))
+
+(define-sig Bind
+  (type (M a))
+  (decl pure : a -> M a)
+  (decl and-then : (a -> M b) -> M a -> M b))
+
+(define-struct IntOrd
+  (type T = Int)
+  (decl compare : T -> T -> ord.Ordering)
+  (define compare ord.compare-int))
+
+(define-struct RevIntOrd
+  (type T = Int)
+  (decl compare : T -> T -> ord.Ordering)
+  (define (compare x y) (ord.compare-int y x)))
+
+(define-struct IntOrdAlias IntOrd)
+
+(define-functor (MakeMap [K : Ord])
+  (type Key = K.T)
+  (define-type (Map v)
+    Empty
+    (Entry Key v))
+  (decl empty : Map v)
+  (define empty Empty)
+  (decl singleton : Key -> v -> Map v)
+  (define (singleton key value) (Entry key value)))
+
+(define-struct IntMap (MakeMap IntOrd))
+(define-struct AliasMap (MakeMap IntOrdAlias))
+(define-struct ReverseMap (MakeMap RevIntOrd))
+(define-struct PublicMap : MapSig IntMap)
+(define-struct OpaqueIntMap :seal (MapSig :where [Key Int]) IntMap)
+
+(define-struct OptionBind : (Bind :where [(M a) (Option a)])
+  (type (M a) = Option a)
+  (decl pure : a -> M a)
+  (define (pure x) (Some x))
+  (decl and-then : (a -> M b) -> M a -> M b)
+  (define-fn and-then
+    [(f None) None]
+    [(f (Some x)) (f x)]))
+
+(define-functor (MakeHiddenMap [K : Ord])
+  :seal (MapSig :where [Key K.T])
+  (type Key = K.T)
+  (define-type (Map v)
+    Empty
+    (Entry Key v))
+  (decl empty : Map v)
+  (define empty Empty)
+  (decl singleton : Key -> v -> Map v)
+  (define (singleton key value) (Entry key value)))
+
+(define-sig OuterSig
+  (struct Inner : Ord))
+
+(define-struct Outer : OuterSig
+  (define-struct Inner IntOrd))

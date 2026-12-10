@@ -251,7 +251,13 @@
     [_ false]))
 (define (list-head delimiter nodes)
   (match delimiter
-    [reader.Paren (head-name nodes)]
+    [reader.Paren
+      (match (semantic-at 1 nodes)
+        [(Some node)
+          (match (reader.cst-node-kind node)
+            [(reader.CstKeyword "where") "@module-where"]
+            [_ (head-name nodes)])]
+        [None (head-name nodes)])]
     [reader.Bracket
       (if (str= (head-name nodes) ":from")
         ":from"
@@ -286,8 +292,150 @@
             [None false])]
         [_ false])]
     [None false]))
+(define (module-annotation? nodes)
+  (match (semantic-at 2 nodes)
+    [(Some node)
+      (match (reader.cst-node-kind node)
+        [(reader.CstAtom ":") true]
+        [(reader.CstKeyword "seal") true]
+        [_ false])]
+    [None false]))
+(define (structure-item? head)
+  (match head
+    ["type" true]
+    ["decl" true]
+    ["define" true]
+    ["define-fn" true]
+    ["define-type" true]
+    ["define-record" true]
+    ["define-struct" true]
+    [_ false]))
+(define (module-header? head)
+  (match head
+    ["define-sig" true]
+    ["define-struct" true]
+    ["define-functor" true]
+    ["struct" true]
+    [_ false]))
+; Prefix fitting visits only a bounded header, and each flat probe stops at 80.
+(define (prefix-fits? start limit nodes)
+  (define (scan i width)
+    (if (int= i limit)
+      (int<= width 80)
+      (if (int>= i (vec-len nodes))
+        false
+        (match (flat false (vec-get i nodes))
+          [None false]
+          [(Some text)
+            (let [width (+ width (+ (if (int= i 0) 0 1) (columns text)))]
+              (if (int> width 80) false (scan (+ i 1) width)))]))))
+  (scan 0 (+ start 1)))
+(define (tail-fits? column skip nodes)
+  (define (scan i count width)
+    (if (int= i (vec-len nodes))
+      (int<= width 80)
+      (let [node (vec-get i nodes)]
+        (match (reader.cst-node-kind node)
+          [reader.CstBlank
+            (if (int< count skip)
+              (scan (+ i 1) count width)
+              false)]
+          [(reader.CstComment _ _)
+            (if (int< count skip)
+              (scan (+ i 1) count width)
+              false)]
+          [_
+            (if (int< count skip)
+              (scan (+ i 1) (+ count 1) width)
+              (match (flat false node)
+                [None false]
+                [(Some text)
+                  (let [width (+
+                                width
+                                (+ (if (int= count skip) 0 1) (columns text)))]
+                    (if (int> width 80)
+                      false
+                      (scan (+ i 1) (+ count 1) width)))]))]))))
+  (scan 0 0 column))
+(define (node-fits? column node)
+  (match (flat false node)
+    [(Some text) (int<= (+ column (columns text)) 80)]
+    [None false]))
+; CST comments retain their raw terminator byte; canonical output uses LF.
+(define (comment-text text)
+  (let [size (str-byte-len text)]
+    (if (and (int> size 0) (int= (str-byte-at (- size 1) text) 13))
+      (str-slice-bytes 0 (- size 1) text)
+      text)))
+(define (header-name-fits? column node)
+  (match (reader.cst-node-kind node)
+    [(reader.CstList _ children)
+      (match (semantic-at 0 children)
+        [(Some name) (node-fits? (+ column 1) name)]
+        [None true])]
+    [_ (node-fits? column node)]))
+(define (module-context head count)
+  (match head
+    ["define-functor" (if (int= count 1) "@module-parameters" "")]
+    ["@module-parameters" (if (int> count 0) "@module-parameter" "")]
+    ["@module-where" (if (int= count 2) "@module-sharing" "")]
+    [_ ""]))
+; Return the requested continuation column and whether to stay on this line.
+(define (module-position start head nodes count node out)
+  (let [body (+ start 2)
+        next-column (+ (output-column out) 1)]
+    (if (module-header? head)
+      (match count
+        [1 (Pair body (header-name-fits? next-column node))]
+        [2
+          (Pair
+            body
+            (if (module-annotation? nodes)
+              (prefix-fits? start 4 nodes)
+              false))]
+        [3
+          (if (module-annotation? nodes)
+            (Pair (+ start 4) (node-fits? next-column node))
+            (Pair body false))]
+        [_ (Pair body false)])
+      (match head
+        ["type"
+          (match count
+            [1 (Pair body (node-fits? next-column node))]
+            [3 (Pair (+ start 4) (tail-fits? body 2 nodes))]
+            [_
+              (if (int> count 3)
+                (Pair (+ start 4) (node-fits? next-column node))
+                (Pair body false))])]
+        ["@module-parameter"
+          (Pair
+            body
+            (if (int= count 1)
+              (node-fits? next-column node)
+              false))]
+        ["@module-sharing"
+          (if (int= (mod count 2) 1)
+            (Pair (+ start 3) (node-fits? next-column node))
+            (Pair (+ start 1) false))]
+        [_ (Pair body false)]))))
+(define (module-layout? head)
+  (or
+    (module-header? head)
+    (match head
+      ["sig" true]
+      ["type" true]
+      ["@module-parameters" true]
+      ["@module-parameter" true]
+      ["@module-sharing" true]
+      ["@module-where" true]
+      [_ false])))
 (define (must-break? head nodes)
   (match head
+    ["define-sig" (has-child? 2 nodes)]
+    ["sig" (has-child? 1 nodes)]
+    ["define-functor" (has-child? (if (module-annotation? nodes) 4 2) nodes)]
+    ["define-struct"
+      (child-block? structure-item? (if (module-annotation? nodes) 4 2) nodes)]
     ["let" true]
     ["let-ok" true]
     ["let-some" true]
@@ -311,7 +459,7 @@
 
 (define-type Work
   Done
-  (Node Int Bool Bool reader.CstNode Work)
+  (Node Int Bool Bool String reader.CstNode Work)
   (Sequence Int Int String Bool Bool [reader.CstNode] Int Int Work)
   (Close Int String Work))
 
@@ -332,7 +480,7 @@
               ""
               (str-concat (str-slice-bytes 0 end text) "\n"))))]
       [(Close start text rest) (go rest (put text (indent start out)))]
-      [(Node start bindings macros node rest)
+      [(Node start bindings macros context node rest)
         (match (reader.cst-node-kind node)
           [(reader.CstAtom text) (go rest (put text out))]
           [(reader.CstKeyword name) (go rest (put name (put ":" out)))]
@@ -344,7 +492,7 @@
               rest
               (line
                 (put
-                  text
+                  (comment-text text)
                   (if (and inline (int> (output-column out) 0))
                     (put " " out)
                     (indent start (line out))))))]
@@ -368,7 +516,9 @@
                       start
                       (layout-head macros (list-head delimiter nodes))
                       nodes)
-                    (layout-head macros (list-head delimiter nodes))
+                    (if (str= context "")
+                      (layout-head macros (list-head delimiter nodes))
+                      context)
                     bindings
                     (or
                       macros
@@ -399,7 +549,7 @@
                   next
                   (line
                     (put
-                      text
+                      (comment-text text)
                       (if (and inline (int> (output-column out) 0))
                         (put " " out)
                         (indent body (line out))))))]
@@ -421,10 +571,25 @@
                                          (and
                                            (str= head ":guard")
                                            (or (int= count 1) (int= count 2))))))
-                      same-line (or pair-space header-space)
-                      target (if top
-                               0
-                               (if bindings (+ start 1) body))
+                      module-position (if (module-layout? head)
+                                        (module-position
+                                          start
+                                          head
+                                          nodes
+                                          count
+                                          node
+                                          out)
+                                        (Pair body false))
+                      same-line (if (module-layout? head)
+                                  (match module-position
+                                    [(Pair _ stay) stay])
+                                  (or pair-space header-space))
+                      target (if (module-layout? head)
+                               (match module-position
+                                 [(Pair column _) column])
+                               (if top
+                                 0
+                                 (if bindings (+ start 1) body)))
                       out (if (int= count 0)
                             (indent
                               (if top
@@ -451,6 +616,7 @@
                       child-start
                       let-bindings
                       macros
+                      (module-context head count)
                       node
                       (Sequence
                         start

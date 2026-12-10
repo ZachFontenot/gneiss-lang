@@ -300,6 +300,55 @@ fn s2_p5_reader_matches_rust_including_every_node_span() {
     }
 }
 #[test]
+fn modules_slice1_reader_paths_and_rejections_have_exact_spans() {
+    let paths = [
+        "K.T",
+        "IntMap.empty",
+        "IntMap.Empty",
+        "ord.IntOrd.compare",
+        "Outer.Inner.Map",
+        "vec.map",
+        "opt.Some",
+        "math./",
+        "A-9_?!.b+*/",
+        "a.A.B.c",
+        "_",
+        "...",
+        ":",
+        "->",
+    ];
+    let source = format!("; λ😀\r\n{}", paths.join(" "));
+    let mut offset = "; λ😀\r\n".len();
+    let mut expected = String::new();
+    for path in paths {
+        expected.push_str(&format!(
+            "37:{offset}..{} atom {path}\n",
+            offset + path.len()
+        ));
+        offset += path.len() + 1;
+    }
+    for mode in ["read", "cst"] {
+        let (code, vm) = run(mode, &source);
+        assert_eq!(code, 0, "{}", vm.stdout);
+        assert_eq!(vm.stdout, expected);
+        for token in [":>", ".K", "K.", "K..T", "ord..IntOrd", "A.+B.C'", "A'.T"] {
+            let prefix = "; λ😀\r\n  ";
+            let source = format!("{prefix}{token}");
+            let (code, vm) = run(mode, &source);
+            assert_eq!(code, 1, "{source}");
+            let (location, rendered) = vm.stdout.split_once('\n').unwrap();
+            assert_eq!(location, format!("37:{}..{}", prefix.len(), source.len()));
+            let reason = if token == ":>" {
+                "invalid keyword"
+            } else {
+                "invalid identifier"
+            };
+            assert!(rendered.contains(reason), "{rendered}");
+        }
+    }
+}
+
+#[test]
 fn box1_keywords_and_ellipsis_preserve_kind_and_exact_spans() {
     let source = ":when :else ... : :aZ9-_?!";
     let expected = "37:0..5 keyword when\n37:6..11 keyword else\n37:12..15 atom ...\n37:16..17 atom :\n37:18..26 keyword aZ9-_?!\n";
@@ -714,6 +763,10 @@ fn comments(source: &str) -> Vec<String> {
                 let mut text = String::from(";");
                 while chars.peek().is_some_and(|c| *c != '\n') {
                     text.push(chars.next().unwrap());
+                }
+                // CRLF is a line ending, not part of a comment's content.
+                if text.ends_with('\r') {
+                    text.pop();
                 }
                 out.push(text);
             }

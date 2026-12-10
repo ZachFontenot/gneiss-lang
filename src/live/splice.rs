@@ -13,6 +13,9 @@ enum Kind {
     Value,
     Type,
     Macro,
+    Sig,
+    Struct,
+    Functor,
 }
 
 fn item(form: &Sexp) -> Option<(&str, Kind)> {
@@ -22,6 +25,9 @@ fn item(form: &Sexp) -> Option<(&str, Kind)> {
     let kind = match parts.first()?.atom()? {
         "decl" => Kind::Decl,
         "define-syntax" => Kind::Macro,
+        "define-sig" => Kind::Sig,
+        "define-struct" => Kind::Struct,
+        "define-functor" => Kind::Functor,
         "define" | "define-fn" => Kind::Value,
         "define-type" | "define-record" => Kind::Type,
         _ => return None,
@@ -72,7 +78,7 @@ pub(super) fn leading_doc(
     }
 }
 
-/// Extract documentation for value, declaration, and nominal type names.
+/// Extract documentation for named definitions and declarations.
 /// A definition's own documentation takes precedence over its paired declaration.
 pub fn docs(file: FileId, source: &str) -> Result<BTreeMap<String, String>> {
     let forms = sexp_scan::read(file, source)?;
@@ -198,6 +204,55 @@ mod tests {
     use super::*;
 
     #[test]
+    fn module_batch_preserves_siblings_and_attached_documentation() {
+        let signature = "(define-sig Ord (type T) (decl compare : T -> T -> Int))";
+        let old_structure = "(define-struct IntOrd (type T = Int) (define compare -))";
+        let new_structure = "(define-struct IntOrd : Ord (type T = Int) (define compare +))";
+        let old_functor = "(define-functor (MakeMap [K : Ord]) (define empty 0))";
+        let new_functor = "(define-functor (MakeMap [K : Ord]) :seal MapSig (define empty 1))";
+        let source = format!(
+            "(module app)\n(import gneiss.ord as ord)\n(export IntOrd MakeMap)\n\n; Ordering docs\n{signature}\n\n; Integer ordering\n; Second line\n{old_structure}\n(define sibling 42)\n\n; Map factory\n{old_functor}\n"
+        );
+        let incoming = format!("{new_functor}\n{new_structure}");
+        let edited = define_form(7, &source, &incoming).unwrap();
+        assert_eq!(
+            edited,
+            source
+                .replace(old_structure, new_structure)
+                .replace(old_functor, new_functor)
+        );
+        let documentation = docs(7, &edited).unwrap();
+        assert_eq!(documentation["Ord"], "Ordering docs");
+        assert_eq!(documentation["IntOrd"], "Integer ordering\nSecond line");
+        assert_eq!(documentation["MakeMap"], "Map factory");
+        assert!(!documentation.contains_key("empty"));
+        assert!(!documentation.contains_key("compare"));
+
+        let incoming = format!("; New map factory\n{old_functor}\n; New ordering\n{old_structure}");
+        let replaced = define_form(7, &edited, &incoming).unwrap();
+        assert_eq!(
+            replaced,
+            source
+                .replace("; Integer ordering\n; Second line", "; New ordering")
+                .replace("; Map factory", "; New map factory")
+        );
+        let documentation = docs(7, &replaced).unwrap();
+        assert_eq!(documentation["Ord"], "Ordering docs");
+        assert_eq!(documentation["IntOrd"], "New ordering");
+        assert_eq!(documentation["MakeMap"], "New map factory");
+    }
+
+    #[test]
+    fn changing_module_kind_preserves_the_previous_form() {
+        let source = "(module app)\n; Signature docs\n(define-sig Shared (type T))\n";
+        let incoming = "(define-struct Shared (type T = Int))";
+        assert_eq!(
+            define_form(7, source, incoming).unwrap(),
+            format!("{source}{incoming}\n")
+        );
+    }
+
+    #[test]
     fn macro_splicing_preserves_extension_syntax_and_documentation() {
         let old = "(define-syntax choose (syntax-rules [] [(choose x ...) (cond [:else x ...])]))";
         let new = "(define-syntax choose (syntax-rules [] [(choose x ...) (when true x ...)]))";
@@ -291,6 +346,12 @@ mod tests {
                 "(define-record Box [value : Int])",
             ),
             ("(define (f x) x)", "(define-fn f [x x])"),
+            ("(define-sig Ord)", "(define-sig Ord (type T))"),
+            ("(define-struct IntOrd)", "(define-struct IntOrd Other)"),
+            (
+                "(define-functor (MakeMap [K : Ord]))",
+                "(define-functor (MakeMap [A : Ord] [B : Ord]))",
+            ),
         ] {
             let incoming = format!("{first} {duplicate}");
             let error = define_form(7, "(module app)", &incoming).unwrap_err();

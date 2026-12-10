@@ -481,7 +481,7 @@ With prefix argument FORCE, select the module even if it is not loaded."
     (insert source)
     (goto-char (point-min))
     (forward-comment (point-max))
-    (looking-at "(\\(?:define\\|define-fn\\|define-type\\|define-record\\|decl\\)[ \t\n([]")))
+    (looking-at "(\\(?:define\\|define-fn\\|define-type\\|define-record\\|define-syntax\\|define-sig\\|define-struct\\|define-functor\\|decl\\)[ \t\n([]")))
 (defun gneiss-repl--compile-errors-p (fields)
   (let ((conditions (gneiss-repl--field 'conditions fields)))
     (and conditions (cl-every (lambda (item) (eq (car item) 'compile-error)) conditions))))
@@ -701,7 +701,8 @@ Return `disconnected' when the command closes the connection."
    ((looking-at "(\\(?:define\\|define-fn\\)[ \t\n]+\\([^]()[ \t\n]+\\)")
     (match-string-no-properties 1))))
 (defun gneiss-live--form-source ()
-  "Extract the top-level form at point with any paired decl and docs."
+  "Extract the file-top-level form at point with any paired decl and docs.
+Nested structure and functor members remain part of their enclosing form."
   (save-excursion
     (let ((origin (point)) start end name)
       (goto-char (point-min))
