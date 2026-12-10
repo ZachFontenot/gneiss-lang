@@ -73,6 +73,48 @@ banner, ANSI sequences, or history file I/O. Invalid delimiters report their
 source span and reset the piped buffer. EOF with unfinished piped input reports
 incomplete input, then performs the same ownership-sensitive cleanup as `,quit`.
 
+## Human-readable terminal responses
+
+Terminal responses use plain text with no added ANSI styling in either piped or
+TTY sessions. The canonical wire protocol remains unchanged.
+
+- `,status` prints one line: `module: user  gen: 3  modules: 2  roots: 1  open candidates: none`;
+  candidate IDs instead appear as `#1, #2`.
+- `,modules` prints one line per module, such as `sim.engine  (path/to/engine.gneiss)`
+  or `user  (in-memory)`.
+- `,roots` prints `world : sim.model.World  (gen 1)` per root, or `(no live roots)`.
+- `,doc` prints the canonical name and kind, then indented Type, Defined at, Doc,
+  dependencies and dependents. Multiline docs preserve their line breaks.
+  Types and records show parameters, constructors or fields, and TypeId.
+- `,inspect` prints the value summary, type, heap gc-id when present, and kind.
+  Closures show code-status (current, pinned-older, pinned-removed or anonymous),
+  active-revision when available, calls-globals (or `(none)`), captures as
+  `name : ty = value`, and source location/span and excerpt. ADTs, records and
+  collections show constructors, fields or elements. Retaining paths appear
+  individually beneath `Retaining paths:`.
+- `,gc` prints `GC reclaimed: heap=20, revisions=5, code-chunks=12, snapshots=3 (live: revisions=8, code-chunks=14, snapshots=2)`.
+
+Publication prints `=> published gen 4 (app.inc, app.use)`, using `(unchanged)`
+when the changed-definition list is empty. Candidate creation, updates, rebase,
+and `,repair` print a numbered checklist:
+
+```text
+Candidate #1 (base gen 3) — 2 condition(s) remaining:
+  1. [incompatible-caller] app.g (app.gneiss:4:1): expected Int -> Int, got Int -> String
+  2. [live-value-obstacle] root `b` (old type Box): Root("b")
+```
+
+A candidate with no remaining conditions prints
+`Candidate #1 (base gen 3) — READY TO COMMIT (run ,repair commit)`.
+Commit prints `=> committed gen 4`; shelving prints
+`=> shelved candidate #1 (run ,repair rebase to resume)`; discard prints
+`=> discarded candidate #1`.
+
+Errors print their code and message, plus source location/span when supplied:
+`error [runtime-trap]: division by zero` or
+`error [compile-error] (app.gneiss:3:10): unknown value ...`.
+Error details and repair conditions remain readable without wire-list syntax.
+
 ## Interruption
 
 The canonical zero-argument operation `(req <id> interrupt)` returns

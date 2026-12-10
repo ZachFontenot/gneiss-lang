@@ -128,6 +128,10 @@ fn transcript(output: Output) -> String {
         !text.contains("[g"),
         "piped input must omit prompts: {text}"
     );
+    assert!(
+        !text.contains('\u{1b}'),
+        "piped output contains ANSI: {text}"
+    );
     assert!(!text.contains("... "), "piped continuation prompt: {text}");
     text
 }
@@ -159,7 +163,11 @@ fn r1_r2_balanced_forms_evaluation_publication_and_commands() {
     contains(&text, "=> 42 : Int");
     contains(&text, "captured output\n=> 7 : Int");
     contains(&text, "captured error");
-    contains(&text, "increment");
+    contains(&text, "=> published gen 2 (user.increment)");
+    contains(&text, "user.increment [def]");
+    contains(&text, "Type: Int -> Int");
+    contains(&text, "user  (in-memory)");
+    contains(&text, "open candidates: none");
     contains(&text, "user");
     contains(&text, "roots");
     contains(&text, "gen");
@@ -192,19 +200,20 @@ fn r3_roots_closure_inspection_release_and_collection() {
     contains(&text, "=> 5 : Int");
     for detail in [
         "policy",
-        "code-status",
-        "active-revision",
+        "code-status: anonymous",
         "calls-globals",
         "captures",
-        "bias",
-        "excerpt",
-        "retaining-paths",
+        "bias : Int = 3",
+        "(fn [amount] (+ bias amount))",
+        "Retaining paths:",
     ] {
         contains(&text, detail);
     }
+    contains(&text, "(no live roots)");
+    contains(&text, "spaced : String  (gen 1)");
     contains(&text, "released");
-    contains(&text, "code-chunks-freed");
-    contains(&text, "(roots 0)");
+    contains(&text, "GC reclaimed: heap=");
+    contains(&text, "roots: 0");
 }
 
 #[test]
@@ -265,13 +274,19 @@ fn r5_incompatible_record_repair_migrates_a_retained_root_atomically() {
 (box-n b)
 (box-label b)
 ,inspect b
+,doc Box
 ,status
 ,quit
 "#,
     ));
-    contains(&text, "candidate");
-    contains(&text, "conditions");
-    contains(&text, "committed");
+    contains(&text, "Candidate #1");
+    contains(&text, "[live-value-obstacle] root `b`");
+    contains(&text, "app.Box [record]");
+    contains(&text, "TypeId:");
+    contains(&text, "Fields:");
+    contains(&text, "condition(s) remaining");
+    contains(&text, "READY TO COMMIT (run ,repair commit)");
+    contains(&text, "=> committed gen");
     contains(&text, "=> 42 : Int");
     contains(&text, "=> \"migrated\" : String");
 }
@@ -325,8 +340,8 @@ fn r6_r7_tcp_quit_preserves_remote_generation_and_roots_shutdown_stops_server() 
     contains(&second, "=> 43 : Int");
     contains(&second, "=> 42 : Int");
     // Both publications observe generation 2 after the named definition.
-    contains(&first, "(gen 2)");
-    contains(&second, "(gen 2)");
+    contains(&first, "gen: 2");
+    contains(&second, "gen: 2");
     server.finish();
 }
 
@@ -339,13 +354,13 @@ fn r8_broken_explicit_entry_starts_user_with_a_repair_checklist() {
         &["--frontend", "seed", "--no-stdlib", "broken.gneiss"],
         ",status\n(+ 1 2)\n,repair\n,quit\n",
     ));
-    contains(&text, "candidate");
-    contains(&text, "conditions");
+    contains(&text, "Candidate #1");
+    contains(&text, "condition(s) remaining");
     contains(&text, "unknown");
     contains(&text, "=> 3 : Int");
-    contains(&text, "module user");
-    contains(&text, "(gen 1)");
-    let checklist = text.find("conditions").unwrap();
+    contains(&text, "module: user");
+    contains(&text, "gen: 1");
+    let checklist = text.find("condition(s) remaining").unwrap();
     let evaluated = text.find("=> 3 : Int").unwrap();
     assert!(
         checklist < evaluated,
@@ -434,10 +449,10 @@ scalar
 "#,
     ));
     for expected in [
-        "shelved",
-        "rebased",
+        "=> shelved candidate #1 (run ,repair rebase to resume)",
+        "Candidate #1 (base gen",
         "committed",
-        "discarded",
+        "=> discarded candidate #2",
         "=> 99 : Int",
         "=> 42 : Int",
         "=> \"migrated\" : String",
@@ -455,14 +470,14 @@ fn local_manifest_publication_survives_client_restart() {
         &["--frontend", "seed", "--no-stdlib", "--manifest", "image"],
         "(define saved 73)\n,status\n,quit\n",
     ));
-    contains(&first, "(gen 2)");
+    contains(&first, "gen: 2");
     let second = transcript(repl(
         &dir.0,
         &["--frontend", "seed", "--no-stdlib", "--manifest", "image"],
         "saved\n,status\n,quit\n",
     ));
     contains(&second, "=> 73 : Int");
-    contains(&second, "(gen 2)");
+    contains(&second, "gen: 2");
 }
 
 #[test]
@@ -488,17 +503,14 @@ fn syntactically_broken_entry_can_be_reloaded_and_committed_from_disk() {
     });
     // Wait for the startup candidate before replacing the file. This proves the
     // malformed source is retained under its original path in that candidate.
-    let checklist = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
-    contains(&checklist, "conditions");
+    let mut checklist = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+    checklist.push_str(&receiver.recv_timeout(Duration::from_secs(5)).unwrap());
+    contains(&checklist, "condition(s) remaining");
     contains(&checklist, "broken.gneiss");
     contains(&checklist, "unclosed delimiter");
     contains(
         &checklist,
-        &format!(
-            "(start {}) (end {})",
-            broken_source.len(),
-            broken_source.len()
-        ),
+        &format!("{}..{}", broken_source.len(), broken_source.len()),
     );
     dir.write("broken.gneiss", "(module broken)\n(define value 42)\n");
     child
@@ -520,7 +532,8 @@ fn syntactically_broken_entry_can_be_reloaded_and_committed_from_disk() {
         .read_to_string(&mut stderr)
         .unwrap();
     assert!(stderr.is_empty(), "{stderr}");
-    contains(&text, "committed");
+    contains(&text, "READY TO COMMIT (run ,repair commit)");
+    contains(&text, "=> committed gen");
     contains(&text, "=> 42 : Int");
     assert!(!text.contains("error:"), "reload repair failed: {text}");
 }
@@ -576,7 +589,7 @@ def run(recall):
             until(b'=> 42 : Int')
             until(b'user[g1]> ')
             os.write(master, b',inspect val\t\r')
-            until(b'(root')
+            until(b'42 : Int')
             until(b'user[g1]> ')
             os.write(master, b'(+ 20 22)\r')
             until(b'=> 42 : Int')
@@ -637,4 +650,37 @@ fn piped_input_never_reads_or_writes_history() {
         .unwrap();
     child.finish();
     assert_eq!(fs::read_to_string(history).unwrap(), "untouched\n");
+}
+
+#[test]
+fn server_errors_show_codes_reasons_and_source_spans_then_recover() {
+    let dir = TempDir::new();
+    let text = transcript(repl(&dir.0, LOCAL, "(/ 1 0)\nmissing\n(+ 20 22)\n,quit\n"));
+    contains(
+        &text,
+        "error [runtime-trap] (<input>:1:1 (0..7)): division by zero",
+    );
+    contains(
+        &text,
+        "error [invalid-request] (<input>:1:1 (0..7)): unknown value `missing`",
+    );
+    contains(&text, "=> 42 : Int");
+}
+
+#[test]
+fn incompatible_caller_checklist_names_the_definition_and_types() {
+    let dir = TempDir::new();
+    dir.write(
+        "app.gneiss",
+        "(module app)\n(define (f x) (+ x 1))\n(define (g x) (+ (f x) 1))\n",
+    );
+    let text = transcript(repl(
+        &dir.0,
+        &["--frontend", "seed", "--no-stdlib", "app.gneiss"],
+        "(define (f x) \"changed\")\n,repair\n,quit\n",
+    ));
+    contains(&text, "[incompatible-caller] app.g");
+    contains(&text, "expected");
+    contains(&text, "got");
+    contains(&text, "app.gneiss:3:1");
 }

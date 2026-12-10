@@ -7,7 +7,7 @@ Rather than building an internal-only live evaluator and bolting editor/agent to
 1. **Interactive editor integration (Emacs `gneiss-mode` / REPL):** send a single expression, a single definition (`C-c C-c`), a whole module/buffer (`C-c C-k`), or a multi-module project update; query inferred types at point (`eldoc`), symbol docs/definitions (`xref`), completions, reverse references, and live closure/heap inspection.
 2. **Agentic & programmatic harnesses:** submit structured edits and multi-module refactors, inspect structured repair conditions and live heap obstacles, apply generation-guarded repair actions, and query live program metadata over stdio or localhost TCP.
 
-**Explicit Stage 5–6 non-goals:** No weakening or bypass of `src/core/verify.rs` (every candidate and eval still passes independent Core verification before bytecode compilation or installation), no Stage 0 surface grammar or primitive additions, no multi-generation coexistence for incompatible ADT layouts (initially reject until live obstacles are replaced or released), no general mutable references or concurrent multi-threaded VM evaluation, and no Stage 7 self-hosted Gneiss REPL / Ctrl-C rollback harness or Emacs minor-mode UI implementation yet (Stage 7 builds directly on the protocol and server specified here).
+**Explicit Stage 5–6 non-goals:** No weakening or bypass of `src/core/verify.rs` (every candidate and eval still passes independent Core verification before bytecode compilation or installation), no Stage 0 surface grammar or primitive additions, no multi-generation coexistence for incompatible ADT layouts (initially reject until live obstacles are replaced or released), no general mutable references or concurrent multi-threaded VM evaluation.
 
 ---
 
@@ -23,7 +23,7 @@ The live runtime kernel and protocol dispatcher live inside the permanent Rust t
 | Information layer, inspection, GC & manifest | `src/live/info.rs`, `src/live/inspect.rs`, `src/live/gc.rs`, `src/live/manifest.rs` | Editor/agent queries (`describe-symbol`, `type-at`, `completions`, `find-references`, `list-modules`), closure/value inspection with BFS retaining paths, `why-live`, heap+revision+code+snapshot GC, crash-safe temp+rename manifest recovery |
 | S-expr wire protocol & server | `src/live/protocol.rs`, `src/live/server.rs`, `src/main.rs` | Versioned canonical S-expr request/response codec and `gneiss serve [--stdio \| --listen 127.0.0.1:<port>] [--root <dir>]... [<entry.gneiss>]` |
 
-**Frontend independence:** `LiveSession` compiles source modules via a pluggable `Frontend` trait (defaulting to the Rust seed for fast in-process Stage 5–6 testing, with the self-hosted Gneiss compiler pluggable in Stage 7) — **always** feeding the resulting `CoreProgram` through `core::verify::verify` before bytecode compilation or installation.
+**Frontend independence:** `LiveSession` compiles source modules via a pluggable `Frontend` trait (defaulting to the Rust seed for fast in-process Stage 5–6 testing, with the self-hosted Gneiss compiler also supported) — **always** feeding the resulting `CoreProgram` through `core::verify::verify` before bytecode compilation or installation.
 
 ---
 
@@ -447,8 +447,7 @@ loopback addresses, announces and flushes `(server-ready (port N))` after bindin
 and retains one session across sequential client connections. EOF closes a
 connection; `shutdown` ends the listener. `tests/stage6_server.rs` owns `L10` and
 `LN7` through real subprocesses, canonical response parsing, malformed-request
-recovery, repair, inspection, persistence and both transports. Stage 7's harness
-and the Emacs client remain outside this checkpoint.
+recovery, repair, inspection, persistence and both transports. The Emacs client is described below.
 
 ### Emacs live client checkpoint
 

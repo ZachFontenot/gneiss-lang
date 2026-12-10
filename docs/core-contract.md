@@ -434,7 +434,7 @@ Before any revision is compiled to bytecode or installed into a generation, the 
 
 ## 6. Live-State Acceptance Scenarios
 
-These 8 scenarios define the required behavior for Stages 5–7.
+These 7 scenarios define the required behavior for Stages 5–6.
 
 | # | Scenario | Setup | Edit / Action | Required Outcome |
 | --- | --- | --- | --- | --- |
@@ -445,7 +445,6 @@ These 8 scenarios define the required behavior for Stages 5–7.
 | 5 | **Changed ADT layout** | `(define-type Box (Box Int))`; live root holds `b = (Box 42)`. | Edit `Box` to `(Box Int String)`. | New `Box` gets a distinct `TypeId`. Candidate reports live-state obstacle `b` (retaining old `TypeId`) and any incompatible functions. Initial implementation rejects commit until `b` is replaced/released and affected definitions updated. |
 | 6 | **Stale repair action** | Candidate `C1` opens against `gen 5` and returns action token guarded by `gen 5`. Another compatible edit publishes `gen 6`. | User/agent submits repair action from `C1` guarded by `gen 5`. | Kernel rejects action as stale (`expected gen 5, active gen 6`) without mutating state; requires rebase/recheck against `gen 6`. |
 | 7 | **Retained old revision** | Live root `r` holds an anonymous closure from `gen 1`. Several updates advance to `gen 4`. | Inspect `r`, then replace/clear `r` and run GC + revision compaction. | Inspection reports `r`'s source span, revision ID, captured values/types, and retaining path from root `r`. Before release, `gen 1`'s code/source snapshot cannot be collected. After release and GC, the old revision and snapshot are reclaimed. |
-| 8 | **Bad self-hosted tool revision (Stage 7)** | REPL/formatter runs in Gneiss at `gen 10`. | Install type-valid `gen 11` whose formatter enters an infinite loop. | Rust launcher interrupt/recovery command aborts the evaluation and atomically reverts the active root back to `gen 10`, restoring a working prompt. |
 
 ---
 

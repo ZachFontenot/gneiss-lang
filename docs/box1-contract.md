@@ -8,7 +8,7 @@ This contract specifies **Box 1** — the first post-Stage-0 language & stdlib m
 
 1. **Frozen Stage 0 Rust Seed:** Do **not** add new language features to `src/syntax/`, `src/resolve.rs`, or `src/types/`.
 2. **Bootstrap Compatibility (`tests/bootstrap.rs`):** Every module in `compiler/gneiss/compiler/*.gneiss`, `tools/gneiss/*.gneiss`, and core `stdlib/gneiss/*.gneiss` imported by the compiler **must remain written in the Stage 0 Gneiss subset** so Stage 0 (Rust seed) → Stage 1 → Stage 2 → Stage 3 remains byte-identical.
-   - `stdlib/gneiss/macros.gneiss`, `stdlib/gneiss/parse.gneiss`, user modules, and future Stage 7 `harness/` modules are compiled by the self-hosted compiler and may freely use all Box 1 features.
+   - `stdlib/gneiss/macros.gneiss`, `stdlib/gneiss/parse.gneiss`, and user modules are compiled by the self-hosted compiler and may freely use all Box 1 features.
 3. **Zero Core IR / VM / Lean Churn:** Every Box 1 surface feature (`:keyword` delimiters, guards, `or`-patterns, parameter destructuring, module re-exports, `define-syntax`/`syntax-rules`) compiles down to unchanged Stage 0 `CoreProgram` IR verified by `src/core/verify.rs`.
 4. **Syntax-Extension-Proof Rust Header/Splice Scanning:** CLI file discovery (`src/main.rs`), live header scanning (`src/live/mod.rs`), form splicing (`src/live/splice.rs`), and recovery analysis (`src/live/analysis.rs`) must **not** reject Box 1 tokens (`:keyword`, `...`) or `define-syntax` forms; they use a small generic balanced S-expr form scanner rather than the Stage 0 semantic lexer.
 

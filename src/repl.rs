@@ -113,6 +113,343 @@ fn render(form: &Sexp) -> String {
         SexpKind::Lit(Literal::Char(c)) => format!("#\\{c}"),
     }
 }
+fn value(items: &[Sexp], key: &str) -> String {
+    field(items, key)
+        .filter(|v| v.atom() != Some("nil"))
+        .map(text)
+        .unwrap_or_default()
+}
+fn values<'a>(items: &'a [Sexp], key: &str) -> &'a [Sexp] {
+    field(items, key).map(list).unwrap_or_default()
+}
+fn joined(items: &[Sexp]) -> String {
+    let result = items.iter().map(text).collect::<Vec<_>>().join(", ");
+    if result.is_empty() {
+        "(none)".into()
+    } else {
+        result
+    }
+}
+fn location_text(items: &[Sexp]) -> String {
+    let loc = values(items, "location");
+    if !loc.is_empty() {
+        let path = value(loc, "path");
+        return format!(
+            "{}:{}:{} ({}..{})",
+            if path.is_empty() { "<input>" } else { &path },
+            value(loc, "line"),
+            value(loc, "col"),
+            value(values(loc, "span"), "start"),
+            value(values(loc, "span"), "end")
+        );
+    }
+    let span = values(items, "span");
+    if span.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "file {}:{}..{}",
+            value(span, "file-id"),
+            value(span, "start"),
+            value(span, "end")
+        )
+    }
+}
+fn path_text(path: &Sexp) -> String {
+    list(path)
+        .iter()
+        .map(|step| {
+            let parts = list(step);
+            let arg = parts.get(1).map(text).unwrap_or_default();
+            let extra = parts.get(2).map(text).unwrap_or_default();
+            match parts.first().and_then(Sexp::atom).unwrap_or("") {
+                "root" => format!("Root({})", quote(&arg)),
+                "adt-field" => format!("{arg}.field[{extra}]"),
+                "closure-capture" => format!("capture[{arg}] {extra}"),
+                kind => format!("{kind}[{arg}]"),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" -> ")
+}
+fn checklist(items: &[Sexp]) -> String {
+    let conditions = values(items, "conditions");
+    let base = value(items, "base-gen");
+    let mut out = format!(
+        "Candidate #{}{} — ",
+        value(items, "candidate"),
+        if base.is_empty() {
+            String::new()
+        } else {
+            format!(" (base gen {base})")
+        }
+    );
+    if conditions.is_empty() {
+        out.push_str("READY TO COMMIT (run ,repair commit)");
+        return out;
+    }
+    out.push_str(&format!("{} condition(s) remaining:", conditions.len()));
+    for (index, condition) in conditions.iter().enumerate() {
+        let fields = list(condition);
+        let kind = fields.first().map(text).unwrap_or_default();
+        let loc = location_text(fields);
+        let detail = match kind.as_str() {
+            "incompatible-caller" => format!(
+                "{}{}: expected {}, got {}",
+                value(fields, "def"),
+                if loc.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({loc})")
+                },
+                value(fields, "expected-ty"),
+                {
+                    let actual = value(fields, "actual-ty");
+                    if actual.is_empty() {
+                        "(removed)".into()
+                    } else {
+                        actual
+                    }
+                }
+            ),
+            "live-value-obstacle" | "live-closure-obstacle" => format!(
+                "root `{}`{}: {}{}",
+                value(fields, "root"),
+                if kind == "live-value-obstacle" {
+                    format!(" (old type {})", value(fields, "type-name"))
+                } else {
+                    String::new()
+                },
+                field(fields, "path").map(path_text).unwrap_or_default(),
+                if value(fields, "reason").is_empty() {
+                    String::new()
+                } else {
+                    format!(" — {}", value(fields, "reason"))
+                }
+            ),
+            _ => format!(
+                "{}{}",
+                value(fields, "message"),
+                if loc.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({loc})")
+                }
+            ),
+        };
+        out.push_str(&format!("\n  {}. [{kind}] {detail}", index + 1));
+    }
+    out
+}
+fn format_response(command: &str, payload: &[Sexp]) -> String {
+    let items = if payload.len() == 1 {
+        list(&payload[0])
+    } else {
+        payload
+    };
+
+    let tag = items.first().and_then(Sexp::atom).unwrap_or("");
+
+    match tag {
+        "published" => {
+            return format!(
+                "=> published gen {} ({})",
+                value(items, "gen"),
+                if values(items, "updated-defs").is_empty() {
+                    "unchanged".into()
+                } else {
+                    joined(values(items, "updated-defs"))
+                }
+            )
+        }
+        "committed" => return format!("=> committed gen {}", value(items, "gen")),
+        "shelved" | "discarded" => {
+            return format!(
+                "=> {tag} candidate #{}{}",
+                value(items, "candidate"),
+                if tag == "shelved" {
+                    " (run ,repair rebase to resume)"
+                } else {
+                    ""
+                }
+            )
+        }
+        "needs-repair" | "updated" | "rebased" => return checklist(items),
+        _ => (),
+    }
+    match command {
+        "repair" => checklist(items),
+        "modules" => items.iter().map(|m| { let m = list(m);
+ let path = value(m, "path");
+ format!("{}  ({})", value(m, "name"), if path.is_empty() || path == value(m, "name") { "in-memory" } else { &path }) }).collect::<Vec<_>>().join("\n"),
+        "roots" => if items.is_empty() { "(no live roots)".into() } else { items.iter().map(|r| { let r = list(r);
+ format!("{} : {}  (gen {})", value(r, "name"), value(r, "ty"), value(r, "created-gen")) }).collect::<Vec<_>>().join("\n") },
+        "gc" => format!("GC reclaimed: heap={}, revisions={}, code-chunks={}, snapshots={} (live: revisions={}, code-chunks={}, snapshots={})", value(items,"heap-freed"),value(items,"revisions-freed"),value(items,"code-chunks-freed"),value(items,"snapshots-freed"),value(items,"live-revisions"),value(items,"live-code-chunks"),value(items,"live-snapshots")),
+        "doc" => format_doc(items),
+        "inspect" => format_inspect(items),
+        _ => items.iter().map(text).collect::<Vec<_>>().join(" "),
+    }
+}
+fn format_doc(items: &[Sexp]) -> String {
+    let mut out = format!(
+        "{} [{}]",
+        value(items, "canonical-name"),
+        value(items, "kind")
+    );
+
+    let ty = value(items, "ty");
+    if !ty.is_empty() {
+        out.push_str(&format!("\n  Type: {}", ty.replace('\n', "\n    ")));
+    }
+    let loc = location_text(items);
+    if !loc.is_empty() {
+        out.push_str(&format!("\n  Defined at: {loc}"));
+    }
+    let doc = value(items, "doc");
+    if !doc.is_empty() {
+        out.push_str(&format!("\n  Doc:\n    {}", doc.replace('\n', "\n    ")));
+    }
+    let decl = values(items, "type-decl");
+
+    if !decl.is_empty() {
+        out.push_str(&format!(
+            "\n  TypeId: {}\n  Params: {}",
+            value(decl, "type-id"),
+            joined(values(decl, "params"))
+        ));
+        for ctor in values(decl, "ctors") {
+            let c = list(ctor);
+            out.push_str(&format!(
+                "\n  Constructor: {} ({})",
+                value(c, "name"),
+                joined(values(c, "formatted-fields"))
+            ));
+        }
+        out.push_str(&format!(
+            "\n  Fields: {}",
+            joined(values(decl, "record-fields"))
+        ));
+    }
+    let deps = values(items, "deps")
+        .iter()
+        .filter_map(|d| list(d).get(1))
+        .map(text)
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    out.push_str(&format!(
+        "\n  Dependencies: {}\n  Dependents: {}",
+        if deps.is_empty() { "(none)" } else { &deps },
+        joined(values(items, "dependents"))
+    ));
+    out
+}
+fn format_inspect(items: &[Sexp]) -> String {
+    let mut out = format!("{} : {}", value(items, "summary"), value(items, "ty"));
+
+    for key in [
+        "kind",
+        "gc-id",
+        "code-status",
+        "active-revision",
+        "ctor-name",
+        "type-name",
+        "length",
+        "backing-length",
+        "len",
+        "string",
+    ] {
+        let v = value(items, key);
+        if !v.is_empty() {
+            out.push_str(&format!("\n  {key}: {v}"));
+        }
+    }
+    if field(items, "calls-globals").is_some() {
+        out.push_str(&format!(
+            "\n  calls-globals: {}",
+            joined(values(items, "calls-globals"))
+        ));
+    }
+    if field(items, "captures").is_some() {
+        out.push_str("\n  captures:");
+        if values(items, "captures").is_empty() {
+            out.push_str(" (none)");
+        }
+        for cap in values(items, "captures") {
+            let c = list(cap);
+            out.push_str(&format!(
+                "\n    {} : {} = {}",
+                value(c, "name"),
+                value(c, "ty"),
+                value(c, "summary")
+            ));
+        }
+    }
+    for key in ["fields", "elements", "args", "entries"] {
+        if field(items, key).is_some() {
+            out.push_str(&format!("\n  {key}:"));
+            for (i, v) in values(items, key).iter().enumerate() {
+                let p = list(v);
+                let (label, p) = if key == "entries" {
+                    (
+                        p.first().map(text).unwrap_or_default(),
+                        p.get(1).map(list).unwrap_or_default(),
+                    )
+                } else {
+                    (i.to_string(), p)
+                };
+                out.push_str(&format!(
+                    "\n    {label}: {} [{}]",
+                    value(p, "summary"),
+                    value(p, "kind")
+                ));
+            }
+        }
+    }
+    let loc = location_text(items);
+    if !loc.is_empty() {
+        out.push_str(&format!("\n  Source: {loc}"));
+    }
+    let source = value(items, "source-excerpt");
+    if !source.is_empty() {
+        out.push_str(&format!("\n    {}", source.replace('\n', "\n    ")));
+    }
+    out.push_str("\nRetaining paths:");
+    if values(items, "retaining-paths").is_empty() {
+        out.push_str(" (none)");
+    }
+    for p in values(items, "retaining-paths") {
+        out.push_str(&format!("\n  {}", path_text(p)));
+    }
+    out
+}
+fn format_error(payload: &[Sexp]) -> String {
+    let code = payload.first().map(text).unwrap_or_default();
+
+    let message = payload.get(1).map(text).unwrap_or_default();
+
+    let loc = location_text(payload);
+
+    let mut out = format!(
+        "[{code}]{}: {message}",
+        if loc.is_empty() {
+            String::new()
+        } else {
+            format!(" ({loc})")
+        }
+    );
+    for key in ["label", "hint"] {
+        let detail = value(payload, key);
+        if !detail.is_empty() {
+            out.push_str(&format!("\n  {key}: {detail}"));
+        }
+    }
+    if field(payload, "conditions").is_some() {
+        out.push_str(&format!("\n{}", checklist(payload)));
+    }
+    out
+}
+
 fn word(input: &str) -> (&str, &str) {
     let input = input.trim_start();
     let end = input.find(char::is_whitespace).unwrap_or(input.len());
@@ -167,7 +504,7 @@ impl Client {
         let payload = list(&envelope[2]);
         match payload.first().and_then(Sexp::atom) {
             Some("ok") => Ok(payload[1..].to_vec()),
-            Some("err") => Err(payload[1..].iter().map(text).collect::<Vec<_>>().join(" ")),
+            Some("err") => Err(format_error(&payload[1..])),
             _ => Err("invalid server response result".into()),
         }
     }
@@ -245,9 +582,22 @@ impl Client {
                 let status = self.refresh()?;
                 return Ok((
                     format!(
-                        "module {} {}",
+                        "module: {}  gen: {}  modules: {}  roots: {}  open candidates: {}",
                         self.module,
-                        status.iter().map(render).collect::<Vec<_>>().join(" ")
+                        value(&status, "gen"),
+                        value(&status, "modules"),
+                        value(&status, "roots"),
+                        {
+                            let ids = values(&status, "open-candidates");
+                            if ids.is_empty() {
+                                "none".into()
+                            } else {
+                                ids.iter()
+                                    .map(|id| format!("#{}", text(id)))
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            }
+                        }
                     ),
                     false,
                 ));
@@ -404,10 +754,7 @@ impl Client {
             }
             _ => return Err(format!("unknown comma-command: {command}; try ,help")),
         };
-        Ok((
-            result.iter().map(render).collect::<Vec<_>>().join(" "),
-            false,
-        ))
+        Ok((format_response(command, &result), false))
     }
 }
 fn incomplete(message: &str) -> bool {
@@ -728,7 +1075,7 @@ pub(crate) fn run(
                 } else {
                     client.request("define-form", &fields)
                 };
-                result.map(|r| (r.iter().map(render).collect::<Vec<_>>().join(" "), false))
+                result.map(|r| (format_response("publish", &r), false))
             } else {
                 client.evaluate(source, None).map(|s| (s, false))
             }
@@ -742,7 +1089,13 @@ pub(crate) fn run(
                     break;
                 }
             }
-            Err(error) => println!("error: {error}"),
+            Err(error) => {
+                if error.starts_with('[') {
+                    println!("error {error}");
+                } else {
+                    println!("error: {error}");
+                }
+            }
         }
         client.refresh()?;
         if let Some(terminal) = &mut terminal {
@@ -759,6 +1112,36 @@ pub(crate) fn run(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn terminal_formatters_are_plain_text() {
+        fn response(command: &str, source: &str) -> String {
+            super::format_response(command, &super::lexer::read(0, source).unwrap())
+        }
+        assert_eq!(
+            response(
+                "publish",
+                "(published (gen 4) (updated-defs (\"app.inc\")))"
+            ),
+            "=> published gen 4 (app.inc)"
+        );
+        assert_eq!(
+            response(
+                "repair",
+                "(updated (candidate 1) (base-gen 3) (conditions ()))"
+            ),
+            "Candidate #1 (base gen 3) — READY TO COMMIT (run ,repair commit)"
+        );
+        assert_eq!(response("roots", "()"), "(no live roots)");
+        assert_eq!(
+            response("modules", "((module (name \"user\") (path nil)))"),
+            "user  (in-memory)"
+        );
+        let closure = response("inspect", "((summary \"<closure>\") (ty \"Int -> Int\") (kind closure) (code-status anonymous) (captures (((name \"bias\") (ty \"Int\") (summary \"3\")))) (calls-globals ()) (retaining-paths (((root \"f\")))))");
+        assert!(closure.contains("code-status: anonymous"), "{closure}");
+        assert!(closure.contains("bias : Int = 3"), "{closure}");
+        assert!(closure.contains("Root(\"f\")"), "{closure}");
+    }
+
     use super::*;
     #[test]
     fn validation_preserves_incomplete_and_invalid_drafts() {

@@ -12,7 +12,7 @@ The near-term goal is a small Rust seed that can run enough Gneiss to move langu
 
 [Unison](https://www.unison-lang.org/docs/the-big-idea/) separates names from immutable, hash-identified definitions. Its [update workflow](https://www.unison-lang.org/docs/usage-topics/workflow-how-tos/update-code/) helps repair dependents of changed definitions. Gneiss can borrow immutable revisions and dependency indexing while retaining source files and Git as the normal authoring and history interfaces.
 
-[Autolith](https://github.com/lambda-symbolics/autolith/blob/master/README.org) places an agent in a live Common Lisp image with introspection, self-modification, checkpointing, and recovery. The relevant aspiration is an environment whose own tools are programmable and inspectable. Gneiss should eventually support such a harness, but the first demonstration should be a local development tool changing its own behavior safely, without needing an LLM integration.
+[Autolith](https://github.com/lambda-symbolics/autolith/blob/master/README.org) places an agent in a live Common Lisp image with introspection, self-modification, checkpointing, and recovery. The relevant aspiration is an environment whose own tools are programmable and inspectable.
 
 These references motivate different parts of the design; none determines Gneiss's runtime semantics.
 
@@ -203,8 +203,6 @@ Closure inspection shows creation/source location, code revision, captured value
 
 Failed candidate checking or publication leaves installed state unchanged. Rollback of code publication does not undo files, network requests, or prior execution effects. Candidate checking does not execute arbitrary user initializers. Initially, top-level live installation is restricted to function definitions and explicitly pure constant declarations; general initializer execution requires a separate staged-state design.
 
-For the self-hosted programmable harness (Stage 7), the Rust launcher retains an out-of-band interrupt and rollback escape hatch (e.g., Ctrl-C or host recovery command) that atomically restores the active root to the previous known-good generation if a type-valid tool revision hangs or misbehaves.
-
 ## Index storage and collection
 
 The source-derived index is a cache and runtime support structure, not an eternal history. Unchecked edits need not become durable revisions. Revision hashes include canonical checked Core content and resolved dependency identities, plus relevant compiler/schema settings. Recursive dependency groups require group-aware hashing (canonical ordering of the SCC); hashing each member independently through a cycle is not a valid scheme.
@@ -233,7 +231,6 @@ This sequence is the fresh project plan; no external issue tracker is required.
 | Self-hosted front end | Gneiss resolver, inferencer, pattern compiler/checker and Core emitter | Stage 1 builds stage 2 identically; differential corpus agrees; clean source checkout reproduces bootstrap |
 | Minimal live environment | Compatible function updates, generation boundary, inspectable revisions | Stored compatible named references see updates; partial applications stay pinned; active evaluation stays coherent; failed update leaves old behavior available |
 | Repair and reclamation | Incompatible-change flow, closure retention actions, GC/compaction | Repair a changed return type; inspect and release an old closure; reclaim its code; recover from interrupted publication |
-| Programmable harness | REPL/inspection/update policy in Gneiss with Rust recovery entry | Tool modifies its own formatter/handler, survives a rejected change, and rolls back cleanly from a bad tool revision via Rust escape hatch |
 
 The live-runtime work can begin with a narrow compatible-update experiment while the Gneiss front end is being developed. Persistent indexing, full migration, and a polished UI must not delay the first self-hosting handoff.
 

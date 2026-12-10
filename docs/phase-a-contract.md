@@ -1,6 +1,6 @@
 # Phase A Contract: Memory Hardening, VM Optimization, Cleanup & Immutable `Bytes`
 
-This contract specifies **Phase A** — hardening the Gneiss runtime for long-running servers, tuning bytecode VM performance, cleaning up Stage 7 rough edges, and adding formally verified, sub-binary-leak-safe **`Bytes`** + native byte-scanning primitives via Lean 4 VDD.
+This contract specifies **Phase A** — hardening the Gneiss runtime for long-running servers, tuning bytecode VM performance, adding formally verified, sub-binary-leak-safe **`Bytes`** + native byte-scanning primitives via Lean 4 VDD.
 
 ---
 
@@ -16,7 +16,7 @@ This contract specifies **Phase A** — hardening the Gneiss runtime for long-ru
 
 ---
 
-## 1. Slice A1 — Long-Running Memory Hardening, `HeapSpec.lean` & Stage 7 Cleanup
+## 1. Slice A1 — Long-Running Memory Hardening, `HeapSpec.lean`
 
 ### 1.1 Lean 4 Heap Model (`formal/GneissCore/HeapSpec.lean`)
 Before editing `src/vm/heap.rs`, model the handle-indexed slab heap (`slots : Array (Option Obj)`, `free : List Nat`, `generations : Array Nat`, `liveBytes : Nat`) in Lean 4 and prove (0 `sorry`, 0 custom axioms, registered in `formal/GneissCore/Audit.lean`):
@@ -37,24 +37,12 @@ Before editing `src/vm/heap.rs`, model the handle-indexed slab heap (`slots : Ar
    - Add `StdHostIo::streaming()` (or `StreamingStdHostIo`) with `capture_in_vm_buffer() -> false` and use it in `src/main.rs` (`gneiss run` / `gneiss run-core`), so long-running Gneiss programs/servers printing millions of lines never accumulate gigabytes inside `Vm.stdout`/`Vm.stderr`.
    - Keep `StdHostIo::default()` (`capture_in_vm_buffer() == true`) for unit/integration tests that inspect `vm.stdout`, alongside `LiveHostIo` and `SandboxHostIo`.
 
-### 1.3 Stage 7 Rough-Edge Cleanup (`harness/`, `src/live/`)
-1. **Self-describing tool params & `Result`-typed invocation (`harness/gneiss/harness/tools.gneiss`):**
-   - Upgrade `tools.gneiss` hooks:
-     - `tool-descriptions : Unit -> [Pair String (Pair String [Pair String (Pair String String)])]` (or a clean exported `ToolMeta` / `registry.ToolParam` spec so custom live tools declare `(name, doc, [params])` cleanly in `list-tools`!).
-     - `invoke : String -> [String] -> Result String String` so invalid tool arguments return structured wire `(err tool-error "...")` instead of `(ok "error...")` or panicking.
-   - Update `harness/gneiss/harness/session.gneiss`, `harness/gneiss/harness/main.gneiss`, and `tests/stage7_self_mod.rs` accordingly.
-2. **Fast single-module harness recompilation with added stdlib imports & private helpers (`src/live/harness_module.rs`, `harness/gneiss/harness/session.gneiss`):**
-   - Allow the fast single-module compilation path whenever a harness module's **exported** surface (`export` list + exported `decl` signatures + exported types/macros) is unchanged — even if the edit adds new `(import ...)`s of already-loaded sysroot/harness modules or private helper `define`s!
-   - Fall back to full-harness recompilation only when exports, macros, or nominal types change.
-
-### 1.4 Slice A1 Acceptance Tests
+### 1.3 Slice A1 Acceptance Tests
 - `cd formal && lake build`: `HeapSpec.lean` compiles with 0 `sorry` and 0 custom axioms in `Audit.lean`.
 - Memory tests (`tests/gc.rs` or `src/vm/heap.rs`):
   1. Allocating 120 × 1 MiB strings in a Gneiss loop triggers byte-threshold GC and keeps `peak_live_bytes` strictly bounded (< 16 MiB).
   2. Allocating a 150,000-object burst, dropping it, and collecting shrinks `slots.len()` and `slots.capacity()` back near baseline.
   3. Printing 20,000 lines under `StreamingStdHostIo` keeps `vm.stdout` empty (`len == 0`).
-- Stage 7 cleanup test (`tests/stage7_self_mod.rs`):
-  1. Live-editing `gneiss.harness.tools` with a **new `(import gneiss.str as str)`**, private helper `define`, typed `ToolParam`s, and `Result` error return compiles on the **fast single-module path** (no full-harness recompile!), exposes the param schema in `list-tools`, returns `(ok ...)` on valid input, and returns `(err tool-error ...)` on invalid input!
 
 ---
 

@@ -210,7 +210,7 @@ edit while preserving a user closure.
 
 The formal-required Cargo run passed all 504 tests in 227.17 s summed across test
 binaries. Of the 76 debug cases over two seconds, the largest was the shared
-bootstrap and self-check (69.64 s). The Stage 7 protocol and registry tests wait
+bootstrap and self-check (69.64 s). The historical protocol and registry tests waited
 on one self-hosted fixture compilation per binary. The new macro-interface case
 took 34.61 s including that wait and under 0.1 s after fixture initialization
 in a focused run. The wire workflow took 9.45 s including startup, multiple
@@ -768,7 +768,7 @@ resolving the new stdlib entry through the differential harness took 1.17 s
 and 1.25 s respectively. Seventy existing tests exceeded the two-second review
 threshold. They retain distinct CLI, project, server, and compiler-entry
 coverage, including shared fixture startup. The longest were the three-stage
-bootstrap and self-check (53.25 s), Stage 7 protocol and repair (30.11 s), and
+bootstrap and self-check (53.25 s), the former live-tool protocol and repair suite (30.11 s), and
 information and registry tests (26.73 s).
 
 ## Priority 3 native vector combinators
