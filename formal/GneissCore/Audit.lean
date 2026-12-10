@@ -1,3 +1,4 @@
+import GneissCore.ModuleExamples
 import GneissCore.BytesView
 import GneissCore.HeapSpec
 import GneissCore.SoundnessExamples
@@ -434,3 +435,58 @@ import GneissCore.OperationalExamples
 -- polymorphic bindings of expansive primitive applications.
 #print axioms GneissCore.isNonExpansive_substExpr
 #print axioms GneissCore.polymorphic_expansive_prim_app_rejected
+
+-- Static ML modules
+#print axioms GneissCore.Modules.canonicalPath_alias
+#print axioms GneissCore.Modules.applicative_alias_eq
+#print axioms GneissCore.Modules.applicative_canonical_eq
+#print axioms GneissCore.Modules.applicative_distinct_args_ne
+#print axioms GneissCore.Modules.nominal_layout_change_ne
+#print axioms GneissCore.Modules.sigSub_refl
+#print axioms GneissCore.Modules.sigSub_trans
+#print axioms GneissCore.Modules.opaque_sealing_hides_rep
+#print axioms GneissCore.Modules.transparent_ascription_preserves_eq
+#print axioms GneissCore.Modules.where_refinement_preserves_eq
+#print axioms GneissCore.Modules.where_refinement_other_type
+#print axioms GneissCore.Modules.typeConstructor_wrong_arity
+#print axioms GneissCore.Modules.componentSub_hides_rep
+#print axioms GneissCore.Modules.sigSub_structure
+#print axioms GneissCore.Modules.opaque_signature_hides_rep
+#print axioms GneissCore.Modules.transparentSignature_type_names
+#print axioms GneissCore.Modules.transparentSignature_value_exports
+#print axioms GneissCore.Modules.dependencyRefs_type_exact
+#print axioms GneissCore.Modules.dependencyRefs_def_exact
+#print axioms GneissCore.Modules.elaborate_definition_dependencies
+#print axioms GneissCore.Modules.applicative_alias_elaboration_eq
+#print axioms GneissCore.Modules.sealing_erases
+#print axioms GneissCore.Modules.elaborate_globals
+#print axioms GneissCore.Modules.elaborate_sound
+#print axioms GneissCore.Modules.value_body_edit_compatible
+#print axioms GneissCore.Modules.functor_argument_body_edit_preservation
+#print axioms GneissCore.Modules.functor_instance_live_update_preservation
+#print axioms GneissCore.Modules.functor_layout_change_rejected
+#print axioms GneissCore.Modules.Examples.makeMap_alias_identity
+#print axioms GneissCore.Modules.Examples.makeMap_distinct_orderings
+#print axioms GneissCore.Modules.Examples.ord_where_int
+#print axioms GneissCore.Modules.Examples.sealed_map_hides_constructors
+#print axioms GneissCore.Modules.Examples.bind_option_refinement
+#print axioms GneissCore.Modules.Examples.option_component_applied
+#print axioms GneissCore.Modules.Examples.option_component_rejects_zero_arguments
+#print axioms GneissCore.Modules.Examples.retained_map_typed
+#print axioms GneissCore.Modules.Examples.map_types_well_formed
+#print axioms GneissCore.Modules.Examples.comparator_body_typed
+#print axioms GneissCore.Modules.Examples.comparator_generation_well_typed
+#print axioms GneissCore.Modules.Examples.comparator_edit_compatible
+#print axioms GneissCore.Modules.Examples.comparator_edit_preserves_map
+#print axioms GneissCore.Modules.Examples.map_layout_change_rejected
+#print axioms GneissCore.Modules.Examples.map_reallocation_requires_repair
+#print axioms GneissCore.Modules.Examples.elaborated_map_types
+#print axioms GneissCore.Modules.Examples.elaborated_compare_schemes
+#print axioms GneissCore.Modules.Examples.elaborated_body_edit_preserves_map
+#print axioms GneissCore.Modules.Examples.elaborated_alias_instance_same
+#print axioms GneissCore.Modules.Examples.intOrd_matches_ord
+#print axioms GneissCore.Modules.Examples.module_program_well_typed
+#print axioms GneissCore.Modules.Examples.elaborated_generation_well_typed
+#print axioms GneissCore.Modules.Examples.initial_module_program_verifies
+#print axioms GneissCore.Modules.Examples.edited_module_program_verifies
+#print axioms GneissCore.Modules.Examples.sealed_expression_hides_map

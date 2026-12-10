@@ -7,4 +7,7 @@ import GneissCore.Sexp
 import GneissCore.ParserAudit
 import GneissCore.Semantics
 import GneissCore.Soundness
+import GneissCore.Modules
+import GneissCore.ModulesElaborate
+import GneissCore.ModuleExamples
 import GneissCore.Audit
