@@ -1760,3 +1760,192 @@ fn curated_user_prelude_is_shared_by_cli_and_service() {
         );
     }
 }
+
+// One warm service crosses successive successful and broken edits. Every oracle
+// owns a fresh VM, so it cannot accidentally consult the warm module cache.
+#[test]
+fn warm_module_compilation_matches_fresh_service_across_edits() {
+    use gneiss::live::frontend::{CompiledProject, Frontend, SelfHostedFrontend};
+    use gneiss::project::Sysroot;
+
+    let started = Instant::now();
+    let sysroot = Sysroot {
+        stdlib: root().join("stdlib"),
+        tools: Some(root().join("tools")),
+        compiler: Some(root().join("compiler")),
+    };
+    let warm = SelfHostedFrontend::new(&sysroot, false).unwrap();
+    let compare = |sources: &BTreeMap<String, String>, entry: &str| {
+        let cold = SelfHostedFrontend::new(&sysroot, false).unwrap();
+        let actual = warm.compile_entry(sources, entry);
+        let expected = cold.compile_entry(sources, entry);
+        match (actual, expected) {
+            (Ok(actual), Ok(expected)) => {
+                let CompiledProject {
+                    core,
+                    entry,
+                    sources,
+                    modules,
+                    type_metadata,
+                } = actual;
+                assert_eq!(core, expected.core);
+                assert_eq!(entry, expected.entry);
+                // These metadata types intentionally do not expose PartialEq.
+                // Debug includes every field, including forms, docs, parameter
+                // spans, constructor paths, and the original source text.
+                assert_eq!(format!("{sources:?}"), format!("{:?}", expected.sources));
+                assert_eq!(format!("{modules:?}"), format!("{:?}", expected.modules));
+                assert_eq!(
+                    format!("{type_metadata:?}"),
+                    format!("{:?}", expected.type_metadata)
+                );
+                None
+            }
+            (Err(actual), Err(expected)) => {
+                assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
+                let recovered = warm.recover_project(sources, &BTreeMap::new());
+                let fresh = cold.recover_project(sources, &BTreeMap::new());
+                assert_eq!(recovered.schemes, fresh.schemes);
+                assert_eq!(recovered.types, fresh.types);
+                assert_eq!(
+                    format!("{:?}", recovered.failed_defs),
+                    format!("{:?}", fresh.failed_defs)
+                );
+                assert_eq!(
+                    format!("{:?}", recovered.errors),
+                    format!("{:?}", fresh.errors)
+                );
+                Some(actual)
+            }
+            (actual, expected) => panic!("warm/cold mismatch: {actual:?} versus {expected:?}"),
+        }
+    };
+    let mut sources = BTreeMap::from([
+        ("base.gneiss".into(), "(module gneiss.cache.base)\n; A retained cell.\n(define-record Cell [value : Int])\n; Identity documentation.\n(define (id x) x)\n(define (value x) 1)".into()),
+        ("leaf.gneiss".into(), "(module gneiss.cache.leaf)\n(import gneiss.cache.base as b)\n(define (read (b.Cell x)) (b.value x))\n(define (main args) 0)".into()),
+        ("unrelated.gneiss".into(), "(module gneiss.cache.unrelated)\n(define (twice f x) (f (f x)))".into()),
+    ]);
+    assert!(compare(&sources, "").is_none());
+    assert!(compare(&sources, "").is_none());
+    // A body edit changes local/type-variable allocation before an unrelated
+    // cached module, which must still retain byte-exact Core numbering.
+    sources
+        .get_mut("leaf.gneiss")
+        .unwrap()
+        .push_str("\n(define (extra x) (let [copy (fn [y] y)] (copy x)))");
+    assert!(compare(&sources, "").is_none());
+    sources
+        .get_mut("base.gneiss")
+        .unwrap()
+        .push_str("\n(define (more f x y) (f x y))");
+    assert!(compare(&sources, "").is_none());
+    // Incompatible signature followed by caller repair.
+    sources
+        .get_mut("base.gneiss")
+        .unwrap()
+        .push_str("\n(decl value : Bool -> Int)");
+    let error = compare(&sources, "").unwrap();
+    assert!(
+        error.message.contains("Bool") && error.message.contains("Int"),
+        "{error:?}"
+    );
+    let leaf = &sources["leaf.gneiss"];
+    assert_eq!(
+        &leaf[error.span.start as usize..error.span.end as usize],
+        "x"
+    );
+    assert_eq!(error.span.file_id, 1);
+    *sources.get_mut("leaf.gneiss").unwrap() = leaf.replace("(b.value x)", "(b.value true)");
+    assert!(compare(&sources, "").is_none());
+    // Nominal layout change dirties importers even though their text is stable.
+    let base = sources.get_mut("base.gneiss").unwrap();
+    *base = base.replace("[value : Int]", "[value : Bool]");
+    assert!(compare(&sources, "").is_none());
+    // Sorted paths shift all FileIds, then removal shifts them back.
+    sources.insert(
+        "000.gneiss".into(),
+        "(module gneiss.cache.first) (define first 0)".into(),
+    );
+    assert!(compare(&sources, "").is_none());
+    sources.remove("000.gneiss");
+    assert!(compare(&sources, "").is_none());
+    // An unrelated declaration can increase the project's initial type-variable
+    // allocator floor even for otherwise reusable modules.
+    sources
+        .get_mut("unrelated.gneiss")
+        .unwrap()
+        .push_str("\n(define-type (Extra a b c d) (Extra a b c d))");
+    assert!(compare(&sources, "").is_none());
+    // Entry status participates even when every source byte is unchanged.
+    assert!(compare(&sources, "gneiss.cache.leaf").is_none());
+    let leaf = sources.get_mut("leaf.gneiss").unwrap();
+    *leaf = leaf.replace("(define (main args) 0)", "(define (main args) true)");
+    assert!(compare(&sources, "").is_none());
+    let error = compare(&sources, "gneiss.cache.leaf").unwrap();
+    assert!(
+        error.message.contains("Int") && error.message.contains("Bool"),
+        "{error:?}"
+    );
+    assert_eq!(error.span.file_id, 1);
+    let leaf = &sources["leaf.gneiss"];
+    assert_eq!(
+        &leaf[error.span.start as usize..error.span.end as usize],
+        "(define (main args) true)"
+    );
+    assert!(compare(&sources, "").is_none());
+    // A reader failure must leave the previous successful cache usable.
+    let good = sources["leaf.gneiss"].clone();
+    sources.get_mut("leaf.gneiss").unwrap().push_str("\n(");
+    let error = compare(&sources, "").unwrap();
+    assert!(error.message.contains("unclosed"), "{error:?}");
+    assert_eq!(error.span.file_id, 1);
+    let leaf = &sources["leaf.gneiss"];
+    assert_eq!(
+        error.span,
+        gneiss::span::Span::new(1, leaf.len(), leaf.len())
+    );
+    sources.insert("leaf.gneiss".into(), good);
+    assert!(compare(&sources, "").is_none());
+    // Macro imports, changed expansion, and call-site diagnostic origins.
+    sources.insert("macro.gneiss".into(), "(module gneiss.cache.macros)\n(export choose)\n(define-syntax choose (syntax-rules [] [(choose x) (if x 1 2)]))".into());
+    sources.insert("leaf.gneiss".into(), "(module gneiss.cache.leaf)\n(import gneiss.cache.macros as m)\n(define chosen (m.choose true))".into());
+    assert!(compare(&sources, "").is_none());
+    // Expanded scopes include definition-site aliases from earlier modules.
+    // A cached macro user must refresh unrelated nominal aliases as well.
+    let base = sources.get_mut("base.gneiss").unwrap();
+    *base = base.replace("[value : Bool]", "[value : Int]");
+    assert!(compare(&sources, "").is_none());
+    let macros = sources.get_mut("macro.gneiss").unwrap();
+    *macros = macros.replace("(if x 1 2)", "(if x 3 4)");
+    assert!(compare(&sources, "").is_none());
+    let macros = sources.get_mut("macro.gneiss").unwrap();
+    *macros = macros.replace("(if x 3 4)", "(if 1 x x)");
+    let error = compare(&sources, "").unwrap();
+    assert!(
+        error.message.contains("condition") && error.message.contains("Int"),
+        "{error:?}"
+    );
+    let macros = &sources["macro.gneiss"];
+    let condition = macros.find("(if 1 x x)").unwrap() + 4;
+    assert_eq!(
+        error.span,
+        gneiss::span::Span::new(2, condition, condition + 1)
+    );
+    let leaf = &sources["leaf.gneiss"];
+    let call = leaf.find("(m.choose true)").unwrap();
+    assert!(
+        error
+            .notes
+            .iter()
+            .any(|note| note.span
+                == gneiss::span::Span::new(1, call, call + "(m.choose true)".len())),
+        "macro call-site origin must survive: {error:?}"
+    );
+    let macros = sources.get_mut("macro.gneiss").unwrap();
+    *macros = macros.replace("(if 1 x x)", "(if x 3 4)");
+    assert!(compare(&sources, "").is_none());
+    eprintln!(
+        "warm module cache exact parity (fresh oracle per revision): {:?}",
+        started.elapsed()
+    );
+}

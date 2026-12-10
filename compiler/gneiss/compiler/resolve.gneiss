@@ -20,6 +20,9 @@
   ResolvedProgram
   resolve-source
   resolve-sources
+  resolve-sources-cached
+  resolve-sources-cached-rich
+  ModuleCache
   load-with-roots
   resolve-type
   scc
@@ -1202,91 +1205,197 @@
 (define (resolve-modules modules entry sources)
   (let [(Pair _ result) (resolve-modules-traced modules entry sources)]
     result))
-(define (resolve-modules-traced modules entry sources)
-  (define (loop i exports resolved declarations scopes origins macros)
+(define-record ModuleCache
+  [source : span.SourceFile]
+  [header : ast.Module]
+  [entry : Bool]
+  [scope : ResolvedModule]
+  [exports : Exports]
+  [types : [core.CoreTypeDecl]]
+  [origins : StrMap [syntax.Origin]]
+  [macros : expand.MacroEnv]
+  [expanded : Bool])
+(define (merge-origin-maps left right)
+  (vec-fold
+    (fn [out item]
+      (let [(Pair key value) item]
+        (str-map-insert key value out)))
+    left
+    (str-map-entries right)))
+(define (resolve-fresh-module header entry source exports scopes macros)
+  (let [file (span.span-file-id (ast.module-span header))]
+    (trace-bind
+      str-map-empty
+      (reader.read file (span.source-file-text source))
+      (fn [forms]
+        (trace-bind
+          str-map-empty
+          (module-macros header forms exports macros)
+          (fn [env]
+            (match (expand.expand-forms
+                     env
+                     expand.initial-state
+                     (vec.map syntax.from-sexp (declaration-forms forms)))
+              [(Err error)
+                (Pair
+                  (str-map-insert
+                    (location-key (expand.expand-error-span error))
+                    (expand.expand-error-origin error)
+                    str-map-empty)
+                  (Err (expansion-diagnostic error)))]
+              [(Ok (Pair _ expanded))
+                (let [origins (collect-origins expanded str-map-empty)
+                      expanded? (expanded-forms? expanded)]
+                  (trace-bind
+                    origins
+                    (parser.parse-forms
+                      file
+                      (syntax.hygienic-forms (macro-scopes env) expanded))
+                    (fn [source-module]
+                      (trace-bind
+                        origins
+                        (resolve-module
+                          (ast.module-with-exports None source-module)
+                          exports
+                          scopes
+                          expanded?)
+                        (fn [pair]
+                          (let [(Pair scope (Pair own types)) pair
+                                own (exports-with-macros
+                                      (local-macros
+                                        (ast.module-name header)
+                                        env
+                                        (exports-values own))
+                                      own)]
+                            (Pair
+                              origins
+                              (result.map
+                                (fn [selected]
+                                  (ModuleCache
+                                    source
+                                    header
+                                    (str= (ast.module-name header) entry)
+                                    scope
+                                    selected
+                                    types
+                                    origins
+                                    env
+                                    expanded?))
+                                (module-exports header forms own exports)))))))))])))))))
+; Expanded scopes include definition-site aliases for earlier modules. Rebuild
+; those aliases from current scopes even on a hit, so unrelated edits cannot
+; leave stale nominal IDs in the inference environment.
+(define (refresh-cached-scope cached scopes)
+  (let [scope (module-cache-scope cached)]
+    (if (module-cache-expanded cached)
+      (let [types (vec-fold
+                    (fn [out item]
+                      (let [(Pair name value) item]
+                        (if (str.starts-with? "$scope:" name)
+                          out
+                          (str-map-insert name value out))))
+                    str-map-empty
+                    (str-map-entries (resolved-module-types scope)))
+            clean (resolved-module-with-types types scope)]
+        (resolved-module-with-types
+          (resolved-module-types (definition-site-scope clean scopes))
+          clean))
+      scope)))
+(define (module-cache-matches file path text cached)
+  (and
+    (int=
+      file
+      (span.span-file-id (ast.module-span (module-cache-header cached))))
+    (and
+      (str= path (span.source-file-path (module-cache-source cached)))
+      (str= text (span.source-file-text (module-cache-source cached))))))
+(define (resolve-modules-cached modules entry sources previous)
+  (define (loop
+            i
+            exports
+            resolved
+            declarations
+            scopes
+            origins
+            macros
+            cache
+            hits)
     (if (int= i (vec-len modules))
       (Pair
         origins
         (Ok
-          (ResolvedProgram
-            (vec.builder-finish resolved)
-            (vec.builder-finish declarations)
-            entry
-            sources
-            origins
-            macros)))
+          (Pair
+            (ResolvedProgram
+              (vec.builder-finish resolved)
+              (vec.builder-finish declarations)
+              entry
+              sources
+              origins
+              macros)
+            (Pair cache hits))))
       (let [header (vec-get i modules)
+            name (ast.module-name header)
             file (span.span-file-id (ast.module-span header))
             source (match (int-map-get file sources)
                      [(Some source) source]
-                     [None (panic "missing module source")])]
+                     [None (panic "missing module source")])
+            path (span.source-file-path source)
+            reusable (match (str-map-get path previous)
+                       [None None]
+                       [(Some cached)
+                         (if (and
+                               (module-cache-matches
+                                 file
+                                 path
+                                 (span.source-file-text source)
+                                 cached)
+                               (and
+                                 (if (str= name entry)
+                                   (module-cache-entry cached)
+                                   (not (module-cache-entry cached)))
+                                 (vec.all?
+                                   (fn [item] (has (ast.import-path item) hits))
+                                   (ast.module-imports header))))
+                           (Some cached)
+                           None)])
+            (Pair current-origins outcome) (match reusable
+                                             [(Some cached)
+                                               (Pair
+                                                 (module-cache-origins cached)
+                                                 (Ok cached))]
+                                             [None
+                                               (resolve-fresh-module
+                                                 header
+                                                 entry
+                                                 source
+                                                 exports
+                                                 scopes
+                                                 macros)])
+            origins (merge-origin-maps origins current-origins)]
         (trace-bind
           origins
-          (reader.read file (span.source-file-text source))
-          (fn [forms]
-            (trace-bind
-              origins
-              (module-macros header forms exports macros)
-              (fn [env]
-                (match (expand.expand-forms
-                         env
-                         expand.initial-state
-                         (vec.map syntax.from-sexp (declaration-forms forms)))
-                  [(Err error)
-                    (Pair
-                      (str-map-insert
-                        (location-key (expand.expand-error-span error))
-                        (expand.expand-error-origin error)
-                        origins)
-                      (Err (expansion-diagnostic error)))]
-                  [(Ok (Pair _ expanded))
-                    (let [origins (collect-origins expanded origins)]
-                      (trace-bind
-                        origins
-                        (parser.parse-forms
-                          file
-                          (syntax.hygienic-forms (macro-scopes env) expanded))
-                        (fn [source-module]
-                          (trace-bind
-                            origins
-                            (resolve-module
-                              (ast.module-with-exports None source-module)
-                              exports
-                              scopes
-                              (expanded-forms? expanded))
-                            (fn [pair]
-                              (let [(Pair scope (Pair own types)) pair
-                                    own (exports-with-macros
-                                          (local-macros
-                                            (ast.module-name header)
-                                            env
-                                            (exports-values own))
-                                          own)]
-                                (trace-bind
-                                  origins
-                                  (module-exports header forms own exports)
-                                  (fn [selected]
-                                    (loop
-                                      (+ i 1)
-                                      (str-map-insert
-                                        (ast.module-name header)
-                                        selected
-                                        exports)
-                                      (vec.builder-push
-                                        (if (expanded-forms? expanded)
-                                          (definition-site-scope scope scopes)
-                                          scope)
-                                        resolved)
-                                      (vec.builder-push-all types declarations)
-                                      (str-map-insert
-                                        (ast.module-name header)
-                                        scope
-                                        scopes)
-                                      origins
-                                      (str-map-insert
-                                        (ast.module-name header)
-                                        env
-                                        macros))))))))))]))))))))
+          outcome
+          (fn [cached]
+            (let [scope (match reusable
+                          [None (module-cache-scope cached)]
+                          [(Some _) (refresh-cached-scope cached scopes)])
+                  cached (module-cache-with-scope scope cached)]
+              (loop
+                (+ i 1)
+                (str-map-insert name (module-cache-exports cached) exports)
+                (vec.builder-push
+                  (if (module-cache-expanded cached)
+                    (definition-site-scope scope scopes)
+                    scope)
+                  resolved)
+                (vec.builder-push-all (module-cache-types cached) declarations)
+                (str-map-insert name scope scopes)
+                origins
+                (str-map-insert name (module-cache-macros cached) macros)
+                (str-map-insert path cached cache)
+                (match reusable
+                  [None hits]
+                  [(Some _) (str-map-insert name true hits)]))))))))
   (loop
     0
     str-map-empty
@@ -1294,7 +1403,22 @@
     (vec.builder-push-all prims.prelude-types vec.builder-empty)
     str-map-empty
     str-map-empty
+    str-map-empty
+    str-map-empty
     str-map-empty))
+(define (resolve-modules-traced modules entry sources)
+  (let [(Pair origins outcome) (resolve-modules-cached
+                                 modules
+                                 entry
+                                 sources
+                                 str-map-empty)]
+    (Pair
+      origins
+      (result.map
+        (fn [pair]
+          (let [(Pair program _) pair]
+            program))
+        outcome))))
 ; Pure POSIX paths: a bare entry has the empty parent, not a dot prefix.
 (define (normalize-root path)
   (define (end index)
@@ -1587,27 +1711,103 @@
   (IntMap span.SourceFile)
   (Result span.Diagnostic ResolvedProgram))
 (define (resolve-sources input)
+  (let [(Pair sources outcome) (resolve-sources-cached "" str-map-empty input)]
+    (Pair
+      sources
+      (result.map
+        (fn [pair]
+          (let [(Pair program _) pair]
+            program))
+        outcome))))
+(decl
+  resolve-sources-cached
+  :
+  String
+  ->
+  StrMap
+  ModuleCache
+  ->
+  StrMap
+  String
+  ->
+  Pair
+  (IntMap span.SourceFile)
+  (Result
+    span.Diagnostic
+    (Pair ResolvedProgram (Pair (StrMap ModuleCache) (StrMap Bool)))))
+(define (resolve-sources-cached entry previous input)
+  (let [(Pair sources (Pair _ outcome)) (resolve-sources-cached-traced
+                                          entry
+                                          previous
+                                          input)]
+    (Pair sources outcome)))
+(decl
+  resolve-sources-cached-rich
+  :
+  String
+  ->
+  StrMap
+  ModuleCache
+  ->
+  StrMap
+  String
+  ->
+  Pair
+  (IntMap span.SourceFile)
+  (Result
+    diag.RichDiagnostic
+    (Pair ResolvedProgram (Pair (StrMap ModuleCache) (StrMap Bool)))))
+; Keep expansion origins from the original pass. Re-resolving on failure would
+; both discard cache hits and repeat macro expansion just to render a note.
+(define (resolve-sources-cached-rich entry previous input)
+  (let [(Pair sources (Pair origins outcome)) (resolve-sources-cached-traced
+                                                entry
+                                                previous
+                                                input)]
+    (Pair
+      sources
+      (result.map-err
+        (fn [error]
+          (diag.with-origins
+            (match (str-map-get
+                     (location-key (span.diagnostic-span error))
+                     origins)
+              [None []]
+              [(Some origins) (syntax.origin-notes origins)])
+            (diag.from-diagnostic error)))
+        outcome))))
+(define (resolve-sources-cached-traced entry previous input)
   (let [entries (str-map-entries input)]
     (define (parse-next index sources modules)
       (if (int= index (vec-len entries))
         (Pair
           sources
-          (result.and-then
-            (fn [ordered] (resolve-modules ordered "" sources))
-            (order-source-modules modules)))
+          (match (order-source-modules modules)
+            [(Err error) (Pair str-map-empty (Err error))]
+            [(Ok ordered)
+              (resolve-modules-cached ordered entry sources previous)]))
         (let [(Pair path text) (vec-get index entries)
               sources (int-map-insert
                         index
                         (span.source-file index path text)
-                        sources)]
-          (match (parser.parse-headers index text)
-            [(Err diagnostic) (Pair sources (Err diagnostic))]
+                        sources)
+              header (match (str-map-get path previous)
+                       [(Some cached)
+                         (if (module-cache-matches index path text cached)
+                           (Ok (module-cache-header cached))
+                           (parser.parse-headers index text))]
+                       [None (parser.parse-headers index text)])]
+          (match header
+            [(Err diagnostic)
+              (Pair sources (Pair str-map-empty (Err diagnostic)))]
             [(Ok source-module)
               (let [name (ast.module-name source-module)]
                 (if (has name modules)
                   (Pair
                     sources
-                    (fail (ast.module-span source-module) "duplicate module"))
+                    (Pair
+                      str-map-empty
+                      (fail (ast.module-span source-module) "duplicate module")))
                   (parse-next
                     (+ index 1)
                     sources

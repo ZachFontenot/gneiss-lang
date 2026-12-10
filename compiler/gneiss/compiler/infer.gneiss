@@ -16,6 +16,8 @@
 (export
   infer
   infer-with-globals
+  infer-cached
+  InferredModule
   PreparedInfer
   prepare-infer-eval
   infer-prepared-eval)
@@ -2189,7 +2191,66 @@
   Result
   diag.RichDiagnostic
   core.CoreProgram)
+; Finalized module bodies contain only module-owned type/local binders. Retain
+; allocator intervals so a hit can be relocated after an unrelated dirty module
+; without re-running inference or changing the cold compiler's numbering.
+; Module boundaries have no UF links, rigids or weak globals. Earlier
+; annotation names cannot occur in later diagnostics: global schemes are
+; closed and instantiation replaces their quantifiers with fresh IDs.
+(define-record InferredModule
+  [defs : [core.CoreDef]]
+  [first-ty : Int]
+  [next-ty : Int]
+  [first-local : Int]
+  [next-local : Int])
+(define (infer-cached program cached)
+  (infer-with-globals-cached program str-map-empty cached))
 (define (infer-with-globals program globals)
+  (result.map
+    (fn [answer]
+      (let [(Pair program _) answer]
+        program))
+    (infer-with-globals-cached program globals str-map-empty)))
+(define (module-definitions groups)
+  (vec.builder-finish
+    (vec-fold
+      (fn [out group]
+        (vec-fold
+          (fn [out item]
+            (match (item-target item)
+              [(TargetGlobal id)
+                (vec.builder-push
+                  (core.CoreDef
+                    id
+                    (item-scheme item)
+                    (item-body item)
+                    []
+                    (item-span item))
+                  out)]
+              [_ (panic "non-global module item")]))
+          out
+          (group-items group)))
+      vec.builder-empty
+      groups)))
+(define (remember-schemes defs known)
+  (vec-fold
+    (fn [known definition]
+      (str-map-insert
+        (core.core-def-id definition)
+        (core.core-def-scheme definition)
+        known))
+    known
+    defs))
+(define (refresh-dependency-schemes known definition)
+  (core.core-def-with-deps
+    (vec-map
+      (fn [dependency]
+        (match dependency
+          [(core.DepType _) dependency]
+          [(core.DepDef id _) (core.DepDef id (get id known))]))
+      (core.core-def-deps definition))
+    definition))
+(define (infer-with-globals-cached program globals cached)
   (let [types (vec-fold
                 (fn [types declaration]
                   (str-map-insert
@@ -2218,58 +2279,80 @@
                            (resolve.resolved-module-defs source)))
                        str-map-empty
                        modules)]
-    (define (loop index known output state)
+    (define (loop index known output compiled state)
       (if (int= index (vec-len modules))
-        (Ok
-          (core.CoreProgram
-            (resolve.resolved-program-types program)
-            (vec-map (deps-def types known) (vec.builder-finish output))))
+        (let [compiled (vec-fold
+                         (fn [out entry]
+                           (let [(Pair name cached) entry]
+                             (str-map-insert
+                               name
+                               (inferred-module-with-defs
+                                 (vec-map
+                                   (refresh-dependency-schemes known)
+                                   (inferred-module-defs cached))
+                                 cached)
+                               out)))
+                         str-map-empty
+                         (str-map-entries compiled))]
+          (Ok
+            (Pair
+              (core.CoreProgram
+                (resolve.resolved-program-types program)
+                (vec-map
+                  (refresh-dependency-schemes known)
+                  (vec.builder-finish output)))
+              compiled)))
         (let [source (vec-get index modules)
               name (resolve.resolved-module-name source)
+              first-ty (uf.uf-next-ty (state-store state))
+              first-local (state-next-local state)
               state (state-with-names
                       (resolve.resolved-module-types source)
                       state)]
-          (match (definitions
-                   (resolve.resolved-module-defs source)
-                   (module-env source known types declarations)
-                   str-map-empty
-                   (Some name)
-                   (str= name (resolve.resolved-program-entry program))
-                   state)
-            [(Err error) (Err error)]
-            [(Ok (Pair (Pair _ groups) state))
-              (let [(Pair known output) (vec-fold
-                                          (fn [acc group]
-                                            (vec-fold
-                                              (fn [acc item]
-                                                (let [(Pair known output) acc]
-                                                  (match (item-target item)
-                                                    [(TargetGlobal id)
-                                                      (Pair
-                                                        (str-map-insert
-                                                          id
-                                                          (item-scheme item)
-                                                          known)
-                                                        (vec.builder-push
-                                                          (core.CoreDef
-                                                            id
-                                                            (item-scheme item)
-                                                            (item-body item)
-                                                            []
-                                                            (item-span item))
-                                                          output))]
-                                                    [_
-                                                      (panic
-                                                        "non-global module item")])))
-                                              acc
-                                              (group-items group)))
-                                          (Pair known output)
-                                          groups)]
-                (loop (+ index 1) known output state))]))))
+          (define (finish cached state)
+            (let [defs (inferred-module-defs cached)]
+              (loop
+                (+ index 1)
+                (remember-schemes defs known)
+                (vec-fold (fn [out def] (vec.builder-push def out)) output defs)
+                (str-map-insert name cached compiled)
+                state)))
+          (match (str-map-get name cached)
+            [(Some previous)
+              (let [relocated (relocate-module first-ty first-local previous)]
+                (finish
+                  relocated
+                  (state-with-next-local
+                    (inferred-module-next-local relocated)
+                    (state-with-store
+                      (uf.Uf (inferred-module-next-ty relocated) int-map-empty)
+                      state))))]
+            [None
+              (match (definitions
+                       (resolve.resolved-module-defs source)
+                       (module-env source known types declarations)
+                       str-map-empty
+                       (Some name)
+                       (str= name (resolve.resolved-program-entry program))
+                       state)
+                [(Err error) (Err error)]
+                [(Ok (Pair (Pair _ groups) state))
+                  (let [defs (module-definitions groups)
+                        known (remember-schemes defs known)
+                        defs (vec-map (deps-def types known) defs)]
+                    (finish
+                      (InferredModule
+                        defs
+                        first-ty
+                        (uf.uf-next-ty (state-store state))
+                        first-local
+                        (state-next-local state))
+                      state))])]))))
     (loop
       0
       globals
       vec.builder-empty
+      str-map-empty
       (State
         (uf.Uf
           (initial-next-ty globals (resolve.resolved-program-types program))
@@ -2280,6 +2363,122 @@
         types
         str-map-empty
         int-map-empty))))
+
+; Relocation is a single postorder Core pass, performed only when allocator
+; offsets changed. Dependency schemes are refreshed from the final global map.
+(define (relocate-type first offset ty)
+  (match ty
+    [(core.TyVar id) (core.TyVar (if (int>= id first) (+ id offset) id))]
+    [(core.TyFun a b)
+      (core.TyFun (relocate-type first offset a) (relocate-type first offset b))]
+    [(core.TyVec a) (core.TyVec (relocate-type first offset a))]
+    [(core.TyIntMap a) (core.TyIntMap (relocate-type first offset a))]
+    [(core.TyStrMap a) (core.TyStrMap (relocate-type first offset a))]
+    [(core.TyAdt id args)
+      (core.TyAdt id (vec-map (relocate-type first offset) args))]
+    [_ ty]))
+(define (relocate-binders ty-offset local-offset node)
+  (match node
+    [(core.Local id args sp) (core.Local (+ id local-offset) args sp)]
+    [(core.Lam id ty body sp) (core.Lam (+ id local-offset) ty body sp)]
+    [(core.Let id vars ty rhs body sp)
+      (core.Let (+ id local-offset) (vec-map (+ ty-offset) vars) ty rhs body sp)]
+    [(core.LetRec vars bindings body sp)
+      (core.LetRec
+        (vec-map (+ ty-offset) vars)
+        (vec-map
+          (fn [binding]
+            (core.core-rec-binding-with-id
+              (+ local-offset (core.core-rec-binding-id binding))
+              binding))
+          bindings)
+        body
+        sp)]
+    [(core.Case scrutinee ty result arms default sp)
+      (core.Case
+        scrutinee
+        ty
+        result
+        (vec-map
+          (fn [arm]
+            (match arm
+              [(core.ArmCtor id binders body)
+                (core.ArmCtor
+                  id
+                  (vec-map
+                    (fn [binder]
+                      (let [(Pair id ty) binder]
+                        (Pair (+ local-offset id) ty)))
+                    binders)
+                  body)]
+              [_ arm]))
+          arms)
+        default
+        sp)]
+    [_ node]))
+(define (relocate-body first ty-offset local-offset body)
+  (define (loop work results)
+    (match work
+      [list.Nil
+        (match results
+          [(list.Cons body _) body]
+          [_ (panic "missing relocated body")])]
+      [(list.Cons job rest)
+        (match job
+          [(FinalizeVisit node)
+            (let [children (finalize-children node)]
+              (loop
+                (vec-fold
+                  (fn [stack child] (list.Cons (FinalizeVisit child) stack))
+                  (list.Cons (FinalizeBuild node (vec-len children)) rest)
+                  (vec.rev children))
+                results))]
+          [(FinalizeBuild node count)
+            (let [(Pair children remaining) (finalize-take
+                                              count
+                                              results
+                                              list.Nil)
+                  types (vec-map
+                          (relocate-type first ty-offset)
+                          (finalize-node-types node))]
+              (loop
+                rest
+                (list.Cons
+                  (finalize-rebuild
+                    (relocate-binders ty-offset local-offset node)
+                    types
+                    children)
+                  remaining)))])]))
+  (loop (list.Cons (FinalizeVisit body) list.Nil) list.Nil))
+(define (relocate-module first-ty first-local cached)
+  (let [ty-offset (- first-ty (inferred-module-first-ty cached))
+        local-offset (- first-local (inferred-module-first-local cached))]
+    (if (and (int= ty-offset 0) (int= local-offset 0))
+      cached
+      (InferredModule
+        (vec-map
+          (fn [definition]
+            (let [scheme (core.core-def-scheme definition)]
+              (core.CoreDef
+                (core.core-def-id definition)
+                (core.TypeScheme
+                  (vec-map (+ ty-offset) (core.type-scheme-vars scheme))
+                  (relocate-type
+                    (inferred-module-first-ty cached)
+                    ty-offset
+                    (core.type-scheme-body scheme)))
+                (relocate-body
+                  (inferred-module-first-ty cached)
+                  ty-offset
+                  local-offset
+                  (core.core-def-body definition))
+                (core.core-def-deps definition)
+                (core.core-def-span definition))))
+          (inferred-module-defs cached))
+        first-ty
+        (+ ty-offset (inferred-module-next-ty cached))
+        first-local
+        (+ local-offset (inferred-module-next-local cached))))))
 ; Finalization walks each expression once, retaining only explicit quantifiers.
 (define-type FinalizeWork
   (FinalizeVisit core.CoreExpr)

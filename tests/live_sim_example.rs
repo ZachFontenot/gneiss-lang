@@ -141,10 +141,12 @@ fn depot_survives_live_rules_checkpoints_and_schema_migration() {
             ..
         }
     ));
+    let compatible_start = Instant::now();
     published(live.define_form(
         "sim.engine",
         "(define (routing-cost bias amount) (+ 10 (+ bias amount)))",
     ));
+    eprintln!("live-sim compatible edit: {:?}", compatible_start.elapsed());
     eval(&mut live, "(run-ticks 100 world-snap)", Some("branch-b"));
     assert_eq!(
         eval(
@@ -246,6 +248,7 @@ fn depot_survives_live_rules_checkpoints_and_schema_migration() {
     let old_ty = live.roots["world"].ty.clone();
     let old_world_revision = live.roots["world"].origin_revision.unwrap();
     let old_world_snapshot = live.revisions[&old_world_revision].snapshot;
+    let candidate_start = Instant::now();
     let (candidate, conditions) = match live.define_form("sim.model", &schema) {
         PublishOutcome::NeedsRepair {
             candidate,
@@ -254,6 +257,7 @@ fn depot_survives_live_rules_checkpoints_and_schema_migration() {
         } => (candidate, conditions),
         other => panic!("{other:?}"),
     };
+    eprintln!("live-sim schema candidate: {:?}", candidate_start.elapsed());
     eprintln!(
         "live-sim schema candidate at {:?}: {} conditions",
         started.elapsed(),
@@ -310,12 +314,14 @@ fn depot_survives_live_rules_checkpoints_and_schema_migration() {
         }
     }
     assert_eq!(repaired_engine_forms.len(), 3);
+    let repair_start = Instant::now();
     define(
         &mut live,
         candidate,
         expected_gen,
         &repaired_engine_forms.join("\n"),
     );
+    eprintln!("live-sim engine repair: {:?}", repair_start.elapsed());
     eprintln!("live-sim engine repaired at {:?}", started.elapsed());
     let parser_v2 = parser.replace(
         "follow\n              policy))",

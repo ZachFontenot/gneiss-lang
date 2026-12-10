@@ -731,6 +731,23 @@ struct WarmService {
     cached_eval: Option<CachedEval>,
 }
 impl WarmService {
+    fn bind_project_cache(&mut self, name: &str) -> Result<Value> {
+        let function = self
+            .vm
+            .global(&DefId(format!("gneiss.compiler.service.{name}")))
+            .ok_or_else(invalid)?;
+        let previous = self.cached_sources.as_ref().map(|cached| cached.value);
+        let cache = self.vm.heap.alloc(Object::Adt(
+            CtorId {
+                ty: crate::vm::prims::OPTION,
+                tag: u16::from(previous.is_some()),
+            },
+            previous.into_iter().collect(),
+        ));
+        self.vm
+            .call(function, cache)
+            .map_err(|t| Diagnostic::new(t.span, t.message))
+    }
     fn sync_live_roots(&mut self) {
         let mut roots = Vec::with_capacity(2);
         if let Some(cached) = &self.cached_sources {
@@ -812,12 +829,10 @@ impl SelfHostedFrontend {
     fn request(&self, text: &str) -> Result<String> {
         let mut service = self.service.borrow_mut();
         service.sync_live_roots();
-        let vm = &mut service.vm;
-        vm.fuel = Some(2_000_000_000);
+        service.vm.fuel = Some(2_000_000_000);
         let result = (|| {
-            let function = vm
-                .global(&DefId("gneiss.compiler.service.handle".into()))
-                .ok_or_else(invalid)?;
+            let function = service.bind_project_cache("handle-recovery-cached")?;
+            let vm = &mut service.vm;
             let input = vm.string(text);
             let value = vm
                 .call(function, input)
@@ -836,12 +851,7 @@ impl SelfHostedFrontend {
         service.sync_live_roots();
         service.vm.fuel = Some(2_000_000_000);
         let outcome = (|| {
-            let function = service
-                .vm
-                .global(&DefId(
-                    "gneiss.compiler.service.handle-project-cached".into(),
-                ))
-                .ok_or_else(invalid)?;
+            let function = service.bind_project_cache("handle-project-cached")?;
             let input = service.vm.string(text);
             let value = service
                 .vm
@@ -1533,6 +1543,16 @@ mod tests {
         for _ in 0..2 {
             clone.compile_project(&sources).unwrap();
         }
+        assert_eq!(frontend.service.borrow().vm.heap.live(), initial);
+        // Replacing the sole project cache root must release prior revisions.
+        for revision in 0..128 {
+            let edited = BTreeMap::from([(
+                "m.gneiss".into(),
+                format!("(module m) (define (id x) x) ; revision {revision}"),
+            )]);
+            clone.compile_project(&edited).unwrap();
+        }
+        clone.compile_project(&sources).unwrap();
         assert_eq!(frontend.service.borrow().vm.heap.live(), initial);
         let error = frontend
             .compile_eval(&EvalRequest {
