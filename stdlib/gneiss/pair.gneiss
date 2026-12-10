@@ -1,10 +1,5 @@
 (module gneiss.pair)
-(export make first second swap map-first map-second both)
-
-; Construct a pair of independent values.
-; Example: (pair.make 1 "a") => (Pair 1 "a")
-(decl make : a -> b -> Pair a b)
-(define make Pair)
+(export first second swap map-first map-second both)
 
 ; Return the first component.
 ; Example: (pair.first (Pair 1 "a")) => 1

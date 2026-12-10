@@ -69,7 +69,9 @@ Layer 3:
 - `to-string : Int -> String` (wrapper over `int->str`)
 
 ### 2.3 `gneiss.pair` (`stdlib/gneiss/pair.gneiss`)
-- `make : a -> b -> Pair a b`
+
+Construct pairs with the canonical prelude constructor `Pair : a -> b -> Pair a b`.
+
 - `first : Pair a b -> a`
 - `second : Pair a b -> b`
 - `swap : Pair a b -> Pair b a`

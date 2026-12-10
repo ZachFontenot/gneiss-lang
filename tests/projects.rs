@@ -81,7 +81,10 @@ fn prj_p1_standalone_and_stdlib_flags() {
         "module file not found",
     );
     assert!(stderr.contains("main.gneiss:2:1"), "{stderr}");
-    assert!(stderr.contains("(import gneiss.str as str)"), "{stderr}");
+    assert!(
+        stderr.contains("  2 | (import gneiss.str as str)\n    | ^^^^^^^^^^^^^^^^^^^^^^^^^^\n"),
+        "{stderr}"
+    );
     success(run(
         &dir.0,
         &[
@@ -92,6 +95,40 @@ fn prj_p1_standalone_and_stdlib_flags() {
             "main.gneiss",
         ],
     ));
+}
+#[test]
+fn no_stdlib_preserves_default_frontend_and_explicit_seed() {
+    let dir = TempDir::new();
+    dir.write(
+        "main.gneiss",
+        "(module main)\n(define (first (Pair a _)) a)\n(define (main _) (first (Pair 0 1)))\n",
+    );
+    // Pin a full sysroot so installation discovery cannot hide the regression.
+    let sysroot = env!("CARGO_MANIFEST_DIR");
+    success(run(
+        &dir.0,
+        &["run", "--sysroot", sysroot, "--no-stdlib", "main.gneiss"],
+    ));
+    let stderr = failure(
+        run(
+            &dir.0,
+            &[
+                "check",
+                "--sysroot",
+                sysroot,
+                "--no-stdlib",
+                "--frontend",
+                "seed",
+                "main.gneiss",
+            ],
+        ),
+        "expected identifier",
+    );
+    assert!(stderr.contains("main.gneiss:2:16"), "{stderr}");
+    assert!(
+        stderr.contains("  2 | (define (first (Pair a _)) a)\n    |                ^^^^^^^^^^\n"),
+        "{stderr}"
+    );
 }
 #[test]
 fn prj_p2_optional_packages_are_isolated() {

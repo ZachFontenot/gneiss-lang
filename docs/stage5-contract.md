@@ -1,6 +1,6 @@
 # Gneiss Stage 5–6 Contract (Live Server, Multi-Granularity Updates, Info Layer, Repair & Revision GC)
 
-This document specifies **Stages 5–6** of the Gneiss bootstrap roadmap (see [language-and-bootstrap.md](language-and-bootstrap.md), [core-contract.md](core-contract.md), and [stage3-contract.md](stage3-contract.md)).
+This document specifies **Stages 5–6** of the Gneiss bootstrap roadmap (see [language-and-bootstrap.md](language-and-bootstrap.md), [core-contract.md](core-contract.md), and [stage3-contract.md](archive/stage3-contract.md)).
 
 Rather than building an internal-only live evaluator and bolting editor/agent tooling on later, Stages 5–6 define a **multipurpose Slynk/Swank/nREPL-style live server** (`LiveSession` + canonical S-expr wire protocol) that serves two first-class clients over the same verified backend:
 

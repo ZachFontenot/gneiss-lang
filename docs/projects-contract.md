@@ -65,12 +65,20 @@ all project roots. --no-stdlib suppresses automatic stdlib only, not explicit ro
 
 check, run, emit-core and serve accept --sysroot DIR, --no-stdlib, --no-cache
 and --frontend self-hosted|seed. The flag overrides GNEISS_FRONTEND; otherwise
-self-hosted is selected when stdlib is enabled and both compiler and tools are
-available. Explicit self-hosted selection requires both optional packages.
+self-hosted is selected when both compiler and tools are available in the
+validated sysroot (which always includes stdlib). Explicit self-hosted selection
+requires both optional packages; minimal sysroots default to seed.
+`--no-stdlib` only suppresses the automatic stdlib root for user imports. It
+does not select a frontend or remove the compiler's own stdlib root. Thus a
+no-import program with `(define (first (Pair a _)) a)` works with plain
+`--no-stdlib` on a full sysroot; importing `gneiss.str` still fails with
+`module file not found` at the import form. Adding `--frontend seed` rejects
+the pattern parameter at `(Pair a _)`.
+
 `gneiss fmt [--sysroot DIR] [--no-cache] [FILE | --check FILE... | --write FILE...]` loads
 `tools/gneiss/fmt-cli.gneiss` with tools and stdlib roots, infers and verifies Core,
 and executes its main with live I/O. Verified Core artifacts use the untrusted
-content cache specified in `phase2-contract.md`; cache hits skip seed inference
+content cache specified in [Phase 2 cache contract](archive/phase2-contract.md); cache hits skip seed inference
 but always parse and verify Core. Arguments and exit status follow fmt-cli:
 stdout by default, --write in place, --check reports noncanonical files for CI.
 Formatter lookup is independent of the project's module roots.

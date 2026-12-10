@@ -1,6 +1,6 @@
 # Gneiss Stage 2 Contract (Early Tooling, Stdlib & Core Interchange)
 
-This document specifies **Stage 2** of the Gneiss bootstrap roadmap (see [language-and-bootstrap.md](language-and-bootstrap.md) and [core-contract.md](core-contract.md)):
+This document specifies **Stage 2** of the Gneiss bootstrap roadmap (see [language-and-bootstrap.md](../language-and-bootstrap.md) and [core-contract.md](../core-contract.md)):
 
 1. Stage 1 foundation hardening (pre-flight fixes before building Stage 2)
 2. Repository layout, source roots, and `gneiss.*` module naming
@@ -9,7 +9,7 @@ This document specifies **Stage 2** of the Gneiss bootstrap roadmap (see [langua
 5. Gneiss reader (`gneiss.reader`) and deterministic formatter (`gneiss.fmt`, `gneiss.fmt-cli`)
 6. Concrete positive and negative acceptance cases (`S2-P1`–`S2-P6`, `S2-N1`–`S2-N5`)
 
-**Explicit Stage 2 non-goals:** No new runtime primitives beyond the table in [core-contract.md §3.3](core-contract.md), no self-hosted resolver/type-checker/Core emitter (Stage 3–4), no live `GenTable` publication or repair protocol (Stage 5–6), and no macros, type classes, or mutable references.
+**Explicit Stage 2 non-goals:** No new runtime primitives beyond the table in [core-contract.md §3.3](../core-contract.md), no self-hosted resolver/type-checker/Core emitter (Stage 3–4), no live `GenTable` publication or repair protocol (Stage 5–6), and no macros, type classes, or mutable references.
 
 ---
 
@@ -27,7 +27,7 @@ Before building Stage 2 modules on top of the Rust seed, fix the following found
    - Add repeatable `--root <dir>` / `-I <dir>` options to `gneiss check` and `gneiss run` (and `emit-core` in §3). Missing directory arguments or unknown flags fail cleanly with exit code 1 and a clear diagnostic.
 3. **Structural equality on `CoreProgram` (`src/core/ir.rs`):**
    - Derive `PartialEq, Eq` on `CoreProgram` so Core interchange round-trip tests can assert exact structural equality.
-4. **Host I/O niceties (`src/vm/prims.rs`, `src/vm/runtime_prims.rs`, [core-contract.md §3.3](core-contract.md)):**
+4. **Host I/O niceties (`src/vm/prims.rs`, `src/vm/runtime_prims.rs`, [core-contract.md §3.3](../core-contract.md)):**
    - `io-print : String -> Unit` — writes exact UTF-8 text to stdout without appending a trailing newline (for `gneiss.fmt-cli` and Stage 3 Core emission).
    - `io-is-file? : String -> Bool` — returns `true` iff the path refers to an existing regular file (for probing source roots without conflating missing files with I/O or UTF-8 errors).
 
@@ -50,7 +50,7 @@ Stage 2 Gneiss modules live under the `stdlib/` and opt-in `tools/` source roots
 | `gneiss.fmt` | `tools/gneiss/fmt.gneiss` | Deterministic comment-preserving source formatter |
 | `gneiss.fmt-cli` | `tools/gneiss/fmt-cli.gneiss` | CLI entrypoint (`main : [String] -> Int`) for formatting files |
 
-Module dependencies must remain strictly acyclic (matching [core-contract.md §4](core-contract.md)):
+Module dependencies must remain strictly acyclic (matching [core-contract.md §4](../core-contract.md)):
 
 ```
 gneiss.option, gneiss.result, gneiss.list, gneiss.char
@@ -185,7 +185,7 @@ All stdlib APIs follow Gneiss conventions: **curried**, **data-last**, explicit 
 
 One shared lexer/reader implementation serves both the Stage 2 formatter and the Stage 3 self-hosted parser:
 
-- **Exact Stage 0 lexical compliance:** Matches [core-contract.md §1.1](core-contract.md) and `src/syntax/lexer.rs` 1-for-1 on:
+- **Exact Stage 0 lexical compliance:** Matches [core-contract.md §1.1](../core-contract.md) and `src/syntax/lexer.rs` 1-for-1 on:
   - whitespace (`' '`, `'\t'`, `'\r'`, `'\n'`) and `;` line comments,
   - delimiters `(...)` (`Paren`) and `[...]` (`Bracket`), rejecting reserved `,`, `{`, `}` and mismatched/unclosed delimiters with exact byte spans,
   - `Int` (including underscores `1_000` and `i64::MIN` `-9223372036854775808`, rejecting leading/trailing/double underscores and out-of-range integers),

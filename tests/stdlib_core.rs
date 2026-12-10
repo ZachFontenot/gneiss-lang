@@ -143,7 +143,7 @@ fn signed_integer_arithmetic_and_conversion() {
 #[test]
 fn heterogeneous_pair_transformations() {
     checks(
-        r#"(define sample (pair.make -3 "é"))"#,
+        r#"(define sample (Pair -3 "é"))"#,
         &[
             "(int= -3 (pair.first sample))",
             r#"(str= "é" (pair.second sample))"#,

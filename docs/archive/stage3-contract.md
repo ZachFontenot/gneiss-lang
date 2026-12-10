@@ -1,6 +1,6 @@
 # Gneiss Stage 3–4 Contract (Self-Hosted Front End & Bootstrap Fixed Point)
 
-This document specifies **Stages 3–4** of the Gneiss bootstrap roadmap (see [language-and-bootstrap.md](language-and-bootstrap.md), [core-contract.md](core-contract.md), and [stage2-contract.md](stage2-contract.md)):
+This document specifies **Stages 3–4** of the Gneiss bootstrap roadmap (see [language-and-bootstrap.md](../language-and-bootstrap.md), [core-contract.md](../core-contract.md), and [stage2-contract.md](stage2-contract.md)):
 
 1. Architecture & module layout (`compiler/gneiss/compiler/*.gneiss`)
 2. Bit-exact `TypeId` hashing, purely functional Union-Find & Core dependency invariants
@@ -8,7 +8,7 @@ This document specifies **Stages 3–4** of the Gneiss bootstrap roadmap (see [l
 4. Implementation slices (`3.1`–`3.4`, `4.0`)
 5. Differential & self-hosting fixed-point acceptance cases (`S3-P1`–`S3-P6`, `S3-N1`–`S3-N6`)
 
-**Explicit Stage 3–4 non-goals:** No new runtime primitives beyond [core-contract.md §3.3](core-contract.md), no modifications to the Rust Core verifier trust boundary (`src/core/verify.rs`), no live `GenTable` mutation or repair protocol (Stages 5–6), no macros, type classes, mutable references, or optimizers beyond the Stage 0 semantics.
+**Explicit Stage 3–4 non-goals:** No new runtime primitives beyond [core-contract.md §3.3](../core-contract.md), no modifications to the Rust Core verifier trust boundary (`src/core/verify.rs`), no live `GenTable` mutation or repair protocol (Stages 5–6), no macros, type classes, mutable references, or optimizers beyond the Stage 0 semantics.
 
 ---
 
@@ -113,7 +113,7 @@ All `compiler/gneiss/compiler/*.gneiss` files must also stay canonically formatt
 - `parse-forms : Int -> [reader.Sexp] -> Result span.Diagnostic ast.Module`
 - `parse-expr : Int -> String -> Result span.Diagnostic ast.Expr` (exactly one expression)
 - Definitions retain `decl-span : Option span.Span` separately from their value span.
-- Must accept the complete Stage 0 surface grammar ([core-contract.md §1.2–1.4](core-contract.md)), desugaring `(and e1 e2)`, `(or e1 e2)`, `[T]` → `Vec T`, `(define (f x y) ...)` → `Fn`, `(define-fn ...)` → `MatchFn`, `decl` matching/orphans, and rejecting every malformed form (odd `let` bindings, reserved module segments, invalid import/export items, invalid casing `N7`, missing body expressions, duplicate `decl`s, mismatched `define-fn` clause arities, duplicate pattern variables `N8`, and literal/nullary-constructor patterns in `let` `N4`) with exact offending `Span`s matching `src/syntax/parser.rs`.
+- Must accept the complete Stage 0 surface grammar ([core-contract.md §1.2–1.4](../core-contract.md)), desugaring `(and e1 e2)`, `(or e1 e2)`, `[T]` → `Vec T`, `(define (f x y) ...)` → `Fn`, `(define-fn ...)` → `MatchFn`, `decl` matching/orphans, and rejecting every malformed form (odd `let` bindings, reserved module segments, invalid import/export items, invalid casing `N7`, missing body expressions, duplicate `decl`s, mismatched `define-fn` clause arities, duplicate pattern variables `N8`, and literal/nullary-constructor patterns in `let` `N4`) with exact offending `Span`s matching `src/syntax/parser.rs`.
 
 ### 3.2 Core S-Expr Emitter (`gneiss.compiler.sexp`)
 - `format-core : core.CoreProgram -> String`

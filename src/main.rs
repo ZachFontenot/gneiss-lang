@@ -93,7 +93,7 @@ fn execute() -> Result<i64, String> {
         }
     }
     let sysroot = project::discover_sysroot(sysroot_path.as_deref())?;
-    let frontend = select_frontend(frontend_choice, &sysroot, include_stdlib)?;
+    let frontend = select_frontend(frontend_choice, &sysroot)?;
     let cwd = env::current_dir().map_err(|error| error.to_string())?;
     let project = project::resolve_roots(
         file.as_deref(),
@@ -199,7 +199,7 @@ fn execute_live(mut args: impl Iterator<Item = String>, terminal: bool) -> Resul
         return Err("serve requires exactly one of --stdio or --listen <addr>".into());
     }
     let sysroot = project::discover_sysroot(sysroot_path.as_deref())?;
-    let frontend = select_frontend(frontend_choice, &sysroot, include_stdlib)?;
+    let frontend = select_frontend(frontend_choice, &sysroot)?;
     let cwd = env::current_dir().map_err(|error| error.to_string())?;
     let project = project::resolve_roots(
         entry.as_deref().map(Path::new),
@@ -325,11 +325,7 @@ fn parse_frontend_option(
 }
 
 // False retains the explicit Stage 0 file-loader path for bootstrap artifacts.
-fn select_frontend(
-    choice: Option<String>,
-    sysroot: &project::Sysroot,
-    include_stdlib: bool,
-) -> Result<bool, String> {
+fn select_frontend(choice: Option<String>, sysroot: &project::Sysroot) -> Result<bool, String> {
     let choice = choice.or_else(|| env::var("GNEISS_FRONTEND").ok());
     let use_self_hosted = match choice.as_deref() {
         Some("seed") => false,
@@ -339,7 +335,7 @@ fn select_frontend(
                 "invalid frontend {value:?}; expected self-hosted or seed"
             ))
         }
-        None => include_stdlib && sysroot.compiler.is_some() && sysroot.tools.is_some(),
+        None => sysroot.compiler.is_some() && sysroot.tools.is_some(),
     };
     if use_self_hosted {
         if sysroot.compiler.is_none() || sysroot.tools.is_none() {
