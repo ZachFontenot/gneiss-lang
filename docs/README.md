@@ -7,6 +7,7 @@ and acceptance evidence of a milestone; consult the living specifications first.
 
 - [Language design and bootstrap](language-and-bootstrap.md)
 - [Core language and trust-boundary contract](core-contract.md)
+- [Static ML module system](modules-contract.md)
 
 ## Standard Library & Cookbook
 
@@ -26,6 +27,7 @@ and acceptance evidence of a milestone; consult the living specifications first.
 ## Formal Verification & Testing
 
 - [Formal verification](formal-contract.md)
+- [Static module proofs](modules-formal-contract.md) and [surface/elaboration contract](modules-contract.md)
 - [Testing and performance](testing.md)
 
 ## Historical milestone records
