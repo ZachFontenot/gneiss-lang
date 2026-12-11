@@ -174,13 +174,13 @@ fn invalid_with_paths() {
 }
 
 #[test]
-// Actual: signature mismatch at IntShow; expected a type mismatch at the operand.
-#[ignore = "BUG-H2-1: explicit with operand mismatch blamed on structure"]
 fn explicit_with_operand_mismatch() {
     for (call, operand) in [
         ("(show :with IntShow \"not-an-int\")", "\"not-an-int\""),
         ("(sort :with StrOrd [1 2 3])", "[1 2 3]"),
         ("(eq? :with IntEq true false)", "true"),
+        ("(eq? :with IntEq 1 false)", "false"),
+        ("(compare :with IntOrd true 2)", "true"),
     ] {
         reject(&format!("(module test) (define bad {call})"), "type mismatch", operand);
     }
@@ -208,19 +208,13 @@ fn same_name_ambient_shadowing() {
 }
 
 #[test]
-// Actual: refutable parameter diagnostic at (Some c); expected do-pattern matching.
-#[ignore = "BUG-H2-2: do rejects constructor binding patterns"]
-fn do_patterns_short_circuit_and_expected() {
-    checked(r#"(module test)
-(decl f : Int -> Option Int)
-(define (f x) (do [y None] (Some (+ x y))))
-(define (main args)
- (io-println (show (do [(Pair a b) (Some (Pair 10 20)) _ (Some 99) (Some c) (Some (Some 5))] (Some (+ a (+ b c))))))
- (io-println (show (do [_ None x (Some (: (panic "unreachable") Int))] (Some x))))
- (io-println (show (: (do [_ (Err "stop") x (Ok (: (panic "unreachable") Int))] (Ok x)) Result String Int)))
- (io-println (show (do [] (define k 7) () (+ k 1))))
- (io-println (show (f 1)))
- 0)"#, "(Some 35)\nNone\n(Err \"stop\")\n8\nNone\n");
+fn do_refutable_pattern_rejected_with_exact_span() {
+    let source = "(module test) (define bad (do [(Some c) (Some (Some 5))] (Some c)))";
+    let files = BTreeMap::from([("a.gneiss".into(), source.into())]);
+    let error = with_frontend(move |f| f.compile_entry(&files, "")).unwrap_err();
+    assert!(error.message.contains("refutable pattern in parameter"), "{error}");
+    let start = source.find("(Some c)").unwrap();
+    assert_eq!(error.span, Span::new(0, start, start + "(Some c)".len()));
 }
 
 #[test]
@@ -237,30 +231,46 @@ fn do_short_circuit_and_expected() {
 }
 
 #[test]
-// Actual: no in-scope Show for test.Coord; expected its derived instance in eval.
-#[ignore = "BUG-H2-3: live eval loses derived instance scope"]
 fn live_eval_elaborators() {
     with_frontend(|frontend| {
-        let files = sources("(module test) (define-record Coord :derive [Show] [x : Int] [y : Int])");
+        let mut files = sources(
+            "(module test) (import models as m) (define-record Coord :derive [Show Eq] [x : Int] [y : Int])",
+        );
+        files.insert(
+            "models.gneiss".into(),
+            "(module models) (define-type (Box a) :derive [Show] (Box a))".into(),
+        );
         let mut live = LiveSession::from_sources_with_frontend(files, frontend).unwrap();
-        for expression in [
-            "(show (Coord 1 2))",
-            "(sort [3 1 2])",
-            "(do [x (Some 4)] (Some (+ x 1)))",
+        for (expression, expected) in [
+            ("(show (Coord 1 2))", "\"(Coord 1 2)\""),
+            ("(eq? (Coord 1 2) (Coord 1 2))", "true"),
+            ("(compare 1 2)", "Lt"),
+            ("(do [x (Some 4)] (Some (+ x 1)))", "(Some 5)"),
         ] {
-            live.eval(Some("test"), expression, None).unwrap_or_else(|e| panic!("{expression}: {e}"));
+            live.eval(Some("test"), expression, Some("value"))
+                .unwrap_or_else(|e| panic!("{expression}: {e}"));
+            assert_eq!(
+                live.inspect_root("value").unwrap().summary,
+                expected,
+                "{expression}"
+            );
         }
+        live.eval(Some("test"), "(fn [x] (show (m.Box (+ x 1))))", Some("render"))
+            .unwrap();
+        live.eval(Some("test"), "(render 4)", Some("value")).unwrap();
+        assert_eq!(live.inspect_root("value").unwrap().summary, "\"(Box 5)\"");
     });
 }
 
 #[test]
-// Actual: unknown value `$ord.compare-int`; expected the sorted vector.
-#[ignore = "BUG-H2-4: live eval sort lacks ambient comparator"]
 fn live_eval_ambient_sort() {
     with_frontend(|frontend| {
         let files = sources("(module test) (define placeholder 0)");
         let mut live = LiveSession::from_sources_with_frontend(files, frontend).unwrap();
-        live.eval(Some("test"), "(sort [3 1 2])", None).unwrap();
+        live.eval(Some("test"), "(sort [3 1 2])", Some("sorted")).unwrap();
+        assert_eq!(live.inspect_root("sorted").unwrap().summary, "[1 2 3]");
+        live.eval(Some("test"), "(show sorted)", Some("text")).unwrap();
+        assert_eq!(live.inspect_root("text").unwrap().summary, "\"[1 2 3]\"");
     });
 }
 

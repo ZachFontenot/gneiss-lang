@@ -78,15 +78,23 @@ fn checked(source: &str, expected: &str) -> CoreProgram {
 }
 
 fn run(files: BTreeMap<String, String>, expected: &str) -> CoreProgram {
+    timed_run(files, expected).0
+}
+
+fn timed_run(files: BTreeMap<String, String>, expected: &str) -> (CoreProgram, std::time::Duration) {
     let source = files["a.gneiss"].clone();
-    let core = with_frontend(move |f| f.compile_entry(&files, ""))
-        .unwrap_or_else(|e| panic!("{e}\n{source}"))
-        .core;
+    // Exclude other tests' queue time on the shared worker.
+    let (result, elapsed) = with_frontend(move |f| {
+        let start = Instant::now();
+        let result = f.compile_entry(&files, "");
+        (result, start.elapsed())
+    });
+    let core = result.unwrap_or_else(|e| panic!("{e}\n{source}")).core;
     verify::verify(&core).unwrap();
     let mut vm = Vm::new(compile::compile(&core).unwrap());
     assert_eq!(vm.run(&DefId("test.main".into()), &[]).unwrap(), 0);
     assert_eq!(vm.stdout, expected);
-    core
+    (core, elapsed)
 }
 
 fn reject(source: &str, reason: &str, offending: &str) -> gneiss::diag::Diagnostic {
@@ -151,8 +159,8 @@ fn missing_sealed_instance_and_malformed_calls() {
     );
     reject(
         "(module test) (define bad (show :with IntShow false))",
-        ":with structure does not match Show",
-        "IntShow",
+        "type mismatch",
+        "false",
     );
 }
 
@@ -373,7 +381,7 @@ fn el_n11_odd_do_binding_reports_exact_span() {
 
 #[test]
 fn el_p10_checked_expr_linear_scaling() {
-    fn work(depth: usize) -> u32 {
+    fn work(depth: usize) -> (u32, std::time::Duration) {
         let mut value = "\"[1]\"".to_owned();
         for _ in 0..depth {
             value = format!(
@@ -383,24 +391,23 @@ fn el_p10_checked_expr_linear_scaling() {
         let bindings = (0..depth)
             .map(|i| format!(" x{i} (Some {i})"))
             .collect::<String>();
-        let program = checked(
-            &format!(
-                r#"(module test)
+        let files = sources(&format!(
+            r#"(module test)
           (define (nested u) {value})
           (define (many u) (do [{bindings}] (Some 1)))
           (define (main args) (io-println (nested ())) (io-println (show (many ()))) 0)"#
-            ),
-            "[1]\n(Some 1)\n",
-        );
+        ));
+        let (program, elapsed) = timed_run(files, "[1]\n(Some 1)\n");
         // Fresh local allocation is monotone even for discarded inference.
         // Rechecking an inner operand would allocate its do/match binders again.
         let param = |name: &str| match &program.defs.iter().find(|d| d.id.0 == name).unwrap().body {
             CoreExpr::Lam { param, .. } => param.0,
             _ => panic!("expected lambda"),
         };
-        param("test.main") - param("test.nested")
+        (param("test.main") - param("test.nested"), elapsed)
     }
-    let (small, medium, large) = (work(5), work(10), work(20));
+    let ((small, t5), (medium, _), (large, t20)) = (work(5), work(10), work(20));
+    assert!(t20 < t5 * 20, "depth 5: {t5:?}, depth 20: {t20:?}");
     assert!(medium > small);
     assert_eq!(large - medium, 2 * (medium - small));
 }

@@ -14,6 +14,7 @@
 (import gneiss.str as str)
 (import gneiss.vec as vec)
 (import gneiss.result as result)
+(import gneiss.option as option)
 (import gneiss.list as list)
 (import gneiss.ord as ord)
 (export
@@ -1263,7 +1264,20 @@
 ; Test the declared member scheme against the standard signature, using
 ; the actual definition-site spelling of Ordering. Unannotated members
 ; are checked by inference when their generated calls are lowered.
-(define (matches-instance? items component signature member)
+(define instance-members
+  (vec-fold
+    (fn [out signature]
+      (str-map-insert
+        (builtin.ambient-signature-name signature)
+        (vec-fold
+          (fn [table member]
+            (str-map-insert (builtin.ambient-member-name member) member table))
+          str-map-empty
+          (builtin.ambient-signature-members signature))
+        out))
+    str-map-empty
+    builtin.ambient-signatures))
+(define (matches-instance? declarations component signature member)
   (define (check actual required)
     (let [at (ast.value-decl-span actual)
           sig-name (builtin.ambient-signature-name signature)]
@@ -1292,17 +1306,15 @@
               [_ false])]
           [_ false])
         (matches (builtin.ambient-member-annotation required)))))
-  (match (vec.find
-           (fn [item]
-             (match item
-               [(ast.SigValue value) (str= member (ast.value-decl-name value))]
-               [_ false]))
-           items)
-    [(Some (ast.SigValue actual))
-      (match (vec.find
-               (fn [candidate]
-                 (str= member (builtin.ambient-member-name candidate)))
-               (builtin.ambient-signature-members signature))
+  (match (str-map-get member declarations)
+    [(Some actual)
+      (match (str-map-get
+               member
+               (option.unwrap-or
+                 str-map-empty
+                 (str-map-get
+                   (builtin.ambient-signature-name signature)
+                   instance-members)))
         [(Some required) (check actual required)]
         [None false])]
     [_ true]))
@@ -1417,6 +1429,15 @@
     (view-values view)
     (view-items view)))
 (define (component-candidates source out name path params types values items)
+  (define declarations
+    (vec-fold
+      (fn [out item]
+        (match item
+          [(ast.SigValue value)
+            (str-map-insert (ast.value-decl-name value) value out)]
+          [_ out]))
+      str-map-empty
+      items))
   (define (candidate out signature)
     (let [sig-name (builtin.ambient-signature-name signature)
           component-name (builtin.ambient-signature-type-head signature)
@@ -1442,7 +1463,11 @@
                         count (vec-len params)]
                     (if (or
                           (not
-                            (matches-instance? items component signature member))
+                            (matches-instance?
+                              declarations
+                              component
+                              signature
+                              member))
                           (or
                             (or
                               (str.starts-with? "$opaque:" head)
@@ -2670,9 +2695,13 @@
                               build)))))
                     (dependencies
                       0
-                      (dependencies.cached-references
-                        reference-cache
-                        (ast.top-decl-span declaration))
+                      ; Synthetic ambient declarations borrow the use-site span,
+                      ; which can coincide with the requesting declaration.
+                      (if ambient?
+                        []
+                        (dependencies.cached-references
+                          reference-cache
+                          (ast.top-decl-span declaration)))
                       environment
                       build
                       (fn [environment build]

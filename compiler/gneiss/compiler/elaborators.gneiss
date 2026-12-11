@@ -10,7 +10,16 @@
 (import gneiss.vec as vec)
 (import gneiss.list as list)
 (import gneiss.result as result)
-(export Scope scope operator? signature select materialize monad bind-case)
+(export
+  Scope
+  scope
+  operator?
+  signature
+  explicit-target
+  select
+  materialize
+  monad
+  bind-case)
 
 (define (operator? name)
   (match name
@@ -30,7 +39,7 @@
   [owner : String]
   [environment : modules.Environment]
   [index : instances.Index]
-  [explicit : StrMap instances.Candidate])
+  [explicit : StrMap (Pair String core.CoreType)])
 
 ; Boundary 1 uses source paths. Translate both sides to nominal names through
 ; the resolved public type table, never through a representation equation.
@@ -74,17 +83,19 @@
               (present name (modules.environment-structures env))
               (present name (modules.environment-functors env))))
         out
-        (let [kind (normalized-kind
-                     protocol
-                     (instances.candidate-kind candidate))
+        (let [original (instances.candidate-kind candidate)
+              kind (normalized-kind protocol original)
               candidate (instances.candidate-with-kind
                           kind
                           (instances.candidate-with-scope-depth 1 candidate))]
           (Pair
             (instances.add-candidate index candidate)
-            (match kind
-              [(instances.CandStruct _)
-                (str-map-insert (explicit-key name protocol) candidate explicit)]
+            (match original
+              [(instances.CandStruct target)
+                (str-map-insert
+                  (explicit-key name protocol)
+                  (Pair (instances.candidate-canonical-path candidate) target)
+                  explicit)]
               [_ explicit]))))))
   (define (finish env pair)
     (let [(Pair index explicit) pair]
@@ -113,26 +124,42 @@
     [None false]
     [_ true]))
 
+(define (explicit-name p)
+  (let [name (ast.module-path-name p)]
+    (match (str.strip-prefix "$hidden:" name)
+      [(Some path) path]
+      [None name])))
+(define (explicit-instance scope protocol p)
+  (let [name (explicit-name p)
+        at (ast.module-path-span p)]
+    (match (str-map-get (explicit-key name protocol) (scope-explicit scope))
+      [None
+        (Err
+          (diag.diagnostic
+            at
+            (str-concat ":with structure does not match " protocol)))]
+      [(Some (Pair canonical target))
+        (Ok (Pair (instances.ResolvedDirect name canonical at) target))])))
+; Explicit operands unify with actual TypeIds, not the nominal lookup keys
+; used by implicit search. Resolve the source equation only when requested.
+(define (explicit-target scope protocol p names)
+  (define (type-id name)
+    (match (str-map-get name names)
+      [None name]
+      [(Some entry) (resolve.type-entry-id entry)]))
+  (result.map
+    (fn [answer]
+      (let [(Pair _ target) answer]
+        (normalize type-id core.TyVar target)))
+    (explicit-instance scope protocol p)))
 (define (select scope protocol path ty types rigid site)
   (match path
     [(Some p)
-      (let [name (ast.module-path-name p)
-            name (match (str.strip-prefix "$hidden:" name)
-                   [(Some path) path]
-                   [None name])
-            at (ast.module-path-span p)]
-        (match (str-map-get (explicit-key name protocol) (scope-explicit scope))
-          [None
-            (Err
-              (diag.diagnostic
-                at
-                (str-concat ":with structure does not match " protocol)))]
-          [(Some c)
-            (Ok
-              (instances.ResolvedDirect
-                name
-                (instances.candidate-canonical-path c)
-                at))]))]
+      (result.map
+        (fn [answer]
+          (let [(Pair selected _) answer]
+            selected))
+        (explicit-instance scope protocol p))]
     [None
       (let [target (normalize
                      (nominal types)

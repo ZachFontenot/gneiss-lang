@@ -44,18 +44,14 @@
 
 ; Qualify a constructor name with the target's module alias (imported types are
 ; referenced via their module path, e.g. `span.Span`).
-(define (qualify-ctor target-name ctor-name)
-  (let [parts (str.split "." target-name)]
-    (if (int= (vec-len parts) 1)
-      ctor-name
-      (str.join
-        "."
-        (vec.builder-finish
-          (vec.builder-push
-            ctor-name
-            (vec.builder-push-all
-              (vec.take (- (vec-len parts) 1) parts)
-              vec.builder-empty)))))))
+(define (ctor-prefix target-name)
+  (define (scan end)
+    (if (int= end 0)
+      ""
+      (if (int= (str-byte-at (- end 1) target-name) 46)
+        (str-slice-bytes 0 end target-name)
+        (scan (- end 1)))))
+  (scan (str-byte-len target-name)))
 
 ; ---------------------------------------------------------------------------
 ; Types.
@@ -709,8 +705,9 @@
   (let [location (ctx-site ctx)
         deriver (ctx-deriver ctx)
         member (ctx-member ctx)
-        member-type (member-annotation deriver location)]
-    (match (synthesize-clauses ctx target-decl target-name state)
+        member-type (member-annotation deriver location)
+        prefix (ctor-prefix target-name)]
+    (match (synthesize-clauses ctx target-decl prefix state)
       [(Err e) (Err e)]
       [(Ok (Pair clauses state))
         (let [a (evar "$a" location)
@@ -721,7 +718,7 @@
                      (let [tags (vec.fold-indexed
                                   (fn [out i ctor]
                                     (vec.builder-push
-                                      (tag-clause target-name ctor i location)
+                                      (tag-clause prefix ctor i location)
                                       out))
                                   vec.builder-empty
                                   ctors)]
@@ -749,7 +746,7 @@
                   (ast.Definition member None value location None)))
               state)))])))
 
-(define (synthesize-clauses ctx target-decl target-name state)
+(define (synthesize-clauses ctx target-decl prefix state)
   (let [location (ctx-site ctx)
         ctors (ast.type-decl-ctors target-decl)
         ctor-count (vec-len ctors)]
@@ -758,7 +755,7 @@
         (Ok (Pair (vec.from-list (list.rev clauses)) state))
         (let [ctor (vec-get index ctors)
               raw-name (ast.ctor-decl-name ctor)
-              ctor-name (qualify-ctor target-name raw-name)
+              ctor-name (str-concat prefix raw-name)
               fields (ast.ctor-decl-fields ctor)
               xs (vec-from-fn
                    (vec-len fields)
@@ -783,13 +780,13 @@
 
 ; Bind the right constructor tag once, instead of generating a quadratic
 ; cross product of clauses for every pair of different constructors.
-(define (tag-clause target-name ctor index location)
+(define (tag-clause prefix ctor index location)
   (let [wilds (vec-from-fn
                 (vec-len (ast.ctor-decl-fields ctor))
                 (fn [_] (wildcard location)))]
     (clause
       (ast.Pattern
-        (ast.PatCtor (qualify-ctor target-name (ast.ctor-decl-name ctor)) wilds)
+        (ast.PatCtor (str-concat prefix (ast.ctor-decl-name ctor)) wilds)
         location)
       (eint index location)
       location)))

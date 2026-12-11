@@ -1153,6 +1153,26 @@
 (decl compile-project : StrMap String -> Result diag.RichDiagnostic sexp.Doc)
 (define (compile-project sources) (compile-project-entry true "" sources))
 
+; Eval can demand a support module that the original source never referenced.
+; Only install private aliases for modules present in the active project.
+(define eval-support ["ord" "str" "vec"])
+(define (eval-aliases scopes members initial)
+  (vec-fold
+    (fn [out name]
+      (match (str-map-get (str-concat "gneiss." name) scopes)
+        [None out]
+        [(Some source)
+          (let [prefix (str.join "" ["$" name "."])]
+            (vec-fold
+              (fn [out entry]
+                (let [(Pair key value) entry]
+                  (if (str.contains? "." key)
+                    out
+                    (str-map-insert (str-concat prefix key) value out))))
+              out
+              (str-map-entries (members source))))]))
+    initial
+    eval-support))
 (define (prepare-eval-with-cache cached request)
   (define owner-name (prepare-eval-request-owner request))
   (define base
@@ -1167,8 +1187,11 @@
         (str-map-insert (core.core-type-decl-id declaration) true out))
       str-map-empty
       (prepare-eval-request-type-decls request)))
-  (define (finish env owner scopes environment declarations)
-    (let [owner (resolve.definition-site-scope owner scopes)
+  (define (finish env owner scopes context declarations)
+    (let [environment (match context
+                        [None modules.empty-environment]
+                        [(Some (Pair _ environment)) environment])
+          owner (resolve.definition-site-scope owner scopes)
           values (vec-fold
                    (fn [out entry]
                      (let [(Pair name value) entry]
@@ -1210,8 +1233,9 @@
           (prepare-eval-request-type-decls request)
           (infer.prepare-infer-eval
             owner-name
-            values
-            types
+            context
+            (eval-aliases scopes resolve.resolved-module-values values)
+            (eval-aliases scopes resolve.resolved-module-types types)
             declarations
             (prepare-eval-request-globals request))
           environment))))
@@ -1223,12 +1247,15 @@
           macros (match (str-map-get owner-name (resolved-cache-macros cache))
                    [None expand.prelude-macros]
                    [(Some macros) macros])]
-      (let [environment (match (str-map-get
-                                 owner-name
-                                 (artifact-names (resolved-cache-modules cache)))
-                          [None modules.empty-environment]
-                          [(Some artifact)
-                            (resolve.module-cache-environment artifact)])
+      (let [context (match (str-map-get
+                             owner-name
+                             (artifact-names (resolved-cache-modules cache)))
+                      [None None]
+                      [(Some artifact)
+                        (Some
+                          (Pair
+                            (resolve.module-cache-header artifact)
+                            (resolve.module-cache-environment artifact)))])
             declarations (vec-fold
                            (fn [out entry]
                              (let [(Pair _ artifact) entry]
@@ -1244,12 +1271,7 @@
                              (prepare-eval-request-type-decls request)
                              vec.builder-empty)
                            (str-map-entries (resolved-cache-modules cache)))]
-        (finish
-          macros
-          owner
-          scopes
-          environment
-          (vec.builder-finish declarations)))))
+        (finish macros owner scopes context (vec.builder-finish declarations)))))
   (match cached
     [(Some cache) (from-cache cache)]
     [None
@@ -1258,7 +1280,7 @@
           expand.prelude-macros
           base
           str-map-empty
-          modules.empty-environment
+          None
           (prepare-eval-request-type-decls request))
         (let [(Pair _ loaded) (resolve.resolve-sources-cached
                                 owner-name

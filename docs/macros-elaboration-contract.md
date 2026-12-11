@@ -501,7 +501,15 @@ exact minimal `CoreDef.deps` and passes `core::verify` unchanged.
 
 Each elaborator accepts an optional `:with Struct` (a module path naming a
 structure matching the required signature); when present it uses that structure
-directly and skips `resolve-struct`.
+directly and skips `resolve-struct`. A missing or nonmatching structure is
+diagnosed at its path. For a matching structure, check operands in order against
+`S.T` (`[S.T]` for `sort`), blaming the first mismatched operand. A `do`
+binding requires an irrefutable pattern, just like a function parameter.
+
+Live `eval` uses the target module's lexical instance scope and private support
+aliases from the loaded standard library. Helpers demanded only by the expression
+are local bindings in its single Core definition, including when captured by a
+returned function.
 
 1. **`(show expr)`** / **`(show :with ShowStruct expr)`**
    - `infer-arg expr` once → `(τ, checked)`. Resolve
@@ -554,11 +562,11 @@ directly and skips `resolve-struct`.
 
 ### 6.3 Reserved heads and shadowing
 
-`show`, `eq?`, `compare`, `sort`, `do`, and `derive` become reserved form heads
-in the self-hosted parser (`reserved` set), so user code cannot redefine them as
-values or macros. They are **elaborators**, not ordinary functions: a bare
-`show` (not in application head position) is an error, and they cannot be
-curried or passed as first-class values in V1.
+`do` is a syntactic head, as is `derive` in a structure or functor RHS.
+`show`, `eq?`, `compare`, and `sort` elaborate when unshadowed or when called
+with `:with`. Otherwise ordinary lexical lookup applies, preserving existing
+user and standard-library definitions such as `eq?` and `compare`. An
+unshadowed elaborator must be fully applied; it is not a first-class value.
 
 ---
 

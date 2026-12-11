@@ -11,6 +11,7 @@
 (import gneiss.compiler.prims as prims)
 (import gneiss.compiler.resolve as resolve)
 (import gneiss.compiler.elaborators as elab)
+(import gneiss.compiler.modules as modules)
 (import gneiss.compiler.resolve_struct as instances)
 (import gneiss.compiler.exhaust as exhaust)
 (import gneiss.compiler.uf as uf)
@@ -52,6 +53,7 @@
   [generated : StrMap Binding]
   [shared : StrMap Bool]
   [defs : vec.VecBuilder core.CoreDef]
+  [eval-groups : Option (list.List Group)]
   [checked : IntMap (Pair core.CoreExpr core.CoreType)]
   [next : Int]
   [pending : list.List (Pair core.CoreType core.CoreType)])
@@ -63,6 +65,7 @@
     str-map-empty
     str-map-empty
     vec.builder-empty
+    None
     int-map-empty
     0
     list.Nil))
@@ -873,8 +876,8 @@
     (Pair (env-globals env) (Pair vec.builder-empty (boundary-shared b)))
     defs))
 
-; Instance definitions form closed global groups. Run their normal inference
-; and finalization with a separate UF, preserving the caller's live metas.
+; Global groups use a separate UF. Eval-local groups share the expression's
+; store so its single finalization pass also closes the generated bindings.
 (define (demand selected member env sp state)
   (let [b (state-boundary state)
         key (str.join "." [(instances.resolved-struct->string selected) member])]
@@ -917,40 +920,65 @@
                               (state-with-rigid
                                 int-map-empty
                                 (state-with-store
-                                  (uf.reset (state-store state))
+                                  (match (boundary-eval-groups b)
+                                    [None (uf.reset (state-store state))]
+                                    [(Some _) (state-store state)])
                                   state)))]
                   (match (definitions
                            pending
                            (Env globals str-map-empty)
                            str-map-empty
-                           (Some (elab.scope-owner (boundary-scope b)))
+                           (match (boundary-eval-groups b)
+                             [None (Some (elab.scope-owner (boundary-scope b)))]
+                             [(Some _) None])
                            false
                            inner)
                     [(Err error) (Err error)]
                     [(Ok (Pair (Pair generated groups) inner))
-                      (let [defs (module-definitions groups)
-                            b (boundary-with-defs
-                                (vec.builder-push-all defs (boundary-defs b))
-                                (boundary-with-generated
-                                  (vec-fold
-                                    (fn [table def]
-                                      (let [id (core.core-def-id def)]
-                                        (str-map-insert
-                                          id
-                                          (get id (env-globals generated))
-                                          table)))
-                                    (boundary-generated b)
-                                    defs)
-                                  b))]
+                      (define (resume b store)
                         (finish
                           b
                           (state-with-next-local
                             (state-next-local inner)
-                            (state-with-store
+                            (state-with-store store state))))
+                      (define (remember table definition)
+                        (let [id (ast.definition-name definition)]
+                          (str-map-insert
+                            id
+                            (get
+                              id
+                              (match (boundary-eval-groups b)
+                                [None (env-globals generated)]
+                                [(Some _) (env-locals generated)]))
+                            table)))
+                      (let [b (boundary-with-generated
+                                (vec-fold
+                                  remember
+                                  (boundary-generated b)
+                                  pending)
+                                b)]
+                        (match (boundary-eval-groups b)
+                          [None
+                            (resume
+                              (boundary-with-defs
+                                (vec.builder-push-all
+                                  (module-definitions groups)
+                                  (boundary-defs b))
+                                b)
                               (uf.uf-with-next-ty
                                 (uf.uf-next-ty (state-store inner))
-                                (state-store state))
-                              state))))]))))])])))
+                                (state-store state)))]
+                          [(Some previous)
+                            ; Close helpers over this eval, not the live generation.
+                            (resume
+                              (boundary-with-eval-groups
+                                (Some
+                                  (vec-fold
+                                    (fn [acc group] (list.Cons group acc))
+                                    previous
+                                    groups))
+                                b)
+                              (state-store inner))]))]))))])])))
 
 (define (select-member protocol member path ty env site state)
   (match (elab.select
@@ -1033,7 +1061,7 @@
         [None (fail sp "Ord requires gneiss.ord.Ordering" state)])]))
 
 (define (elaborate op path args env scope sp)
-  (define (target operands)
+  (define (implicit-target operands)
     (let [(Pair ty _) (vec-get 0 operands)]
       (if (str= op "sort")
         (then
@@ -1046,6 +1074,27 @@
           (zonk ty)
           (let [(Pair other arg) (vec-get 1 operands)]
             (then (unify ty other (ast.expr-span arg)) (fn [_] (zonk ty))))))))
+  (define (target operands state)
+    (match path
+      [None (implicit-target operands state)]
+      [(Some p)
+        (let [protocol (elab.signature op)]
+          (match (elab.explicit-target
+                   (boundary-scope (state-boundary state))
+                   protocol
+                   p
+                   (state-names state))
+            [(Err error) (Err error)]
+            [(Ok ty)
+              (let [expected (if (str= op "sort") (core.TyVec ty) ty)]
+                (then
+                  (each
+                    (fn [operand]
+                      (let [(Pair actual arg) operand]
+                        (unify expected actual (ast.expr-span arg))))
+                    operands)
+                  (fn [_] (pure ty))
+                  state))]))]))
   (if (not
         (int= (vec-len args) (if (or (str= op "show") (str= op "sort")) 1 2)))
     (fail sp (str-concat "wrong number of arguments to " op))
@@ -1854,6 +1903,14 @@
         (fn [ty] (pure (item-with-scheme (core.TypeScheme vars ty) item)))))
     items))
 (define (finalize-items-keep items state)
+  (define (with-helpers item)
+    (match (boundary-eval-groups (state-boundary state))
+      [None (item-body item)]
+      [(Some groups)
+        (list.foldl
+          (fn [body group] (wrap-group group body))
+          (item-body item)
+          groups)]))
   (let [schemes (vec-fold
                   (fn [schemes item]
                     (match (item-target item)
@@ -1874,7 +1931,7 @@
                                                                        id
                                                                        (item-scheme
                                                                          item)
-                                                                       (item-body
+                                                                       (with-helpers
                                                                          item)
                                                                        []
                                                                        (item-span
@@ -2406,6 +2463,7 @@
 (define (infer program) (infer-with-globals program str-map-empty))
 (define-record PreparedInfer
   [owner : String]
+  [scope : elab.Scope]
   [types : StrMap core.CoreTypeDecl]
   [type-names : StrMap resolve.TypeEntry]
   [env : Env]
@@ -2415,6 +2473,9 @@
   prepare-infer-eval
   :
   String
+  ->
+  Option
+  (Pair ast.Module modules.Environment)
   ->
   StrMap
   resolve.ValueRef
@@ -2428,7 +2489,7 @@
   core.TypeScheme
   ->
   PreparedInfer)
-(define (prepare-infer-eval owner values type-names type-decls globals)
+(define (prepare-infer-eval owner context values type-names type-decls globals)
   (let [types (vec-fold
                 (fn [types declaration]
                   (str-map-insert
@@ -2437,6 +2498,7 @@
                     types))
                 str-map-empty
                 type-decls)
+        scope (elab.scope owner context type-names types)
         source (resolve.ResolvedModule owner [] values type-names)
         env (module-env
               source
@@ -2446,7 +2508,7 @@
               (capability.registry type-decls)
               (known-capabilities globals))
         next-ty (initial-next-ty globals type-decls)]
-    (PreparedInfer owner types type-names env globals next-ty)))
+    (PreparedInfer owner scope types type-names env globals next-ty)))
 (decl
   infer-prepared-eval-static
   :
@@ -2498,46 +2560,22 @@
                 types
                 (prepared-infer-type-names prepared)
                 int-map-empty
-                (boundary ambient known))
+                (boundary-with-eval-groups
+                  (Some list.Nil)
+                  (boundary (prepared-infer-scope prepared) known)))
         eval-def (ast.Definition "$eval" None expr (ast.expr-span expr) None)]
     (result.map
       (fn [pair]
         (let [(Pair (Pair _ groups) _) pair
-              (Pair known output) (vec-fold
-                                    (fn [acc group]
-                                      (vec-fold
-                                        (fn [acc item]
-                                          (let [(Pair known output) acc]
-                                            (match (item-target item)
-                                              [(TargetGlobal id)
-                                                (Pair
-                                                  (str-map-insert
-                                                    id
-                                                    (item-scheme item)
-                                                    known)
-                                                  (vec.builder-push
-                                                    (core.CoreDef
-                                                      id
-                                                      (item-scheme item)
-                                                      (item-body item)
-                                                      []
-                                                      (item-span item))
-                                                    output))]
-                                              [_
-                                                (panic "non-global module item")])))
-                                        acc
-                                        (group-items group)))
-                                    (Pair known vec.builder-empty)
-                                    groups)]
-          (let [definitions (vec.builder-finish output)]
-            (Pair
-              (core.core-def-scheme (vec-get 0 definitions))
-              (core_finish.publish-program
-                types
-                known
-                (core.CoreProgram
-                  []
-                  (vec-map (core_finish.deps-def types known) definitions)))))))
+              definition (vec-get 0 (module-definitions groups))]
+          (Pair
+            (core.core-def-scheme definition)
+            (core_finish.publish-program
+              types
+              known
+              (core.CoreProgram
+                []
+                [(core_finish.deps-def types known definition)])))))
       (definitions [eval-def] env str-map-empty (Some owner) false state))))
 ; The public compatibility entry point returns only independently verifiable Core.
 (decl
