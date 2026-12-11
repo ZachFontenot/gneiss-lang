@@ -1188,3 +1188,88 @@ fn thirty_consecutive_delta_edits_stay_on_the_fast_path_and_collect_cleanly() {
         "GC must not disturb the live generation"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Scenario 8: regression tests for Wave 2 blockers and important fixes
+// ---------------------------------------------------------------------------
+
+#[test]
+fn dependent_constant_is_reinitialized_after_delta_publication() {
+    // B1: editing `base` must recompute the dependent constant `d`, not leave it
+    // uninitialized. The delta clears every transitive dependent (including the
+    // non-function constant `d`) but must also re-initialize them all.
+    const MODULE: &str = "(module app)\n\
+        (export base d)\n\
+        (decl base : Int)\n\
+        (define base 1)\n\
+        (decl d : Int)\n\
+        (define d (+ base 1))\n";
+    let mut live = session(&[("app", MODULE)]);
+    assert_eq!(
+        live.eval(Some("app"), "d", None).unwrap().value,
+        Value::Int(2)
+    );
+
+    let form = "(define base 2)";
+    let edited = splice::define_form(
+        live.active_gen.modules["app"].file_id,
+        &live.active_gen.modules["app"].source,
+        form,
+    )
+    .unwrap();
+    published(live.define_form("app", form));
+    assert!(
+        live.last_publish_used_delta(),
+        "editing the constant base must take the delta fast path"
+    );
+    assert_eq!(
+        live.eval(Some("app"), "d", None).unwrap().value,
+        Value::Int(3),
+        "the dependent constant must be re-initialized, not trap as uninitialized"
+    );
+
+    let mut full = cold_session(&[("app", MODULE)]);
+    published(full.load_project(sources(&[("app", &edited)])));
+    assert_eq!(live.active_gen.id, full.active_gen.id);
+    assert_core_parity(&live, &full);
+    assert_eq!(
+        live.eval(Some("app"), "d", None).unwrap().value,
+        Value::Int(3)
+    );
+}
+
+#[test]
+fn paired_decl_and_define_edit_uses_the_delta_fast_path() {
+    // I2: a `C-c C-c` on a standard `(decl f : ...) (define (f x) ...)` pair
+    // must not fall back to full compilation.
+    const MODULE: &str = "(module app)\n\
+        (export f)\n\
+        (decl f : Int -> Int)\n\
+        (define (f x) (+ x 1))\n";
+    let mut live = session(&[("app", MODULE)]);
+    let batch = "(decl f : Int -> Int)\n(define (f x) (+ x 2))";
+    let edited = splice::define_form(
+        live.active_gen.modules["app"].file_id,
+        &live.active_gen.modules["app"].source,
+        batch,
+    )
+    .unwrap();
+    published(live.define_form("app", batch));
+    assert!(
+        live.last_publish_used_delta(),
+        "a paired decl + define edit must take the delta fast path"
+    );
+    assert_eq!(
+        live.eval(Some("app"), "(f 10)", None).unwrap().value,
+        Value::Int(12)
+    );
+
+    let mut full = cold_session(&[("app", MODULE)]);
+    published(full.load_project(sources(&[("app", &edited)])));
+    assert_eq!(live.active_gen.id, full.active_gen.id);
+    assert_core_parity(&live, &full);
+    assert_eq!(
+        live.eval(Some("app"), "(f 10)", None).unwrap().value,
+        Value::Int(12)
+    );
+}

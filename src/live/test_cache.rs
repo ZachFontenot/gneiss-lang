@@ -251,6 +251,16 @@ fn mix_number(hash: &mut u64, tag: &[u8], value: u64) {
     mix(hash, &value.to_be_bytes());
 }
 
+/// Build the `DefId -> &CoreDef` index used to walk transitive test
+/// dependencies. Callers that hash many tests should build this once.
+pub fn def_index(program: &CoreProgram) -> BTreeMap<&str, &CoreDef> {
+    program
+        .defs
+        .iter()
+        .map(|def| (def.id.0.as_str(), def))
+        .collect()
+}
+
 /// Deterministic content address for a test definition.
 ///
 /// The key hashes, in order: the test's own revision, every sorted transitive
@@ -260,11 +270,17 @@ pub fn compute_test_key(
     program: &CoreProgram,
     revisions: &BTreeMap<DefId, RevisionId>,
 ) -> TestKey {
-    let defs: BTreeMap<&str, &CoreDef> = program
-        .defs
-        .iter()
-        .map(|def| (def.id.0.as_str(), def))
-        .collect();
+    compute_test_key_with_index(def, &def_index(program), revisions)
+}
+
+/// Shared implementation that reuses a prebuilt `DefId -> &CoreDef` index so a
+/// full suite of tests builds the index once (`O(V + E)`) rather than once per
+/// test (`O(T * V)`).
+pub fn compute_test_key_with_index(
+    def: &CoreDef,
+    defs: &BTreeMap<&str, &CoreDef>,
+    revisions: &BTreeMap<DefId, RevisionId>,
+) -> TestKey {
     let mut visited = BTreeSet::new();
     let mut pending = vec![def.id.clone()];
     let mut type_ids = BTreeSet::new();

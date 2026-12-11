@@ -452,6 +452,46 @@ fn fr_n1_private_helper_captured_by_exported_macro_busts_interface() {
     assert_eq!(core(&results[1]), core(&results[3]));
 }
 
+const UNANNOTATED_A_BASE: &str = "(module app.a) (export f) \
+    (define (h x) x) (define (f x) (h x))";
+const UNANNOTATED_A_EDIT: &str = "(module app.a) (export f) \
+    (define (h x) (+ x 1)) (define (f x) (h x))";
+const UNANNOTATED_CONSUMER: &str = "(module app.b) (import app.a) (export run) \
+    (decl run : Int) (define run (app.a.f 1))";
+
+#[test]
+fn fr_n3_unannotated_export_private_helper_busts_interface() {
+    // B3: `f` is an unannotated export whose inferred scheme depends on the
+    // private helper `h`. Changing `h` from `x` to `(+ x 1)` narrows `f` from
+    // `a -> a` to `Int -> Int`, so the interface must bust even though `f`'s own
+    // source form is unchanged and the module exports no macro or functor.
+    let base = request(
+        "app.b",
+        &[
+            ("app/a.gneiss", UNANNOTATED_A_BASE),
+            ("app/b.gneiss", UNANNOTATED_CONSUMER),
+        ],
+    );
+    let edited = request(
+        "app.b",
+        &[
+            ("app/a.gneiss", UNANNOTATED_A_EDIT),
+            ("app/b.gneiss", UNANNOTATED_CONSUMER),
+        ],
+    );
+    let results = run_sequence(&base, &edited, &edited);
+
+    let cold = ok(&results[0]);
+    let warm = ok(&results[1]);
+    assert_ne!(
+        interfaces(&warm).get("app.a"),
+        interfaces(&cold).get("app.a"),
+        "a private helper captured by an unannotated export must bust the interface"
+    );
+    assert_eq!(names(&warm, "compiled"), ["app.a", "app.b"]);
+    assert_eq!(core(&results[1]), core(&results[3]));
+}
+
 const BAD_BODY: &str = "(module app.a) (export double) (decl double : Int -> Int) \
                         (define (double x) (+ x true))";
 

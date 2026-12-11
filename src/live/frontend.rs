@@ -121,14 +121,27 @@ pub trait Frontend {
     /// Optional single-SCC fast path. `None` (the default) tells the session to
     /// run the full `compile_project` path, so seed and test frontends are
     /// automatically ineligible.
+    ///
+    /// `base_sources` is the committed source map before the edit; the warm
+    /// cache must describe it for the delta to be computed against a sane base.
     fn compile_scc_delta(
         &self,
         _module: &str,
         _form_source: &str,
+        _base_sources: &BTreeMap<String, String>,
         _updated_sources: &BTreeMap<String, String>,
     ) -> Option<Result<SccDelta>> {
         None
     }
+
+    /// Commit the warm compiler cache after the Rust side accepted a delta.
+    /// Default is a no-op: the seed frontend never produces deltas.
+    fn commit_delta_cache(&self) {}
+
+    /// Roll the warm compiler cache back to the pre-edit base after the Rust
+    /// side rejected a delta, so a later full compilation starts aligned with
+    /// the committed sources rather than the rejected candidate's sources.
+    fn rollback_delta_cache(&self) {}
 }
 pub fn validate_compiled_project(project: &CompiledProject) -> Result<()> {
     verify::verify(&project.core)?;
@@ -745,6 +758,7 @@ fn recover_seed(
 pub struct SelfHostedFrontend {
     service: Rc<RefCell<WarmService>>,
 }
+#[derive(Clone)]
 struct CachedSources {
     sources: BTreeMap<String, String>,
     value: Value,
@@ -786,6 +800,10 @@ struct WarmService {
     vm: Vm,
     cached_sources: Option<CachedSources>,
     cached_eval: Option<CachedEval>,
+    /// Pre-delta `cached_sources` backup, restored if the Rust side rejects the
+    /// delta (`verify_delta` / `check_purity`). Rooted so its `Value` survives
+    /// the GC that runs during delta compilation.
+    delta_rollback: Option<CachedSources>,
 }
 impl WarmService {
     fn bind_project_cache(&mut self, function_name: &str) -> Result<Value> {
@@ -806,12 +824,15 @@ impl WarmService {
             .map_err(|t| Diagnostic::new(t.span, t.message))
     }
     fn sync_live_roots(&mut self) {
-        let mut roots = Vec::with_capacity(2);
+        let mut roots = Vec::with_capacity(3);
         if let Some(cached) = &self.cached_sources {
             roots.push(cached.value);
         }
         if let Some(cached) = &self.cached_eval {
             roots.push(cached.value);
+        }
+        if let Some(rollback) = &self.delta_rollback {
+            roots.push(rollback.value);
         }
         self.vm.set_live_roots(roots);
     }
@@ -880,6 +901,7 @@ impl SelfHostedFrontend {
                 vm,
                 cached_sources: None,
                 cached_eval: None,
+                delta_rollback: None,
             })),
         })
     }
@@ -1758,13 +1780,50 @@ impl Frontend for SelfHostedFrontend {
         validate_compiled_project(&project)?;
         Ok(project)
     }
+    fn commit_delta_cache(&self) {
+        let mut service = self.service.borrow_mut();
+        service.delta_rollback = None;
+        service.sync_live_roots();
+    }
+
+    fn rollback_delta_cache(&self) {
+        let mut service = self.service.borrow_mut();
+        if let Some(backup) = service.delta_rollback.take() {
+            service.cached_sources = Some(backup);
+            service.sync_live_roots();
+        }
+    }
+
     fn compile_scc_delta(
         &self,
         module: &str,
         form_source: &str,
+        base_sources: &BTreeMap<String, String>,
         updated_sources: &BTreeMap<String, String>,
     ) -> Option<Result<SccDelta>> {
-        self.service.borrow().cached_sources.as_ref()?;
+        // The delta fast path requires the warm cache to describe the pre-edit
+        // base. A repair candidate's full compilation may have left it holding
+        // the candidate's sources instead of the committed sources, so refresh
+        // it once against `base_sources` before computing the delta.
+        {
+            let service = self.service.borrow();
+            if service
+                .cached_sources
+                .as_ref()
+                .is_none_or(|cached| cached.sources != *base_sources)
+            {
+                drop(service);
+                if let Err(error) = self.compile_entry(base_sources, "") {
+                    return Some(Err(error));
+                }
+            }
+        }
+        // Save a rollback point at the aligned base so a Rust-side rejection
+        // (`verify_delta` / `check_purity`) never corrupts the warm cache.
+        {
+            let mut service = self.service.borrow_mut();
+            service.delta_rollback = service.cached_sources.clone();
+        }
         let text = match self.request_scc_delta_cached(
             updated_sources,
             &format!(

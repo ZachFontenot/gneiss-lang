@@ -895,12 +895,34 @@ pub fn verify_delta<'a>(base: &'a CoreProgram, delta: &'a [CoreDef]) -> Result<(
         }
     }
     // Base definitions are trusted, but a replacement may not silently change a
-    // scheme: alpha-renamed binders are fine, any observable change is not.
+    // scheme. A replacement still referenced by an unchanged base definition
+    // must keep its exact scheme: that unchanged dependent records the original
+    // `TyVarId`s in its `expected_scheme`, which full `verify(base ∪ delta)`
+    // checks by exact equality. A replacement with no unchanged dependents may
+    // still rename its binders positionally (alpha-equivalence).
+    let mut referenced_by_unchanged: BTreeSet<DefId> = BTreeSet::new();
+    for base_def in &base.defs {
+        if delta_ids.contains(&base_def.id) {
+            continue;
+        }
+        for dep in &base_def.deps {
+            if let DepRef::Def { id, .. } = dep {
+                if delta_ids.contains(id) {
+                    referenced_by_unchanged.insert(id.clone());
+                }
+            }
+        }
+    }
     let mut defs: BTreeMap<DefId, &'a CoreDef> =
         base.defs.iter().map(|d| (d.id.clone(), d)).collect();
     for def in delta {
         if let Some(original) = defs.get(&def.id) {
-            if !schemes_alpha_equal(&def.scheme, &original.scheme) {
+            let scheme_matches = if referenced_by_unchanged.contains(&def.id) {
+                def.scheme == original.scheme
+            } else {
+                schemes_alpha_equal(&def.scheme, &original.scheme)
+            };
+            if !scheme_matches {
                 return error(def.span, "delta definition scheme mismatch");
             }
         }

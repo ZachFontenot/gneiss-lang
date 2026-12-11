@@ -321,18 +321,26 @@ impl LiveSession {
         };
         let key = m.path.clone().unwrap_or_else(|| module.to_owned());
         let file_id = m.file_id;
+        let base_sources = self.sources.clone();
         let mut sources = self.sources.clone();
         sources.insert(key, spliced.clone());
         // An open repair candidate keeps the existing full publication path,
-        // which owns the incompatible-change protocol.
-        if self.candidates.is_empty() {
-            if let Some(Ok(delta)) = self
-                .frontend
-                .compile_scc_delta(module, source, &sources)
+        // which owns the incompatible-change protocol. Terminal (committed or
+        // discarded) candidates must not block the delta fast path.
+        if !self
+            .candidates
+            .values()
+            .any(|c| matches!(c.status, CandidateStatus::Open | CandidateStatus::Shelved))
+        {
+            if let Some(Ok(delta)) =
+                self.frontend
+                    .compile_scc_delta(module, source, &base_sources, &sources)
             {
                 if let Some(outcome) = self.publish_delta(module, &sources, delta) {
+                    self.frontend.commit_delta_cache();
                     return outcome;
                 }
+                self.frontend.rollback_delta_cache();
             }
         }
         let outcome = self.publish(sources);
@@ -370,6 +378,17 @@ impl LiveSession {
                 .iter()
                 .any(|def| !self.core.defs.iter().any(|existing| existing.id == def.id))
         {
+            return None;
+        }
+        // Every replacement definition must belong to the edited module; a
+        // cross-module or malformed `DefId` is an untrusted frontend signal that
+        // forces the full publication path.
+        if delta.defs.iter().any(|def| {
+            def.id
+                .0
+                .rsplit_once('.')
+                .is_none_or(|(owner, _)| owner != module)
+        }) {
             return None;
         }
         verify::verify_delta(&self.core, &delta.defs).ok()?;
@@ -722,7 +741,11 @@ impl LiveSession {
         for id in &updated_defs {
             vm.clear_global(table.definitions[id]);
         }
-        initialize_definitions(&mut vm, &core, delta_ids.iter())?;
+        // Clearing `updated_defs` also clears dependent non-function constants
+        // (e.g. `(define d (+ base 1))`), so re-initialize every cleared
+        // definition — not just the edited SCC — or those constants trap with
+        // `uninitialized global` the moment they are evaluated.
+        initialize_definitions(&mut vm, &core, updated_defs.iter())?;
         let (type_dependents, def_dependents) = dependency_maps(&core);
         let new_gen = GenId(self.active_gen.id.0 + 1);
         let generation = Generation {
@@ -769,6 +792,7 @@ impl LiveSession {
         })
     }
     fn discover_tests(&self, module: Option<&str>) -> Vec<DiscoveredTest> {
+        let defs = def_index(&self.core);
         let mut tests: Vec<_> = self
             .core
             .defs
@@ -779,7 +803,7 @@ impl LiveSession {
                 if module.is_some_and(|wanted| wanted != module_name) {
                     return None;
                 }
-                let key = compute_test_key(def, &self.core, &self.active_gen.revisions);
+                let key = compute_test_key_with_index(def, &defs, &self.active_gen.revisions);
                 Some(DiscoveredTest {
                     module: module_name.to_owned(),
                     name: name.to_owned(),
@@ -828,7 +852,7 @@ impl LiveSession {
         let started = std::time::Instant::now();
         let mut vm = self.vm.clone();
         vm.set_host_io(Rc::new(crate::vm::host_io::SandboxHostIo));
-        vm.fuel = Some(vm.fuel.unwrap_or(TEST_FUEL));
+        let per_test_fuel = vm.fuel.unwrap_or(TEST_FUEL);
         vm.cancel = self.vm.cancel.clone();
         vm.set_live_roots(self.retained_values());
         let mut report = TestRunReport::default();
@@ -841,6 +865,9 @@ impl LiveSession {
             let (cached, verdict) = match cached {
                 Some(verdict) => (true, verdict),
                 None => {
+                    // A fuel budget is per-test: an earlier spinning test must
+                    // never starve the tests that follow it.
+                    vm.fuel = Some(per_test_fuel);
                     let verdict = self.execute_test(&mut vm, &test.def);
                     if !matches!(
                         &verdict,
@@ -1333,4 +1360,43 @@ pub(crate) fn source_header(file: u32, source: &str) -> Result<SourceHeader> {
         })?,
         imports,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn publish_delta_rejects_defs_from_another_module() {
+        // I5: an untrusted frontend must not be able to smuggle a cross-module
+        // replacement through the single-SCC delta path. A delta whose defs do
+        // not belong to the edited module forces a clean fallback (`None`).
+        let sources = BTreeMap::from([
+            (
+                "app.gneiss".to_owned(),
+                "(module app) (define f 1)".to_owned(),
+            ),
+            (
+                "other.gneiss".to_owned(),
+                "(module other) (define g 2)".to_owned(),
+            ),
+        ]);
+        let mut session = LiveSession::from_sources(sources.clone()).unwrap();
+        let g = session
+            .core
+            .defs
+            .iter()
+            .find(|def| def.id.0 == "other.g")
+            .unwrap()
+            .clone();
+        let delta = SccDelta {
+            defs: vec![g],
+            modules: BTreeMap::new(),
+            type_metadata: BTreeMap::new(),
+        };
+        assert!(
+            session.publish_delta("app", &sources, delta).is_none(),
+            "a delta carrying another module's definition must fall back"
+        );
+    }
 }

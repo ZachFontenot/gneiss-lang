@@ -664,3 +664,30 @@ fn wire_run_tests_filters_splices_and_survives_unknown_modules() {
     assert!(status.starts_with("(res 7 (ok"), "{status}");
     assert!(status.contains("(modules 2)"), "{status}");
 }
+
+// ---------------------------------------------------------------------------
+// Scenario 6: a per-test fuel budget (B2)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn spinning_test_does_not_starve_the_next_test_of_fuel() {
+    // B2: the fuel budget is per-test. `aaa-spin` (alphabetically first) drains
+    // its own budget, but `zzz-ok` must still run with a fresh budget rather
+    // than inheriting the exhausted fuel.
+    const SOURCE: &str = "(module app)\n\
+        (define (spin n) (spin n))\n\
+        (define-test aaa-spin (spin 0))\n\
+        (define-test zzz-ok (int= 1 1))\n";
+    let mut live = session(&[("app", SOURCE)]);
+    let report = live.run_tests(None, true, false).unwrap();
+    assert_eq!((report.passed, report.failed, report.executed), (1, 1, 2), "{report:?}");
+
+    let spin = find_test(&report, "app", "aaa-spin");
+    assert_eq!(spin.status, TestStatus::Fail, "{spin:?}");
+    assert_eq!(spin.reason.as_deref(), Some("execution fuel exhausted"));
+
+    let ok = find_test(&report, "app", "zzz-ok");
+    assert_eq!(ok.status, TestStatus::Pass, "{ok:?}");
+    assert_eq!(ok.reason, None);
+    assert!(!ok.cached, "zzz-ok must execute, not be a cache hit: {ok:?}");
+}

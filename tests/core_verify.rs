@@ -944,6 +944,86 @@ fn verify_delta_accepts_alpha_renamed_single_function_replacement() {
 }
 
 #[test]
+fn verify_delta_rejects_alpha_rename_referenced_by_unchanged_base_def() {
+    // `f : forall [7]. 7 -> 7` is referenced by an unchanged base `g` whose
+    // `expected_scheme` records the exact `TyVarId(7)`. A delta that
+    // alpha-renames `f` to `forall [9]. 9 -> 9` must be rejected: full
+    // `verify(base ∪ delta)` rejects the stale `expected_scheme` in `g`, so the
+    // delta path must reject it too rather than accepting a positional rename.
+    let f_var = TyVarId(7);
+    let f_scheme = TypeScheme {
+        vars: vec![f_var],
+        body: CoreType::fun(CoreType::Var(f_var), CoreType::Var(f_var)),
+    };
+    let f = CoreDef {
+        id: DefId("test.f".into()),
+        scheme: f_scheme.clone(),
+        body: identity(1, CoreType::Var(f_var)),
+        deps: vec![],
+        span: span(),
+    };
+    let g = CoreDef {
+        id: DefId("test.g".into()),
+        scheme: TypeScheme::mono(CoreType::fun(int(), int())),
+        body: CoreExpr::Lam {
+            param: LocalId(0),
+            param_ty: int(),
+            body: Box::new(CoreExpr::App {
+                func: Box::new(CoreExpr::Global {
+                    id: DefId("test.f".into()),
+                    ty_args: vec![int()],
+                    span: span(),
+                }),
+                arg: Box::new(CoreExpr::Local {
+                    id: LocalId(0),
+                    ty_args: vec![],
+                    span: span(),
+                }),
+                span: span(),
+            }),
+            span: span(),
+        },
+        deps: vec![DepRef::Def {
+            id: DefId("test.f".into()),
+            expected_scheme: f_scheme.clone(),
+        }],
+        span: span(),
+    };
+    let base = CoreProgram {
+        types: prims::prelude_types(),
+        defs: vec![f, g],
+    };
+    verify(&base).unwrap();
+
+    let delta_var = TyVarId(9);
+    let delta_span = Span::new(2, 30, 60);
+    let delta = CoreDef {
+        id: DefId("test.f".into()),
+        scheme: TypeScheme {
+            vars: vec![delta_var],
+            body: CoreType::fun(CoreType::Var(delta_var), CoreType::Var(delta_var)),
+        },
+        body: identity(2, CoreType::Var(delta_var)),
+        deps: vec![],
+        span: delta_span,
+    };
+    let err = verify_delta(&base, std::slice::from_ref(&delta)).unwrap_err();
+    assert_eq!(err.span, delta_span);
+    assert!(
+        err.message.contains("delta definition scheme mismatch"),
+        "{}",
+        err.message
+    );
+    // Full verification of base ∪ delta rejects for the same underlying reason.
+    let full = verify(&merged(&base, &[delta])).unwrap_err();
+    assert!(
+        full.message.contains("mismatched or duplicate global dependency"),
+        "{}",
+        full.message
+    );
+}
+
+#[test]
 fn verify_delta_rejects_positional_quantifier_reordering() {
     // `Global.ty_args` zips positionally with `scheme.vars`, so swapping the
     // binder list changes the instantiated type: `forall [0, 1]. 0 -> 1 -> 0`

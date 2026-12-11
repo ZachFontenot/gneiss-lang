@@ -2223,44 +2223,93 @@
     "delta"
     [(sexp.tag "fallback" [(sexp.Atom "true")]) (sexp.tag "defs" [(group [])])]))
 
-; Only plain value definitions are candidates; anything else is ineligible.
+; Plain value definitions (optionally paired with their `decl`) are candidates;
+; anything else is ineligible. Each `decl` must be paired with a `define` /
+; `define-fn` in the same batch, otherwise the edit falls back to a full
+; compilation. Scheme preservation is enforced downstream by `schemes-preserved`,
+; which compares the newly inferred (decl-annotated) scheme against the cached one.
 (define (edited-value-names form-source)
+  (define (seen? name table)
+    (match (str-map-get name table)
+      [None false]
+      [(Some _) true]))
   (match (reader.read 0 form-source)
     [(Err _) None]
     [(Ok forms)
       (if (int= (vec-len forms) 0)
         None
-        (let [(Pair seen names) (vec-fold
-                                  (fn [state form]
-                                    (let [(Pair seen names) state
-                                          kind (form-kind form)]
-                                      (if (or
-                                            (str= kind "define")
-                                            (str= kind "define-fn"))
-                                        (match (form-name form)
-                                          [None (Pair seen None)]
-                                          [(Some name)
-                                            (match (str-map-get name seen)
-                                              [(Some _) (Pair seen None)]
-                                              [None
-                                                (Pair
-                                                  (str-map-insert
-                                                    name
-                                                    true
-                                                    seen)
-                                                  (match names
-                                                    [None None]
-                                                    [(Some out)
-                                                      (Some
-                                                        (vec.builder-push
-                                                          name
-                                                          out))]))])])
-                                        (Pair seen None))))
-                                  (Pair str-map-empty (Some vec.builder-empty))
-                                  forms)]
+        (let [(Pair decls (Pair seen names)) (vec-fold
+                                               (fn [state form]
+                                                 (let [(Pair
+                                                         decls
+                                                         (Pair seen names)) state
+                                                       kind (form-kind form)
+                                                       value? (or
+                                                                (str=
+                                                                  kind
+                                                                  "define")
+                                                                (str=
+                                                                  kind
+                                                                  "define-fn"))]
+                                                   (if (or
+                                                         value?
+                                                         (str= kind "decl"))
+                                                     (match (form-name form)
+                                                       [None
+                                                         (Pair
+                                                           decls
+                                                           (Pair seen None))]
+                                                       [(Some name)
+                                                         (if value?
+                                                           (if (seen? name seen)
+                                                             (Pair
+                                                               decls
+                                                               (Pair seen None))
+                                                             (Pair
+                                                               decls
+                                                               (Pair
+                                                                 (str-map-insert
+                                                                   name
+                                                                   true
+                                                                   seen)
+                                                                 (match names
+                                                                   [None None]
+                                                                   [(Some out)
+                                                                     (Some
+                                                                       (vec.builder-push
+                                                                         name
+                                                                         out))]))))
+                                                           (if (seen?
+                                                                 name
+                                                                 decls)
+                                                             (Pair
+                                                               decls
+                                                               (Pair seen None))
+                                                             (Pair
+                                                               (str-map-insert
+                                                                 name
+                                                                 true
+                                                                 decls)
+                                                               (Pair seen names))))])
+                                                     (Pair
+                                                       decls
+                                                       (Pair seen None)))))
+                                               (Pair
+                                                 str-map-empty
+                                                 (Pair
+                                                   str-map-empty
+                                                   (Some vec.builder-empty)))
+                                               forms)]
           (match names
             [None None]
-            [(Some out) (Some (vec.builder-finish out))])))]))
+            [(Some out)
+              (if (vec.all?
+                    (fn [entry]
+                      (let [(Pair name _) entry]
+                        (seen? name seen)))
+                    (str-map-entries decls))
+                (Some (vec.builder-finish out))
+                None)])))]))
 (define (scc-cache-defs cache name)
   (match (str-map-get name (resolved-cache-delta cache))
     [(Some defs) defs]

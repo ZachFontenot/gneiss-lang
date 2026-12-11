@@ -1694,23 +1694,57 @@
     (and
       (not (str.starts-with? name "@"))
       (and
-        (not (has name (exports-values exports)))
+        (not (str.starts-with? "$test." name))
         (and
-          (not (has name (exports-types exports)))
+          (not (has name (exports-values exports)))
           (and
-            (not (has name (exports-bundles exports)))
+            (not (has name (exports-types exports)))
             (and
-              (not (has name (exports-macros exports)))
+              (not (has name (exports-bundles exports)))
               (and
-                (not (has name (modules.environment-signatures environment)))
+                (not (has name (exports-macros exports)))
                 (and
-                  (not (has name (modules.environment-structures environment)))
-                  (not (has name (modules.environment-functors environment))))))))))))
+                  (not (has name (modules.environment-signatures environment)))
+                  (and
+                    (not
+                      (has name (modules.environment-structures environment)))
+                    (not (has name (modules.environment-functors environment)))))))))))))
+(define (iface-definition-map scope)
+  (vec-fold
+    (fn [out definition]
+      (str-map-insert (ast.definition-name definition) definition out))
+    str-map-empty
+    (resolved-module-defs scope)))
+; An exported value without a `decl` annotation has no resolver-side scheme;
+; its inferred scheme can change when a private helper it calls changes. Such
+; exports therefore bust the interface on any private capture change, mirroring
+; the conservative source-form hashing that `iface-push-defined-value` already
+; applies to unannotated exported values themselves.
+(define (iface-unannotated-export? definitions exports)
+  (vec-fold
+    (fn [found entry]
+      (if found
+        true
+        (let [(Pair name reference) entry]
+          (match reference
+            [(ValGlobal _)
+              (match (str-map-get name definitions)
+                [(Some definition)
+                  (match (ast.definition-annotation definition)
+                    [(Some _) false]
+                    [None true])]
+                [None false])]
+            [_ false]))))
+    false
+    (str-map-entries (exports-values exports))))
 (define (iface-push-private-captures scope exports source out)
   (let [environment (exports-modules exports)]
     (if (and
           (int= (str-map-len (exports-macros exports)) 0)
-          (int= (str-map-len (modules.environment-functors environment)) 0))
+          (and
+            (int= (str-map-len (modules.environment-functors environment)) 0)
+            (not
+              (iface-unannotated-export? (iface-definition-map scope) exports))))
       out
       (vec-fold
         (fn [builder definition]
@@ -1732,12 +1766,6 @@
         [(Some (ValView _ scheme)) (Some scheme)]
         [(Some (ValCtorView _ scheme)) (Some scheme)]
         [_ None])]))
-(define (iface-definition-map scope)
-  (vec-fold
-    (fn [out definition]
-      (str-map-insert (ast.definition-name definition) definition out))
-    str-map-empty
-    (resolved-module-defs scope)))
 ; A declared scheme is body-independent; a value without a declaration has no
 ; resolver-side scheme, so hash its canonical definition form conservatively.
 ; Any body edit to such an inferred export therefore busts the interface (safe
