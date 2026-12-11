@@ -236,6 +236,7 @@
     ["fn" true]
     ["define-type" true]
     ["define-record" true]
+    ["do" true]
     ["when" true]
     ["unless" true]
     ["let-ok" true]
@@ -247,6 +248,7 @@
     ["match" true]
     ["if" true]
     ["~>" true]
+    ["do" true]
     ["define-fn" true]
     ["cond" true]
     [_ false]))
@@ -301,6 +303,43 @@
         [(reader.CstKeyword "seal") true]
         [_ false])]
     [None false]))
+(define (derive-header? nodes)
+  (match (semantic-at 2 nodes)
+    [(Some node)
+      (match (reader.cst-node-kind node)
+        [(reader.CstKeyword "derive") true]
+        [_ false])]
+    [None false]))
+(define (atom-child? index nodes)
+  (match (semantic-at index nodes)
+    [(Some node)
+      (match (reader.cst-node-kind node)
+        [(reader.CstAtom _) true]
+        [_ false])]
+    [None false]))
+(define (derive-rhs? index nodes)
+  (match (semantic-at index nodes)
+    [(Some node) (str= "derive" (node-head node))]
+    [None false]))
+(define (do-with? nodes)
+  (match (semantic-at 1 nodes)
+    [(Some node)
+      (match (reader.cst-node-kind node)
+        [(reader.CstKeyword "with") true]
+        [_ false])]
+    [None false]))
+(define (do-binding-index nodes)
+  (if (do-with? nodes) 2 1))
+(define (binding-vector? head count nodes)
+  (or
+    (and
+      (match head
+        ["let" true]
+        ["let-ok" true]
+        ["let-some" true]
+        [_ false])
+      (int= count 1))
+    (and (str= head "do") (int= count (do-binding-index nodes)))))
 (define (structure-item? head)
   (match head
     ["type" true]
@@ -381,6 +420,16 @@
     ["@module-parameters" (if (int> count 0) "@module-parameter" "")]
     ["@module-where" (if (int= count 2) "@module-sharing" "")]
     [_ ""]))
+(define (derive-position start body next-column count node nodes)
+  (if (derive-header? nodes)
+    (match count
+      [1 (Pair body (node-fits? next-column node))]
+      [2 (Pair body (prefix-fits? start 4 nodes))]
+      [3 (Pair body (node-fits? next-column node))]
+      [_ (Pair body false)])
+    (match count
+      [1 (Pair body (node-fits? next-column node))]
+      [_ (Pair body false)])))
 ; Return the requested continuation column and whether to stay on this line.
 (define (module-position start head nodes count node out)
   (let [body (+ start 2)
@@ -408,6 +457,10 @@
               (if (int> count 3)
                 (Pair (+ start 4) (node-fits? next-column node))
                 (Pair body false))])]
+        ["define-record"
+          (derive-position start body next-column count node nodes)]
+        ["define-type"
+          (derive-position start body next-column count node nodes)]
         ["@module-parameter"
           (Pair
             body
@@ -425,6 +478,8 @@
     (match head
       ["sig" true]
       ["type" true]
+      ["define-record" true]
+      ["define-type" true]
       ["@module-parameters" true]
       ["@module-parameter" true]
       ["@module-sharing" true]
@@ -434,12 +489,18 @@
   (match head
     ["define-sig" (has-child? 2 nodes)]
     ["sig" (has-child? 1 nodes)]
-    ["define-functor" (has-child? (if (module-annotation? nodes) 4 2) nodes)]
+    ["define-functor"
+      (if (and
+            (atom-child? 1 nodes)
+            (derive-rhs? (if (module-annotation? nodes) 4 2) nodes))
+        false
+        (has-child? (if (module-annotation? nodes) 4 2) nodes))]
     ["define-struct"
       (child-block? structure-item? (if (module-annotation? nodes) 4 2) nodes)]
     ["let" true]
     ["let-ok" true]
     ["let-some" true]
+    ["do" (has-child? 2 nodes)]
     ["define-syntax" true]
     ["syntax-rules" (has-child? 2 nodes)]
     ["cond" (has-child? 1 nodes)]
@@ -456,8 +517,14 @@
       (or
         (child-block? branch-block? 2 nodes)
         (child-block? branch-block? 3 nodes))]
-    ["define-type" (has-child? 3 nodes)]
-    ["define-record" (has-child? 3 nodes)]
+    ["define-type"
+      (if (derive-header? nodes)
+        (has-child? 4 nodes)
+        (has-child? 3 nodes))]
+    ["define-record"
+      (if (derive-header? nodes)
+        (has-child? 4 nodes)
+        (has-child? 3 nodes))]
     [_ false]))
 
 (define-type Work
@@ -571,9 +638,21 @@
                                          (and
                                            (str= head ":from")
                                            (int= count 1))
-                                         (and
-                                           (str= head ":guard")
-                                           (or (int= count 1) (int= count 2))))))
+                                         (or
+                                           (and
+                                             (str= head ":guard")
+                                             (or (int= count 1) (int= count 2)))
+                                           (or
+                                             (and
+                                               (str= head "do")
+                                               (and
+                                                 (do-with? nodes)
+                                                 (int= count 2)))
+                                             (and
+                                               (str= head "do")
+                                               (and
+                                                 (do-with? nodes)
+                                                 (int= count 3))))))))
                       module-position (if (module-layout? head)
                                         (module-position
                                           start
@@ -607,13 +686,7 @@
                                 (put " " out))
                               (indent target (line out))))
                       child-start (output-column out)
-                      let-bindings (and
-                                     (match head
-                                       ["let" true]
-                                       ["let-ok" true]
-                                       ["let-some" true]
-                                       [_ false])
-                                     (int= count 1))]
+                      let-bindings (binding-vector? head count nodes)]
                   (go
                     (Node
                       child-start

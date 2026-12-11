@@ -1180,6 +1180,16 @@
                                                 (modules.environment-functors
                                                   environment))
                                               (modules.environment-functors out))
+                                            out)]
+                                        [(ast.TopFunctorDerive name _ _ _)
+                                          (modules.environment-with-functors
+                                            (str-map-insert
+                                              name
+                                              (get
+                                                name
+                                                (modules.environment-functors
+                                                  environment))
+                                              (modules.environment-functors out))
                                             out)]))
                                     modules.empty-environment
                                     (ast.module-modules source-module))

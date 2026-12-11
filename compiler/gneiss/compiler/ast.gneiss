@@ -32,6 +32,7 @@
   ModulePath
   ModExpr
   ModExprKind
+  DeriveSpec
   StructDef
   StructRhs
   StructItem
@@ -60,6 +61,9 @@
   (ExprIf Expr Expr Expr)
   (ExprMatch Expr [Clause])
   (ExprPipeline [Expr])
+  (ExprDo (Option ModulePath) [(Pair Pattern Expr)] Body)
+  (ExprElabWith String ModulePath [Expr])
+  (ExprChecked Int)
   (ExprAscribe Expr Type))
 (define-record Param
   [name : String]
@@ -177,9 +181,18 @@
   [ascription : Option Ascription]
   [rhs : StructRhs]
   [span : span.Span])
+; A derive request keeps both the deriver and target spans so Boundary-1
+; diagnostics can point at the exact tokens (EL-N1 through EL-N4).
+(define-record DeriveSpec
+  [deriver : String]
+  [target : String]
+  [deriver-span : span.Span]
+  [target-span : span.Span]
+  [span : span.Span])
 (define-type StructRhs
   (StructBody [StructItem])
-  (StructExpr ModExpr))
+  (StructExpr ModExpr)
+  (StructDerive DeriveSpec))
 (define-type StructItem
   (StructType TypeDecl)
   (StructAlias TypeComponent)
@@ -193,9 +206,11 @@
 (define-type TopDecl
   (TopSig String [SigItem] span.Span)
   (TopStruct StructDef)
-  (TopFunctor String [FunctorParam] (Option Ascription) [StructItem] span.Span))
+  (TopFunctor String [FunctorParam] (Option Ascription) [StructItem] span.Span)
+  (TopFunctorDerive String (Option Ascription) DeriveSpec span.Span))
 (define (top-decl-span declaration)
   (match declaration
     [(TopSig _ _ location) location]
     [(TopStruct structure) (struct-def-span structure)]
-    [(TopFunctor _ _ _ _ location) location]))
+    [(TopFunctor _ _ _ _ location) location]
+    [(TopFunctorDerive _ _ _ location) location]))

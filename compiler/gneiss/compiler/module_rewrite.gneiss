@@ -228,6 +228,34 @@
           (expression names types locals syntax-value)))))
   (loop 0 locals vec.builder-empty))
 
+(define (optional-module names value)
+  (match value
+    [None None]
+    [(Some path)
+      (Some
+        (ast.ModulePath
+          (member-reference names (ast.module-path-name path))
+          (ast.module-path-span path)))]))
+(define (do-bindings names types locals syntax path contents)
+  (define (loop index locals output)
+    (if (int>= index (vec-len syntax))
+      (result.map
+        (fn [contents] (ast.ExprDo path (vec.builder-finish output) contents))
+        (body names types locals contents))
+      (let [(Pair syntax-pattern syntax-value) (vec-get index syntax)]
+        (result.and-then
+          (fn [value]
+            (result.and-then
+              (fn [answer]
+                (let [(Pair rewritten locals) answer]
+                  (loop
+                    (+ index 1)
+                    locals
+                    (vec.builder-push (Pair rewritten value) output))))
+              (pattern names types locals syntax-pattern)))
+          (expression names types locals syntax-value)))))
+  (loop 0 locals vec.builder-empty))
+
 ; Application spines are the common deep AST shape; preserve every application
 ; span while walking the spine iteratively rather than growing the VM stack.
 (define (application names types locals syntax)
@@ -284,6 +312,25 @@
           (result.map ast.expr-kind (application names types locals syntax))]
         [(ast.ExprLet syntax-bindings contents)
           (bindings names types locals syntax-bindings contents)]
+        [(ast.ExprDo syntax-module syntax-bindings contents)
+          (do-bindings
+            names
+            types
+            locals
+            syntax-bindings
+            (optional-module names syntax-module)
+            contents)]
+        [(ast.ExprElabWith operator syntax-module arguments)
+          (result.map
+            (fn [arguments]
+              (ast.ExprElabWith
+                operator
+                (ast.ModulePath
+                  (member-reference names (ast.module-path-name syntax-module))
+                  (ast.module-path-span syntax-module))
+                arguments))
+            (collect (expression names types locals) arguments))]
+        [(ast.ExprChecked id) (Ok (ast.ExprChecked id))]
         [(ast.ExprIf condition yes no)
           (result.and-then
             (fn [condition]

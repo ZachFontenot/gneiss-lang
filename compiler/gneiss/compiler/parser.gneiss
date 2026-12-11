@@ -29,6 +29,20 @@
 (define (collect f xs continuation) (collect-from 0 f xs continuation))
 (define (tail n xs) (vec-slice n (vec-len xs) xs))
 (define (error s m) (Err (span.Diagnostic (reader.sexp-span s) m)))
+(define (bad location message) (Err (span.Diagnostic location message)))
+(define (keyword-is? s text)
+  (match (node-kind s)
+    [(reader.SexpKeyword name) (str= text name)]
+    [_ false]))
+(define (span-cover left right)
+  (span.Span
+    (span.span-file-id left)
+    (span.span-start left)
+    (span.span-end right)))
+(define (elaborator-with? h xs n)
+  (and
+    (int>= n 2)
+    (and (keyword-is? (vec-get 1 xs) "with") (and (lower h) (not (reserved h))))))
 (define (atom-text s)
   (match (node-kind s)
     [(reader.SexpAtom n) n]
@@ -81,6 +95,8 @@
     ["match" true]
     ["and" true]
     ["or" true]
+    ["do" true]
+    ["derive" true]
     ["~>" true]
     ["->" true]
     [_ false]))
@@ -189,6 +205,31 @@
             (vec.all? (fn [p] (and (lower p) (not (reserved p)))) (segments n)))
         (continuation n)
         (error s "invalid module path")))))
+(define (module-path-name? name)
+  (and
+    (not (str.starts-with? "/" name))
+    (vec.all?
+      (fn [part] (and (lower part) (not (reserved part))))
+      (segments name))))
+; A `:with` operand names either a module (all-lowercase path) or a structure
+; (uppercase tail, optionally module-qualified).
+(define (upper-path? name)
+  (let [parts (segments name)]
+    (define (go index seen-upper)
+      (if (int= index (vec-len parts))
+        seen-upper
+        (let [part (vec-get index parts)]
+          (if (upper part)
+            (go (+ index 1) true)
+            (and (not seen-upper) (go (+ index 1) false))))))
+    (and (not (str.starts-with? "/" name)) (go 0 false))))
+(define (with-path s continuation)
+  (atom
+    s
+    (fn [n]
+      (if (or (module-path-name? n) (upper-path? n))
+        (continuation n)
+        (error s "invalid structure path")))))
 (define (export-item s continuation)
   (atom
     s
@@ -407,6 +448,69 @@
             (fn [es] (continuation (ast.Body ds es sp)))))))))
 (define (definition-head h)
   (or (str= h "define") (or (str= h "define-fn") (str= h "decl"))))
+(define (do-bindings s xs binding-node body-start with continuation)
+  (items
+    false
+    binding-node
+    (fn [bs]
+      (if (not (int= 0 (mod (vec-len bs) 2)))
+        (error (vec-get (- (vec-len bs) 1) bs) "unmatched do binding")
+        (collect
+          (fn [i next]
+            (pattern
+              (vec-get i bs)
+              true
+              (fn [p] (expr (vec-get (+ i 1) bs) (fn [e] (next (Pair p e)))))))
+          (vec.map (fn [i] (* 2 i)) (vec.range 0 (/ (vec-len bs) 2)))
+          (fn [bindings]
+            (if (int>= body-start (vec-len xs))
+              (error s "do requires a body")
+              (body
+                (tail body-start xs)
+                (reader.sexp-span s)
+                (fn [b]
+                  (continuation
+                    (ast.Expr (ast.ExprDo with bindings b) (reader.sexp-span s))))))))))))
+(define (do-expression s xs continuation)
+  (let [n (vec-len xs)]
+    (if (int< n 2)
+      (error s "do requires a binding vector")
+      (if (keyword-is? (vec-get 1 xs) "with")
+        (if (int< n 3)
+          (error (vec-get 1 xs) "expected module path after :with")
+          (with-path
+            (vec-get 2 xs)
+            (fn [p]
+              (if (int< n 4)
+                (error s "do requires a binding vector")
+                (do-bindings
+                  s
+                  xs
+                  (vec-get 3 xs)
+                  4
+                  (Some (ast.ModulePath p (reader.sexp-span (vec-get 2 xs))))
+                  continuation)))))
+        (do-bindings s xs (vec-get 1 xs) 2 None continuation)))))
+(define (elab-with-expression s xs continuation)
+  (let [n (vec-len xs)]
+    (if (int< n 3)
+      (error (vec-get 1 xs) "expected module path after :with")
+      (with-path
+        (vec-get 2 xs)
+        (fn [p]
+          (if (int< n 4)
+            (error s "elaborator requires an argument after :with")
+            (collect
+              expr
+              (tail 3 xs)
+              (fn [es]
+                (continuation
+                  (ast.Expr
+                    (ast.ExprElabWith
+                      (atom-text (vec-get 0 xs))
+                      (ast.ModulePath p (reader.sexp-span (vec-get 2 xs)))
+                      es)
+                    (reader.sexp-span s)))))))))))
 (define (expr s continuation)
   (let [origins (syntax.sexp-origins s)]
     (if (int= (vec-len origins) 0)
@@ -478,77 +582,82 @@
                           (tail 2 xs)
                           sp
                           (fn [b] (finish (ast.ExprLet bs b) continuation))))))))
-              (if (and (str= h "if") (int= n 4))
-                (expr
-                  (vec-get 1 xs)
-                  (fn [a]
+              (if (str= h "do")
+                (do-expression s xs continuation)
+                (if (and (str= h "if") (int= n 4))
+                  (expr
+                    (vec-get 1 xs)
+                    (fn [a]
+                      (expr
+                        (vec-get 2 xs)
+                        (fn [b]
+                          (expr
+                            (vec-get 3 xs)
+                            (fn [c] (finish (ast.ExprIf a b c) continuation)))))))
+                  (if (and (or (str= h "and") (str= h "or")) (int= n 3))
                     (expr
                       (vec-get 2 xs)
-                      (fn [b]
-                        (expr
-                          (vec-get 3 xs)
-                          (fn [c] (finish (ast.ExprIf a b c) continuation)))))))
-                (if (and (or (str= h "and") (str= h "or")) (int= n 3))
-                  (expr
-                    (vec-get 2 xs)
-                    (fn [right]
-                      (expr
-                        (vec-get 1 xs)
-                        (fn [left]
-                          (let [is-and (str= h "and")
-                                lit (ast.Expr
-                                      (ast.ExprLit (core.LitBool (not is-and)))
-                                      sp)]
-                            (finish
-                              (ast.ExprIf
-                                left
-                                (if is-and right lit)
-                                (if is-and lit right))
-                              continuation))))))
-                  (if (and (str= h "match") (int>= n 3))
-                    (collect
-                      clause
-                      (tail 2 xs)
-                      (fn [cs]
+                      (fn [right]
                         (expr
                           (vec-get 1 xs)
-                          (fn [e] (finish (ast.ExprMatch e cs) continuation)))))
-                    (if (and (str= h "~>") (int>= n 3))
+                          (fn [left]
+                            (let [is-and (str= h "and")
+                                  lit (ast.Expr
+                                        (ast.ExprLit
+                                          (core.LitBool (not is-and)))
+                                        sp)]
+                              (finish
+                                (ast.ExprIf
+                                  left
+                                  (if is-and right lit)
+                                  (if is-and lit right))
+                                continuation))))))
+                    (if (and (str= h "match") (int>= n 3))
                       (collect
-                        expr
-                        (tail 1 xs)
-                        (fn [es] (finish (ast.ExprPipeline es) continuation)))
-                      (if (and (str= h ":") (int>= n 3))
-                        (expr
-                          (vec-get 1 xs)
-                          (fn [e]
-                            (parse-type-range
-                              xs
-                              2
-                              n
-                              (reader.sexp-span s)
-                              (fn [t]
-                                (finish (ast.ExprAscribe e t) continuation)))))
-                        (if (or (reserved h) (str= h ":"))
-                          (error s "malformed special form")
-                          (if (int< n 2)
-                            (error
-                              s
-                              "zero-argument application is not supported")
-                            (let []
-                              (define (apps i f continuation)
-                                (if (int= i n)
-                                  (continuation f)
+                        clause
+                        (tail 2 xs)
+                        (fn [cs]
+                          (expr
+                            (vec-get 1 xs)
+                            (fn [e] (finish (ast.ExprMatch e cs) continuation)))))
+                      (if (and (str= h "~>") (int>= n 3))
+                        (collect
+                          expr
+                          (tail 1 xs)
+                          (fn [es] (finish (ast.ExprPipeline es) continuation)))
+                        (if (and (str= h ":") (int>= n 3))
+                          (expr
+                            (vec-get 1 xs)
+                            (fn [e]
+                              (parse-type-range
+                                xs
+                                2
+                                n
+                                (reader.sexp-span s)
+                                (fn [t]
+                                  (finish (ast.ExprAscribe e t) continuation)))))
+                          (if (elaborator-with? h xs n)
+                            (elab-with-expression s xs continuation)
+                            (if (or (reserved h) (str= h ":"))
+                              (error s "malformed special form")
+                              (if (int< n 2)
+                                (error
+                                  s
+                                  "zero-argument application is not supported")
+                                (let []
+                                  (define (apps i f continuation)
+                                    (if (int= i n)
+                                      (continuation f)
+                                      (expr
+                                        (vec-get i xs)
+                                        (fn [a]
+                                          (apps
+                                            (+ i 1)
+                                            (ast.Expr (ast.ExprApp f a) sp)
+                                            continuation)))))
                                   (expr
-                                    (vec-get i xs)
-                                    (fn [a]
-                                      (apps
-                                        (+ i 1)
-                                        (ast.Expr (ast.ExprApp f a) sp)
-                                        continuation)))))
-                              (expr
-                                (vec-get 0 xs)
-                                (fn [f] (apps 1 f continuation)))))))))))))))]))
+                                    (vec-get 0 xs)
+                                    (fn [f] (apps 1 f continuation)))))))))))))))))]))
 (define (clause-body xs location continuation)
   (if (match (node-kind (vec-get 1 xs))
         [(reader.SexpKeyword "when") true]
@@ -821,7 +930,7 @@
     (vec-len
       (str-map-entries
         (vec-fold (fn [m n] (str-map-insert n true m)) str-map-empty xs)))))
-(define (type-decl-body s xs n ps continuation)
+(define (type-decl-body s xs start n ps continuation)
   (if (not (unique ps))
     (error s "duplicate type parameter")
     (if (str= "define-record" (atom-text (vec-get 0 xs)))
@@ -845,7 +954,7 @@
                       (vec-len f)
                       (reader.sexp-span c)
                       (fn [t] (continuation (Pair name t))))))))))
-        (tail 2 xs)
+        (tail start xs)
         (fn [fs]
           (let [names (vec.map
                         (fn [p]
@@ -890,9 +999,121 @@
                 true
                 c
                 (fn [n] (continuation (ast.CtorDecl n [] (reader.sexp-span c)))))]))
-        (tail 2 xs)
+        (tail start xs)
         (fn [cs]
           (continuation (ast.TypeDecl n ps cs None (reader.sexp-span s))))))))
+; `:derive [D ...]` is a header operand. Parse and validate the deriver vector
+; once, returning (name, token-span) pairs in declaration order.
+(define (derive-entries node continuation)
+  (items
+    false
+    node
+    (fn [xs]
+      (if (int= 0 (vec-len xs))
+        (error node "derive vector must not be empty")
+        (collect
+          (fn [item next]
+            (named
+              true
+              item
+              (fn [name] (next (Pair name (reader.sexp-span item))))))
+          xs
+          (fn [entries]
+            (define (check index seen)
+              (if (int= index (vec-len entries))
+                (continuation entries)
+                (let [(Pair name location) (vec-get index entries)]
+                  (match (str-map-get name seen)
+                    [(Some _) (bad location "duplicate derived name")]
+                    [None (check (+ index 1) (str-map-insert name true seen))]))))
+            (check 0 str-map-empty)))))))
+(define (derive-spec deriver location target target-location header)
+  (ast.DeriveSpec deriver target location target-location header))
+; Generated forms are synthesized from the header span, never from source text.
+(define (derived-declarations type-name params target-location header entries)
+  (vec.map
+    (fn [entry]
+      (let [(Pair deriver location) entry]
+        (let [spec (derive-spec
+                     deriver
+                     location
+                     type-name
+                     target-location
+                     header)
+              name (str-concat type-name deriver)]
+          (if (int= (vec-len params) 0)
+            (ast.TopStruct
+              (ast.StructDef
+                name
+                None
+                (ast.StructDerive spec)
+                (ast.derive-spec-span spec)))
+            (ast.TopFunctorDerive name None spec (ast.derive-spec-span spec))))))
+    entries))
+(define (type-decl s continuation)
+  (items
+    true
+    s
+    (fn [xs]
+      (if (int< (vec-len xs) 3)
+        (error s "type requires constructors or fields")
+        (match (node-kind (vec-get 1 xs))
+          [(reader.SexpList reader.Paren h)
+            (if (int< (vec-len h) 2)
+              (error (vec-get 1 xs) "parameterized type needs parameters")
+              (type-name
+                (vec-get 0 h)
+                (fn [n]
+                  (collect
+                    (named false)
+                    (tail 1 h)
+                    (fn [ps]
+                      (type-head-tail
+                        s
+                        xs
+                        n
+                        ps
+                        (reader.sexp-span (vec-get 0 h))
+                        continuation))))))]
+          [_
+            (type-name
+              (vec-get 1 xs)
+              (fn [n]
+                (type-head-tail
+                  s
+                  xs
+                  n
+                  []
+                  (reader.sexp-span (vec-get 1 xs))
+                  continuation)))])))))
+(define (type-head-tail s xs n ps name-location continuation)
+  (if (and (int>= (vec-len xs) 3) (keyword-is? (vec-get 2 xs) "derive"))
+    (if (int< (vec-len xs) 4)
+      (error (vec-get 2 xs) "derive requires a vector")
+      (let [header (span-cover
+                     (reader.sexp-span (vec-get 2 xs))
+                     (reader.sexp-span (vec-get 3 xs)))]
+        (derive-entries
+          (vec-get 3 xs)
+          (fn [entries]
+            (type-decl-body
+              s
+              xs
+              4
+              n
+              ps
+              (fn [declaration]
+                (continuation
+                  (Pair
+                    declaration
+                    (derived-declarations n ps name-location header entries)))))))))
+    (type-decl-body
+      s
+      xs
+      2
+      n
+      ps
+      (fn [declaration] (continuation (Pair declaration []))))))
 (define (builtin-type-name name)
   (match name
     ["Int" true]
@@ -915,28 +1136,6 @@
           s
           (str-concat "cannot redefine built-in type '" (str-concat name "'")))
         (continuation name)))))
-(define (type-decl s continuation)
-  (items
-    true
-    s
-    (fn [xs]
-      (if (int< (vec-len xs) 3)
-        (error s "type requires constructors or fields")
-        (match (node-kind (vec-get 1 xs))
-          [(reader.SexpList reader.Paren h)
-            (if (int< (vec-len h) 2)
-              (error (vec-get 1 xs) "parameterized type needs parameters")
-              (type-name
-                (vec-get 0 h)
-                (fn [n]
-                  (collect
-                    (named false)
-                    (tail 1 h)
-                    (fn [ps] (type-decl-body s xs n ps continuation))))))]
-          [_
-            (type-name
-              (vec-get 1 xs)
-              (fn [n] (type-decl-body s xs n [] continuation)))])))))
 (define (parse-import s continuation)
   (items
     true
@@ -1206,6 +1405,11 @@
                 (continuation
                   (ast.ModExpr (ast.ModApply n args) (reader.sexp-span s))))))))]
     [_ (error s "expected module expression")]))
+(define (nested-type-decl s answer continuation)
+  (let [(Pair declaration derived) answer]
+    (if (int= 0 (vec-len derived))
+      (continuation (ast.StructType declaration))
+      (error s "derive is file-top-level only"))))
 (define (structure-item s continuation)
   (items
     true
@@ -1223,9 +1427,10 @@
             (fn [t] (continuation (ast.StructAlias t))))]
         ["decl"
           (value-decl s xs (fn [d] (continuation (ast.StructValueDecl d))))]
-        ["define-type" (type-decl s (fn [t] (continuation (ast.StructType t))))]
+        ["define-type"
+          (type-decl s (fn [answer] (nested-type-decl s answer continuation)))]
         ["define-record"
-          (type-decl s (fn [t] (continuation (ast.StructType t))))]
+          (type-decl s (fn [answer] (nested-type-decl s answer continuation)))]
         ["define-struct"
           (structure-def s xs (fn [d] (continuation (ast.StructNested d))))]
         [_
@@ -1236,6 +1441,38 @@
             (error
               s
               "expected structure item; cannot mix module expression and body"))]))))
+(define (type-path s continuation)
+  (static-path
+    true
+    s
+    "expected TypePath"
+    (fn [name]
+      (if (ctor-name name)
+        (continuation name)
+        (error s "expected TypePath")))))
+(define (derive-expression s continuation)
+  (items
+    true
+    s
+    (fn [xs]
+      (if (int< (vec-len xs) 3)
+        (error s "expected (derive Deriver TypePath)")
+        (if (int> (vec-len xs) 3)
+          (error (vec-get 3 xs) "expected (derive Deriver TypePath)")
+          (named
+            true
+            (vec-get 1 xs)
+            (fn [deriver]
+              (type-path
+                (vec-get 2 xs)
+                (fn [target]
+                  (continuation
+                    (ast.DeriveSpec
+                      deriver
+                      target
+                      (reader.sexp-span (vec-get 1 xs))
+                      (reader.sexp-span (vec-get 2 xs))
+                      (reader.sexp-span s))))))))))))
 (define (structure-def s xs continuation)
   (if (int< (vec-len xs) 2)
     (error s "expected structure name")
@@ -1253,24 +1490,33 @@
             (if (int= start (vec-len xs))
               (finish (ast.StructBody []))
               (let [first (vec-get start xs)
+                    derive? (str= "derive" (head first))
                     application? (let [h (head (vec-get start xs))]
                                    (and (int> (str-byte-len h) 0) (ctor-name h)))
                     path? (match (node-kind (vec-get start xs))
                             [(reader.SexpAtom _) true]
                             [_ false])]
-                (if (or path? application?)
+                (if derive?
                   (if (int= (+ start 1) (vec-len xs))
-                    (module-expression
+                    (derive-expression
                       first
-                      (fn [rhs] (finish (ast.StructExpr rhs))))
+                      (fn [spec] (finish (ast.StructDerive spec))))
                     (error
                       (vec-get (+ start 1) xs)
-                      "cannot mix module expression and structure body"))
-                  (collect-from
-                    start
-                    structure-item
-                    xs
-                    (fn [body] (finish (ast.StructBody body)))))))))))))
+                      "cannot mix derive and structure body"))
+                  (if (or path? application?)
+                    (if (int= (+ start 1) (vec-len xs))
+                      (module-expression
+                        first
+                        (fn [rhs] (finish (ast.StructExpr rhs))))
+                      (error
+                        (vec-get (+ start 1) xs)
+                        "cannot mix module expression and structure body"))
+                    (collect-from
+                      start
+                      structure-item
+                      xs
+                      (fn [body] (finish (ast.StructBody body))))))))))))))
 (define (functor-parameters s continuation)
   (items
     true
@@ -1317,6 +1563,38 @@
                                           (reader.sexp-span parameter))
                                         out))))])))))))))
             (go 1 str-map-empty vec.builder-empty)))))))
+(define (atom-node? node)
+  (match (node-kind node)
+    [(reader.SexpAtom _) true]
+    [_ false]))
+(define (functor-derive-declaration s xs continuation)
+  (named
+    true
+    (vec-get 1 xs)
+    (fn [n]
+      (ascription
+        xs
+        2
+        (fn [annotation start]
+          (if (or
+                (int= start (vec-len xs))
+                (not (str= "derive" (head (vec-get start xs)))))
+            (error
+              (vec-get 1 xs)
+              "unparenthesized functor name requires a (derive ...) right-hand side")
+            (if (not (int= (+ start 1) (vec-len xs)))
+              (error
+                (vec-get (+ start 1) xs)
+                "cannot mix derive and structure body")
+              (derive-expression
+                (vec-get start xs)
+                (fn [spec]
+                  (continuation
+                    (ast.TopFunctorDerive
+                      n
+                      annotation
+                      spec
+                      (reader.sexp-span s))))))))))))
 (define (static-declaration s continuation)
   (items
     true
@@ -1339,25 +1617,27 @@
           ["define-struct"
             (structure-def s xs (fn [d] (continuation (ast.TopStruct d))))]
           [_
-            (functor-parameters
-              (vec-get 1 xs)
-              (fn [n params]
-                (ascription
-                  xs
-                  2
-                  (fn [annotation start]
-                    (collect-from
-                      start
-                      structure-item
-                      xs
-                      (fn [body]
-                        (continuation
-                          (ast.TopFunctor
-                            n
-                            params
-                            annotation
-                            body
-                            (reader.sexp-span s)))))))))])))))
+            (if (atom-node? (vec-get 1 xs))
+              (functor-derive-declaration s xs continuation)
+              (functor-parameters
+                (vec-get 1 xs)
+                (fn [n params]
+                  (ascription
+                    xs
+                    2
+                    (fn [annotation start]
+                      (collect-from
+                        start
+                        structure-item
+                        xs
+                        (fn [body]
+                          (continuation
+                            (ast.TopFunctor
+                              n
+                              params
+                              annotation
+                              body
+                              (reader.sexp-span s))))))))))])))))
 
 (define (parse-forms-cps file forms continuation)
   (define (go i phase name imports exports types defs modules sp continuation)
@@ -1443,18 +1723,19 @@
               (if (or (str= h "define-type") (str= h "define-record"))
                 (type-decl
                   s
-                  (fn [t]
-                    (go
-                      (+ i 1)
-                      2
-                      name
-                      imports
-                      exports
-                      (vec.builder-push t types)
-                      defs
-                      modules
-                      sp
-                      continuation)))
+                  (fn [answer]
+                    (let [(Pair declaration derived) answer]
+                      (go
+                        (+ i 1)
+                        2
+                        name
+                        imports
+                        exports
+                        (vec.builder-push declaration types)
+                        defs
+                        (vec.builder-push-all derived modules)
+                        sp
+                        continuation))))
                 (if (or (definition-head h) (str= h "define-test"))
                   (go
                     (+ i 1)

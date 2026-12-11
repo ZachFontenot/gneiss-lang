@@ -998,6 +998,11 @@
       [(ast.ExprLet bindings contents)
         (let-bindings bindings 0 contents env scope)]
       [(ast.ExprPipeline stages) (pipeline stages env scope sp)]
+      [(ast.ExprDo _ _ _) (fail sp "do elaboration is not implemented yet")]
+      [(ast.ExprElabWith _ _ _)
+        (fail sp "elaborator calls are not implemented yet")]
+      [(ast.ExprChecked _)
+        (fail sp "checked expression is not implemented yet")]
       [(ast.ExprMatch scrutinee clauses)
         (then
           (expr scrutinee env scope)

@@ -129,6 +129,22 @@
                                           (Pair bound rest)
                                           bindings)]
                   (loop (list.Cons (FreeBody body bound) work) names))]
+              [(ast.ExprDo _ bindings contents)
+                (let [(Pair bound work) (vec-fold
+                                          (fn [state binding]
+                                            (let [(Pair bound work) state
+                                                  (Pair pattern rhs) binding]
+                                              (Pair
+                                                (pat-binders [pattern] bound)
+                                                (list.Cons
+                                                  (FreeExpr rhs bound)
+                                                  work))))
+                                          (Pair bound rest)
+                                          bindings)]
+                  (loop (list.Cons (FreeBody contents bound) work) names))]
+              [(ast.ExprElabWith _ _ arguments)
+                (loop (push-exprs arguments bound rest) names)]
+              [(ast.ExprChecked _) (loop rest names)]
               [(ast.ExprMatch expr clauses)
                 (loop
                   (vec-fold

@@ -10,7 +10,8 @@
   (match declaration
     [(ast.TopSig name _ _) name]
     [(ast.TopStruct item) (ast.struct-def-name item)]
-    [(ast.TopFunctor name _ _ _ _) name]))
+    [(ast.TopFunctor name _ _ _ _) name]
+    [(ast.TopFunctorDerive name _ _ _) name]))
 
 ; One work-stack traversal collects module references in lexical occurrence order.
 ; Value and type binders cannot shadow a qualified module path.
@@ -25,6 +26,7 @@
   (ReferenceSigItem ast.SigItem)
   (ReferenceStruct ast.StructDef)
   (ReferenceStructItem ast.StructItem)
+  (ReferenceDerive ast.DeriveSpec)
   (ReferenceTypeDecl ast.TypeDecl))
 (define (push-work constructor values rest)
   (vec-fold
@@ -49,7 +51,16 @@
           (ReferenceStruct
             (ast.StructDef name annotation (ast.StructBody items) location))
           list.Nil)
-        (vec.rev parameters))]))
+        (vec.rev parameters))]
+    [(ast.TopFunctorDerive _ annotation spec _)
+      (list.Cons
+        (ReferenceDerive spec)
+        (match annotation
+          [None list.Nil]
+          [(Some ascription)
+            (list.Cons
+              (ReferenceSignature (ast.ascription-signature ascription))
+              list.Nil)]))]))
 (define (references-work-mode descend initial)
   (define (loop work out)
     (match work
@@ -210,7 +221,28 @@
                           (list.Cons (ReferenceExpr value) rest))))
                     (list.Cons (ReferenceBody body) rest)
                     (vec.rev bindings))
-                  out)])]
+                  out)]
+              [(ast.ExprDo _ bindings body)
+                (loop
+                  (vec-fold
+                    (fn [rest binding]
+                      (let [(Pair pattern value) binding]
+                        (list.Cons
+                          (ReferencePattern pattern)
+                          (list.Cons (ReferenceExpr value) rest))))
+                    (list.Cons (ReferenceBody body) rest)
+                    (vec.rev bindings))
+                  out)]
+              [(ast.ExprElabWith _ path arguments)
+                (loop
+                  (list.Cons
+                    (ReferenceName
+                      (ast.module-path-name path)
+                      (ast.module-path-span path)
+                      true)
+                    (push-work ReferenceExpr arguments rest))
+                  out)]
+              [(ast.ExprChecked _) (loop rest out)])]
           [(ReferenceTypeDecl declaration)
             (loop
               (vec-fold
@@ -262,6 +294,8 @@
             (let [rest (match (ast.struct-def-rhs node)
                          [(ast.StructBody items)
                            (push-work ReferenceStructItem items rest)]
+                         [(ast.StructDerive spec)
+                           (list.Cons (ReferenceDerive spec) rest)]
                          [(ast.StructExpr expression)
                            (match (ast.mod-expr-kind expression)
                              [(ast.ModPath name)
@@ -295,6 +329,15 @@
                       (ReferenceSignature (ast.ascription-signature annotation))
                       rest)])
                 out))]
+          [(ReferenceDerive spec)
+            (loop
+              (list.Cons
+                (ReferenceName
+                  (ast.derive-spec-target spec)
+                  (ast.derive-spec-target-span spec)
+                  false)
+                rest)
+              out)]
           [(ReferenceStructItem item)
             (match item
               [(ast.StructType declaration)
@@ -453,6 +496,14 @@
                                     (ast.ascription-signature annotation))
                                   list.Nil))])]
                 (match (ast.struct-def-rhs structure)
+                  [(ast.StructDerive spec)
+                    (loop
+                      rest
+                      (record-work
+                        lexical
+                        active
+                        cache
+                        (list.Cons (ReferenceDerive spec) list.Nil)))]
                   [(ast.StructExpr expression)
                     (let [references (match (ast.mod-expr-kind expression)
                                        [(ast.ModPath name)

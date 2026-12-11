@@ -1156,7 +1156,8 @@
       (match declaration
         [(ast.TopSig name _ _) name]
         [(ast.TopStruct item) (ast.struct-def-name item)]
-        [(ast.TopFunctor name _ _ _ _) name]))
+        [(ast.TopFunctor name _ _ _ _) name]
+        [(ast.TopFunctorDerive name _ _ _) name]))
     (define (check-file-types index)
       (if (int= index (vec-len (ast.module-types source)))
         (collect-declarations 0 str-map-empty)
@@ -2023,6 +2024,10 @@
               lexical-values
               lexical-types
               build)]
+          [(ast.StructDerive spec)
+            (fail
+              (ast.derive-spec-span spec)
+              "derive elaboration is not implemented yet")]
           [(ast.StructExpr expression)
             (match (ast.mod-expr-kind expression)
               [(ast.ModPath name)
@@ -2108,7 +2113,11 @@
                             items
                             sp
                             environment
-                            build)]))
+                            build)]
+                        [(ast.TopFunctorDerive _ _ spec _)
+                          (fail
+                            (ast.derive-spec-span spec)
+                            "derive elaboration is not implemented yet")]))
                     (define (dependencies index references environment build)
                       (if (int= index (vec-len references))
                         (finish environment build)

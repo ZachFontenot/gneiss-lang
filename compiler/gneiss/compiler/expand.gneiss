@@ -1051,6 +1051,30 @@
                   [None false])])]
           [_ false]))]
     [_ false]))
+(define (special-head? node)
+  (match (syntax.syntax-kind node)
+    [(syntax.SynList reader.Paren nodes)
+      (if (int= (vec-len nodes) 0)
+        false
+        (match (syntax.syntax-kind (vec-get 0 nodes))
+          [(syntax.SynAtom name _) (or (str= name "do") (str= name "derive"))]
+          [_ false]))]
+    [_ false]))
+(define (keyword? node text)
+  (match (syntax.syntax-kind node)
+    [(syntax.SynKeyword name) (str= text name)]
+    [_ false]))
+(define (do-with? nodes)
+  (and (int>= (vec-len nodes) 2) (keyword? (vec-get 1 nodes) "with")))
+(define (lower-head? head)
+  (and
+    (int> (str-byte-len head) 0)
+    (let [byte (str-byte-at 0 head)]
+      (and (int>= byte 97) (int<= byte 122)))))
+(define (elaborator-with? head nodes)
+  (and
+    (int>= (vec-len nodes) 2)
+    (and (keyword? (vec-get 1 nodes) "with") (lower-head? head))))
 (define (prefix-builder nodes count)
   (define (loop index out)
     (if (int= index count)
@@ -1064,7 +1088,7 @@
     [_ node]))
 (define (expand-node env locals state node continuation)
   (let [depth (expand-state-depth state)
-        step (if (head-shadowed? locals node)
+        step (if (or (head-shadowed? locals node) (special-head? node))
                (Ok (Pair false (Pair state node)))
                (expand-head-ready env state node))]
     (match step
@@ -1196,6 +1220,93 @@
           2
           (prefix-builder nodes 2)
           continuation)])))
+(define (expand-do-body
+          env
+          locals
+          state
+          node
+          nodes
+          binding-index
+          body-start
+          continuation)
+  (let [binding-node (vec-get binding-index nodes)]
+    (match (syntax.syntax-kind binding-node)
+      [(syntax.SynList reader.Bracket bindings)
+        (expand-let-bindings
+          env
+          locals
+          state
+          bindings
+          0
+          vec.builder-empty
+          (fn [locals state bindings]
+            (expand-body
+              env
+              locals
+              state
+              node
+              nodes
+              body-start
+              (vec.builder-push
+                (with-children binding-node bindings)
+                (prefix-builder nodes binding-index))
+              continuation)))]
+      [_
+        (expand-items
+          env
+          locals
+          state
+          nodes
+          0
+          vec.builder-empty
+          (fn [state children]
+            (continuation state (with-children node children))))])))
+(define (expand-do env locals state node nodes continuation)
+  (if (do-with? nodes)
+    (if (int< (vec-len nodes) 4)
+      (expand-items
+        env
+        locals
+        state
+        nodes
+        0
+        vec.builder-empty
+        (fn [state children] (continuation state (with-children node children))))
+      (expand-do-body env locals state node nodes 3 4 continuation))
+    (if (int< (vec-len nodes) 2)
+      (expand-items
+        env
+        locals
+        state
+        nodes
+        0
+        vec.builder-empty
+        (fn [state children] (continuation state (with-children node children))))
+      (expand-do-body env locals state node nodes 1 2 continuation))))
+(define (expand-elab-with env locals state node nodes continuation)
+  (if (int< (vec-len nodes) 4)
+    (expand-items
+      env
+      locals
+      state
+      nodes
+      0
+      vec.builder-empty
+      (fn [state children] (continuation state (with-children node children))))
+    (expand-items
+      env
+      locals
+      state
+      nodes
+      3
+      vec.builder-empty
+      (fn [state arguments]
+        (continuation
+          state
+          (with-children
+            node
+            (vec.builder-finish
+              (vec.builder-push-all arguments (prefix-builder nodes 3)))))))))
 (define (expand-clauses
           env
           locals
@@ -1312,16 +1423,19 @@
             ["define-sig" (continuation state node)]
             ["define-struct" (continuation state node)]
             ["define-functor" (continuation state node)]
+            ["do" (expand-do env locals state node nodes continuation)]
             [_
-              (expand-items
-                env
-                locals
-                state
-                nodes
-                0
-                vec.builder-empty
-                (fn [state children]
-                  (continuation state (with-children node children))))])
+              (if (elaborator-with? head nodes)
+                (expand-elab-with env locals state node nodes continuation)
+                (expand-items
+                  env
+                  locals
+                  state
+                  nodes
+                  0
+                  vec.builder-empty
+                  (fn [state children]
+                    (continuation state (with-children node children)))))])
           (expand-items
             env
             locals
