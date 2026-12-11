@@ -443,6 +443,7 @@
         ["as" false]
         ["define" false]
         ["define-fn" false]
+        ["define-test" false]
         ["define-type" false]
         ["define-record" false]
         ["define-sig" false]
@@ -1267,6 +1268,16 @@
             ["let" (expand-let env locals state node nodes continuation)]
             ["define"
               (expand-definition env locals state node nodes continuation)]
+            ["define-test"
+              (expand-body
+                env
+                locals
+                state
+                node
+                nodes
+                2
+                (prefix-builder nodes 2)
+                continuation)]
             ["define-fn"
               (expand-clauses
                 env

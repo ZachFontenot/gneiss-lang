@@ -857,13 +857,16 @@
           (fail
             (ast.definition-span def)
             (str-concat "duplicate definition " name))
-          (let [value (ValGlobal (global-name module-name name))]
+          (let [value (ValGlobal (global-name module-name name))
+                exported? (not (str.starts-with? "$test." name))]
             (loop
               (+ i 1)
               (str-map-insert name true names)
               (str-map-insert name value values)
               (Exports
-                (str-map-insert name value (exports-values own))
+                (if exported?
+                  (str-map-insert name value (exports-values own))
+                  (exports-values own))
                 (exports-types own)
                 (exports-bundles own)
                 str-map-empty

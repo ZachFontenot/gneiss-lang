@@ -1165,6 +1165,38 @@
                               output))))))))))
           state))))
   (loop 0 outer vec.builder-empty))
+; `define-test` lowers through the parser to a private `$test.<name>` binding.
+; Its canonical signature is fixed at Unit -> Bool, so the final body expression
+; is checked here where its exact source span is still available.
+(define (test-definition? definition)
+  (str.starts-with? "$test." (ast.definition-name definition)))
+(define (test-result-span definition)
+  (let [value (ast.unwrap-expr (ast.definition-value definition))]
+    (match (ast.expr-kind value)
+      [(ast.ExprFn _ contents)
+        (let [expressions (ast.body-exprs contents)]
+          (if (int= (vec-len expressions) 0)
+            (ast.expr-span value)
+            (ast.expr-span (vec-get (- (vec-len expressions) 1) expressions))))]
+      [_ (ast.definition-span definition)])))
+(define (check-test-result ty definition)
+  (let [sp (test-result-span definition)]
+    (then
+      (zonk ty)
+      (fn [ty]
+        (match ty
+          [(core.TyFun _ result)
+            (then
+              (zonk result)
+              (fn [result]
+                (match result
+                  [(core.TyPrim core.PrimBool) (pure ())]
+                  [(core.TyVar _)
+                    (then
+                      (unify (core.TyPrim core.PrimBool) result sp)
+                      (fn [_] (pure ())))]
+                  [_ (fail sp "define-test body must have type Bool")])))]
+          [_ (fail sp "define-test body must have type Bool")])))))
 (define (check-definition env before scope entry checking)
   (let [definition (checking-definition checking)
         sp (ast.definition-span definition)
@@ -1205,19 +1237,24 @@
                   (pure ()))
                 (fn [_]
                   (then
-                    (check-escape
-                      (checking-introduced checking)
-                      before
-                      sp
-                      "rigid annotation type variable escapes into environment")
+                    (if (test-definition? definition)
+                      (check-test-result ty definition)
+                      (pure ()))
                     (fn [_]
-                      (pure
-                        (Item
-                          (ast.definition-name definition)
-                          (checking-target checking)
-                          (core.scheme-mono ty)
-                          value
-                          sp)))))))))))))
+                      (then
+                        (check-escape
+                          (checking-introduced checking)
+                          before
+                          sp
+                          "rigid annotation type variable escapes into environment")
+                        (fn [_]
+                          (pure
+                            (Item
+                              (ast.definition-name definition)
+                              (checking-target checking)
+                              (core.scheme-mono ty)
+                              value
+                              sp)))))))))))))))
 (define (check-pending checking environmental)
   (define (loop vars index distinct state)
     (if (int= index (vec-len vars))
@@ -2062,6 +2099,118 @@
             (loop (+ index 1) known (vec.builder-push definition output) state)))))
     (loop 0 known vec.builder-empty state)))
 
+; A cached pure test must be transitively free of host-I/O primitives: a test
+; verdict is keyed only by RevisionIds, so any reachable `io-*` primitive would
+; make the content address unsound. `panic` is deliberately not an I/O
+; primitive; it becomes an explicit Fail verdict instead.
+(define (io-operation? op) (str.starts-with? "io-" op))
+(define (test-core-definition? definition)
+  (str.contains? ".$test." (core.core-def-id definition)))
+(define (test-expression-children expression)
+  (match expression
+    [(core.Lam _ _ body _) [body]]
+    [(core.App function argument _) [function argument]]
+    [(core.Let _ _ _ rhs body _) [rhs body]]
+    [(core.LetRec _ bindings body _)
+      (vec.builder-finish
+        (vec-fold
+          (fn [out binding]
+            (vec.builder-push (core.core-rec-binding-rhs binding) out))
+          (vec.builder-push body vec.builder-empty)
+          bindings))]
+    [(core.If condition yes no _) [condition yes no]]
+    [(core.Case scrutinee _ _ arms default _)
+      (vec.builder-finish
+        (vec-fold
+          (fn [out arm]
+            (vec.builder-push
+              (match arm
+                [(core.ArmCtor _ _ body) body]
+                [(core.ArmLit _ body) body])
+              out))
+          (match default
+            [None (vec.builder-push scrutinee vec.builder-empty)]
+            [(Some body)
+              (vec.builder-push
+                body
+                (vec.builder-push scrutinee vec.builder-empty))])
+          arms))]
+    [(core.VecLit _ elements _) elements]
+    [_ []]))
+(define (test-io-reference expression)
+  (define (loop work)
+    (match work
+      [list.Nil None]
+      [(list.Cons node rest)
+        (match node
+          [(core.Prim op _ location)
+            (if (io-operation? op)
+              (Some location)
+              (loop rest))]
+          [_
+            (loop
+              (vec-fold
+                (fn [stack child] (list.Cons child stack))
+                rest
+                (test-expression-children node)))])]))
+  (loop (list.Cons expression list.Nil)))
+(define (test-dependency-def-ids definition)
+  (vec.builder-finish
+    (vec-fold
+      (fn [out dependency]
+        (match dependency
+          [(core.DepDef id _) (vec.builder-push id out)]
+          [_ out]))
+      vec.builder-empty
+      (core.core-def-deps definition))))
+(define (test-indirect-io? definitions ids)
+  (define (loop work seen)
+    (match work
+      [list.Nil false]
+      [(list.Cons id rest)
+        (if (option.is-some? (str-map-get id seen))
+          (loop rest seen)
+          (let [seen (str-map-insert id true seen)]
+            (match (str-map-get id definitions)
+              [None (loop rest seen)]
+              [(Some definition)
+                (if (option.is-some?
+                      (test-io-reference (core.core-def-body definition)))
+                  true
+                  (loop
+                    (vec-fold
+                      (fn [stack dependency] (list.Cons dependency stack))
+                      rest
+                      (test-dependency-def-ids definition))
+                    seen))])))]))
+  (loop (vec.to-list ids) str-map-empty))
+(define (check-test-purity definitions)
+  (let [by-id (vec-fold
+                (fn [out definition]
+                  (str-map-insert (core.core-def-id definition) definition out))
+                str-map-empty
+                definitions)]
+    (define (loop index)
+      (if (int= index (vec-len definitions))
+        (Ok ())
+        (let [definition (vec-get index definitions)]
+          (if (not (test-core-definition? definition))
+            (loop (+ index 1))
+            (match (test-io-reference (core.core-def-body definition))
+              [(Some location)
+                (Err
+                  (diag.diagnostic location "pure test cannot perform host I/O"))]
+              [None
+                (if (test-indirect-io?
+                      by-id
+                      (test-dependency-def-ids definition))
+                  (Err
+                    (diag.diagnostic
+                      (core.core-def-span definition)
+                      "pure test cannot perform host I/O"))
+                  (loop (+ index 1)))])))))
+    (loop 0)))
+
 (define (infer-with-globals-cached program globals cached)
   (let [types (vec-fold
                 (fn [types declaration]
@@ -2097,7 +2246,15 @@
                        modules)]
     (define (loop index known output compiled state)
       (if (int= index (vec-len modules))
-        (let [compiled (vec-fold
+        (let [all-defs (vec.map
+                         (refresh-dependency-schemes known)
+                         (vec.filter
+                           (fn [definition]
+                             (not
+                               (functors.validation-name?
+                                 (core.core-def-id definition))))
+                           (vec.builder-finish output)))
+              compiled (vec-fold
                          (fn [out entry]
                            (let [(Pair name cached) entry]
                              (str-map-insert
@@ -2124,18 +2281,13 @@
                             (functors.validation-name?
                               (core.core-type-decl-name declaration))))
                         (resolve.resolved-program-types program))
-                      (vec-map
-                        (refresh-dependency-schemes known)
-                        (vec.filter
-                          (fn [definition]
-                            (not
-                              (functors.validation-name?
-                                (core.core-def-id definition))))
-                          (vec.builder-finish output)))))
+                      all-defs))
                   compiled)))
-            (module-checks.validate
-              (resolve.resolved-program-checks program)
-              (schemes-with-views validation-aliases known))))
+            (result.and-then
+              (fn [_] (check-test-purity all-defs))
+              (module-checks.validate
+                (resolve.resolved-program-checks program)
+                (schemes-with-views validation-aliases known)))))
         (let [source (vec-get index modules)
               name (resolve.resolved-module-name source)
               first-ty (uf.uf-next-ty (state-store state))

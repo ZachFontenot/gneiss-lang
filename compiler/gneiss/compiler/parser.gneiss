@@ -74,6 +74,7 @@
     ["decl" true]
     ["define" true]
     ["define-fn" true]
+    ["define-test" true]
     ["fn" true]
     ["let" true]
     ["if" true]
@@ -641,62 +642,86 @@
                 definition))))))))
 (define (definition-inner s xs continuation)
   (let [sp (reader.sexp-span s)]
-    (if (str= "define-fn" (atom-text (vec-get 0 xs)))
+    (if (str= "define-test" (atom-text (vec-get 0 xs)))
       (named
         false
         (vec-get 1 xs)
         (fn [n]
-          (fn-clauses
+          (body
             (tail 2 xs)
-            (fn [cs]
+            sp
+            (fn [b]
               (continuation
                 (ast.Definition
-                  n
+                  (str-concat "$test." n)
                   None
-                  (ast.Expr (ast.ExprMatchFn cs) sp)
+                  (ast.Expr
+                    (ast.ExprFn
+                      [(ast.Param
+                         "$test.arg"
+                         (Some (ast.Type (ast.TypeName "Unit") sp))
+                         sp
+                         None)]
+                      b)
+                    sp)
                   sp
                   None))))))
-      (match (node-kind (vec-get 1 xs))
-        [(reader.SexpList reader.Paren h)
-          (if (int< (vec-len h) 2)
-            (error (vec-get 1 xs) "function requires parameters")
-            (named
-              false
-              (vec-get 0 h)
-              (fn [n]
-                (collect
-                  param
-                  (tail 1 h)
-                  (fn [ps]
-                    (body
-                      (tail 2 xs)
-                      sp
-                      (fn [b]
+      (if (str= "define-fn" (atom-text (vec-get 0 xs)))
+        (named
+          false
+          (vec-get 1 xs)
+          (fn [n]
+            (fn-clauses
+              (tail 2 xs)
+              (fn [cs]
+                (continuation
+                  (ast.Definition
+                    n
+                    None
+                    (ast.Expr (ast.ExprMatchFn cs) sp)
+                    sp
+                    None))))))
+        (match (node-kind (vec-get 1 xs))
+          [(reader.SexpList reader.Paren h)
+            (if (int< (vec-len h) 2)
+              (error (vec-get 1 xs) "function requires parameters")
+              (named
+                false
+                (vec-get 0 h)
+                (fn [n]
+                  (collect
+                    param
+                    (tail 1 h)
+                    (fn [ps]
+                      (body
+                        (tail 2 xs)
+                        sp
+                        (fn [b]
+                          (continuation
+                            (ast.Definition
+                              n
+                              None
+                              (ast.Expr (ast.ExprFn ps b) sp)
+                              sp
+                              None)))))))))]
+          [_
+            (if (not (int= (vec-len xs) 3))
+              (error s "value definition requires one expression")
+              (param
+                (vec-get 1 xs)
+                (fn [p]
+                  (if (str= "_" (ast.param-name p))
+                    (error s "definition cannot bind wildcard")
+                    (expr
+                      (vec-get 2 xs)
+                      (fn [e]
                         (continuation
                           (ast.Definition
-                            n
-                            None
-                            (ast.Expr (ast.ExprFn ps b) sp)
+                            (ast.param-name p)
+                            (ast.param-annotation p)
+                            e
                             sp
-                            None)))))))))]
-        [_
-          (if (not (int= (vec-len xs) 3))
-            (error s "value definition requires one expression")
-            (param
-              (vec-get 1 xs)
-              (fn [p]
-                (if (str= "_" (ast.param-name p))
-                  (error s "definition cannot bind wildcard")
-                  (expr
-                    (vec-get 2 xs)
-                    (fn [e]
-                      (continuation
-                        (ast.Definition
-                          (ast.param-name p)
-                          (ast.param-annotation p)
-                          e
-                          sp
-                          None))))))))]))))
+                            None))))))))])))))
 (define (definitions xs continuation)
   (define (attach i ds decls out continuation)
     (if (int= i (vec-len ds))
@@ -776,7 +801,12 @@
                   (fn [d]
                     (let [n (ast.definition-name d)]
                       (match (str-map-get n names)
-                        [(Some _) (error s "duplicate definition")]
+                        [(Some _)
+                          (error
+                            (if (str= "define-test" (atom-text (vec-get 0 x)))
+                              (vec-get 1 x)
+                              s)
+                            "duplicate definition")]
                         [None
                           (go
                             (+ i 1)
@@ -1425,7 +1455,7 @@
                       modules
                       sp
                       continuation)))
-                (if (definition-head h)
+                (if (or (definition-head h) (str= h "define-test"))
                   (go
                     (+ i 1)
                     2
