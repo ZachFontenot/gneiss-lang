@@ -1355,6 +1355,648 @@
 (define (resolve-modules modules entry sources)
   (let [(Pair _ result) (resolve-modules-traced modules entry sources)]
     result))
+; ---------------------------------------------------------------------------
+; Interface fingerprints (Phase 1a Pillar 1)
+;
+; An interface hash covers only what a downstream consumer can observe: exported
+; value schemes, exported nominal declarations, exported macros, and the public
+; surface of exported static modules. Implementation bodies, private definitions
+; (unless a macro or functor can capture them), comments, whitespace, and source
+; spans are excluded. The encoding is deterministic and length-prefixed; the
+; final 64-bit FNV-1a value deliberately clears the high bit so it never aliases a
+; TypeId/RevisionId domain. Component hashes may keep the high bit; only the
+; published InterfaceHash must clear it.
+; ---------------------------------------------------------------------------
+(define (iface-s text)
+  (str-concat (int->str (str-byte-len text)) (str-concat ":" text)))
+(define (iface-push-n n out) (str.builder-push (int->str n) out))
+(define (iface-push-s text out) (str.builder-push (iface-s text) out))
+(define (iface-push-vec items f out)
+  (str.builder-push
+    "]"
+    (vec-fold
+      (fn [builder item] (f item builder))
+      (iface-push-n (vec-len items) (str.builder-push "[" out))
+      items)))
+(define (iface-push-sorted table f out)
+  (iface-push-vec
+    (str-map-entries table)
+    (fn [entry builder]
+      (let [(Pair key value) entry]
+        (f value (iface-push-s key builder))))
+    out))
+(define (iface-push-type ty out)
+  (match ty
+    [(core.TyVar id) (str.builder-push "v" (iface-push-n id out))]
+    [(core.TyPrim primitive)
+      (iface-push-s (core.prim-type-name primitive) (str.builder-push "p" out))]
+    [(core.TyVec item) (iface-push-type item (str.builder-push "V" out))]
+    [(core.TyIntMap item) (iface-push-type item (str.builder-push "I" out))]
+    [(core.TyStrMap item) (iface-push-type item (str.builder-push "M" out))]
+    [(core.TyFun argument result)
+      (iface-push-type
+        result
+        (iface-push-type argument (str.builder-push "F" out)))]
+    [(core.TyAdt name arguments)
+      (iface-push-vec
+        arguments
+        iface-push-type
+        (iface-push-s name (str.builder-push "A" out)))]))
+; Alpha normalization mirrors src/live/store.rs::canonical_scheme: bound TyVars
+; are renamed by first appearance in the body; the declared var count is kept.
+(define (iface-canonical-type ty bound mapping out)
+  (match ty
+    [(core.TyVar id)
+      (if (ihas id bound)
+        (match (int-map-get id mapping)
+          [(Some index)
+            (Pair (str.builder-push "v" (iface-push-n index out)) mapping)]
+          [None
+            (let [index (int-map-len mapping)]
+              (Pair
+                (str.builder-push "v" (iface-push-n index out))
+                (int-map-insert id index mapping)))])
+        (Pair (str.builder-push "v" (iface-push-n id out)) mapping))]
+    [(core.TyPrim primitive)
+      (Pair
+        (iface-push-s
+          (core.prim-type-name primitive)
+          (str.builder-push "p" out))
+        mapping)]
+    [(core.TyVec item)
+      (iface-canonical-type item bound mapping (str.builder-push "V" out))]
+    [(core.TyIntMap item)
+      (iface-canonical-type item bound mapping (str.builder-push "I" out))]
+    [(core.TyStrMap item)
+      (iface-canonical-type item bound mapping (str.builder-push "M" out))]
+    [(core.TyFun argument result)
+      (let [(Pair out mapping) (iface-canonical-type
+                                 argument
+                                 bound
+                                 mapping
+                                 (str.builder-push "F" out))]
+        (iface-canonical-type result bound mapping out))]
+    [(core.TyAdt name arguments)
+      (let [(Pair out mapping) (vec-fold
+                                 (fn [state argument]
+                                   (let [(Pair out mapping) state]
+                                     (iface-canonical-type
+                                       argument
+                                       bound
+                                       mapping
+                                       out)))
+                                 (Pair
+                                   (str.builder-push
+                                     "["
+                                     (iface-push-s
+                                       name
+                                       (str.builder-push "A" out)))
+                                   mapping)
+                                 arguments)]
+        (Pair (str.builder-push "]" out) mapping))]))
+(define (iface-push-scheme scheme out)
+  (let [variables (core.type-scheme-vars scheme)
+        bound (vec-fold
+                (fn [table variable] (int-map-insert variable true table))
+                int-map-empty
+                variables)
+        start (iface-push-n
+                (vec-len variables)
+                (str.builder-push "S" (str.builder-push "[" out)))
+        (Pair out _) (iface-canonical-type
+                       (core.type-scheme-body scheme)
+                       bound
+                       int-map-empty
+                       start)]
+    (str.builder-push "]" out)))
+(define (iface-push-ctor ctor out)
+  (let [id (core.core-ctor-decl-id ctor)]
+    (iface-push-vec
+      (core.core-ctor-decl-fields ctor)
+      iface-push-type
+      (iface-push-s
+        (core.core-ctor-decl-name ctor)
+        (iface-push-n
+          (core.ctor-id-tag id)
+          (iface-push-s (core.ctor-id-ty id) (str.builder-push "c" out)))))))
+(define (iface-push-decl declaration out)
+  (iface-push-vec
+    (core.core-type-decl-ctors declaration)
+    iface-push-ctor
+    (iface-push-vec
+      (core.core-type-decl-params declaration)
+      iface-push-n
+      (iface-push-s
+        (core.core-type-decl-name declaration)
+        (iface-push-s
+          (core.core-type-decl-id declaration)
+          (str.builder-push "D" out))))))
+(define (iface-push-ast-type ty out)
+  (match (ast.type-kind ty)
+    [(ast.TypeName name) (iface-push-s name (str.builder-push "N" out))]
+    [(ast.TypeApp left right)
+      (iface-push-ast-type
+        right
+        (iface-push-ast-type left (str.builder-push "A" out)))]
+    [(ast.TypeFun argument result)
+      (iface-push-ast-type
+        result
+        (iface-push-ast-type argument (str.builder-push "F" out)))]))
+(define (iface-push-type-component component out)
+  (let [head (ast.type-component-head component)
+        out (iface-push-s (ast.type-head-name head) (str.builder-push "K" out))
+        out (iface-push-vec (ast.type-head-params head) iface-push-s out)]
+    (match (ast.type-component-equation component)
+      [None (str.builder-push "n" out)]
+      [(Some equation)
+        (iface-push-ast-type equation (str.builder-push "y" out))])))
+(define (iface-push-value-decl declaration out)
+  (iface-push-ast-type
+    (ast.value-decl-annotation declaration)
+    (iface-push-s (ast.value-decl-name declaration) (str.builder-push "d" out))))
+(define (iface-push-refinement refinement out)
+  (let [head (ast.refinement-head refinement)
+        out (iface-push-s (ast.type-head-name head) (str.builder-push "K" out))
+        out (iface-push-vec (ast.type-head-params head) iface-push-s out)]
+    (iface-push-ast-type (ast.refinement-equation refinement) out)))
+(define (iface-push-sig-expr signature out)
+  (match (ast.sig-expr-kind signature)
+    [(ast.SigPath name) (iface-push-s name (str.builder-push "P" out))]
+    [(ast.SigBody items)
+      (iface-push-vec items iface-push-sig-item (str.builder-push "B" out))]
+    [(ast.SigWhere base refinements)
+      (iface-push-vec
+        refinements
+        iface-push-refinement
+        (iface-push-sig-expr base (str.builder-push "W" out)))]))
+(define (iface-push-sig-item item out)
+  (match item
+    [(ast.SigType component)
+      (iface-push-type-component component (str.builder-push "t" out))]
+    [(ast.SigValue declaration)
+      (iface-push-value-decl declaration (str.builder-push "v" out))]
+    [(ast.SigStruct name signature location)
+      (iface-push-sig-expr
+        signature
+        (iface-push-s name (str.builder-push "s" out)))]))
+(define (iface-push-scheme-entry entry out)
+  (let [(Pair target ty) entry]
+    (iface-push-ast-type ty (iface-push-s target (str.builder-push "e" out)))))
+(define (iface-push-ast-check check out)
+  (iface-push-ast-type
+    (modules.ast-check-required check)
+    (iface-push-s (modules.ast-check-target check) (str.builder-push "k" out))))
+(define (iface-push-view view out)
+  (let [out (str.builder-push "V" out)
+        out (iface-push-s (identity.encode-path (modules.view-owner view)) out)
+        out (iface-push-vec (modules.view-items view) iface-push-sig-item out)
+        out (iface-push-sorted (modules.view-values view) iface-push-s out)
+        out (iface-push-sorted
+              (modules.view-types view)
+              iface-push-type-component
+              out)
+        out (iface-push-sorted (modules.view-nested view) iface-push-view out)
+        out (iface-push-sorted
+              (modules.view-representations view)
+              iface-push-type-component
+              out)
+        out (iface-push-sorted
+              (modules.view-schemes view)
+              iface-push-scheme-entry
+              out)]
+    (iface-push-sorted (modules.view-checks view) iface-push-ast-check out)))
+(define (iface-push-template template source out)
+  (let [out (str.builder-push "T" out)
+        out (iface-push-s
+              (identity.encode-path (modules.template-owner template))
+              out)
+        out (iface-push-vec
+              (modules.template-parameters template)
+              (fn [parameter builder]
+                (iface-push-sig-expr
+                  (ast.functor-param-signature parameter)
+                  (iface-push-s
+                    (ast.functor-param-name parameter)
+                    (str.builder-push "p" builder))))
+              out)
+        out (match (modules.template-annotation template)
+              [None (str.builder-push "n" out)]
+              [(Some ascription)
+                (iface-push-sig-expr
+                  (ast.ascription-signature ascription)
+                  (str.builder-push
+                    (if (ast.ascription-sealed ascription) "y" "x")
+                    out))])
+        out (iface-push-vec
+              (modules.template-items template)
+              (fn [item builder]
+                (iface-push-source-form
+                  source
+                  (iface-struct-item-span item)
+                  builder))
+              out)
+        out (iface-push-sorted
+              (modules.template-values template)
+              iface-push-s
+              out)]
+    (iface-push-sorted
+      (modules.template-types template)
+      iface-push-type-component
+      out)))
+(define (iface-push-environment environment source out)
+  (let [out (str.builder-push "E" out)
+        out (iface-push-sorted
+              (modules.environment-signatures environment)
+              iface-push-sig-expr
+              out)
+        out (iface-push-sorted
+              (modules.environment-structures environment)
+              iface-push-view
+              out)
+        out (iface-push-sorted
+              (modules.environment-functors environment)
+              (fn [template builder]
+                (iface-push-template template source builder))
+              out)
+        out (iface-push-sorted
+              (modules.environment-values environment)
+              iface-push-s
+              out)]
+    (iface-push-sorted
+      (modules.environment-types environment)
+      iface-push-type-component
+      out)))
+(define (iface-push-sexp-items nodes index out)
+  (if (int= index (vec-len nodes))
+    out
+    (iface-push-sexp-items
+      nodes
+      (+ index 1)
+      (iface-push-sexp
+        (vec-get index nodes)
+        (if (int= index 0) out (str.builder-push " " out))))))
+(define (iface-push-sexp node out)
+  (match (reader.sexp-kind node)
+    [(reader.SexpAtom text) (str.builder-push text out)]
+    [(reader.SexpKeyword text)
+      (str.builder-push text (str.builder-push ":" out))]
+    [(reader.SexpLit literal)
+      (str.builder-push
+        (match literal
+          [(reader.LitInt n) (int->str n)]
+          [(reader.LitBool value) (if value "true" "false")]
+          [(reader.LitChar c) (str.escape-char c)]
+          [(reader.LitString text) (str.escape-string text)])
+        out)]
+    [(reader.SexpList delimiter nodes)
+      (let [open (match delimiter
+                   [reader.Paren "("]
+                   [reader.Bracket "["])
+            close (match delimiter
+                    [reader.Paren ")"]
+                    [reader.Bracket "]"])]
+        (str.builder-push
+          close
+          (iface-push-sexp-items nodes 0 (str.builder-push open out))))]))
+(define (iface-canonical-form text location)
+  (let [start (span.span-start location)
+        end (span.span-end location)
+        length (str-byte-len text)]
+    (if (or (int< start 0) (or (int> end length) (int> start end)))
+      "<invalid-span>"
+      (let [slice (str-slice-bytes start end text)]
+        (match (reader.read 0 slice)
+          [(Ok forms)
+            (str.builder-finish
+              (vec-fold
+                (fn [out form]
+                  (str.builder-push " " (iface-push-sexp form out)))
+                str.builder-empty
+                forms))]
+          [(Err _) slice])))))
+(define (iface-push-source-form source location out)
+  (str.builder-push
+    (hash.hash->hex16
+      (iface-canonical-form (span.source-file-text source) location))
+    out))
+(define (iface-struct-item-span item)
+  (match item
+    [(ast.StructType declaration) (ast.type-decl-span declaration)]
+    [(ast.StructAlias component) (ast.type-component-span component)]
+    [(ast.StructValueDecl declaration) (ast.value-decl-span declaration)]
+    [(ast.StructValue definition) (ast.definition-span definition)]
+    [(ast.StructNested structure) (ast.struct-def-span structure)]))
+(define (iface-private-def? name exports)
+  (let [environment (exports-modules exports)]
+    (and
+      (not (str.starts-with? name "@"))
+      (and
+        (not (has name (exports-values exports)))
+        (and
+          (not (has name (exports-types exports)))
+          (and
+            (not (has name (exports-bundles exports)))
+            (and
+              (not (has name (exports-macros exports)))
+              (and
+                (not (has name (modules.environment-signatures environment)))
+                (and
+                  (not (has name (modules.environment-structures environment)))
+                  (not (has name (modules.environment-functors environment))))))))))))
+(define (iface-push-private-captures scope exports source out)
+  (let [environment (exports-modules exports)]
+    (if (and
+          (int= (str-map-len (exports-macros exports)) 0)
+          (int= (str-map-len (modules.environment-functors environment)) 0))
+      out
+      (vec-fold
+        (fn [builder definition]
+          (let [name (ast.definition-name definition)]
+            (if (iface-private-def? name exports)
+              (iface-push-source-form
+                source
+                (ast.definition-span definition)
+                (iface-push-s name builder))
+              builder)))
+        (str.builder-push "P" out)
+        (resolved-module-defs scope)))))
+(define (iface-value-scheme reference name scope-values)
+  (match reference
+    [(ValView _ scheme) (Some scheme)]
+    [(ValCtorView _ scheme) (Some scheme)]
+    [_
+      (match (str-map-get name scope-values)
+        [(Some (ValView _ scheme)) (Some scheme)]
+        [(Some (ValCtorView _ scheme)) (Some scheme)]
+        [_ None])]))
+(define (iface-definition-map scope)
+  (vec-fold
+    (fn [out definition]
+      (str-map-insert (ast.definition-name definition) definition out))
+    str-map-empty
+    (resolved-module-defs scope)))
+; A declared scheme is body-independent; a value without a declaration has no
+; resolver-side scheme, so hash its canonical definition form conservatively.
+; Any body edit to such an inferred export therefore busts the interface (safe
+; fallback), while declared functions keep early cutoff.
+(define (iface-push-defined-value definition source out)
+  (match (ast.definition-annotation definition)
+    [(Some annotation)
+      (iface-push-ast-type annotation (str.builder-push "y" out))]
+    [None
+      (iface-push-source-form
+        source
+        (ast.definition-span definition)
+        (str.builder-push "b" out))]))
+(define (iface-push-value name reference scope-values definitions source out)
+  (let [out (iface-push-s name (str.builder-push "R" out))
+        out (match reference
+              [(ValGlobal target)
+                (let [out (iface-push-s target (str.builder-push "g" out))]
+                  (match (str-map-get name definitions)
+                    [(Some definition)
+                      (iface-push-defined-value definition source out)]
+                    [None out]))]
+              [(ValView target _)
+                (iface-push-s target (str.builder-push "v" out))]
+              [(ValPrim target)
+                (iface-push-s target (str.builder-push "p" out))]
+              [(ValCtor id)
+                (iface-push-n
+                  (core.ctor-id-tag id)
+                  (iface-push-s (core.ctor-id-ty id) (str.builder-push "c" out)))]
+              [(ValCtorView id _)
+                (iface-push-n
+                  (core.ctor-id-tag id)
+                  (iface-push-s (core.ctor-id-ty id) (str.builder-push "C" out)))])
+        scheme (iface-value-scheme reference name scope-values)]
+    (match scheme
+      [None (iface-push-s "n" out)]
+      [(Some scheme) (iface-push-scheme scheme (str.builder-push "s" out))])))
+(define (iface-push-check check out)
+  (iface-push-scheme
+    (module-checks.check-required check)
+    (iface-push-s (module-checks.check-target check) (str.builder-push "k" out))))
+(define (iface-push-import-hashes hashes out)
+  (iface-push-sorted hashes iface-push-s (str.builder-push "I" out)))
+(define (interface-fingerprint name exports types scope source imports)
+  (let [scope-values (resolved-module-values scope)
+        definitions (iface-definition-map scope)]
+    (str.builder-finish
+      (iface-push-import-hashes
+        imports
+        (iface-push-private-captures
+          scope
+          exports
+          source
+          (iface-push-vec
+            types
+            iface-push-decl
+            (iface-push-environment
+              (exports-modules exports)
+              source
+              (iface-push-sorted
+                (exports-macros exports)
+                (fn [macro builder]
+                  (iface-push-source-form
+                    source
+                    (expand.macro-def-span macro)
+                    builder))
+                (iface-push-sorted
+                  (exports-bundles exports)
+                  (fn [bundle builder]
+                    (iface-push-vec bundle iface-push-s builder))
+                  (iface-push-sorted
+                    (exports-types exports)
+                    (fn [entry builder]
+                      (iface-push-n
+                        (type-entry-arity entry)
+                        (iface-push-s (type-entry-id entry) builder)))
+                    (iface-push-vec
+                      (str-map-entries (exports-values exports))
+                      (fn [entry builder]
+                        (let [(Pair value-name reference) entry]
+                          (iface-push-value
+                            value-name
+                            reference
+                            scope-values
+                            definitions
+                            source
+                            builder)))
+                      (iface-push-s
+                        name
+                        (str.builder-push "H" str.builder-empty)))))))))))))
+; ---------------------------------------------------------------------------
+; Span layout fingerprint
+;
+; Cached downstream artifacts can embed spans into a dependency's static
+; declarations (functor instance types/macros). Those spans index the dependency
+; source, so an interface-stable body edit that shifts later declaration offsets
+; must not be reused by downstream modules: warm Core would then carry stale
+; offsets while a cold compile would carry fresh ones. This companion fingerprint
+; covers only the spans of the public static/type surface, never function bodies,
+; so ordinary body edits keep early cutoff while offset-shifting edits fall back
+; to a full recompile.
+; ---------------------------------------------------------------------------
+(define (iface-push-span location out)
+  (str.builder-push
+    "|"
+    (iface-push-n
+      (span.span-end location)
+      (iface-push-n
+        (span.span-start location)
+        (iface-push-n (span.span-file-id location) (str.builder-push "{" out))))))
+(define (iface-push-layout-ast-type ty out)
+  (let [out (iface-push-span (ast.type-span ty) out)]
+    (match (ast.type-kind ty)
+      [(ast.TypeName name) (iface-push-s name out)]
+      [(ast.TypeApp left right)
+        (iface-push-layout-ast-type right (iface-push-layout-ast-type left out))]
+      [(ast.TypeFun argument result)
+        (iface-push-layout-ast-type
+          result
+          (iface-push-layout-ast-type argument out))])))
+(define (iface-push-layout-type-component component out)
+  (let [head (ast.type-component-head component)
+        out (iface-push-span (ast.type-component-span component) out)
+        out (iface-push-span (ast.type-head-span head) out)]
+    (match (ast.type-component-equation component)
+      [None out]
+      [(Some equation) (iface-push-layout-ast-type equation out)])))
+(define (iface-push-layout-value-decl declaration out)
+  (let [out (iface-push-span (ast.value-decl-span declaration) out)]
+    (iface-push-layout-ast-type (ast.value-decl-annotation declaration) out)))
+(define (iface-push-layout-refinement refinement out)
+  (let [head (ast.refinement-head refinement)
+        out (iface-push-span (ast.type-head-span head) out)]
+    (iface-push-layout-ast-type (ast.refinement-equation refinement) out)))
+(define (iface-push-layout-sig-expr signature out)
+  (let [out (iface-push-span (ast.sig-expr-span signature) out)]
+    (match (ast.sig-expr-kind signature)
+      [(ast.SigPath name) (iface-push-s name out)]
+      [(ast.SigBody items)
+        (iface-push-vec items iface-push-layout-sig-item out)]
+      [(ast.SigWhere base refinements)
+        (iface-push-vec
+          refinements
+          iface-push-layout-refinement
+          (iface-push-layout-sig-expr base out))])))
+(define (iface-push-layout-sig-item item out)
+  (match item
+    [(ast.SigType component) (iface-push-layout-type-component component out)]
+    [(ast.SigValue declaration) (iface-push-layout-value-decl declaration out)]
+    [(ast.SigStruct name signature location)
+      (iface-push-layout-sig-expr
+        signature
+        (iface-push-span location (iface-push-s name out)))]))
+(define (iface-push-layout-check check out)
+  (let [out (iface-push-span (modules.ast-check-implementation-span check) out)
+        out (iface-push-span (modules.ast-check-requirement-span check) out)]
+    (iface-push-layout-ast-type
+      (modules.ast-check-required check)
+      (iface-push-s (modules.ast-check-target check) out))))
+(define (iface-push-layout-view view out)
+  (let [out (iface-push-s (identity.encode-path (modules.view-owner view)) out)
+        out (iface-push-vec
+              (modules.view-items view)
+              iface-push-layout-sig-item
+              out)
+        out (iface-push-sorted
+              (modules.view-types view)
+              iface-push-layout-type-component
+              out)
+        out (iface-push-sorted
+              (modules.view-nested view)
+              iface-push-layout-view
+              out)
+        out (iface-push-sorted
+              (modules.view-representations view)
+              iface-push-layout-type-component
+              out)
+        out (iface-push-sorted
+              (modules.view-schemes view)
+              (fn [entry builder]
+                (let [(Pair target ty) entry]
+                  (iface-push-layout-ast-type ty (iface-push-s target builder))))
+              out)]
+    (iface-push-sorted (modules.view-checks view) iface-push-layout-check out)))
+(define (iface-push-layout-template template out)
+  (let [out (iface-push-s
+              (identity.encode-path (modules.template-owner template))
+              out)
+        out (iface-push-vec
+              (modules.template-parameters template)
+              (fn [parameter builder]
+                (iface-push-layout-sig-expr
+                  (ast.functor-param-signature parameter)
+                  (iface-push-s (ast.functor-param-name parameter) builder)))
+              out)
+        out (match (modules.template-annotation template)
+              [None (str.builder-push "n" out)]
+              [(Some ascription)
+                (iface-push-layout-sig-expr
+                  (ast.ascription-signature ascription)
+                  (str.builder-push
+                    (if (ast.ascription-sealed ascription) "y" "x")
+                    out))])
+        out (iface-push-vec
+              (modules.template-items template)
+              (fn [item builder]
+                (iface-push-span (iface-struct-item-span item) builder))
+              out)]
+    (iface-push-sorted
+      (modules.template-types template)
+      iface-push-layout-type-component
+      out)))
+(define (iface-push-layout-environment environment out)
+  (let [out (iface-push-sorted
+              (modules.environment-signatures environment)
+              iface-push-layout-sig-expr
+              out)
+        out (iface-push-sorted
+              (modules.environment-structures environment)
+              iface-push-layout-view
+              out)
+        out (iface-push-sorted
+              (modules.environment-functors environment)
+              iface-push-layout-template
+              out)
+        out (iface-push-sorted
+              (modules.environment-values environment)
+              iface-push-s
+              out)]
+    (iface-push-sorted
+      (modules.environment-types environment)
+      iface-push-layout-type-component
+      out)))
+(define (interface-layout-fingerprint name exports types)
+  (str.builder-finish
+    (iface-push-layout-environment
+      (exports-modules exports)
+      (iface-push-vec
+        types
+        (fn [declaration builder]
+          (iface-push-span
+            (core.core-type-decl-span declaration)
+            (iface-push-s (core.core-type-decl-id declaration) builder)))
+        (iface-push-sorted
+          (exports-macros exports)
+          (fn [macro builder]
+            (iface-push-span (expand.macro-def-span macro) builder))
+          (iface-push-s name (str.builder-push "Y" str.builder-empty)))))))
+(define (module-interface-layout name exports types)
+  (hash.hash->hex16 (interface-layout-fingerprint name exports types)))
+(define (interface-hash text)
+  (let [hex (hash.hash->hex16 text)
+        code (str-byte-at 0 hex)
+        digit (if (int<= code 57) (- code 8) (- code 47))
+        first (match (int->char digit)
+                [(Some c) (chars->str [c])]
+                [None ""])]
+    (str-concat first (str-slice-bytes 1 (str-byte-len hex) hex))))
+(define (module-interface-hash name exports types scope source imports)
+  (interface-hash
+    (interface-fingerprint name exports types scope source imports)))
 (define-record ModuleCache
   [source : span.SourceFile]
   [header : ast.Module]
@@ -1365,7 +2007,24 @@
   [types : [core.CoreTypeDecl]]
   [origins : StrMap [syntax.Origin]]
   [macros : expand.MacroEnv]
-  [expanded : Bool])
+  [expanded : Bool]
+  [interface-hash : String]
+  [interface-layout : String]
+  [interface-imports : StrMap String])
+(define (module-cache-interface-key cached)
+  (str.join
+    ":"
+    [(module-cache-interface-hash cached)
+      (module-cache-interface-layout cached)]))
+(define (import-interface-hashes header hashes)
+  (vec-fold
+    (fn [out declaration]
+      (let [path (ast.import-path declaration)]
+        (match (str-map-get path hashes)
+          [None out]
+          [(Some hash) (str-map-insert path hash out)])))
+    str-map-empty
+    (ast.module-imports header)))
 (define (merge-origin-maps left right)
   (vec-fold
     (fn [out item]
@@ -1373,7 +2032,7 @@
         (str-map-insert key value out)))
     left
     (str-map-entries right)))
-(define (resolve-fresh-module header entry source exports scopes macros)
+(define (resolve-fresh-module header entry source exports scopes macros hashes)
   (let [file (span.span-file-id (ast.module-span header))]
     (trace-bind
       str-map-empty
@@ -1425,27 +2084,48 @@
                               origins
                               (result.map
                                 (fn [selected]
-                                  (ModuleCache
-                                    source
-                                    header
-                                    (str= (ast.module-name header) entry)
-                                    scope
-                                    (modules.merge-environment
-                                      (import-module-environment header exports)
-                                      (exports-modules own))
-                                    (exports-with-allocations
-                                      (exports-allocations own)
-                                      (exports-with-checks
-                                        (exports-checks own)
-                                        selected))
-                                    types
-                                    origins
-                                    env
-                                    (or
-                                      expanded?
-                                      (has-static-modules?
-                                        source-module
-                                        exports))))
+                                  (let [module-name (ast.module-name header)
+                                        selected (exports-with-allocations
+                                                   (exports-allocations own)
+                                                   (exports-with-checks
+                                                     (exports-checks own)
+                                                     selected))
+                                        imports (import-interface-hashes
+                                                  header
+                                                  hashes)
+                                        fingerprint (module-interface-hash
+                                                      module-name
+                                                      selected
+                                                      types
+                                                      scope
+                                                      source
+                                                      imports)
+                                        layout (module-interface-layout
+                                                 module-name
+                                                 selected
+                                                 types)]
+                                    (ModuleCache
+                                      source
+                                      header
+                                      (str= module-name entry)
+                                      scope
+                                      (modules.merge-environment
+                                        (import-module-environment
+                                          header
+                                          exports)
+                                        (exports-modules own))
+                                      selected
+                                      types
+                                      origins
+                                      env
+                                      (or
+                                        expanded?
+                                        (has-static-modules?
+                                          source-module
+                                          exports))
+                                      fingerprint
+                                      layout
+                                      imports)))
                                 (module-exports header forms own exports)))))))))])))))))
 ; Expanded scopes include definition-site aliases for earlier modules. Rebuild
 ; those aliases from current scopes even on a hit, so unrelated edits cannot
@@ -1619,6 +2299,7 @@
             macros
             cache
             hits
+            hashes
             registry
             instance-defs
             instance-types)
@@ -1669,7 +2350,21 @@
                                    (module-cache-entry cached)
                                    (not (module-cache-entry cached)))
                                  (vec.all?
-                                   (fn [item] (has (ast.import-path item) hits))
+                                   (fn [item]
+                                     (let [path (ast.import-path item)]
+                                       (if (has path hits)
+                                         true
+                                         (match (Pair
+                                                  (str-map-get path hashes)
+                                                  (str-map-get
+                                                    path
+                                                    (module-cache-interface-imports
+                                                      cached)))
+                                           [(Pair
+                                              (Some current)
+                                              (Some previous))
+                                             (str= current previous)]
+                                           [_ false]))))
                                    (ast.module-imports header))))
                            (Some cached)
                            None)])
@@ -1685,7 +2380,8 @@
                                                  source
                                                  exports
                                                  scopes
-                                                 macros)])
+                                                 macros
+                                                 hashes)])
             origins (merge-origin-maps origins current-origins)]
         (trace-bind
           origins
@@ -1745,6 +2441,10 @@
                                 (match reusable
                                   [None hits]
                                   [(Some _) (str-map-insert name true hits)])
+                                (str-map-insert
+                                  name
+                                  (module-cache-interface-key cached)
+                                  hashes)
                                 registry
                                 instance-defs
                                 instance-types)))))))))))))))
@@ -1754,6 +2454,7 @@
     str-map-empty
     vec.builder-empty
     (vec.builder-push-all prims.prelude-types vec.builder-empty)
+    str-map-empty
     str-map-empty
     str-map-empty
     str-map-empty

@@ -976,6 +976,40 @@
   [type-decls : [core.CoreTypeDecl]]
   [globals : StrMap core.TypeScheme]
   [sources : StrMap String])
+(define (reused? name hits)
+  (match (str-map-get name hits)
+    [(Some true) true]
+    [_ false]))
+; Report which modules were full hits and which were recompiled. This is the
+; structural reuse metric the early-cutoff tests assert; it is additive to the
+; existing response schema.
+(define (recheck-names keep modules hits)
+  (vec.builder-finish
+    (vec-fold
+      (fn [out item]
+        (let [(Pair _ cached) item
+              name (ast.module-name (resolve.module-cache-header cached))]
+          (if (bool= keep (reused? name hits))
+            (vec.builder-push name out)
+            out)))
+      vec.builder-empty
+      (str-map-entries modules))))
+(define (recheck-interfaces modules)
+  (group
+    (vec-map
+      (fn [item]
+        (let [(Pair _ cached) item
+              name (ast.module-name (resolve.module-cache-header cached))]
+          (group
+            [(sexp.string name)
+              (sexp.string (resolve.module-cache-interface-hash cached))])))
+      (str-map-entries modules))))
+(define (recheck-doc modules hits)
+  (sexp.tag
+    "recheck"
+    [(sexp.tag "reused" [(strings (recheck-names true modules hits))])
+      (sexp.tag "compiled" [(strings (recheck-names false modules hits))])
+      (sexp.tag "interfaces" [(recheck-interfaces modules)])]))
 (define (resolved-cache-from resolved)
   (ResolvedCache
     (vec-fold
@@ -1014,10 +1048,7 @@
                                  (match (str-map-get
                                           name
                                           (resolved-cache-scopes old))
-                                   [(Some scope)
-                                     (if (resolve.contains-instance? scope)
-                                       out
-                                       (str-map-insert name artifact out))]
+                                   [(Some _) (str-map-insert name artifact out)]
                                    [None out])]
                                [_ out])))
                          str-map-empty
@@ -1037,11 +1068,7 @@
                                                 (resolved-cache-metadata old))
                                          [None out]
                                          [(Some metadata)
-                                           (if (resolve.contains-instance?
-                                                 (resolve.module-cache-scope
-                                                   artifact))
-                                             out
-                                             (int-map-insert file metadata out))])]
+                                           (int-map-insert file metadata out)])]
                                      [_ out])))
                                int-map-empty
                                (str-map-entries modules))]
@@ -1064,7 +1091,8 @@
                                         [(sexp.number file)
                                           (sexp.string path)
                                           (sexp.number (str-byte-len text))])))
-                                  (int-map-entries files)))])]
+                                  (int-map-entries files)))])
+                           (recheck-doc modules hits)]
                     cache (resolved-cache-with-inferred
                             inferred
                             (resolved-cache-with-modules
