@@ -63,13 +63,13 @@ pub struct ModuleSymbol {
     pub constructor: Option<Box<ModuleSymbol>>,
 }
 /// Source-ordered index, including structural forms such as imports/exports.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TopLevelForm {
     pub kind: String,
     pub name: Option<String>,
     pub span: Span,
 }
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TypeMetadata {
     pub is_record: bool,
     pub doc: Option<String>,

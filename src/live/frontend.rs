@@ -56,6 +56,15 @@ pub struct CompiledProject {
     pub modules: BTreeMap<String, LoadedModule>,
     pub type_metadata: BTreeMap<TypeId, TypeMetadata>,
 }
+/// A verified-elsewhere single-SCC replacement for an existing definition group.
+/// Metadata is refreshed only for the edited module; all other modules and
+/// unchanged definitions are retained by the session.
+#[derive(Clone, Debug)]
+pub struct SccDelta {
+    pub defs: Vec<CoreDef>,
+    pub modules: BTreeMap<String, LoadedModule>,
+    pub type_metadata: BTreeMap<TypeId, TypeMetadata>,
+}
 pub struct EvalRequest<'a> {
     pub sources: &'a BTreeMap<String, String>,
     pub module: &'a str,
@@ -108,6 +117,18 @@ pub trait Frontend {
         sources: &BTreeMap<String, String>,
         fallback_schemes: &BTreeMap<DefId, TypeScheme>,
     ) -> PartialAnalysis;
+
+    /// Optional single-SCC fast path. `None` (the default) tells the session to
+    /// run the full `compile_project` path, so seed and test frontends are
+    /// automatically ineligible.
+    fn compile_scc_delta(
+        &self,
+        _module: &str,
+        _form_source: &str,
+        _updated_sources: &BTreeMap<String, String>,
+    ) -> Option<Result<SccDelta>> {
+        None
+    }
 }
 pub fn validate_compiled_project(project: &CompiledProject) -> Result<()> {
     verify::verify(&project.core)?;
@@ -767,10 +788,10 @@ struct WarmService {
     cached_eval: Option<CachedEval>,
 }
 impl WarmService {
-    fn bind_project_cache(&mut self, name: &str) -> Result<Value> {
+    fn bind_project_cache(&mut self, function_name: &str) -> Result<Value> {
         let function = self
             .vm
-            .global(&DefId(format!("gneiss.compiler.service.{name}")))
+            .global(&DefId(format!("gneiss.compiler.service.{function_name}")))
             .ok_or_else(invalid)?;
         let previous = self.cached_sources.as_ref().map(|cached| cached.value);
         let cache = self.vm.heap.alloc(Object::Adt(
@@ -897,6 +918,47 @@ impl SelfHostedFrontend {
         })();
         let result = match outcome {
             Ok((response_text, cached)) => {
+                if let Some(value) = cached {
+                    service.cached_sources = Some(CachedSources {
+                        sources: sources.clone(),
+                        value,
+                    });
+                    if service
+                        .cached_eval
+                        .as_ref()
+                        .is_some_and(|eval| eval.key.sources != *sources)
+                    {
+                        service.cached_eval = None;
+                    }
+                    service.sync_live_roots();
+                }
+                Ok(response_text)
+            }
+            Err(error) => Err(error),
+        };
+        service.vm.collect(&[]);
+        result
+    }
+    fn request_scc_delta_cached(
+        &self,
+        sources: &BTreeMap<String, String>,
+        text: &str,
+    ) -> Result<String> {
+        let mut service = self.service.borrow_mut();
+        service.sync_live_roots();
+        service.vm.fuel = Some(2_000_000_000);
+        let outcome = (|| {
+            let function = service.bind_project_cache("handle-scc-delta-cached")?;
+            let input = service.vm.string(text);
+            let value = service
+                .vm
+                .call(function, input)
+                .map_err(|t| Diagnostic::new(t.span, t.message))?;
+            WarmService::unpack_string_option(&service.vm, value)
+        })();
+        let result = match outcome {
+            Ok((response_text, cached)) => {
+                // A fallback response keeps the previous last-good cache roots.
                 if let Some(value) = cached {
                     service.cached_sources = Some(CachedSources {
                         sources: sources.clone(),
@@ -1135,6 +1197,14 @@ fn number(node: &Sexp) -> Result<u32> {
         u32::try_from(n).map_err(|_| invalid())
     } else {
         Err(invalid())
+    }
+}
+fn boolean(node: &Sexp) -> Result<bool> {
+    match &node.kind {
+        SexpKind::Lit(Literal::Bool(value)) => Ok(*value),
+        SexpKind::Atom(value) if value == "true" => Ok(true),
+        SexpKind::Atom(value) if value == "false" => Ok(false),
+        _ => Err(invalid()),
     }
 }
 fn tid(node: &Sexp) -> Result<TypeId> {
@@ -1394,6 +1464,201 @@ fn enrich_module_symbols(modules: &mut BTreeMap<String, LoadedModule>) -> Result
     Ok(())
 }
 
+fn decode_modules_and_metadata(
+    node: &Sexp,
+    source_of: &BTreeMap<String, String>,
+) -> Result<(BTreeMap<String, LoadedModule>, BTreeMap<TypeId, TypeMetadata>)> {
+    let mut modules = BTreeMap::new();
+    for item in list(field(node, "modules")?)? {
+        let name = string(field(item, "name")?)?;
+        let file_id = number(field(item, "file-id")?)?;
+        let path = string(field(item, "path")?)?;
+        let source = source_of.get(&path).cloned().ok_or_else(invalid)?;
+        let docs = list(field(item, "docs")?)?
+            .iter()
+            .map(|entry| {
+                let p = list(entry)?;
+                if p.len() != 2 {
+                    return Err(invalid());
+                }
+                Ok((string(&p[0])?, string(&p[1])?))
+            })
+            .collect::<Result<_>>()?;
+        let forms = list(field(item, "forms")?)?
+            .iter()
+            .map(|entry| {
+                let p = list(entry)?;
+                if p.len() != 4 {
+                    return Err(invalid());
+                }
+                Ok(TopLevelForm {
+                    kind: string(&p[1])?,
+                    name: optional(&p[2], string)?,
+                    span: span(&p[3])?,
+                })
+            })
+            .collect::<Result<_>>()?;
+        modules.insert(
+            name,
+            LoadedModule {
+                source,
+                path: Some(path),
+                file_id,
+                values: decode_values(field(item, "values")?)?,
+                types: decode_types(field(item, "types")?)?,
+                exports: list(field(item, "exports")?)?
+                    .iter()
+                    .map(string)
+                    .collect::<Result<_>>()?,
+                forms,
+                docs,
+                param_spans: BTreeMap::new(),
+                pattern_binders: vec![],
+                module_symbols: list(field(item, "module-symbols")?)?
+                    .iter()
+                    .map(|item| {
+                        let p = list(item)?;
+                        if p.len() != 6 {
+                            return Err(invalid());
+                        }
+                        Ok((
+                            string(&p[0])?,
+                            ModuleSymbol {
+                                kind: string(&p[1])?,
+                                canonical_name: string(&p[2])?,
+                                formatted_type: string(&p[3])?,
+                                span: span(&p[4])?,
+                                target: optional(&p[5], decode_value)?,
+                                doc: None,
+                                constructor: None,
+                            },
+                        ))
+                    })
+                    .collect::<Result<Vec<_>>>()?
+                    .into_iter()
+                    .fold(
+                        BTreeMap::<String, ModuleSymbol>::new(),
+                        |mut symbols, (name, mut symbol)| {
+                            match symbols.remove(&name) {
+                                Some(mut previous)
+                                    if previous.kind == "type" && symbol.kind == "ctor" =>
+                                {
+                                    previous.constructor = Some(Box::new(symbol));
+                                    symbols.insert(name, previous);
+                                }
+                                Some(previous)
+                                    if previous.kind == "ctor" && symbol.kind == "type" =>
+                                {
+                                    symbol.constructor = Some(Box::new(previous));
+                                    symbols.insert(name, symbol);
+                                }
+                                _ => {
+                                    symbols.insert(name, symbol);
+                                }
+                            }
+                            symbols
+                        },
+                    ),
+            },
+        );
+    }
+    let mut type_metadata = BTreeMap::new();
+    for item in list(field(node, "type-metadata")?)? {
+        let is_record = match &field(item, "is-record")?.kind {
+            SexpKind::Lit(Literal::Bool(b)) => *b,
+            _ => return Err(invalid()),
+        };
+        type_metadata.insert(
+            tid(field(item, "id")?)?,
+            TypeMetadata {
+                is_record,
+                doc: optional(field(item, "doc")?, string)?,
+                record_fields: list(field(item, "record-fields")?)?
+                    .iter()
+                    .map(string)
+                    .collect::<Result<_>>()?,
+                module: string(field(item, "module")?)?,
+            },
+        );
+    }
+    let owners: BTreeMap<_, _> = modules
+        .iter()
+        .map(|(name, m)| (m.file_id, name.clone()))
+        .collect();
+    for item in list(field(node, "param-spans")?)? {
+        let p = list(item)?;
+        if p.len() != 2 {
+            return Err(invalid());
+        }
+        let key = span(&p[0])?;
+        let owner = owners.get(&key.file_id).ok_or_else(invalid)?;
+        modules
+            .get_mut(owner)
+            .ok_or_else(invalid)?
+            .param_spans
+            .insert(key, list(&p[1])?.iter().map(span).collect::<Result<_>>()?);
+    }
+    for item in list(field(node, "pattern-binders")?)? {
+        let p = list(item)?;
+        let tag = p.first().and_then(Sexp::atom).ok_or_else(invalid)?;
+        if (tag == "binder" && p.len() != 6)
+            || (tag == "constructor" && p.len() != 8)
+            || !matches!(tag, "binder" | "constructor")
+        {
+            return Err(invalid());
+        }
+        let name = string(&p[1])?;
+        let token = span(&p[2])?;
+        let source_span = span(&p[3])?;
+        let arg_index = optional(&p[4], |n| number(n).map(|n| n as usize))?;
+        let steps = list(&p[5])?
+            .iter()
+            .map(|s| {
+                let p = list(s)?;
+                if p.len() != 4 {
+                    return Err(invalid());
+                }
+                Ok(PatternStep {
+                    ctor: CtorId {
+                        ty: tid(&p[1])?,
+                        tag: u16::try_from(number(&p[2])?).map_err(|_| invalid())?,
+                    },
+                    field_index: number(&p[3])? as usize,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let entry = if tag == "binder" {
+            PatternEntry::Binder {
+                name,
+                span: token,
+                source_span,
+                arg_index,
+                steps,
+            }
+        } else {
+            PatternEntry::Constructor {
+                name,
+                token_span: token,
+                source_span,
+                arg_index,
+                steps,
+                ctor: CtorId {
+                    ty: tid(&p[6])?,
+                    tag: u16::try_from(number(&p[7])?).map_err(|_| invalid())?,
+                },
+            }
+        };
+        let owner = owners.get(&token.file_id).ok_or_else(invalid)?;
+        modules
+            .get_mut(owner)
+            .ok_or_else(invalid)?
+            .pattern_binders
+            .push(entry);
+    }
+    enrich_module_symbols(&mut modules)?;
+    Ok((modules, type_metadata))
+}
+
 fn decode_value(node: &Sexp) -> Result<ValueRef> {
     let v = list(node)?;
     Ok(match v.first().and_then(Sexp::atom) {
@@ -1482,197 +1747,7 @@ impl Frontend for SelfHostedFrontend {
                 text: source.clone(),
             });
         }
-        let mut modules = BTreeMap::new();
-        for item in list(field(&node, "modules")?)? {
-            let name = string(field(item, "name")?)?;
-            let file_id = number(field(item, "file-id")?)?;
-            let source = files
-                .get(file_id as usize)
-                .ok_or_else(invalid)?
-                .text
-                .clone();
-            let docs = list(field(item, "docs")?)?
-                .iter()
-                .map(|entry| {
-                    let p = list(entry)?;
-                    if p.len() != 2 {
-                        return Err(invalid());
-                    }
-                    Ok((string(&p[0])?, string(&p[1])?))
-                })
-                .collect::<Result<_>>()?;
-            let forms = list(field(item, "forms")?)?
-                .iter()
-                .map(|entry| {
-                    let p = list(entry)?;
-                    if p.len() != 4 {
-                        return Err(invalid());
-                    }
-                    Ok(TopLevelForm {
-                        kind: string(&p[1])?,
-                        name: optional(&p[2], string)?,
-                        span: span(&p[3])?,
-                    })
-                })
-                .collect::<Result<_>>()?;
-            modules.insert(
-                name,
-                LoadedModule {
-                    source,
-                    path: Some(string(field(item, "path")?)?),
-                    file_id,
-                    values: decode_values(field(item, "values")?)?,
-                    types: decode_types(field(item, "types")?)?,
-                    exports: list(field(item, "exports")?)?
-                        .iter()
-                        .map(string)
-                        .collect::<Result<_>>()?,
-                    forms,
-                    docs,
-                    param_spans: BTreeMap::new(),
-                    pattern_binders: vec![],
-                    module_symbols: list(field(item, "module-symbols")?)?
-                        .iter()
-                        .map(|item| {
-                            let p = list(item)?;
-                            if p.len() != 6 {
-                                return Err(invalid());
-                            }
-                            Ok((
-                                string(&p[0])?,
-                                ModuleSymbol {
-                                    kind: string(&p[1])?,
-                                    canonical_name: string(&p[2])?,
-                                    formatted_type: string(&p[3])?,
-                                    span: span(&p[4])?,
-                                    target: optional(&p[5], decode_value)?,
-                                    doc: None,
-                                    constructor: None,
-                                },
-                            ))
-                        })
-                        .collect::<Result<Vec<_>>>()?
-                        .into_iter()
-                        .fold(
-                            BTreeMap::<String, ModuleSymbol>::new(),
-                            |mut symbols, (name, mut symbol)| {
-                                match symbols.remove(&name) {
-                                    Some(mut previous)
-                                        if previous.kind == "type" && symbol.kind == "ctor" =>
-                                    {
-                                        previous.constructor = Some(Box::new(symbol));
-                                        symbols.insert(name, previous);
-                                    }
-                                    Some(previous)
-                                        if previous.kind == "ctor" && symbol.kind == "type" =>
-                                    {
-                                        symbol.constructor = Some(Box::new(previous));
-                                        symbols.insert(name, symbol);
-                                    }
-                                    _ => {
-                                        symbols.insert(name, symbol);
-                                    }
-                                }
-                                symbols
-                            },
-                        ),
-                },
-            );
-        }
-        let mut type_metadata = BTreeMap::new();
-        for item in list(field(&node, "type-metadata")?)? {
-            let is_record = match &field(item, "is-record")?.kind {
-                SexpKind::Lit(Literal::Bool(b)) => *b,
-                _ => return Err(invalid()),
-            };
-            type_metadata.insert(
-                tid(field(item, "id")?)?,
-                TypeMetadata {
-                    is_record,
-                    doc: optional(field(item, "doc")?, string)?,
-                    record_fields: list(field(item, "record-fields")?)?
-                        .iter()
-                        .map(string)
-                        .collect::<Result<_>>()?,
-                    module: string(field(item, "module")?)?,
-                },
-            );
-        }
-        let owners: BTreeMap<_, _> = modules
-            .iter()
-            .map(|(name, m)| (m.file_id, name.clone()))
-            .collect();
-        for item in list(field(&node, "param-spans")?)? {
-            let p = list(item)?;
-            if p.len() != 2 {
-                return Err(invalid());
-            }
-            let key = span(&p[0])?;
-            let owner = owners.get(&key.file_id).ok_or_else(invalid)?;
-            modules
-                .get_mut(owner)
-                .ok_or_else(invalid)?
-                .param_spans
-                .insert(key, list(&p[1])?.iter().map(span).collect::<Result<_>>()?);
-        }
-        for item in list(field(&node, "pattern-binders")?)? {
-            let p = list(item)?;
-            let tag = p.first().and_then(Sexp::atom).ok_or_else(invalid)?;
-            if (tag == "binder" && p.len() != 6)
-                || (tag == "constructor" && p.len() != 8)
-                || !matches!(tag, "binder" | "constructor")
-            {
-                return Err(invalid());
-            }
-            let name = string(&p[1])?;
-            let token = span(&p[2])?;
-            let source_span = span(&p[3])?;
-            let arg_index = optional(&p[4], |n| number(n).map(|n| n as usize))?;
-            let steps = list(&p[5])?
-                .iter()
-                .map(|s| {
-                    let p = list(s)?;
-                    if p.len() != 4 {
-                        return Err(invalid());
-                    }
-                    Ok(PatternStep {
-                        ctor: CtorId {
-                            ty: tid(&p[1])?,
-                            tag: u16::try_from(number(&p[2])?).map_err(|_| invalid())?,
-                        },
-                        field_index: number(&p[3])? as usize,
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let entry = if tag == "binder" {
-                PatternEntry::Binder {
-                    name,
-                    span: token,
-                    source_span,
-                    arg_index,
-                    steps,
-                }
-            } else {
-                PatternEntry::Constructor {
-                    name,
-                    token_span: token,
-                    source_span,
-                    arg_index,
-                    steps,
-                    ctor: CtorId {
-                        ty: tid(&p[6])?,
-                        tag: u16::try_from(number(&p[7])?).map_err(|_| invalid())?,
-                    },
-                }
-            };
-            let owner = owners.get(&token.file_id).ok_or_else(invalid)?;
-            modules
-                .get_mut(owner)
-                .ok_or_else(invalid)?
-                .pattern_binders
-                .push(entry);
-        }
-        enrich_module_symbols(&mut modules)?;
+        let (modules, type_metadata) = decode_modules_and_metadata(&node, sources)?;
         let project = CompiledProject {
             core,
             entry: string(field(&node, "entry")?)?,
@@ -1682,6 +1757,59 @@ impl Frontend for SelfHostedFrontend {
         };
         validate_compiled_project(&project)?;
         Ok(project)
+    }
+    fn compile_scc_delta(
+        &self,
+        module: &str,
+        form_source: &str,
+        updated_sources: &BTreeMap<String, String>,
+    ) -> Option<Result<SccDelta>> {
+        self.service.borrow().cached_sources.as_ref()?;
+        let text = match self.request_scc_delta_cached(
+            updated_sources,
+            &format!(
+                "(compile-scc-delta (module {}) (form-source {}) (sources {}))",
+                quote(module),
+                quote(form_source),
+                sources_doc(updated_sources)
+            ),
+        ) {
+            Ok(text) => text,
+            Err(error) => return Some(Err(error)),
+        };
+        let node = match response(&text) {
+            Ok(node) => node,
+            Err(error) => return Some(Err(error)),
+        };
+        let head = match list(&node) {
+            Ok(parts) => parts.first().and_then(Sexp::atom),
+            Err(error) => return Some(Err(error)),
+        };
+        if head != Some("delta") {
+            return Some(Err(invalid()));
+        }
+        let fallback = match field(&node, "fallback").and_then(boolean) {
+            Ok(fallback) => fallback,
+            Err(error) => return Some(Err(error)),
+        };
+        if fallback {
+            return None;
+        }
+        let defs = match field(&node, "core")
+            .and_then(|core| raw(core, &text))
+            .and_then(|core| sexp::parse_core(0, core))
+        {
+            Ok(program) => program.defs,
+            Err(error) => return Some(Err(error)),
+        };
+        match decode_modules_and_metadata(&node, updated_sources) {
+            Ok((modules, type_metadata)) => Some(Ok(SccDelta {
+                defs,
+                modules,
+                type_metadata,
+            })),
+            Err(error) => Some(Err(error)),
+        }
     }
     fn compile_eval(&self, req: &EvalRequest<'_>) -> Result<CoreProgram> {
         self.compile_eval_with_static_roots(req, &BTreeMap::new())

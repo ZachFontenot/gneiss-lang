@@ -24,6 +24,7 @@
   handle
   handle-project-cached
   handle-recovery-cached
+  handle-scc-delta-cached
   prepare-eval-from-sources
   prepare-eval-from-cache
   run-prepared-eval
@@ -963,7 +964,11 @@
   [metadata
     :
     IntMap
-    (Pair sexp.Doc (Pair [sexp.Doc] (Pair [sexp.Doc] [sexp.Doc])))])
+    (Pair sexp.Doc (Pair [sexp.Doc] (Pair [sexp.Doc] [sexp.Doc])))]
+  ; Modules republished through `compile-scc-delta` keep their full definition
+  ; list here (the edited SCC refreshed) without becoming reuse-eligible for a
+  ; later full compile, which must re-infer them from source. Keyed by module.
+  [delta : StrMap [core.CoreDef]])
 (define-record PreparedEval
   [macros : expand.MacroEnv]
   [type-decls : [core.CoreTypeDecl]]
@@ -1020,7 +1025,8 @@
     (resolve.resolved-program-macros resolved)
     str-map-empty
     str-map-empty
-    int-map-empty))
+    int-map-empty
+    str-map-empty))
 ; Cache roots are replaced only after all resolution, inference and metadata
 ; work succeeds. Failed candidates cannot replace the last good artifacts.
 (define (compile-project-entry-cached previous include-metadata entry sources)
@@ -1031,7 +1037,8 @@
                   str-map-empty
                   str-map-empty
                   str-map-empty
-                  int-map-empty)]
+                  int-map-empty
+                  str-map-empty)]
               [(Some cache) cache])
         (Pair files loaded) (resolve.resolve-sources-cached-rich
                               entry
@@ -2185,3 +2192,475 @@
                 (str.starts-with? "$opaque:" name)
                 (str.starts-with? "@" name)))))))
     (str-map-entries table)))
+
+; ---------------------------------------------------------------------------
+; Phase 1a Pillar 2: single-SCC define-form deltas.
+;
+; `compile-scc-delta` re-resolves the edited module against the warm cache,
+; infers only the edited value-definition SCC against cached globals, and
+; verifies that every edited scheme is unchanged modulo alpha-equivalence.
+; Anything else falls back to a full `compile-project` (session side).
+; ---------------------------------------------------------------------------
+
+(define-record SccDeltaRequest
+  [owner : String]
+  [form-source : String]
+  [sources : StrMap String])
+
+(define (decode-scc-delta request fields)
+  (result.and-then
+    (fn [owner]
+      (result.and-then
+        (fn [form-source]
+          (result.map
+            (SccDeltaRequest owner form-source)
+            (field request fields "sources" (decode-map sexp.decode-string))))
+        (field request fields "form-source" sexp.decode-string)))
+    (field request fields "module" sexp.decode-string)))
+
+(define (delta-fallback _)
+  (sexp.tag
+    "delta"
+    [(sexp.tag "fallback" [(sexp.Atom "true")]) (sexp.tag "defs" [(group [])])]))
+
+; Only plain value definitions are candidates; anything else is ineligible.
+(define (edited-value-names form-source)
+  (match (reader.read 0 form-source)
+    [(Err _) None]
+    [(Ok forms)
+      (if (int= (vec-len forms) 0)
+        None
+        (let [(Pair seen names) (vec-fold
+                                  (fn [state form]
+                                    (let [(Pair seen names) state
+                                          kind (form-kind form)]
+                                      (if (or
+                                            (str= kind "define")
+                                            (str= kind "define-fn"))
+                                        (match (form-name form)
+                                          [None (Pair seen None)]
+                                          [(Some name)
+                                            (match (str-map-get name seen)
+                                              [(Some _) (Pair seen None)]
+                                              [None
+                                                (Pair
+                                                  (str-map-insert
+                                                    name
+                                                    true
+                                                    seen)
+                                                  (match names
+                                                    [None None]
+                                                    [(Some out)
+                                                      (Some
+                                                        (vec.builder-push
+                                                          name
+                                                          out))]))])])
+                                        (Pair seen None))))
+                                  (Pair str-map-empty (Some vec.builder-empty))
+                                  forms)]
+          (match names
+            [None None]
+            [(Some out) (Some (vec.builder-finish out))])))]))
+(define (scc-cache-defs cache name)
+  (match (str-map-get name (resolved-cache-delta cache))
+    [(Some defs) defs]
+    [None
+      (match (str-map-get name (resolved-cache-inferred cache))
+        [(Some inferred) (infer.inferred-module-defs inferred)]
+        [None []])]))
+(define (find-core-def id defs)
+  (vec-fold
+    (fn [found def]
+      (match found
+        [(Some _) found]
+        [None
+          (if (str= id (core.core-def-id def))
+            (Some def)
+            None)]))
+    None
+    defs))
+(define (edited-ids module-name names)
+  (vec-map (fn [name] (str.join "" [module-name "." name])) names))
+(define (all-defs-present? ids defs)
+  (vec.all?
+    (fn [id]
+      (match (find-core-def id defs)
+        [None false]
+        [(Some _) true]))
+    ids))
+; Alpha normalization mirrors src/live/store.rs::canonical_scheme.
+(define (canonical-type-key ty bound mapping)
+  (match ty
+    [(core.TyVar id)
+      (match (int-map-get id bound)
+        [None (Pair (str-concat "u" (str-concat (int->str id) ";")) mapping)]
+        [(Some _)
+          (match (int-map-get id mapping)
+            [(Some index)
+              (Pair (str-concat "v" (str-concat (int->str index) ";")) mapping)]
+            [None
+              (let [index (int-map-len mapping)]
+                (Pair
+                  (str-concat "v" (str-concat (int->str index) ";"))
+                  (int-map-insert id index mapping)))])])]
+    [(core.TyPrim primitive)
+      (Pair
+        (str-concat "p" (str-concat (core.prim-type-name primitive) ";"))
+        mapping)]
+    [(core.TyVec item)
+      (let [(Pair inner mapping) (canonical-type-key item bound mapping)]
+        (Pair (str-concat "V(" (str-concat inner ")")) mapping))]
+    [(core.TyIntMap item)
+      (let [(Pair inner mapping) (canonical-type-key item bound mapping)]
+        (Pair (str-concat "I(" (str-concat inner ")")) mapping))]
+    [(core.TyStrMap item)
+      (let [(Pair inner mapping) (canonical-type-key item bound mapping)]
+        (Pair (str-concat "M(" (str-concat inner ")")) mapping))]
+    [(core.TyFun argument result)
+      (let [(Pair left mapping) (canonical-type-key argument bound mapping)
+            (Pair right mapping) (canonical-type-key result bound mapping)]
+        (Pair
+          (str-concat
+            "F("
+            (str-concat left (str-concat ")->(" (str-concat right ")"))))
+          mapping))]
+    [(core.TyAdt name arguments)
+      (let [(Pair inner mapping) (vec-fold
+                                   (fn [state argument]
+                                     (let [(Pair out mapping) state
+                                           (Pair text mapping) (canonical-type-key
+                                                                 argument
+                                                                 bound
+                                                                 mapping)]
+                                       (Pair
+                                         (str-concat out (str-concat text ";"))
+                                         mapping)))
+                                   (Pair "" mapping)
+                                   arguments)]
+        (Pair
+          (str-concat
+            "A"
+            (str-concat name (str-concat "(" (str-concat inner ")"))))
+          mapping))]))
+(define (canonical-scheme-key scheme)
+  (let [bound (vec-fold
+                (fn [table variable] (int-map-insert variable true table))
+                int-map-empty
+                (core.type-scheme-vars scheme))
+        (Pair key _) (canonical-type-key
+                       (core.type-scheme-body scheme)
+                       bound
+                       int-map-empty)]
+    (str-concat
+      (int->str (vec-len (core.type-scheme-vars scheme)))
+      (str-concat ":" key))))
+(define (replace-core-defs old replacements)
+  (vec-map
+    (fn [def]
+      (match (find-core-def (core.core-def-id def) replacements)
+        [(Some replacement) replacement]
+        [None def]))
+    old))
+(define (index-of-definition name defs)
+  (define (loop i)
+    (if (int= i (vec-len defs))
+      None
+      (if (str= name (ast.definition-name (vec-get i defs)))
+        (Some i)
+        (loop (+ i 1)))))
+  (loop 0))
+(define (group-of-index groups index)
+  (vec-fold
+    (fn [found group]
+      (match found
+        [(Some _) found]
+        [None
+          (if (vec.any? (int= index) group)
+            (Some group)
+            None)]))
+    None
+    groups))
+(define (group-matches? defs names wanted group)
+  (and
+    (int= (vec-len group) (vec-len names))
+    (vec.all?
+      (fn [index]
+        (match (str-map-get (ast.definition-name (vec-get index defs)) wanted)
+          [(Some _) true]
+          [None false]))
+      group)))
+(define (edited-group module-name defs names)
+  (match (index-of-definition (vec-get 0 names) defs)
+    [None None]
+    [(Some first)
+      (match (resolve.groups-in module-name defs)
+        [(Err _) None]
+        [(Ok groups)
+          (let [wanted (vec-fold
+                         (fn [out name] (str-map-insert name true out))
+                         str-map-empty
+                         names)
+                found (group-of-index groups first)]
+            (match found
+              [None None]
+              [(Some group)
+                (if (group-matches? defs names wanted group)
+                  (Some group)
+                  None)]))])]))
+(define (schemes-of-defs defs out)
+  (vec-fold
+    (fn [out def]
+      (str-map-insert (core.core-def-id def) (core.core-def-scheme def) out))
+    out
+    defs))
+(define (cached-schemes cache)
+  (let [base (vec-fold
+               (fn [out entry]
+                 (let [(Pair _ inferred) entry]
+                   (schemes-of-defs (infer.inferred-module-defs inferred) out)))
+               str-map-empty
+               (str-map-entries (resolved-cache-inferred cache)))]
+    (vec-fold
+      (fn [out entry]
+        (let [(Pair _ defs) entry]
+          (schemes-of-defs defs out)))
+      base
+      (str-map-entries (resolved-cache-delta cache)))))
+(define (find-scope name modules)
+  (vec-fold
+    (fn [found scope]
+      (match found
+        [(Some _) found]
+        [None
+          (if (str= name (resolve.resolved-module-name scope))
+            (Some scope)
+            None)]))
+    None
+    modules))
+(define (partial-program resolved scope defs)
+  (resolve.ResolvedProgram
+    [(resolve.ResolvedModule
+       (resolve.resolved-module-name scope)
+       defs
+       (resolve.resolved-module-values scope)
+       (resolve.resolved-module-types scope))]
+    (resolve.resolved-program-types resolved)
+    ""
+    (resolve.resolved-program-sources resolved)
+    (resolve.resolved-program-origins resolved)
+    (resolve.resolved-program-macros resolved)
+    (resolve.resolved-program-checks resolved)))
+(define (schemes-preserved module-name names old-defs new-defs)
+  (vec.all?
+    (fn [name]
+      (let [id (str.join "" [module-name "." name])]
+        (match (Pair (find-core-def id old-defs) (find-core-def id new-defs))
+          [(Pair (Some old) (Some new))
+            (str=
+              (canonical-scheme-key (core.core-def-scheme old))
+              (canonical-scheme-key (core.core-def-scheme new)))]
+          [_ false])))
+    names))
+(define (published-defs cache resolved module-name merged)
+  (vec.builder-finish
+    (vec-fold
+      (fn [out scope]
+        (let [name (resolve.resolved-module-name scope)]
+          (vec.builder-push-all
+            (if (str= name module-name)
+              merged
+              (scc-cache-defs cache name))
+            out)))
+      vec.builder-empty
+      (resolve.resolved-program-modules resolved))))
+(define (delta-metadata-entry resolved scope modules published)
+  (let [module-name (resolve.resolved-module-name scope)
+        artifact (match (str-map-get module-name (artifact-names modules))
+                   [(Some artifact) artifact]
+                   [None (panic "missing delta module artifact")])
+        header (resolve.module-cache-header artifact)
+        file (span.span-file-id (ast.module-span header))
+        path (span.source-file-path (resolve.module-cache-source artifact))
+        source (match (int-map-get
+                        file
+                        (resolve.resolved-program-sources resolved))
+                 [(Some source) source]
+                 [None (panic "missing delta module source")])
+        filtered-resolved (resolve.ResolvedProgram
+                            [scope]
+                            (resolve.resolved-program-types resolved)
+                            ""
+                            (int-map-insert file source int-map-empty)
+                            str-map-empty
+                            str-map-empty
+                            [])
+        filtered-modules (str-map-insert path artifact str-map-empty)]
+    (metadata int-map-empty filtered-modules filtered-resolved published)))
+(define (delta-result-doc defs entries)
+  (let [fields (project-metadata-fields entries)]
+    (sexp.tag
+      "delta"
+      (vec-concat
+        [(sexp.tag "fallback" [(sexp.Atom "false")])
+          (sexp.tag
+            "core"
+            [(sexp.Atom (sexp.format-core (core.CoreProgram [] defs)))])]
+        fields))))
+(define (delta-updated-cache cache resolved modules scope merged entry)
+  (let [fresh (resolved-cache-from resolved)
+        module-name (resolve.resolved-module-name scope)
+        artifact (match (str-map-get module-name (artifact-names modules))
+                   [(Some artifact) artifact]
+                   [None (panic "missing delta module artifact")])
+        file (span.span-file-id
+               (ast.module-span (resolve.module-cache-header artifact)))]
+    (ResolvedCache
+      (resolved-cache-scopes fresh)
+      (resolved-cache-macros fresh)
+      modules
+      (str-map-remove module-name (resolved-cache-inferred cache))
+      (int-map-insert file entry (resolved-cache-metadata cache))
+      (str-map-insert module-name merged (resolved-cache-delta cache)))))
+(define-record SccContext
+  [owner : String]
+  [names : [String]]
+  [old-defs : [core.CoreDef]]
+  [ids : [String]])
+(define (delta-context cache request)
+  (match (edited-value-names (scc-delta-request-form-source request))
+    [None None]
+    [(Some names)
+      (let [module-name (scc-delta-request-owner request)
+            old-defs (scc-cache-defs cache module-name)
+            ids (edited-ids module-name names)]
+        (if (all-defs-present? ids old-defs)
+          (Some (SccContext module-name names old-defs ids))
+          None))]))
+(define (delta-resolve cache request module-name)
+  (match (resolve.resolve-sources-cached-rich
+           ""
+           (resolved-cache-modules cache)
+           (scc-delta-request-sources request))
+    [(Pair _ (Err _)) None]
+    [(Pair _ (Ok (Pair resolved (Pair modules hits))))
+      (let [compiled (recheck-names false modules hits)]
+        (if (and
+              (int= (vec-len compiled) 1)
+              (str= (vec-get 0 compiled) module-name))
+          (Some (Pair resolved modules))
+          None))]))
+(define (delta-scc cache resolved scope defs context)
+  (match (edited-group
+           (scc-context-owner context)
+           defs
+           (scc-context-names context))
+    [None None]
+    [(Some group)
+      (let [selected (vec-map (fn [i] (vec-get i defs)) group)
+            partial (partial-program resolved scope selected)
+            globals (cached-schemes cache)]
+        (match (infer.infer-with-globals partial globals)
+          [(Err _) None]
+          [(Ok program)
+            (let [new-defs (core.core-program-defs program)]
+              (if (and
+                    (int=
+                      (vec-len new-defs)
+                      (vec-len (scc-context-names context)))
+                    (and
+                      (all-defs-present? (scc-context-ids context) new-defs)
+                      (schemes-preserved
+                        (scc-context-owner context)
+                        (scc-context-names context)
+                        (scc-context-old-defs context)
+                        new-defs)))
+                (Some
+                  (Pair
+                    new-defs
+                    (replace-core-defs (scc-context-old-defs context) new-defs)))
+                None))]))]))
+(define (delta-publish cache resolved modules scope merged new-defs)
+  (let [published (core.CoreProgram
+                    (resolve.resolved-program-types resolved)
+                    (published-defs
+                      cache
+                      resolved
+                      (resolve.resolved-module-name scope)
+                      merged))]
+    (match (delta-metadata-entry resolved scope modules published)
+      [(Err _) None]
+      [(Ok entries)
+        (Some
+          (Pair
+            (delta-result-doc new-defs entries)
+            (delta-updated-cache
+              cache
+              resolved
+              modules
+              scope
+              merged
+              (vec-get 0 entries))))])))
+(define (compile-scc-delta cached request)
+  (match cached
+    [None None]
+    [(Some cache)
+      (match (delta-context cache request)
+        [None None]
+        [(Some context)
+          (match (delta-resolve cache request (scc-context-owner context))
+            [None None]
+            [(Some (Pair resolved modules))
+              (match (find-scope
+                       (scc-context-owner context)
+                       (resolve.resolved-program-modules resolved))
+                [None None]
+                [(Some scope)
+                  (match (delta-scc
+                           cache
+                           resolved
+                           scope
+                           (resolve.resolved-module-defs scope)
+                           context)
+                    [None None]
+                    [(Some (Pair new-defs merged))
+                      (delta-publish
+                        cache
+                        resolved
+                        modules
+                        scope
+                        merged
+                        new-defs)])])])])]))
+(define (scc-delta-outcome cached text)
+  (result.and-then
+    (fn [request]
+      (result.and-then
+        (fn [fields]
+          (if (str= (form-kind request) "compile-scc-delta")
+            (result.map
+              (fn [decoded] (compile-scc-delta cached decoded))
+              (result.map-err
+                diag.from-diagnostic
+                (decode-scc-delta request fields)))
+            (Err
+              (diag.with-title
+                "INVALID REQUEST"
+                (diag.diagnostic
+                  (reader.sexp-span request)
+                  "expected compile-scc-delta request")))))
+        (result.map-err diag.from-diagnostic (decode-fields request))))
+    (parse-single-request text)))
+(decl
+  handle-scc-delta-cached
+  :
+  Option
+  ResolvedCache
+  ->
+  String
+  ->
+  Pair
+  String
+  (Option ResolvedCache))
+(define (handle-scc-delta-cached cached text)
+  (match (scc-delta-outcome cached text)
+    [(Ok (Some (Pair doc cache))) (Pair (sexp.format-doc doc) (Some cache))]
+    [_ (Pair (sexp.format-doc (delta-fallback ())) None)]))
