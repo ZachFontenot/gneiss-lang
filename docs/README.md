@@ -17,6 +17,7 @@ and acceptance evidence of a milestone; consult the living specifications first.
 ## Live Server & REPL Client
 
 - [Live Environment & Server Contract](stage5-contract.md) (stable filename)
+- [Fast rechecks, cached pure live tests, and interface-hash early cutoff](fast-recheck-contract.md)
 - [REPL client](repl-client-contract.md)
 
 ## Projects & Tooling
