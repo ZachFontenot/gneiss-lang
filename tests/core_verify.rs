@@ -1,5 +1,8 @@
 use gneiss::{
-    core::{ir::*, verify::verify},
+    core::{
+        ir::*,
+        verify::{verify, verify_delta},
+    },
     span::Span,
     vm::prims::{self, PrimOp},
 };
@@ -868,4 +871,617 @@ fn verify_def_enforces_same_trust_boundary_as_full_verify() {
         span: span(),
     };
     gneiss::core::verify::verify_def(&base, &ok_def).unwrap();
+}
+
+// --- verify_delta: FR-N3 trust-boundary coverage -----------------------------
+
+fn mono_int() -> TypeScheme {
+    TypeScheme::mono(int())
+}
+fn global(id: &str, span: Span) -> CoreExpr {
+    CoreExpr::Global {
+        id: DefId(id.into()),
+        ty_args: vec![],
+        span,
+    }
+}
+fn empty_base() -> CoreProgram {
+    CoreProgram {
+        types: prims::prelude_types(),
+        defs: vec![],
+    }
+}
+fn merged(base: &CoreProgram, delta: &[CoreDef]) -> CoreProgram {
+    let mut defs: Vec<CoreDef> = base
+        .defs
+        .iter()
+        .filter(|base_def| !delta.iter().any(|edit| edit.id == base_def.id))
+        .cloned()
+        .collect();
+    defs.extend_from_slice(delta);
+    CoreProgram {
+        types: base.types.clone(),
+        defs,
+    }
+}
+
+#[test]
+fn verify_delta_empty_delta_is_ok() {
+    verify_delta(&empty_base(), &[]).unwrap();
+}
+
+#[test]
+fn verify_delta_accepts_alpha_renamed_single_function_replacement() {
+    let base_var = TyVarId(7);
+    let base = CoreProgram {
+        types: prims::prelude_types(),
+        defs: vec![CoreDef {
+            id: DefId("test.id".into()),
+            scheme: TypeScheme {
+                vars: vec![base_var],
+                body: CoreType::fun(CoreType::Var(base_var), CoreType::Var(base_var)),
+            },
+            body: identity(1, CoreType::Var(base_var)),
+            deps: vec![],
+            span: span(),
+        }],
+    };
+    verify(&base).unwrap();
+
+    let delta_var = TyVarId(9);
+    let delta = CoreDef {
+        id: DefId("test.id".into()),
+        scheme: TypeScheme {
+            vars: vec![delta_var],
+            body: CoreType::fun(CoreType::Var(delta_var), CoreType::Var(delta_var)),
+        },
+        body: identity(2, CoreType::Var(delta_var)),
+        deps: vec![],
+        span: Span::new(2, 30, 60),
+    };
+    verify_delta(&base, std::slice::from_ref(&delta)).unwrap();
+    verify(&merged(&base, &[delta])).expect("full verifier must agree with the delta path");
+}
+
+#[test]
+fn verify_delta_rejects_positional_quantifier_reordering() {
+    // `Global.ty_args` zips positionally with `scheme.vars`, so swapping the
+    // binder list changes the instantiated type: `forall [0, 1]. 0 -> 1 -> 0`
+    // is not interchangeable with `forall [1, 0]. 0 -> 1 -> 0`.
+    let scheme = |vars: [TyVarId; 2]| TypeScheme {
+        vars: vars.to_vec(),
+        body: CoreType::fun(
+            CoreType::Var(TyVarId(0)),
+            CoreType::fun(CoreType::Var(TyVarId(1)), CoreType::Var(TyVarId(0))),
+        ),
+    };
+    let body = |span: Span| CoreExpr::Lam {
+        param: LocalId(0),
+        param_ty: CoreType::Var(TyVarId(0)),
+        body: Box::new(CoreExpr::Lam {
+            param: LocalId(1),
+            param_ty: CoreType::Var(TyVarId(1)),
+            body: Box::new(CoreExpr::Local {
+                id: LocalId(0),
+                ty_args: vec![],
+                span,
+            }),
+            span,
+        }),
+        span,
+    };
+    let base = CoreProgram {
+        types: prims::prelude_types(),
+        defs: vec![CoreDef {
+            id: DefId("test.reorder".into()),
+            scheme: scheme([TyVarId(0), TyVarId(1)]),
+            body: body(span()),
+            deps: vec![],
+            span: span(),
+        }],
+    };
+    verify(&base).unwrap();
+
+    let def_span = Span::new(9, 5, 45);
+    let delta = CoreDef {
+        id: DefId("test.reorder".into()),
+        scheme: scheme([TyVarId(1), TyVarId(0)]),
+        body: body(def_span),
+        deps: vec![],
+        span: def_span,
+    };
+    let err = verify_delta(&base, std::slice::from_ref(&delta)).unwrap_err();
+    assert_eq!(err.span, def_span);
+    assert!(
+        err.message.contains("delta definition scheme mismatch"),
+        "{}",
+        err.message
+    );
+}
+
+#[test]
+fn verify_delta_accepts_mutually_recursive_scc_replacement() {
+    let fun_ty = CoreType::fun(int(), int());
+    let f = DefId("test.f".into());
+    let g = DefId("test.g".into());
+    let mutual = |self_id: &DefId, target: &DefId, param: u32, span: Span| CoreDef {
+        id: self_id.clone(),
+        scheme: TypeScheme::mono(fun_ty.clone()),
+        body: CoreExpr::Lam {
+            param: LocalId(param),
+            param_ty: int(),
+            body: Box::new(CoreExpr::App {
+                func: Box::new(global(&target.0, span)),
+                arg: Box::new(CoreExpr::Local {
+                    id: LocalId(param),
+                    ty_args: vec![],
+                    span,
+                }),
+                span,
+            }),
+            span,
+        },
+        deps: vec![DepRef::Def {
+            id: target.clone(),
+            expected_scheme: TypeScheme::mono(fun_ty.clone()),
+        }],
+        span,
+    };
+    let base = CoreProgram {
+        types: prims::prelude_types(),
+        defs: vec![
+            mutual(&f, &g, 0, span()),
+            mutual(&g, &f, 1, span()),
+        ],
+    };
+    verify(&base).unwrap();
+
+    let delta = [
+        mutual(&f, &g, 5, Span::new(3, 1, 20)),
+        mutual(&g, &f, 6, Span::new(3, 30, 50)),
+    ];
+    verify_delta(&base, &delta).unwrap();
+    verify(&merged(&base, &delta)).expect("full verifier must agree with the delta path");
+}
+
+#[test]
+fn verify_delta_accepts_fresh_unit_to_bool_def() {
+    let base = empty_base();
+    verify(&base).unwrap();
+    let test_def = CoreDef {
+        id: DefId("test.$test.ready".into()),
+        scheme: TypeScheme::mono(CoreType::fun(
+            CoreType::Prim(PrimType::Unit),
+            CoreType::Prim(PrimType::Bool),
+        )),
+        body: CoreExpr::Lam {
+            param: LocalId(0),
+            param_ty: CoreType::Prim(PrimType::Unit),
+            body: Box::new(CoreExpr::Lit {
+                val: Literal::Bool(true),
+                span: Span::new(4, 5, 9),
+            }),
+            span: Span::new(4, 1, 40),
+        },
+        deps: vec![],
+        span: Span::new(4, 1, 40),
+    };
+    verify_delta(&base, std::slice::from_ref(&test_def)).unwrap();
+    verify(&merged(&base, &[test_def])).expect("full verifier must agree with the delta path");
+}
+
+#[test]
+fn verify_delta_rejects_scheme_mismatch_against_base() {
+    let base = CoreProgram {
+        types: prims::prelude_types(),
+        defs: vec![CoreDef {
+            id: DefId("test.x".into()),
+            scheme: mono_int(),
+            body: lit(1),
+            deps: vec![],
+            span: span(),
+        }],
+    };
+    verify(&base).unwrap();
+    let def_span = Span::new(5, 10, 20);
+    let delta = CoreDef {
+        id: DefId("test.x".into()),
+        scheme: TypeScheme::mono(CoreType::Prim(PrimType::Bool)),
+        body: CoreExpr::Lit {
+            val: Literal::Bool(true),
+            span: def_span,
+        },
+        deps: vec![],
+        span: def_span,
+    };
+    let err = verify_delta(&base, std::slice::from_ref(&delta)).unwrap_err();
+    assert!(
+        err.message.contains("delta definition scheme mismatch"),
+        "{}",
+        err.message
+    );
+    assert_eq!(err.span, def_span);
+}
+
+#[test]
+fn verify_delta_rejects_unused_global_and_type_deps() {
+    let base = CoreProgram {
+        types: prims::prelude_types(),
+        defs: vec![CoreDef {
+            id: DefId("test.x".into()),
+            scheme: mono_int(),
+            body: lit(1),
+            deps: vec![],
+            span: span(),
+        }],
+    };
+    let global_span = Span::new(6, 1, 10);
+    let unused_global = CoreDef {
+        id: DefId("test.y".into()),
+        scheme: mono_int(),
+        body: lit(2),
+        deps: vec![DepRef::Def {
+            id: DefId("test.x".into()),
+            expected_scheme: mono_int(),
+        }],
+        span: global_span,
+    };
+    let err = verify_delta(&base, std::slice::from_ref(&unused_global)).unwrap_err();
+    assert!(
+        err.message.contains("unused Core global dependency"),
+        "{}",
+        err.message
+    );
+    assert_eq!(err.span, global_span);
+
+    let type_span = Span::new(6, 20, 30);
+    let unused_type = CoreDef {
+        id: DefId("test.z".into()),
+        scheme: mono_int(),
+        body: lit(3),
+        deps: vec![DepRef::Type { id: prims::OPTION }],
+        span: type_span,
+    };
+    let err = verify_delta(&base, std::slice::from_ref(&unused_type)).unwrap_err();
+    assert!(
+        err.message.contains("unused Core type dependency"),
+        "{}",
+        err.message
+    );
+    assert_eq!(err.span, type_span);
+}
+
+#[test]
+fn verify_delta_rejects_undeclared_global_and_type_deps() {
+    let base = CoreProgram {
+        types: prims::prelude_types(),
+        defs: vec![CoreDef {
+            id: DefId("test.x".into()),
+            scheme: mono_int(),
+            body: lit(1),
+            deps: vec![],
+            span: span(),
+        }],
+    };
+    let reference_span = Span::new(7, 10, 20);
+    let undeclared_global = CoreDef {
+        id: DefId("test.y".into()),
+        scheme: mono_int(),
+        body: global("test.x", reference_span),
+        deps: vec![],
+        span: Span::new(7, 1, 30),
+    };
+    let err = verify_delta(&base, std::slice::from_ref(&undeclared_global)).unwrap_err();
+    assert!(
+        err.message.contains("undeclared Core global dependency"),
+        "{}",
+        err.message
+    );
+    assert_eq!(err.span, reference_span);
+
+    let def_span = Span::new(7, 40, 60);
+    let undeclared_type = CoreDef {
+        id: DefId("test.z".into()),
+        scheme: TypeScheme::mono(CoreType::Adt(prims::OPTION, vec![int()])),
+        body: lit(0),
+        deps: vec![],
+        span: def_span,
+    };
+    let err = verify_delta(&base, std::slice::from_ref(&undeclared_type)).unwrap_err();
+    assert!(
+        err.message.contains("undeclared Core type dependency"),
+        "{}",
+        err.message
+    );
+    assert_eq!(err.span, def_span);
+}
+
+#[test]
+fn verify_delta_rejects_escaping_and_unbound_type_vars() {
+    let base = empty_base();
+    let var = TyVarId(21);
+    let escape_span = Span::new(8, 50, 60);
+    let escaping = CoreDef {
+        id: DefId("test.escape".into()),
+        scheme: mono_int(),
+        body: CoreExpr::Let {
+            id: LocalId(1),
+            ty_params: vec![var],
+            val_ty: CoreType::vec(CoreType::Var(var)),
+            rhs: Box::new(CoreExpr::VecLit {
+                elem_ty: CoreType::Var(var),
+                elems: vec![],
+                span: Span::new(8, 1, 5),
+            }),
+            body: Box::new(CoreExpr::Let {
+                id: LocalId(2),
+                ty_params: vec![],
+                val_ty: int(),
+                rhs: Box::new(CoreExpr::Local {
+                    id: LocalId(1),
+                    ty_args: vec![CoreType::Var(var)],
+                    span: escape_span,
+                }),
+                body: Box::new(lit(0)),
+                span: span(),
+            }),
+            span: span(),
+        },
+        deps: vec![],
+        span: Span::new(8, 1, 80),
+    };
+    let err = verify_delta(&base, std::slice::from_ref(&escaping)).unwrap_err();
+    assert!(
+        err.message
+            .contains("Core Let type parameter escapes its scope"),
+        "{}",
+        err.message
+    );
+    assert_eq!(err.span, escape_span);
+
+    let unbound_span = Span::new(8, 90, 100);
+    let unbound = CoreDef {
+        id: DefId("test.unbound".into()),
+        scheme: mono_int(),
+        body: CoreExpr::VecLit {
+            elem_ty: CoreType::Var(TyVarId(5)),
+            elems: vec![],
+            span: unbound_span,
+        },
+        deps: vec![],
+        span: Span::new(8, 85, 110),
+    };
+    let err = verify_delta(&base, std::slice::from_ref(&unbound)).unwrap_err();
+    assert!(
+        err.message.contains("unbound Core type variable"),
+        "{}",
+        err.message
+    );
+    assert_eq!(err.span, unbound_span);
+}
+
+#[test]
+fn verify_delta_rejects_non_lam_letrec() {
+    let letrec_span = Span::new(9, 10, 40);
+    let def = CoreDef {
+        id: DefId("test.letrec".into()),
+        scheme: mono_int(),
+        body: CoreExpr::LetRec {
+            ty_params: vec![],
+            bindings: vec![CoreRecBinding {
+                id: LocalId(0),
+                ty: CoreType::fun(int(), int()),
+                rhs: CoreExpr::App {
+                    func: Box::new(CoreExpr::Prim {
+                        op: PrimOp("+".into()),
+                        ty_args: vec![],
+                        span: span(),
+                    }),
+                    arg: Box::new(lit(1)),
+                    span: span(),
+                },
+            }],
+            body: Box::new(lit(0)),
+            span: letrec_span,
+        },
+        deps: vec![],
+        span: Span::new(9, 1, 50),
+    };
+    let err = verify_delta(&empty_base(), std::slice::from_ref(&def)).unwrap_err();
+    assert!(
+        err.message
+            .contains("Core LetRec requires a function type and syntactic Lam RHS"),
+        "{}",
+        err.message
+    );
+    assert_eq!(err.span, letrec_span);
+}
+
+#[test]
+fn verify_delta_rejects_non_function_cycles_inside_delta() {
+    let a = DefId("test.a".into());
+    let b = DefId("test.b".into());
+    let a_span = Span::new(10, 1, 10);
+    let b_span = Span::new(10, 20, 30);
+    let cycle_def = |self_id: &DefId, target: &DefId, span: Span| CoreDef {
+        id: self_id.clone(),
+        scheme: mono_int(),
+        body: global(&target.0, span),
+        deps: vec![DepRef::Def {
+            id: target.clone(),
+            expected_scheme: mono_int(),
+        }],
+        span,
+    };
+    let pair = [cycle_def(&a, &b, a_span), cycle_def(&b, &a, b_span)];
+    let err = verify_delta(&empty_base(), &pair).unwrap_err();
+    assert!(
+        err.message
+            .contains("cyclic Core top-level definition must be a Lam"),
+        "{}",
+        err.message
+    );
+    assert_eq!(err.span, a_span);
+
+    let c = DefId("test.c".into());
+    let c_span = Span::new(10, 40, 50);
+    let self_cycle = [cycle_def(&c, &c, c_span)];
+    let err = verify_delta(&empty_base(), &self_cycle).unwrap_err();
+    assert!(
+        err.message
+            .contains("cyclic Core top-level definition must be a Lam"),
+        "{}",
+        err.message
+    );
+    assert_eq!(err.span, c_span);
+}
+
+#[test]
+fn verify_delta_rejects_cycle_reaching_through_base() {
+    // base: f = \x. x, g = f 3. g (non-Lam) depends on f; f is a free constant
+    // function. Replacing f with \x. g closes f -> g -> f: a non-function cycle
+    // that the delta-local graph alone cannot see.
+    let fun_ty = CoreType::fun(int(), int());
+    let f = DefId("test.f".into());
+    let g = DefId("test.g".into());
+    let base = CoreProgram {
+        types: prims::prelude_types(),
+        defs: vec![
+            CoreDef {
+                id: f.clone(),
+                scheme: TypeScheme::mono(fun_ty.clone()),
+                body: identity(0, int()),
+                deps: vec![],
+                span: span(),
+            },
+            CoreDef {
+                id: g.clone(),
+                scheme: mono_int(),
+                body: CoreExpr::App {
+                    func: Box::new(global("test.f", span())),
+                    arg: Box::new(lit(3)),
+                    span: span(),
+                },
+                deps: vec![DepRef::Def {
+                    id: f.clone(),
+                    expected_scheme: TypeScheme::mono(fun_ty.clone()),
+                }],
+                span: span(),
+            },
+        ],
+    };
+    verify(&base).unwrap();
+
+    let edit_span = Span::new(11, 1, 40);
+    let replacement = CoreDef {
+        id: f.clone(),
+        scheme: TypeScheme::mono(fun_ty.clone()),
+        body: CoreExpr::Lam {
+            param: LocalId(0),
+            param_ty: int(),
+            body: Box::new(global("test.g", Span::new(11, 10, 20))),
+            span: edit_span,
+        },
+        deps: vec![DepRef::Def {
+            id: g,
+            expected_scheme: mono_int(),
+        }],
+        span: edit_span,
+    };
+    let err = verify_delta(&base, std::slice::from_ref(&replacement)).unwrap_err();
+    assert!(
+        err.message
+            .contains("cyclic Core top-level definition must be a Lam"),
+        "{}",
+        err.message
+    );
+    assert_eq!(err.span, edit_span);
+}
+
+#[test]
+fn verify_delta_rejects_duplicate_def_id() {
+    let first_span = Span::new(12, 1, 10);
+    let duplicate_span = Span::new(12, 20, 30);
+    let first = CoreDef {
+        id: DefId("test.dup".into()),
+        scheme: mono_int(),
+        body: lit(1),
+        deps: vec![],
+        span: first_span,
+    };
+    let duplicate = CoreDef {
+        id: DefId("test.dup".into()),
+        scheme: mono_int(),
+        body: lit(2),
+        deps: vec![],
+        span: duplicate_span,
+    };
+    let err = verify_delta(&empty_base(), &[first, duplicate]).unwrap_err();
+    assert!(
+        err.message.contains("duplicate Core DefId"),
+        "{}",
+        err.message
+    );
+    assert_eq!(err.span, duplicate_span);
+}
+
+#[test]
+fn verify_delta_rejects_wrong_expected_scheme() {
+    let base = CoreProgram {
+        types: prims::prelude_types(),
+        defs: vec![CoreDef {
+            id: DefId("test.x".into()),
+            scheme: mono_int(),
+            body: lit(1),
+            deps: vec![],
+            span: span(),
+        }],
+    };
+    let def_span = Span::new(13, 1, 20);
+    let bad = CoreDef {
+        id: DefId("test.y".into()),
+        scheme: mono_int(),
+        body: global("test.x", Span::new(13, 5, 15)),
+        deps: vec![DepRef::Def {
+            id: DefId("test.x".into()),
+            expected_scheme: TypeScheme::mono(CoreType::Prim(PrimType::Bool)),
+        }],
+        span: def_span,
+    };
+    let err = verify_delta(&base, std::slice::from_ref(&bad)).unwrap_err();
+    assert!(
+        err.message
+            .contains("mismatched or duplicate global dependency"),
+        "{}",
+        err.message
+    );
+    assert_eq!(err.span, def_span);
+}
+
+#[test]
+fn verify_delta_rejects_excessive_nesting_depth() {
+    let mut deep = int();
+    for _ in 0..(MAX_CORE_DEPTH + 8) {
+        deep = CoreType::vec(deep);
+    }
+    let def_span = Span::new(14, 1, 20);
+    let mut def = CoreDef {
+        id: DefId("test.deep".into()),
+        scheme: TypeScheme::mono(deep),
+        body: lit(0),
+        deps: vec![],
+        span: def_span,
+    };
+    let err = verify_delta(&empty_base(), std::slice::from_ref(&def)).unwrap_err();
+    assert!(
+        err.message.contains("Core nesting depth limit exceeded"),
+        "{}",
+        err.message
+    );
+    assert_eq!(err.span, def_span);
+    // Tear the hostile type down iteratively so the test harness never recurses.
+    let mut deep = std::mem::replace(&mut def.scheme.body, int());
+    while let CoreType::Vec(inner) = deep {
+        deep = *inner;
+    }
 }

@@ -717,6 +717,212 @@ pub fn verify_def(base: &CoreProgram, def: &CoreDef) -> Result<()> {
     Ok(())
 }
 
+/// Alpha-normalize a scheme by renumbering its bound type variables in exact
+/// binder-list order: `scheme.vars[i]` maps to `TyVarId(i)`. Quantifier order is
+/// observable because `CoreExpr::Global` zips `ty_args` positionally with
+/// `scheme.vars`, so `forall [0, 1]. 0 -> 1 -> 0` and `forall [1, 0]. 0 -> 1 -> 0`
+/// instantiate differently and must not compare equal. Uniform renaming that
+/// preserves binder order (e.g. `[0, 1]` to `[10, 20]`) still normalizes the same.
+///
+/// Returns `None` when `vars` repeats a binder, since no unambiguous positional
+/// mapping exists; such a scheme is malformed and never alpha-equal to anything.
+fn alpha_normalize_scheme(scheme: &TypeScheme) -> Option<TypeScheme> {
+    fn walk(ty: &CoreType, names: &BTreeMap<TyVarId, TyVarId>) -> CoreType {
+        match ty {
+            CoreType::Var(id) => CoreType::Var(*names.get(id).unwrap_or(id)),
+            CoreType::Vec(t) => CoreType::Vec(Box::new(walk(t, names))),
+            CoreType::IntMap(t) => CoreType::IntMap(Box::new(walk(t, names))),
+            CoreType::StrMap(t) => CoreType::StrMap(Box::new(walk(t, names))),
+            CoreType::Adt(id, args) => {
+                CoreType::Adt(*id, args.iter().map(|t| walk(t, names)).collect())
+            }
+            CoreType::Fun(a, b) => CoreType::fun(walk(a, names), walk(b, names)),
+            _ => ty.clone(),
+        }
+    }
+    let mut names = BTreeMap::new();
+    for (index, var) in scheme.vars.iter().enumerate() {
+        if names.insert(*var, TyVarId(index as u32)).is_some() {
+            return None;
+        }
+    }
+    Some(TypeScheme {
+        vars: (0..scheme.vars.len() as u32).map(TyVarId).collect(),
+        body: walk(&scheme.body, &names),
+    })
+}
+
+/// Alpha-equivalence: bound `TyVarId`s may be uniformly renamed, but quantifier
+/// order, the number of quantifiers, and the nominal structure of the body must
+/// match.
+fn schemes_alpha_equal(a: &TypeScheme, b: &TypeScheme) -> bool {
+    match (alpha_normalize_scheme(a), alpha_normalize_scheme(b)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Reject any non-function cycle introduced by the delta, including a cycle that
+/// closes through an unchanged `base` definition. Every newly introduced cycle
+/// contains a delta definition, so it lies entirely inside the delta's forward
+/// dependency closure. Only SCCs that contain a non-`Lam` definition are invalid;
+/// pre-existing all-`Lam` recursion in `base` stays admissible.
+fn check_delta_cycles(
+    defs: &BTreeMap<DefId, &CoreDef>,
+    delta_ids: &BTreeSet<DefId>,
+    delta: &[CoreDef],
+) -> Result<()> {
+    let mut reachable: BTreeSet<DefId> = BTreeSet::new();
+    let mut pending: Vec<&DefId> = delta_ids.iter().collect();
+    while let Some(id) = pending.pop() {
+        if !reachable.insert(id.clone()) {
+            continue;
+        }
+        if let Some(def) = defs.get(id) {
+            for dep in &def.deps {
+                if let DepRef::Def { id, .. } = dep {
+                    if defs.contains_key(id) && !reachable.contains(id) {
+                        pending.push(id);
+                    }
+                }
+            }
+        }
+    }
+    let nodes: Vec<DefId> = reachable.into_iter().collect();
+    let index: BTreeMap<DefId, usize> = nodes
+        .iter()
+        .enumerate()
+        .map(|(i, id)| (id.clone(), i))
+        .collect();
+    let mut edges: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
+    let mut reverse: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
+    for (i, id) in nodes.iter().enumerate() {
+        let def = defs[id];
+        for dep in &def.deps {
+            if let DepRef::Def { id: target, .. } = dep {
+                if let Some(&j) = index.get(target) {
+                    edges[i].push(j);
+                    reverse[j].push(i);
+                }
+            }
+        }
+    }
+    // Iterative Kosaraju: deep dependency chains must not consume the host stack.
+    let mut seen = vec![false; nodes.len()];
+    let mut order = Vec::with_capacity(nodes.len());
+    for start in 0..nodes.len() {
+        let mut pending = vec![(start, false)];
+        while let Some((node, finished)) = pending.pop() {
+            if finished {
+                order.push(node);
+            } else if !seen[node] {
+                seen[node] = true;
+                pending.push((node, true));
+                pending.extend(edges[node].iter().map(|&next| (next, false)));
+            }
+        }
+    }
+    seen.fill(false);
+    for &start in order.iter().rev() {
+        if seen[start] {
+            continue;
+        }
+        let mut pending = vec![start];
+        let mut component = Vec::new();
+        while let Some(node) = pending.pop() {
+            if !seen[node] {
+                seen[node] = true;
+                component.push(node);
+                pending.extend(&reverse[node]);
+            }
+        }
+        let cyclic = component.len() > 1 || edges[start].contains(&start);
+        if !cyclic {
+            continue;
+        }
+        let has_non_lambda = component.iter().any(|&node| {
+            let def = defs[&nodes[node]];
+            !matches!(def.body, CoreExpr::Lam { .. })
+        });
+        if !has_non_lambda {
+            continue;
+        }
+        // Attribute the failure to the edited definition in this component so
+        // callers get a delta span rather than an untouched base span. Prefer a
+        // non-`Lam` delta member, then any delta member.
+        let members: BTreeSet<usize> = component.iter().copied().collect();
+        let edited: Vec<&CoreDef> = delta
+            .iter()
+            .filter(|def| index.get(&def.id).is_some_and(|i| members.contains(i)))
+            .collect();
+        let span = edited
+            .iter()
+            .find(|def| !matches!(def.body, CoreExpr::Lam { .. }))
+            .or_else(|| edited.first())
+            .map(|def| def.span)
+            .unwrap_or_else(|| {
+                let node = component
+                    .iter()
+                    .copied()
+                    .find(|&node| !matches!(defs[&nodes[node]].body, CoreExpr::Lam { .. }))
+                    .expect("a non-lambda member exists");
+                defs[&nodes[node]].span
+            });
+        return error(span, "cyclic Core top-level definition must be a Lam");
+    }
+    Ok(())
+}
+
+/// Verify a delta of replacement and/or fresh definitions against an
+/// already-verified base program.
+///
+/// This is equivalent to `verify(base ∪ delta)`, where a delta definition with
+/// an existing `DefId` replaces the base definition, while avoiding re-checking
+/// the trusted base. `base` must have already passed [`verify`]. Checks are
+/// purely syntax-directed: no unification, generalization, or pattern-matrix
+/// compilation runs here.
+pub fn verify_delta<'a>(base: &'a CoreProgram, delta: &'a [CoreDef]) -> Result<()> {
+    if delta.is_empty() {
+        return Ok(());
+    }
+    for def in delta {
+        check_def_depth(def)?;
+    }
+    let mut delta_ids = BTreeSet::new();
+    for def in delta {
+        if !delta_ids.insert(def.id.clone()) {
+            return error(def.span, "duplicate Core DefId");
+        }
+    }
+    // Base definitions are trusted, but a replacement may not silently change a
+    // scheme: alpha-renamed binders are fine, any observable change is not.
+    let mut defs: BTreeMap<DefId, &'a CoreDef> =
+        base.defs.iter().map(|d| (d.id.clone(), d)).collect();
+    for def in delta {
+        if let Some(original) = defs.get(&def.id) {
+            if !schemes_alpha_equal(&def.scheme, &original.scheme) {
+                return error(def.span, "delta definition scheme mismatch");
+            }
+        }
+    }
+    for def in delta {
+        defs.insert(def.id.clone(), def);
+    }
+    let mut checker = Checker {
+        types: base.types.iter().map(|d| (d.id, d)).collect(),
+        defs,
+        type_deps: BTreeSet::new(),
+        def_deps: BTreeSet::new(),
+        check_deps: false,
+        used_types: RefCell::new(BTreeSet::new()),
+        used_defs: RefCell::new(BTreeSet::new()),
+    };
+    for def in delta {
+        verify_single_def(&mut checker, def)?;
+    }
+    check_delta_cycles(&checker.defs, &delta_ids, delta)
+}
+
 /// Verify all declarations and bodies before bytecode compilation. Input may be hostile or buggy Core.
 pub fn verify(program: &CoreProgram) -> Result<()> {
     check_program_depth(program)?;
