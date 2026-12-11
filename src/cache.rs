@@ -16,6 +16,8 @@ use std::{
 pub const CACHE_SCHEMA_VERSION: u64 = 1;
 // Canonical core-program interchange currently uses (version 1).
 pub const CORE_IR_VERSION: u64 = 1;
+// Static module elaboration and applicative instance ownership semantics.
+pub const MODULE_LANGUAGE_VERSION: u64 = 3;
 
 pub fn cache_dir(disabled: bool) -> Option<PathBuf> {
     let nonempty = |name| env::var_os(name).filter(|value| !value.is_empty());
@@ -51,6 +53,7 @@ pub fn content_key(namespace: &str, sources: &[(String, String)]) -> String {
         feed(hash, &[domain as u8]);
         feed(hash, &CACHE_SCHEMA_VERSION.to_le_bytes());
         feed(hash, &CORE_IR_VERSION.to_le_bytes());
+        feed(hash, &MODULE_LANGUAGE_VERSION.to_le_bytes());
         feed(hash, namespace.as_bytes());
         for (path, content) in &sources {
             feed(hash, path.as_bytes());

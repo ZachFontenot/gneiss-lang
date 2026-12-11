@@ -1,0 +1,530 @@
+(module gneiss.compiler.module_dependencies)
+(import gneiss.compiler.ast as ast)
+(import gneiss.span as span)
+(import gneiss.str as str)
+(import gneiss.vec as vec)
+(import gneiss.list as list)
+(export reference-cache references cached-references struct-item-span top-name)
+
+(define (top-name declaration)
+  (match declaration
+    [(ast.TopSig name _ _) name]
+    [(ast.TopStruct item) (ast.struct-def-name item)]
+    [(ast.TopFunctor name _ _ _ _) name]))
+
+; One work-stack traversal collects module references in lexical occurrence order.
+; Value and type binders cannot shadow a qualified module path.
+(define-type ReferenceWork
+  (ReferenceName String span.Span Bool)
+  (ReferenceType ast.Type)
+  (ReferenceExpr ast.Expr)
+  (ReferencePattern ast.Pattern)
+  (ReferenceBody ast.Body)
+  (ReferenceDefinition ast.Definition)
+  (ReferenceSignature ast.SigExpr)
+  (ReferenceSigItem ast.SigItem)
+  (ReferenceStruct ast.StructDef)
+  (ReferenceStructItem ast.StructItem)
+  (ReferenceTypeDecl ast.TypeDecl))
+(define (push-work constructor values rest)
+  (vec-fold
+    (fn [rest value] (list.Cons (constructor value) rest))
+    rest
+    (vec.rev values)))
+(define (optional-type annotation rest)
+  (match annotation
+    [None rest]
+    [(Some value) (list.Cons (ReferenceType value) rest)]))
+(define (reference-work declaration)
+  (match declaration
+    [(ast.TopSig _ items _) (push-work ReferenceSigItem items list.Nil)]
+    [(ast.TopStruct structure) (list.Cons (ReferenceStruct structure) list.Nil)]
+    [(ast.TopFunctor name parameters annotation items location)
+      (vec-fold
+        (fn [work parameter]
+          (list.Cons
+            (ReferenceSignature (ast.functor-param-signature parameter))
+            work))
+        (list.Cons
+          (ReferenceStruct
+            (ast.StructDef name annotation (ast.StructBody items) location))
+          list.Nil)
+        (vec.rev parameters))]))
+(define (references-work-mode descend initial)
+  (define (loop work out)
+    (match work
+      [list.Nil (vec.builder-finish out)]
+      [(list.Cons job rest)
+        (match job
+          [(ReferenceName name location bare)
+            (let [parts (str.split "." name)]
+              (loop
+                rest
+                (if (or bare (int> (vec-len parts) 1))
+                  (vec.builder-push (Pair (vec-get 0 parts) location) out)
+                  out)))]
+          [(ReferenceType node)
+            (match (ast.type-kind node)
+              [(ast.TypeName name)
+                (loop
+                  (list.Cons
+                    (ReferenceName name (ast.type-span node) false)
+                    rest)
+                  out)]
+              [(ast.TypeApp a b)
+                (loop
+                  (list.Cons
+                    (ReferenceType a)
+                    (list.Cons (ReferenceType b) rest))
+                  out)]
+              [(ast.TypeFun a b)
+                (loop
+                  (list.Cons
+                    (ReferenceType a)
+                    (list.Cons (ReferenceType b) rest))
+                  out)])]
+          [(ReferenceDefinition node)
+            (loop
+              (optional-type
+                (ast.definition-annotation node)
+                (list.Cons (ReferenceExpr (ast.definition-value node)) rest))
+              out)]
+          [(ReferenceBody node)
+            (loop
+              (push-work
+                ReferenceDefinition
+                (ast.body-defs node)
+                (push-work ReferenceExpr (ast.body-exprs node) rest))
+              out)]
+          [(ReferencePattern node)
+            (match (ast.pattern-kind node)
+              [(ast.PatBind _ annotation)
+                (loop (optional-type annotation rest) out)]
+              [(ast.PatCtor name args)
+                (loop
+                  (list.Cons
+                    (ReferenceName name (ast.pattern-span node) false)
+                    (push-work ReferencePattern args rest))
+                  out)]
+              [(ast.PatOr patterns)
+                (loop (push-work ReferencePattern patterns rest) out)]
+              [_ (loop rest out)])]
+          [(ReferenceExpr node)
+            (match (ast.expr-kind node)
+              [(ast.ExprOrigin _ inner)
+                (loop (list.Cons (ReferenceExpr inner) rest) out)]
+              [(ast.ExprLit _) (loop rest out)]
+              [(ast.ExprVar name)
+                (loop
+                  (list.Cons
+                    (ReferenceName name (ast.expr-span node) false)
+                    rest)
+                  out)]
+              [(ast.ExprVec values)
+                (loop (push-work ReferenceExpr values rest) out)]
+              [(ast.ExprPipeline values)
+                (loop (push-work ReferenceExpr values rest) out)]
+              [(ast.ExprApp a b)
+                (loop
+                  (list.Cons
+                    (ReferenceExpr a)
+                    (list.Cons (ReferenceExpr b) rest))
+                  out)]
+              [(ast.ExprIf a b c)
+                (loop
+                  (list.Cons
+                    (ReferenceExpr a)
+                    (list.Cons
+                      (ReferenceExpr b)
+                      (list.Cons (ReferenceExpr c) rest)))
+                  out)]
+              [(ast.ExprAscribe value annotation)
+                (loop
+                  (list.Cons
+                    (ReferenceExpr value)
+                    (list.Cons (ReferenceType annotation) rest))
+                  out)]
+              [(ast.ExprFn parameters body)
+                (loop
+                  (vec-fold
+                    (fn [rest parameter]
+                      (optional-type
+                        (ast.param-annotation parameter)
+                        (match (ast.param-pattern parameter)
+                          [None rest]
+                          [(Some pattern)
+                            (list.Cons (ReferencePattern pattern) rest)])))
+                    (list.Cons (ReferenceBody body) rest)
+                    (vec.rev parameters))
+                  out)]
+              [(ast.ExprMatchFn clauses)
+                (loop
+                  (vec-fold
+                    (fn [rest clause]
+                      (push-work
+                        ReferencePattern
+                        (ast.fn-clause-patterns clause)
+                        (match (ast.fn-clause-guard clause)
+                          [None
+                            (list.Cons
+                              (ReferenceBody (ast.fn-clause-body clause))
+                              rest)]
+                          [(Some guard)
+                            (list.Cons
+                              (ReferenceExpr guard)
+                              (list.Cons
+                                (ReferenceBody (ast.fn-clause-body clause))
+                                rest))])))
+                    rest
+                    (vec.rev clauses))
+                  out)]
+              [(ast.ExprMatch value clauses)
+                (loop
+                  (list.Cons
+                    (ReferenceExpr value)
+                    (vec-fold
+                      (fn [rest clause]
+                        (list.Cons
+                          (ReferencePattern (ast.clause-pattern clause))
+                          (match (ast.clause-guard clause)
+                            [None
+                              (list.Cons
+                                (ReferenceBody (ast.clause-body clause))
+                                rest)]
+                            [(Some guard)
+                              (list.Cons
+                                (ReferenceExpr guard)
+                                (list.Cons
+                                  (ReferenceBody (ast.clause-body clause))
+                                  rest))])))
+                      rest
+                      (vec.rev clauses)))
+                  out)]
+              [(ast.ExprLet bindings body)
+                (loop
+                  (vec-fold
+                    (fn [rest binding]
+                      (let [(Pair pattern value) binding]
+                        (list.Cons
+                          (ReferencePattern pattern)
+                          (list.Cons (ReferenceExpr value) rest))))
+                    (list.Cons (ReferenceBody body) rest)
+                    (vec.rev bindings))
+                  out)])]
+          [(ReferenceTypeDecl declaration)
+            (loop
+              (vec-fold
+                (fn [rest constructor]
+                  (push-work
+                    ReferenceType
+                    (ast.ctor-decl-fields constructor)
+                    rest))
+                rest
+                (vec.rev (ast.type-decl-ctors declaration)))
+              out)]
+          [(ReferenceSignature node)
+            (match (ast.sig-expr-kind node)
+              [(ast.SigPath name)
+                (loop
+                  (list.Cons
+                    (ReferenceName name (ast.sig-expr-span node) true)
+                    rest)
+                  out)]
+              [(ast.SigBody items)
+                (loop (push-work ReferenceSigItem items rest) out)]
+              [(ast.SigWhere base refinements)
+                (loop
+                  (list.Cons
+                    (ReferenceSignature base)
+                    (vec-fold
+                      (fn [rest refinement]
+                        (list.Cons
+                          (ReferenceType (ast.refinement-equation refinement))
+                          rest))
+                      rest
+                      (vec.rev refinements)))
+                  out)])]
+          [(ReferenceSigItem item)
+            (match item
+              [(ast.SigType component)
+                (loop
+                  (optional-type (ast.type-component-equation component) rest)
+                  out)]
+              [(ast.SigValue declaration)
+                (loop
+                  (list.Cons
+                    (ReferenceType (ast.value-decl-annotation declaration))
+                    rest)
+                  out)]
+              [(ast.SigStruct _ signature _)
+                (loop (list.Cons (ReferenceSignature signature) rest) out)])]
+          [(ReferenceStruct node)
+            (let [rest (match (ast.struct-def-rhs node)
+                         [(ast.StructBody items)
+                           (push-work ReferenceStructItem items rest)]
+                         [(ast.StructExpr expression)
+                           (match (ast.mod-expr-kind expression)
+                             [(ast.ModPath name)
+                               (list.Cons
+                                 (ReferenceName
+                                   name
+                                   (ast.mod-expr-span expression)
+                                   true)
+                                 rest)]
+                             [(ast.ModApply name arguments)
+                               (list.Cons
+                                 (ReferenceName
+                                   name
+                                   (ast.mod-expr-span expression)
+                                   true)
+                                 (vec-fold
+                                   (fn [rest argument]
+                                     (list.Cons
+                                       (ReferenceName
+                                         (ast.module-path-name argument)
+                                         (ast.module-path-span argument)
+                                         true)
+                                       rest))
+                                   rest
+                                   (vec.rev arguments)))])])]
+              (loop
+                (match (ast.struct-def-ascription node)
+                  [None rest]
+                  [(Some annotation)
+                    (list.Cons
+                      (ReferenceSignature (ast.ascription-signature annotation))
+                      rest)])
+                out))]
+          [(ReferenceStructItem item)
+            (match item
+              [(ast.StructType declaration)
+                (loop (list.Cons (ReferenceTypeDecl declaration) rest) out)]
+              [(ast.StructAlias component)
+                (loop
+                  (optional-type (ast.type-component-equation component) rest)
+                  out)]
+              [(ast.StructValueDecl declaration)
+                (loop
+                  (list.Cons
+                    (ReferenceType (ast.value-decl-annotation declaration))
+                    rest)
+                  out)]
+              [(ast.StructValue definition)
+                (loop (list.Cons (ReferenceDefinition definition) rest) out)]
+              [(ast.StructNested structure)
+                (loop
+                  (if descend
+                    (list.Cons (ReferenceStruct structure) rest)
+                    rest)
+                  out)])])]))
+  (loop initial vec.builder-empty))
+(define (references-work initial) (references-work-mode true initial))
+(define (references declaration) (references-work (reference-work declaration)))
+
+(define-type ReferenceCacheWork
+  (CacheTop ast.TopDecl)
+  (CacheDefinition ast.Definition)
+  (CacheStructure ast.StructDef (StrMap Int) (IntMap Int))
+  (CacheItem ast.StructItem (StrMap Int) (IntMap Int) Int))
+(define (struct-item-span item)
+  (match item
+    [(ast.StructType declaration) (ast.type-decl-span declaration)]
+    [(ast.StructAlias component) (ast.type-component-span component)]
+    [(ast.StructValueDecl declaration) (ast.value-decl-span declaration)]
+    [(ast.StructValue definition) (ast.definition-span definition)]
+    [(ast.StructNested structure) (ast.struct-def-span structure)]))
+(define (cached-references cache location)
+  (match (int-map-get (span.span-start location) cache)
+    [None []]
+    [(Some references) references]))
+; A reference belongs to the unit active at the scope declaring its module
+; prefix. Persistent scope maps send deep references directly to that unit;
+; no ancestor rescans or repeated child-summary propagation is needed.
+(define (reference-cache source)
+  (let [roots (vec-fold
+                (fn [table declaration]
+                  (str-map-insert (top-name declaration) -1 table))
+                str-map-empty
+                (ast.module-modules source))]
+    (define (record-reference lexical active cache reference)
+      (let [(Pair name location) reference]
+        (match (str-map-get name lexical)
+          [None cache]
+          [(Some scope)
+            (match (int-map-get scope active)
+              [None cache]
+              [(Some owner)
+                (int-map-insert
+                  owner
+                  (vec.builder-push
+                    reference
+                    (match (int-map-get owner cache)
+                      [None vec.builder-empty]
+                      [(Some output) output]))
+                  cache)])])))
+    (define (record-work lexical active cache work)
+      (vec-fold
+        (record-reference lexical active)
+        cache
+        (references-work-mode false work)))
+    (define (loop work cache)
+      (match work
+        [list.Nil
+          (vec-fold
+            (fn [table entry]
+              (let [(Pair key output) entry]
+                (int-map-insert key (vec.builder-finish output) table)))
+            int-map-empty
+            (int-map-entries cache))]
+        [(list.Cons job rest)
+          (match job
+            [(CacheTop declaration)
+              (let [active (int-map-insert
+                             -1
+                             (span.span-start (ast.top-decl-span declaration))
+                             int-map-empty)]
+                (match declaration
+                  [(ast.TopStruct structure)
+                    (loop
+                      (list.Cons (CacheStructure structure roots active) rest)
+                      cache)]
+                  [(ast.TopFunctor name parameters annotation items location)
+                    (let [lexical (vec-fold
+                                    (fn [table parameter]
+                                      (str-map-remove
+                                        (ast.functor-param-name parameter)
+                                        table))
+                                    roots
+                                    parameters)
+                          cache (record-work
+                                  lexical
+                                  active
+                                  cache
+                                  (vec-fold
+                                    (fn [work parameter]
+                                      (list.Cons
+                                        (ReferenceSignature
+                                          (ast.functor-param-signature
+                                            parameter))
+                                        work))
+                                    list.Nil
+                                    (vec.rev parameters)))]
+                      (loop
+                        (list.Cons
+                          (CacheStructure
+                            (ast.StructDef
+                              name
+                              annotation
+                              (ast.StructBody items)
+                              location)
+                            lexical
+                            active)
+                          rest)
+                        cache))]
+                  [_
+                    (loop
+                      rest
+                      (record-work
+                        roots
+                        active
+                        cache
+                        (reference-work declaration)))]))]
+            [(CacheDefinition definition)
+              (loop
+                rest
+                (record-work
+                  roots
+                  (int-map-insert
+                    -1
+                    (span.span-start (ast.definition-span definition))
+                    int-map-empty)
+                  cache
+                  (list.Cons (ReferenceDefinition definition) list.Nil)))]
+            [(CacheStructure structure lexical active)
+              (let [cache (match (ast.struct-def-ascription structure)
+                            [None cache]
+                            [(Some annotation)
+                              (record-work
+                                lexical
+                                active
+                                cache
+                                (list.Cons
+                                  (ReferenceSignature
+                                    (ast.ascription-signature annotation))
+                                  list.Nil))])]
+                (match (ast.struct-def-rhs structure)
+                  [(ast.StructExpr expression)
+                    (let [references (match (ast.mod-expr-kind expression)
+                                       [(ast.ModPath name)
+                                         (list.Cons
+                                           (ReferenceName
+                                             name
+                                             (ast.mod-expr-span expression)
+                                             true)
+                                           list.Nil)]
+                                       [(ast.ModApply name arguments)
+                                         (list.Cons
+                                           (ReferenceName
+                                             name
+                                             (ast.mod-expr-span expression)
+                                             true)
+                                           (vec-fold
+                                             (fn [work argument]
+                                               (list.Cons
+                                                 (ReferenceName
+                                                   (ast.module-path-name
+                                                     argument)
+                                                   (ast.module-path-span
+                                                     argument)
+                                                   true)
+                                                 work))
+                                             list.Nil
+                                             (vec.rev arguments)))])]
+                      (loop rest (record-work lexical active cache references)))]
+                  [(ast.StructBody items)
+                    (let [scope (span.span-start
+                                  (ast.struct-def-span structure))
+                          lexical (vec-fold
+                                    (fn [table item]
+                                      (match item
+                                        [(ast.StructNested nested)
+                                          (str-map-insert
+                                            (ast.struct-def-name nested)
+                                            scope
+                                            table)]
+                                        [_ table]))
+                                    lexical
+                                    items)]
+                      (loop
+                        (vec-fold
+                          (fn [rest item]
+                            (list.Cons
+                              (CacheItem item lexical active scope)
+                              rest))
+                          rest
+                          (vec.rev items))
+                        cache))]))]
+            [(CacheItem item lexical active scope)
+              (let [active (int-map-insert
+                             scope
+                             (span.span-start (struct-item-span item))
+                             active)]
+                (match item
+                  [(ast.StructNested structure)
+                    (loop
+                      (list.Cons (CacheStructure structure lexical active) rest)
+                      cache)]
+                  [_
+                    (loop
+                      rest
+                      (record-work
+                        lexical
+                        active
+                        cache
+                        (list.Cons (ReferenceStructItem item) list.Nil)))]))])]))
+    (loop
+      (push-work
+        CacheTop
+        (ast.module-modules source)
+        (push-work CacheDefinition (ast.module-defs source) list.Nil))
+      int-map-empty)))

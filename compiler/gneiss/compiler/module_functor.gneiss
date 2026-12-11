@@ -1,0 +1,331 @@
+(module gneiss.compiler.module_functor)
+(import gneiss.compiler.ast as ast)
+(import gneiss.compiler.module_sig as signatures)
+(import gneiss.result as result)
+(import gneiss.compiler.core as core)
+(import gneiss.compiler.module_dependencies as dependencies)
+(import gneiss.span as span)
+(import gneiss.vec as vec)
+(import gneiss.list as list)
+(import gneiss.str as str)
+(export
+  parameter-body
+  dependent-capabilities
+  protection-plan
+  rewrite-component
+  rewrite-table
+  rewrite-schema
+  rewrite-items
+  parameter-name?
+  validation-name?
+  validate-parameter-scopes)
+
+; Parameter witnesses live only in the checking program. Abstract components
+; are rigid nominal constructors, including their declared arities. An
+; unnameable witness prevents exhaustiveness from treating them as empty types.
+; Required
+; values carry schemes, not implementations; inference admits their annotations
+; directly and removes all checking declarations before Core publication.
+(define (parameter-name? name)
+  (str.starts-with? "@module-parameter/" name))
+(define (validation-name? name)
+  (or (parameter-name? name) (str.starts-with? "@module-template/" name)))
+(define (parameter-body items)
+  (vec.builder-finish
+    (vec-fold
+      (fn [output item]
+        (match item
+          [(ast.SigType component)
+            (vec.builder-push
+              (match (ast.type-component-equation component)
+                [(Some _) (ast.StructAlias component)]
+                [None
+                  (let [head (ast.type-component-head component)]
+                    (ast.StructType
+                      (ast.TypeDecl
+                        (ast.type-head-name head)
+                        (ast.type-head-params head)
+                        [(ast.CtorDecl
+                           (str-concat "@abstract/" (ast.type-head-name head))
+                           []
+                           (ast.type-component-span component))]
+                        None
+                        (ast.type-component-span component))))])
+              output)]
+          [(ast.SigValue declaration)
+            (vec.builder-push
+              (ast.StructValue
+                (ast.Definition
+                  (ast.value-decl-name declaration)
+                  None
+                  (ast.Expr
+                    (ast.ExprLit core.LitUnit)
+                    (ast.value-decl-span declaration))
+                  (ast.value-decl-span declaration)
+                  None))
+              (vec.builder-push (ast.StructValueDecl declaration) output))]
+          [(ast.SigStruct name signature location)
+            (match (ast.sig-expr-kind signature)
+              [(ast.SigBody children)
+                (vec.builder-push
+                  (ast.StructNested
+                    (ast.StructDef
+                      name
+                      None
+                      (ast.StructBody (parameter-body children))
+                      location))
+                  output)]
+              [_ (panic "functor parameter signature was not normalized")])]))
+      vec.builder-empty
+      items)))
+
+; Later parameter signatures may depend on earlier parameters only. Examine
+; each signature once using the dependency collector's occurrence spans.
+(define (validate-parameter-scopes parameters)
+  (let [pending (vec-fold
+                  (fn [names parameter]
+                    (str-map-insert
+                      (ast.functor-param-name parameter)
+                      true
+                      names))
+                  str-map-empty
+                  parameters)]
+    (define (loop index pending)
+      (if (int= index (vec-len parameters))
+        (Ok ())
+        (let [parameter (vec-get index parameters)
+              references (dependencies.references
+                           (ast.TopFunctor
+                             ""
+                             [parameter]
+                             None
+                             []
+                             (ast.functor-param-span parameter)))]
+          (define (check cursor)
+            (if (int= cursor (vec-len references))
+              (loop
+                (+ index 1)
+                (str-map-remove (ast.functor-param-name parameter) pending))
+              (let [(Pair name location) (vec-get cursor references)]
+                (match (str-map-get name pending)
+                  [None (check (+ cursor 1))]
+                  [(Some _)
+                    (Err
+                      (span.Diagnostic
+                        location
+                        "functor parameter signature cannot reference itself or a later parameter"))]))))
+          (check 0))))
+    (loop 0 pending)))
+
+; Propagate each inaccessible equation once over the reverse nominal-layout
+; graph. Distinct hidden capability sets remain distinct public views even when
+; their erased nominal owner is shared.
+(define (dependent-capabilities schemas)
+  (define (result-type annotation)
+    (match (ast.type-kind annotation)
+      [(ast.TypeFun _ result) (result-type result)]
+      [_ annotation]))
+  (define (head-name syntax)
+    (match (ast.type-kind syntax)
+      [(ast.TypeApp head _) (head-name head)]
+      [(ast.TypeName name) name]
+      [_ (panic "constructor result is not nominal")]))
+  (define (field-names annotation output)
+    (define (visit work names)
+      (match work
+        [list.Nil names]
+        [(list.Cons syntax rest)
+          (match (ast.type-kind syntax)
+            [(ast.TypeName name) (visit rest (str-map-insert name true names))]
+            [(ast.TypeApp left right)
+              (visit (list.Cons left (list.Cons right rest)) names)]
+            [(ast.TypeFun left right)
+              (visit (list.Cons left (list.Cons right rest)) names)])]))
+    (match (ast.type-kind annotation)
+      [(ast.TypeFun field result)
+        (field-names result (visit (list.Cons field list.Nil) output))]
+      [_ output]))
+  (let [(Pair edges seeds) (vec-fold
+                             (fn [state entry]
+                               (let [(Pair edges seeds) state
+                                     (Pair key (Pair target annotation)) entry]
+                                 (if (str= key target)
+                                   (let [result (head-name
+                                                  (result-type annotation))]
+                                     (vec-fold
+                                       (fn [state entry]
+                                         (let [(Pair edges seeds) state
+                                               (Pair name _) entry
+                                               previous (match (str-map-get
+                                                                 name
+                                                                 edges)
+                                                          [None list.Nil]
+                                                          [(Some values) values])]
+                                           (Pair
+                                             (str-map-insert
+                                               name
+                                               (list.Cons result previous)
+                                               edges)
+                                             (if (str.starts-with?
+                                                   "$opaque:"
+                                                   name)
+                                               (list.Cons
+                                                 (Pair result name)
+                                                 seeds)
+                                               seeds))))
+                                       state
+                                       (str-map-entries
+                                         (field-names annotation str-map-empty))))
+                                   state)))
+                             (Pair str-map-empty list.Nil)
+                             (str-map-entries schemas))]
+    (define (propagate work reached)
+      (match work
+        [list.Nil reached]
+        [(list.Cons (Pair target capability) rest)
+          (let [known (match (str-map-get target reached)
+                        [None str-map-empty]
+                        [(Some known) known])]
+            (match (str-map-get capability known)
+              [(Some _) (propagate rest reached)]
+              [None
+                (propagate
+                  (match (str-map-get target edges)
+                    [None rest]
+                    [(Some dependents)
+                      (list.foldl
+                        (fn [work dependent]
+                          (list.Cons (Pair dependent capability) work))
+                        rest
+                        dependents)])
+                  (str-map-insert
+                    target
+                    (str-map-insert capability true known)
+                    reached))]))]))
+    (propagate seeds str-map-empty)))
+
+(define (type-head-name syntax)
+  (match (ast.type-kind syntax)
+    [(ast.TypeName name) name]
+    [(ast.TypeApp head _) (type-head-name head)]
+    [_ ""]))
+(define (local-name name)
+  (define (loop index start)
+    (if (int= index (str-byte-len name))
+      (str-slice-bytes start index name)
+      (loop
+        (+ index 1)
+        (if (int= (str-byte-at index name) 46)
+          (+ index 1)
+          start))))
+  (loop 0 0))
+(define (applied-type name parameters location)
+  (vec-fold
+    (fn [result parameter]
+      (ast.Type
+        (ast.TypeApp result (ast.Type (ast.TypeName parameter) location))
+        location))
+    (ast.Type (ast.TypeName name) location)
+    parameters))
+(define (protection-plan components schemas)
+  (let [dependencies (dependent-capabilities schemas)]
+    (vec-fold
+      (fn [state component]
+        (let [(Pair aliases representations) state
+              head (ast.type-component-head component)]
+          (match (ast.type-component-equation component)
+            [None state]
+            [(Some equation)
+              (let [target (type-head-name equation)]
+                (if (str= (local-name target) (ast.type-head-name head))
+                  (match (str-map-get target dependencies)
+                    [None state]
+                    [(Some capabilities)
+                      (let [opaque (str.join
+                                     ""
+                                     ["$opaque:derived:"
+                                       (int->str (str-byte-len target))
+                                       ":"
+                                       target
+                                       (str.builder-finish
+                                         (vec-fold
+                                           (fn [output entry]
+                                             (let [(Pair name _) entry]
+                                               (str.builder-push
+                                                 name
+                                                 (str.builder-push
+                                                   ":"
+                                                   (str.builder-push
+                                                     (int->str
+                                                       (str-byte-len name))
+                                                     output)))))
+                                           str.builder-empty
+                                           (str-map-entries capabilities)))])
+                            replacement (ast.TypeComponent
+                                          (ast.TypeHead
+                                            target
+                                            (ast.type-head-params head)
+                                            (ast.type-head-span head))
+                                          (Some
+                                            (applied-type
+                                              opaque
+                                              (ast.type-head-params head)
+                                              (ast.type-component-span
+                                                component)))
+                                          (ast.type-component-span component))]
+                        (Pair
+                          (str-map-insert target replacement aliases)
+                          (str-map-insert opaque component representations)))])
+                  state))])))
+      (Pair str-map-empty str-map-empty)
+      components)))
+(define (rewrite-component aliases component)
+  (match (ast.type-component-equation component)
+    [None (Ok component)]
+    [(Some equation)
+      (result.map
+        (fn [equation]
+          (ast.type-component-with-equation (Some equation) component))
+        (signatures.normalize-type aliases equation))]))
+(define (rewrite-table f table)
+  (define (loop index entries output)
+    (if (int= index (vec-len entries))
+      (Ok output)
+      (let [(Pair name value) (vec-get index entries)]
+        (result.and-then
+          (fn [value]
+            (loop (+ index 1) entries (str-map-insert name value output)))
+          (f value)))))
+  (loop 0 (str-map-entries table) str-map-empty))
+(define (rewrite-schema aliases schema)
+  (let [(Pair target annotation) schema]
+    (result.map (Pair target) (signatures.normalize-type aliases annotation))))
+(define (rewrite-items aliases children items)
+  (define (loop index output)
+    (if (int= index (vec-len items))
+      (Ok (vec.builder-finish output))
+      (result.and-then
+        (fn [item] (loop (+ index 1) (vec.builder-push item output)))
+        (match (vec-get index items)
+          [(ast.SigType component)
+            (result.map ast.SigType (rewrite-component aliases component))]
+          [(ast.SigValue declaration)
+            (result.map
+              (fn [annotation]
+                (ast.SigValue
+                  (ast.value-decl-with-annotation annotation declaration)))
+              (signatures.normalize-type
+                aliases
+                (ast.value-decl-annotation declaration)))]
+          [(ast.SigStruct name signature location)
+            (match (str-map-get name children)
+              [None (panic "missing protected child interface")]
+              [(Some items)
+                (Ok
+                  (ast.SigStruct
+                    name
+                    (ast.SigExpr
+                      (ast.SigBody items)
+                      (ast.sig-expr-span signature))
+                    location))])]))))
+  (loop 0 vec.builder-empty))

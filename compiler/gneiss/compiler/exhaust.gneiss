@@ -101,6 +101,31 @@
   (match (str-map-get id types)
     [(Some declaration) declaration]
     [None (panic "missing pattern type")]))
+; Type admission has already checked the selected constructor capability.
+; Matrix compilation enumerates the erased nominal layout, without making its
+; equations available to inference or changing the types of pattern binders.
+(define (runtime-head types ty)
+  (match ty
+    [(core.TyAdt id arguments)
+      (if (str.starts-with? "$opaque:" id)
+        (let [declaration (type-decl types id)
+              representation (vec-get
+                               0
+                               (core.core-ctor-decl-fields
+                                 (vec-get
+                                   0
+                                   (core.core-type-decl-ctors declaration))))
+              substitution (vec.fold-indexed
+                             (fn [out index parameter]
+                               (int-map-insert
+                                 parameter
+                                 (vec-get index arguments)
+                                 out))
+                             int-map-empty
+                             (core.core-type-decl-params declaration))]
+          (runtime-head types (core.substitute substitution representation)))
+        ty)]
+    [_ ty]))
 (define (collect-literal column maps row)
   (let [(Pair integers strings) maps]
     (match (vec-get column (matrix-row-pats row))
@@ -131,7 +156,7 @@
         (str-map-entries strings)))))
 ; Typed matrices have a single literal domain in each column.
 (define (branches types columns rows column)
-  (let [ty (column-ty (vec-get column columns))
+  (let [ty (runtime-head types (column-ty (vec-get column columns)))
         empty (Branches
                 columns
                 rows
@@ -748,7 +773,7 @@
           next)]
       [(PreparedCtor id children)
         (let [declaration (type-decl types (core.ctor-id-ty id))
-              args (match (column-ty column)
+              args (match (runtime-head types (column-ty column))
                      [(core.TyAdt _ args) args]
                      [_ []])
               sub (vec.fold-indexed

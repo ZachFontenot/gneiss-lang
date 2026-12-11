@@ -1,5 +1,5 @@
 //! Internal allocation tests: serialization, SCC ordering and injected collisions.
-//! Surface module semantics belong to modules_slice2.
+//! Surface module semantics belong to modules_slice2 and modules_slice3.
 use gneiss::{
     core::{ir::DefId, verify},
     resolve,
@@ -86,7 +86,7 @@ fn program() -> &'static Program {
           [None 0]
           [(Some outer)
             (let [source (ast.Module "test" [] None [] [] location [(ast.TopStruct outer)])]
-              (match (modules.elaborate source modules.empty-environment "" str-map-empty)
+              (match (modules.elaborate source modules.empty-environment "" str-map-empty str-map-empty)
                 [(Err error) (panic (span.diagnostic-message error))]
                 [(Ok output)
                   (if (and (int= (vec-len (ast.module-defs (modules.output-source output))) 0)
@@ -120,6 +120,11 @@ fn program() -> &'static Program {
 (define owner (m.Root "app.ordered" "IntMap"))
 (define a-key (m.qualified-type owner "A"))
 (define b-key (m.qualified-type owner "B"))
+(define functor (m.Root "app.ordered" "MakeMap"))
+(define int-ord (m.Root "app.ordered" "IntOrd"))
+(define rev-ord (m.Root "app.ordered" "RevIntOrd"))
+(define instance (m.Apply functor [int-ord rev-ord]))
+(define swapped (m.Apply functor [rev-ord int-ord]))
 (define first (span.Span 37 11 12))
 (define second (span.Span 37 29 30))
 (define a (m.NominalDecl owner "A" 1 None
@@ -142,6 +147,29 @@ fn program() -> &'static Program {
     ["utf8" (m.encode-path (m.Root "é" "λ"))]
     ["apply" (m.encode-path (m.Apply (m.Root "app.ordered" "MakeMap")
       [owner (m.Member owner "Inner")]))]
+    ["instance-prefix" (m.instance-prefix instance)]
+    ["instance-value" (m.instance-def-id instance "singleton")]
+    ["nested-instance-value" (m.instance-def-id (m.Member instance "Inner") "value")]
+    ["utf8-instance-value" (m.instance-def-id
+      (m.Apply (m.Root "é" "F") [(m.Root "λ" "A")]) "value")]
+    ["instance-display" (m.display-path (m.Member instance "Inner"))]
+    ["instance-owner"
+      (if (and (m.instance-owner? instance)
+            (and (m.instance-owner? (m.Member instance "Inner"))
+              (not (m.instance-owner? (m.Member owner "Inner"))))) "ok" "wrong owner")]
+    ["instance-allocation"
+      (allocation-text [(m.NominalDecl instance "Map" 0 None [] first)])]
+    ["swapped-allocation"
+      (allocation-text [(m.NominalDecl swapped "Map" 0 None [] first)])]
+    ["apply-collision"
+      (match (m.allocate-with (fn [_] "8000000000000000") m.empty-registry str-map-empty
+          [(m.NominalDecl instance "Map" 0 None [] first)
+           (m.NominalDecl swapped "Map" 0 None [] second)])
+        [(Ok _) "unexpected publication"]
+        [(Err error) (str.join "\n" [(d.rich-diagnostic-message error)
+          (location-text (d.rich-diagnostic-span error))
+          (str.join "," (vec-map (fn [note] (location-text (d.secondary-span-span note)))
+            (d.rich-diagnostic-notes error)))])])]
     ["field" (m.encode-field (str-map-insert a-key 2 str-map-empty) str-map-empty
       (c.TyFun (c.TyIntMap (c.TyVar 0))
         (c.TyAdt a-key [(c.TyAdt "0123456789abcdef" [(c.TyVec (c.TyPrim c.PrimInt))])])))]
@@ -237,6 +265,38 @@ fn canonical_paths_and_normalized_fields_use_exact_contract_bytes() {
     );
 }
 #[test]
+fn applicative_def_ids_encode_full_canonical_owners_losslessly() {
+    fn prefix(encoded: &str) -> String {
+        let hex: String = encoded.bytes().map(|byte| format!("{byte:02x}")).collect();
+        format!("@static-module/{hex}")
+    }
+    let encoded = "AR11:app.ordered7:MakeMap2[R11:app.ordered6:IntOrdR11:app.ordered9:RevIntOrd]";
+    assert_eq!(run("instance-prefix"), prefix(encoded));
+    assert_eq!(
+        run("instance-value"),
+        format!("{}.singleton", prefix(encoded))
+    );
+    assert_eq!(
+        run("nested-instance-value"),
+        format!("{}.value", prefix(&format!("M{encoded}5:Inner")))
+    );
+    assert_eq!(
+        run("utf8-instance-value"),
+        format!("{}.value", prefix("AR2:é1:F1[R2:λ1:A]"))
+    );
+    assert_eq!(
+        run("instance-display"),
+        "app.ordered.MakeMap(app.ordered.IntOrd,app.ordered.RevIntOrd).Inner"
+    );
+    assert_eq!(run("instance-owner"), "ok");
+    let original = run("instance-allocation");
+    let swapped = run("swapped-allocation");
+    assert_ne!(
+        original.split_once(' ').unwrap().0,
+        swapped.split_once(' ').unwrap().0
+    );
+}
+#[test]
 fn scc_allocation_is_sorted_versioned_and_layout_sensitive() {
     let owner = "R11:app.ordered6:IntMap";
     let a = format!("{}{}", s(owner), s("A"));
@@ -282,6 +342,10 @@ fn m_n22_injected_collision_rejects_later_allocation_with_exact_span() {
         "nominal TypeId collision\n37:29:30"
     );
     assert_eq!(run("same-key"), "same key accepted");
+    assert_eq!(
+        run("apply-collision"),
+        "nominal TypeId collision\n37:29:30\n37:29:30,37:11:12"
+    );
 }
 
 #[test]

@@ -4,6 +4,7 @@
 (import gneiss.compiler.syntax as syntax)
 (import gneiss.compiler.core as core)
 (import gneiss.compiler.module_capability as capability)
+(import gneiss.compiler.module_functor as functors)
 (import gneiss.compiler.diag as diag)
 (import gneiss.compiler.parser as parser)
 (import gneiss.compiler.resolve as resolve)
@@ -65,6 +66,8 @@
     [(resolve.ValView id _) (sexp.tag "global" [(sexp.string id)])]
     [(resolve.ValPrim name) (sexp.tag "prim" [(sexp.string name)])]
     [(resolve.ValCtor (core.CtorId id tag))
+      (sexp.tag "ctor" [(sexp.string id) (sexp.number tag)])]
+    [(resolve.ValCtorView (core.CtorId id tag) _)
       (sexp.tag "ctor" [(sexp.string id) (sexp.number tag)])]))
 (define (type-entry-doc entry)
   (group
@@ -253,10 +256,12 @@
                                  [(Some i) (sexp.tag "some" [(sexp.number i)])])]
               (match (ast.pattern-kind pattern)
                 [(ast.PatCtor name children)
-                  (match (str-map-get
-                           name
-                           (resolve.resolved-module-values scope))
-                    [(Some (resolve.ValCtor (core.CtorId id tag)))
+                  (match (match (str-map-get
+                                  name
+                                  (resolve.resolved-module-values scope))
+                           [None None]
+                           [(Some value) (resolve.constructor-id value)])
+                    [(Some (core.CtorId id tag))
                       (let [work (vec.fold-indexed
                                    (fn [work i child]
                                      (list.Cons
@@ -413,12 +418,68 @@
       (vec.rev (ast.module-defs source-module)))
     vec.builder-empty))
 
-(define (metadata cached resolved)
-  (let [scopes (vec-fold
+; Metadata describes the published generation, excluding validation-only types
+; and their constructor aliases even when an imported definition-site scope
+; carries those aliases under a different spelling.
+(define (metadata-scope published-types published-defs scope)
+  (define (known-type id)
+    (match (str-map-get id published-types)
+      [None false]
+      [(Some _) true]))
+  (define (known-def id)
+    (match (str-map-get id published-defs)
+      [None false]
+      [(Some _) true]))
+  (resolve.resolved-module-with-types
+    (vec-fold
+      (fn [out entry]
+        (let [(Pair name item) entry]
+          (if (known-type (resolve.type-entry-id item))
+            (str-map-insert name item out)
+            out)))
+      str-map-empty
+      (str-map-entries (resolve.resolved-module-types scope)))
+    (resolve.resolved-module-with-values
+      (vec-fold
+        (fn [out entry]
+          (let [(Pair name value) entry]
+            (if (match value
+                  [(resolve.ValCtor id) (known-type (core.ctor-id-ty id))]
+                  [(resolve.ValCtorView id _) (known-type (core.ctor-id-ty id))]
+                  [(resolve.ValGlobal id) (known-def id)]
+                  [(resolve.ValView id _) (known-def id)]
+                  [(resolve.ValPrim _) true])
+              (str-map-insert name value out)
+              out)))
+        str-map-empty
+        (str-map-entries (resolve.resolved-module-values scope)))
+      scope)))
+(define (metadata cached resolved published)
+  (let [published-types (vec-fold
+                          (fn [out item]
+                            (str-map-insert
+                              (core.core-type-decl-id item)
+                              true
+                              out))
+                          str-map-empty
+                          (core.core-program-types published))
+        published-defs (vec-fold
+                         (fn [out item]
+                           (str-map-insert (core.core-def-id item) true out))
+                         str-map-empty
+                         (core.core-program-defs published))
+        scopes (vec-fold
                  (fn [map scope]
                    (str-map-insert
                      (resolve.resolved-module-name scope)
-                     scope
+                     (resolve.resolved-module-with-defs
+                       (vec.filter
+                         (fn [definition]
+                           (not
+                             (functors.validation-name?
+                               (ast.definition-name definition))))
+                         (resolve.resolved-module-defs scope))
+                       (metadata-scope published-types published-defs scope))
                      map))
                  str-map-empty
                  (resolve.resolved-program-modules resolved))]
@@ -649,7 +710,15 @@
                          (fn [out item]
                            (let [(Pair name artifact) item]
                              (match (str-map-get name hits)
-                               [(Some true) (str-map-insert name artifact out)]
+                               [(Some true)
+                                 (match (str-map-get
+                                          name
+                                          (resolved-cache-scopes old))
+                                   [(Some scope)
+                                     (if (resolve.contains-instance? scope)
+                                       out
+                                       (str-map-insert name artifact out))]
+                                   [None out])]
                                [_ out])))
                          str-map-empty
                          (str-map-entries (resolved-cache-inferred old)))
@@ -668,7 +737,11 @@
                                                 (resolved-cache-metadata old))
                                          [None out]
                                          [(Some metadata)
-                                           (int-map-insert file metadata out)])]
+                                           (if (resolve.contains-instance?
+                                                 (resolve.module-cache-scope
+                                                   artifact))
+                                             out
+                                             (int-map-insert file metadata out))])]
                                      [_ out])))
                                int-map-empty
                                (str-map-entries modules))]
@@ -712,7 +785,7 @@
                           (resolved-cache-with-metadata cached-metadata cache))))
                     (result.map-err
                       diag.from-diagnostic
-                      (metadata metadata-cache resolved)))
+                      (metadata metadata-cache resolved program)))
                   (Ok (Pair (sexp.tag "ok" base) cache)))))
             (result.map-err
               (fn [error]
@@ -768,8 +841,8 @@
                    (vec-fold
                      (fn [out entry]
                        (let [(Pair name value) entry]
-                         (if (match value
-                               [(resolve.ValCtor id)
+                         (if (match (resolve.constructor-id value)
+                               [(Some id)
                                  (match (str-map-get
                                           (core.ctor-id-ty id)
                                           known-types)
@@ -1676,5 +1749,5 @@
   (vec.filter
     (fn [entry]
       (let [(Pair name _) entry]
-        (not (str.starts-with? "$scope:" name))))
+        (not (or (str.starts-with? "$scope:" name) (str.starts-with? "@" name)))))
     (str-map-entries table)))

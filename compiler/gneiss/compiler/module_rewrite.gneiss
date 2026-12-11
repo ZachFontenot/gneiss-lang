@@ -15,10 +15,42 @@
   (match (str-map-get name names)
     [None name]
     [(Some target) target]))
+; Only the first UpperCase segment can begin a structure path. Scan bytes once
+; and copy its enclosing import prefix at most once; testing every dotted prefix
+; would repeatedly copy a growing string for deeply qualified names.
+(define (structure-root name)
+  (define (loop index segment-start upper)
+    (if (int= index (str-byte-len name))
+      None
+      (let [byte (str-byte-at index name)]
+        (if (int= byte 46)
+          (if upper
+            (Some (str-slice-bytes 0 index name))
+            (loop (+ index 1) true false))
+          (loop
+            (+ index 1)
+            false
+            (if segment-start
+              (and (int>= byte 65) (int<= byte 90))
+              upper))))))
+  (loop 0 true false))
+(define (member-reference names name)
+  (match (str-map-get name names)
+    [(Some target) target]
+    [None
+      (match (structure-root name)
+        [None name]
+        [(Some prefix)
+          (match (str-map-get prefix names)
+            [(Some marker)
+              (if (str.starts-with? "$hidden:" marker)
+                (str-concat "$hidden:" name)
+                name)]
+            [None name])])]))
 (define (reference names locals name)
   (match (str-map-get name locals)
     [(Some _) name]
-    [None (rename names name)]))
+    [None (member-reference names name)]))
 (define (exposed name location)
   (if (str.starts-with? "$hidden:" name)
     (Err (span.Diagnostic location "member is not exposed"))
@@ -62,7 +94,7 @@
                     (ast.Pattern (ast.PatCtor target arguments) location)
                     bound)))
               (patterns names types locals arguments)))
-          (exposed (rename names name) location))]
+          (exposed (member-reference names name) location))]
       [(ast.PatOr alternatives)
         (result.map
           (fn [answer]

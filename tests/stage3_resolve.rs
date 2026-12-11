@@ -913,12 +913,15 @@ mod library_entries {
         compiler_suggest => "compiler/gneiss/compiler/suggest.gneiss",
         compiler_type_format => "compiler/gneiss/compiler/type_format.gneiss",
         compiler_module_alloc => "compiler/gneiss/compiler/module_alloc.gneiss",
+        compiler_module_dependencies => "compiler/gneiss/compiler/module_dependencies.gneiss",
         compiler_module_identity => "compiler/gneiss/compiler/module_identity.gneiss",
         compiler_module_rewrite => "compiler/gneiss/compiler/module_rewrite.gneiss",
         compiler_module_sig => "compiler/gneiss/compiler/module_sig.gneiss",
         compiler_modules => "compiler/gneiss/compiler/modules.gneiss",
         compiler_module_capability => "compiler/gneiss/compiler/module_capability.gneiss",
         compiler_module_checks => "compiler/gneiss/compiler/module_checks.gneiss",
+        compiler_module_functor => "compiler/gneiss/compiler/module_functor.gneiss",
+        compiler_module_instances => "compiler/gneiss/compiler/module_instances.gneiss",
         compiler_module_interfaces => "compiler/gneiss/compiler/module_interfaces.gneiss",
     }
 

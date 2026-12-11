@@ -333,7 +333,6 @@ fn module_diagnostics_have_exact_reasons_and_spans() {
         ("(define-sig Ord (type T)) (define-struct IntOrd (type T = Int)) (define-struct BadOrd : (Ord :where [T String]) IntOrd)", "manifest type equation mismatch", "IntOrd"),
         ("(define-struct Body (decl id : a -> a) (define (id x) x) (decl bad : [a]) (define bad (id [])))", "polymorphic binding requires a non-expansive value", "(define bad (id []))"),
         ("(define-struct Body (define-struct Inner (decl value : Int) (define value 7))) (define-struct Hidden : (sig (struct Inner : (sig))) Body) (define bad Hidden.Inner.value)", "member is not exposed", "Hidden.Inner.value"),
-        ("(define-functor (F [K : (sig)]))", "static functors are not implemented yet", "(define-functor (F [K : (sig)]))"),
     ] {
         reject(&format!("(module test)\n{forms}"), reason, offending);
     }

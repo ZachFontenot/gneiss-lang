@@ -10,6 +10,10 @@
 (export
   Path
   encode-path
+  display-path
+  instance-owner?
+  instance-prefix
+  instance-def-id
   qualified-type
   NominalDecl
   Allocation
@@ -66,6 +70,78 @@
                         (vec.rev args))))
                   (str.builder-push "A" out))])])]))
   (loop (list.Cons (PathNode path) list.Nil) str.builder-empty))
+(define (instance-owner? path)
+  (match path
+    [(Root _ _) false]
+    [(Member parent _) (instance-owner? parent)]
+    [(Apply _ _) true]))
+
+; Public names are kept separately from the lossless internal DefId prefix.
+(define (display-path path)
+  (define (arguments args index rest)
+    (if (int< index 0)
+      rest
+      (arguments
+        args
+        (- index 1)
+        (list.Cons
+          (PathNode (vec-get index args))
+          (if (int= index (- (vec-len args) 1))
+            rest
+            (list.Cons (PathText ",") rest))))))
+  (define (loop work out)
+    (match work
+      [list.Nil (str.builder-finish out)]
+      [(list.Cons job rest)
+        (match job
+          [(PathText text) (loop rest (str.builder-push text out))]
+          [(PathNode path)
+            (match path
+              [(Root file name)
+                (loop
+                  rest
+                  (str.builder-push
+                    name
+                    (str.builder-push "." (str.builder-push file out))))]
+              [(Member parent name)
+                (loop
+                  (list.Cons
+                    (PathNode parent)
+                    (list.Cons (PathText ".") (list.Cons (PathText name) rest)))
+                  out)]
+              [(Apply functor args)
+                (loop
+                  (list.Cons
+                    (PathNode functor)
+                    (list.Cons
+                      (PathText "(")
+                      (arguments
+                        args
+                        (- (vec-len args) 1)
+                        (list.Cons (PathText ")") rest))))
+                  out)])])]))
+  (loop (list.Cons (PathNode path) list.Nil) str.builder-empty))
+
+(define hex-digits
+  ["0" "1" "2" "3" "4" "5" "6" "7" "8" "9" "a" "b" "c" "d" "e" "f"])
+
+; Encode UTF-8 bytes, not Unicode code points and not a bounded hash. Each byte
+; produces exactly two digits; a Member keeps its entire canonical parent path.
+(define (instance-prefix path)
+  (let [encoded (encode-path path)]
+    (define (loop index out)
+      (if (int= index (str-byte-len encoded))
+        (str.builder-finish out)
+        (let [byte (str-byte-at index encoded)]
+          (loop
+            (+ index 1)
+            (str.builder-push
+              (vec-get (mod byte 16) hex-digits)
+              (str.builder-push (vec-get (/ byte 16) hex-digits) out))))))
+    (loop 0 (str.builder-push "@static-module/" str.builder-empty))))
+(define (instance-def-id owner name)
+  (str-concat (instance-prefix owner) (str-concat "." name)))
+
 (define (qualified-type owner name)
   (str-concat (s (encode-path owner)) (s name)))
 

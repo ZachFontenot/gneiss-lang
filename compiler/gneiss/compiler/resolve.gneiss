@@ -1,5 +1,7 @@
 (module gneiss.compiler.resolve)
 (import gneiss.compiler.modules as modules)
+(import gneiss.compiler.module_instances as instances)
+(import gneiss.compiler.module_capability as capability)
 (import gneiss.compiler.module_checks as module-checks)
 (import gneiss.compiler.module_interfaces as interfaces)
 (import gneiss.compiler.module_rewrite as module-rewrite)
@@ -16,6 +18,7 @@
 (import gneiss.compiler.expand as expand)
 (import gneiss.compiler.diag as diag)
 (import gneiss.compiler.syntax as syntax)
+(import gneiss.compiler.sexp as sexp)
 (import gneiss.reader as reader)
 (import gneiss.span as span)
 (import gneiss.vec as vec)
@@ -24,6 +27,9 @@
 (import gneiss.result as result)
 (export
   ValueRef
+  global-name
+  constructor-id
+  contains-instance?
   TypeEntry
   ResolvedModule
   ResolvedProgram
@@ -50,6 +56,7 @@
   (ValGlobal String)
   (ValView String core.TypeScheme)
   (ValCtor core.CtorId)
+  (ValCtorView core.CtorId core.TypeScheme)
   (ValPrim String))
 (define-record TypeEntry
   [id : String]
@@ -75,6 +82,20 @@
   [modules : modules.Environment]
   [allocations : identity.Registry]
   [checks : StrMap module-checks.Check])
+(define (constructor-id value)
+  (match value
+    [(ValCtor id) (Some id)]
+    [(ValCtorView id _) (Some id)]
+    [_ None]))
+; Canonical instance and validation names already contain their complete owner.
+(define (global-name module-name name)
+  (if (or
+        (str.starts-with? "@static-module/" name)
+        (or
+          (str.starts-with? "@module-parameter/" name)
+          (str.starts-with? "@module-template/" name)))
+    name
+    (str.join "" [module-name "." name])))
 (define (has name table)
   (match (str-map-get name table)
     [None false]
@@ -473,15 +494,7 @@
                         found
                         (or
                           (has name (exports-macros exported))
-                          (or
-                            (has
-                              name
-                              (modules.environment-signatures
-                                (exports-modules exported)))
-                            (has
-                              name
-                              (modules.environment-structures
-                                (exports-modules exported))))))
+                          (module-export? name exported)))
                     (loop (+ i 1) state)
                     (fail sp (str.join "" ["item " name " is not exported"])))])]))))
     (loop 0 initial)))
@@ -644,7 +657,9 @@
                                      (module-alloc.local-name name))
                                    (vec-len (ast.type-decl-params declaration)))]
                        (str-map-insert
-                         (str.join "" ["$scope:" module-name "." name])
+                         (if (str.starts-with? "@" name)
+                           name
+                           (str.join "" ["$scope:" module-name "." name]))
                          entry
                          (str-map-insert name entry types))))
                    types
@@ -806,7 +821,19 @@
                     (vec.builder-push
                       (core.CoreTypeDecl
                         id
-                        (str.join "" [module-name "." name])
+                        (match (str-map-get name owners)
+                          [(Some owner)
+                            (if (and
+                                  (identity.instance-owner? owner)
+                                  (not
+                                    (str.starts-with? "@module-template/" name)))
+                              (str.join
+                                ""
+                                [(identity.display-path owner)
+                                  "."
+                                  (module-alloc.local-name name)])
+                              (global-name module-name name))]
+                          [None (global-name module-name name)])
                         (vec.range
                           0
                           (vec-len (ast.type-decl-params declaration)))
@@ -830,7 +857,7 @@
           (fail
             (ast.definition-span def)
             (str-concat "duplicate definition " name))
-          (let [value (ValGlobal (str.join "" [module-name "." name]))]
+          (let [value (ValGlobal (global-name module-name name))]
             (loop
               (+ i 1)
               (str-map-insert name true names)
@@ -845,9 +872,12 @@
                 str-map-empty)))))))
   (loop 0 str-map-empty (decl-state-values state) (decl-state-own state)))
 (define (module-export? name exported)
-  (or
-    (has name (modules.environment-signatures (exports-modules exported)))
-    (has name (modules.environment-structures (exports-modules exported)))))
+  (let [environment (exports-modules exported)]
+    (or
+      (has name (modules.environment-signatures environment))
+      (or
+        (has name (modules.environment-structures environment))
+        (has name (modules.environment-functors environment))))))
 (define (restrict-exports module-span selection own)
   (match selection
     [None (Ok own)]
@@ -858,19 +888,26 @@
           (let [name (vec-get i selected)]
             (if (module-export? name own)
               (let [env (exports-modules own)
-                    selected (modules.make-environment
+                    selected (modules.environment-with-functors
                                (match (str-map-get
                                         name
-                                        (modules.environment-signatures env))
+                                        (modules.environment-functors env))
                                  [None str-map-empty]
                                  [(Some value)
                                    (str-map-insert name value str-map-empty)])
-                               (match (str-map-get
-                                        name
-                                        (modules.environment-structures env))
-                                 [None str-map-empty]
-                                 [(Some value)
-                                   (str-map-insert name value str-map-empty)]))]
+                               (modules.make-environment
+                                 (match (str-map-get
+                                          name
+                                          (modules.environment-signatures env))
+                                   [None str-map-empty]
+                                   [(Some value)
+                                     (str-map-insert name value str-map-empty)])
+                                 (match (str-map-get
+                                          name
+                                          (modules.environment-structures env))
+                                   [None str-map-empty]
+                                   [(Some value)
+                                     (str-map-insert name value str-map-empty)])))]
                 (loop
                   (+ i 1)
                   (exports-with-modules
@@ -956,7 +993,9 @@
 (define (has-static-modules? source-module exports)
   (let [environment (import-module-environment source-module exports)]
     (or
-      (int> (vec-len (ast.module-modules source-module)) 0)
+      (or
+        (int> (str-map-len (modules.environment-functors environment)) 0)
+        (int> (vec-len (ast.module-modules source-module)) 0))
       (or
         (int>
           (vec-len
@@ -985,7 +1024,21 @@
                 (vec.builder-push-all declarations vec.builder-empty))))))
       (interfaces.capabilities
         TypeEntry
-        ValView
+        (fn [target scheme]
+          (let [reference (match (str-map-get
+                                   target
+                                   (resolved-module-values source))
+                            [(Some value) (Some value)]
+                            [None
+                              (str-map-get
+                                (str-concat "$scope:" target)
+                                (resolved-module-values source))])]
+            (match reference
+              [(Some value)
+                (match (constructor-id value)
+                  [(Some id) (ValCtorView id scheme)]
+                  [None (ValView target scheme)])]
+              [None (ValView target scheme)])))
         resolve-type
         environment
         (resolved-module-types source)
@@ -1005,6 +1058,37 @@
     source
     (import-state-types imports)
     (import-state-imported-types imports)))
+(define (module-lexical-values source imports)
+  (let [owner (ast.module-name source)]
+    (define (target name) (str.join "" ["$scope:" owner "." name]))
+    (define (add name out) (str-map-insert name (target name) out))
+    (let [imported (vec-fold
+                     (fn [out entry]
+                       (let [(Pair name _) entry]
+                         (add name out)))
+                     str-map-empty
+                     (str-map-entries (import-state-values imports)))
+          definitions (vec-fold
+                        (fn [out definition]
+                          (add (ast.definition-name definition) out))
+                        imported
+                        (ast.module-defs source))]
+      (vec-fold
+        (fn [out declaration]
+          (let [out (vec-fold
+                      (fn [out ctor] (add (ast.ctor-decl-name ctor) out))
+                      out
+                      (ast.type-decl-ctors declaration))]
+            (match (ast.type-decl-record-fields declaration)
+              [None out]
+              [(Some fields)
+                (vec-fold
+                  (fn [out definition]
+                    (add (ast.definition-name definition) out))
+                  out
+                  (records.record-defs declaration fields))])))
+        definitions
+        (ast.module-types source)))))
 (define (check-module-imports source exports imports)
   (define (loop index seen)
     (if (int= index (vec-len (ast.module-imports source)))
@@ -1021,15 +1105,22 @@
                           (let [(Pair name _) entry]
                             name))
                         (str-map-entries
-                          (modules.environment-signatures environment)))
+                          (modules.environment-functors environment)))
                       (vec.builder-push-all
                         (vec-map
                           (fn [entry]
                             (let [(Pair name _) entry]
                               name))
                           (str-map-entries
-                            (modules.environment-structures environment)))
-                        vec.builder-empty)))]
+                            (modules.environment-signatures environment)))
+                        (vec.builder-push-all
+                          (vec-map
+                            (fn [entry]
+                              (let [(Pair name _) entry]
+                                name))
+                            (str-map-entries
+                              (modules.environment-structures environment)))
+                          vec.builder-empty))))]
         (define (check index seen)
           (if (int= index (vec-len names))
             (Ok seen)
@@ -1077,16 +1168,28 @@
                                                 (modules.environment-structures
                                                   out))
                                               out))]
-                                        [_ out]))
+                                        [(ast.TopFunctor name _ _ _ _)
+                                          (modules.environment-with-functors
+                                            (str-map-insert
+                                              name
+                                              (get
+                                                name
+                                                (modules.environment-functors
+                                                  environment))
+                                              (modules.environment-functors out))
+                                            out)]))
                                     modules.empty-environment
                                     (ast.module-modules source-module))
-                  own-environment (modules.make-environment
-                                    (modules.environment-signatures
+                  own-environment (modules.environment-with-functors
+                                    (modules.environment-functors
                                       own-environment)
-                                    (modules.environment-structures
-                                      own-environment))]
+                                    (modules.make-environment
+                                      (modules.environment-signatures
+                                        own-environment)
+                                      (modules.environment-structures
+                                        own-environment)))]
               (result.and-then
-                (attach-module-checks own-environment)
+                (attach-module-checks environment)
                 (attach-capabilities
                   environment
                   scopes
@@ -1110,7 +1213,8 @@
                 source-module
                 (import-module-environment source-module exports)
                 text
-                (module-lexical-types source-module imports)))
+                (module-lexical-types source-module imports)
+                (module-lexical-values source-module imports)))
             (check-module-imports source-module exports imports)))
         (resolve-imports
           (ast.module-name source-module)
@@ -1366,6 +1470,140 @@
     (and
       (str= path (span.source-file-path (module-cache-source cached)))
       (str= text (span.source-file-text (module-cache-source cached))))))
+; Linked scopes carry the union of canonical instance demands. Cache artifacts
+; keep their complete demand fragments, so dropping a requester cannot discard a
+; fragment required by another. Definition provenance is definition-site data;
+; matching canonical paths and identical checked template revisions determine
+; specialization independently of the requesting file.
+(define-record InstanceDefinition
+  [definition : ast.Definition]
+  [types : StrMap TypeEntry]
+  [values : StrMap ValueRef]
+  [representations : StrMap core.TypeScheme])
+(define (instance-type syntax types representations)
+  (result.map
+    (capability.erase-type representations)
+    (resolve-type syntax types (interfaces.interface-variables syntax))))
+(define (instance-reference name values)
+  ; Unqualified expression names can be shadowing lexical binders. Only
+  ; elaborated qualified targets participate in canonical global normalization.
+  (if (and
+        (not (str.contains-char? #\. name))
+        (and
+          (not (str.starts-with? "@" name))
+          (not (str.starts-with? "$" name))))
+    name
+    (match (str-map-get name values)
+      [None name]
+      [(Some value)
+        (match value
+          [(ValGlobal target) target]
+          [(ValView target _) target]
+          [(ValPrim target) (str-concat "$primitive:" target)]
+          [(ValCtorView id _)
+            (str.join
+              ":"
+              [(core.ctor-id-ty id) (int->str (core.ctor-id-tag id))])]
+          [(ValCtor id)
+            (str.join
+              ":"
+              [(core.ctor-id-ty id) (int->str (core.ctor-id-tag id))])])])))
+(define (same-instance-definition? previous definition scope representations)
+  (define (same-type? left right)
+    (match (Pair
+             (instance-type
+               left
+               (instance-definition-types previous)
+               (instance-definition-representations previous))
+             (instance-type right (resolved-module-types scope) representations))
+      [(Pair (Ok left) (Ok right))
+        (str=
+          (sexp.format-doc (sexp.TypeDoc left))
+          (sexp.format-doc (sexp.TypeDoc right)))]
+      [_ false]))
+  (instances.same-definition-using?
+    same-type?
+    (fn [left right]
+      (str=
+        (instance-reference left (instance-definition-values previous))
+        (instance-reference right (resolved-module-values scope))))
+    (instance-definition-definition previous)
+    definition))
+(define (link-instance-definitions scope representations seen)
+  (define (loop index seen definitions)
+    (if (int= index (vec-len (resolved-module-defs scope)))
+      (Ok
+        (Pair
+          (resolved-module-with-defs (vec.builder-finish definitions) scope)
+          seen))
+      (let [definition (vec-get index (resolved-module-defs scope))
+            name (ast.definition-name definition)]
+        (if (str.starts-with? "@static-module/" name)
+          (match (str-map-get name seen)
+            [None
+              (loop
+                (+ index 1)
+                (str-map-insert
+                  name
+                  (InstanceDefinition
+                    definition
+                    (resolved-module-types scope)
+                    (resolved-module-values scope)
+                    representations)
+                  seen)
+                (vec.builder-push definition definitions))]
+            [(Some previous)
+              (if (same-instance-definition?
+                    previous
+                    definition
+                    scope
+                    representations)
+                (loop (+ index 1) seen definitions)
+                (fail
+                  (ast.definition-span definition)
+                  "canonical instance fragment disagreement"))])
+          (loop (+ index 1) seen (vec.builder-push definition definitions))))))
+  (loop 0 seen vec.builder-empty))
+(define (link-instance-types declarations representations seen)
+  (define (loop index seen output)
+    (if (int= index (vec-len declarations))
+      (Ok (Pair (vec.builder-finish output) seen))
+      (let [declaration (vec-get index declarations)
+            id (core.core-type-decl-id declaration)]
+        (match (str-map-get id seen)
+          [None
+            (loop
+              (+ index 1)
+              (str-map-insert
+                id
+                (capability.erase-declaration representations declaration)
+                seen)
+              (vec.builder-push declaration output))]
+          [(Some previous)
+            (if (str=
+                  (sexp.format-doc (sexp.DeclDoc previous))
+                  (sexp.format-doc
+                    (sexp.DeclDoc
+                      (capability.erase-declaration representations declaration))))
+              (loop (+ index 1) seen output)
+              (fail
+                (core.core-type-decl-span declaration)
+                "canonical instance type declaration disagreement"))]))))
+  (loop 0 seen vec.builder-empty))
+(define (contains-instance? scope)
+  (or
+    (vec.any?
+      (fn [definition]
+        (str.starts-with? "@static-module/" (ast.definition-name definition)))
+      (resolved-module-defs scope))
+    (vec.any?
+      (fn [entry]
+        (let [(Pair _ value) entry]
+          (match value
+            [(ValGlobal name) (str.starts-with? "@static-module/" name)]
+            [(ValView name _) (str.starts-with? "@static-module/" name)]
+            [_ false])))
+      (str-map-entries (resolved-module-values scope)))))
 (define (resolve-modules-cached modules entry sources previous)
   (define (loop
             i
@@ -1377,7 +1615,9 @@
             macros
             cache
             hits
-            registry)
+            registry
+            instance-defs
+            instance-types)
     (if (int= i (vec-len modules))
       (Pair
         origins
@@ -1450,7 +1690,9 @@
             (let [scope (match reusable
                           [None (module-cache-scope cached)]
                           [(Some _) (refresh-cached-scope cached scopes)])
-                  cached (module-cache-with-scope scope cached)]
+                  cached (module-cache-with-scope scope cached)
+                  representations (capability.registry
+                                    (module-cache-types cached))]
               (trace-bind
                 origins
                 (module-alloc.register-origins
@@ -1459,25 +1701,50 @@
                       (exports-allocations (module-cache-exports cached))))
                   registry)
                 (fn [registry]
-                  (loop
-                    (+ i 1)
-                    (str-map-insert name (module-cache-exports cached) exports)
-                    (vec.builder-push
-                      (if (module-cache-expanded cached)
-                        (definition-site-scope scope scopes)
-                        scope)
-                      resolved)
-                    (vec.builder-push-all
-                      (module-cache-types cached)
-                      declarations)
-                    (str-map-insert name scope scopes)
+                  (trace-bind
                     origins
-                    (str-map-insert name (module-cache-macros cached) macros)
-                    (str-map-insert path cached cache)
-                    (match reusable
-                      [None hits]
-                      [(Some _) (str-map-insert name true hits)])
-                    registry)))))))))
+                    (link-instance-definitions
+                      scope
+                      representations
+                      instance-defs)
+                    (fn [linked]
+                      (let [(Pair linked-scope instance-defs) linked]
+                        (trace-bind
+                          origins
+                          (link-instance-types
+                            (module-cache-types cached)
+                            representations
+                            instance-types)
+                          (fn [linked-types]
+                            (let [(Pair current-types instance-types) linked-types]
+                              (loop
+                                (+ i 1)
+                                (str-map-insert
+                                  name
+                                  (module-cache-exports cached)
+                                  exports)
+                                (vec.builder-push
+                                  (if (module-cache-expanded cached)
+                                    (definition-site-scope linked-scope scopes)
+                                    linked-scope)
+                                  resolved)
+                                (vec.builder-push-all
+                                  current-types
+                                  declarations)
+                                (str-map-insert name scope scopes)
+                                origins
+                                (str-map-insert
+                                  name
+                                  (module-cache-macros cached)
+                                  macros)
+                                (str-map-insert path cached cache)
+                                (match reusable
+                                  [None hits]
+                                  [(Some _) (str-map-insert name true hits)])
+                                registry
+                                instance-defs
+                                instance-types)))))))))))))))
+
   (loop
     0
     str-map-empty
@@ -1488,7 +1755,13 @@
     str-map-empty
     str-map-empty
     str-map-empty
-    module-alloc.prelude-registry))
+    module-alloc.prelude-registry
+    str-map-empty
+    (vec-fold
+      (fn [out declaration]
+        (str-map-insert (core.core-type-decl-id declaration) declaration out))
+      str-map-empty
+      prims.prelude-types)))
 (define (resolve-modules-traced modules entry sources)
   (let [(Pair origins outcome) (resolve-modules-cached
                                  modules
@@ -2492,7 +2765,9 @@
           ; the scope at every subsequent macro-using module.
           ; Capabilities already contain their canonical owner. Exported
           ; signatures can retain them without exporting the private view.
-          (if (str.starts-with? "$opaque:" name)
+          (if (or
+                (str.starts-with? "$opaque:" name)
+                (str.starts-with? "@" name))
             (str-map-insert name value out)
             (if (str.starts-with? "$scope:" name)
               out

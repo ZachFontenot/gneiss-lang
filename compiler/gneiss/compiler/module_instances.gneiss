@@ -1,0 +1,200 @@
+(module gneiss.compiler.module_instances)
+(import gneiss.compiler.ast as ast)
+(import gneiss.compiler.core as core)
+(import gneiss.list as list)
+(export same-definition? same-definition-using?)
+
+; Canonical demands are compared once at the linker boundary. Source locations
+; and expansion wrappers are provenance, not specialization semantics. The work
+; stack visits each AST node once and never rescans a subtree.
+(define-type Work
+  Different
+  (Types ast.Type ast.Type)
+  (Expressions ast.Expr ast.Expr)
+  (Patterns ast.Pattern ast.Pattern)
+  (Bodies ast.Body ast.Body)
+  (Definitions ast.Definition ast.Definition)
+  (Parameters ast.Param ast.Param)
+  (Clauses ast.Clause ast.Clause)
+  (FunctionClauses ast.FnClause ast.FnClause))
+(define (optional constructor left right rest)
+  (match (Pair left right)
+    [(Pair None None) rest]
+    [(Pair (Some left) (Some right)) (list.Cons (constructor left right) rest)]
+    [_ (list.Cons Different rest)]))
+(define (elements constructor left right rest)
+  (define (loop index rest)
+    (if (int= index (vec-len left))
+      rest
+      (loop
+        (+ index 1)
+        (list.Cons
+          (constructor (vec-get index left) (vec-get index right))
+          rest))))
+  (if (int= (vec-len left) (vec-len right))
+    (loop 0 rest)
+    (list.Cons Different rest)))
+(define (same-literal? left right)
+  (match (Pair left right)
+    [(Pair (core.LitInt left) (core.LitInt right)) (int= left right)]
+    [(Pair (core.LitBool left) (core.LitBool right))
+      (if left right (not right))]
+    [(Pair core.LitUnit core.LitUnit) true]
+    [(Pair (core.LitChar left) (core.LitChar right)) (char= left right)]
+    [(Pair (core.LitString left) (core.LitString right)) (str= left right)]
+    [_ false]))
+(define (bindings left right rest)
+  (define (loop index rest)
+    (if (int= index (vec-len left))
+      rest
+      (let [(Pair lp le) (vec-get index left)
+            (Pair rp re) (vec-get index right)]
+        (loop
+          (+ index 1)
+          (list.Cons (Patterns lp rp) (list.Cons (Expressions le re) rest))))))
+  (if (int= (vec-len left) (vec-len right))
+    (loop 0 rest)
+    (list.Cons Different rest)))
+(define (same-definition-using? same-type? same-reference? left right)
+  (define (loop work)
+    (match work
+      [list.Nil true]
+      [(list.Cons job rest)
+        (match job
+          [Different false]
+          [(Types left right) (if (same-type? left right) (loop rest) false)]
+          [(Definitions left right)
+            (if (str= (ast.definition-name left) (ast.definition-name right))
+              (loop
+                (optional
+                  Types
+                  (ast.definition-annotation left)
+                  (ast.definition-annotation right)
+                  (list.Cons
+                    (Expressions
+                      (ast.definition-value left)
+                      (ast.definition-value right))
+                    rest)))
+              false)]
+          [(Bodies left right)
+            (loop
+              (elements
+                Definitions
+                (ast.body-defs left)
+                (ast.body-defs right)
+                (elements
+                  Expressions
+                  (ast.body-exprs left)
+                  (ast.body-exprs right)
+                  rest)))]
+          [(Parameters left right)
+            (if (str= (ast.param-name left) (ast.param-name right))
+              (loop
+                (optional
+                  Types
+                  (ast.param-annotation left)
+                  (ast.param-annotation right)
+                  (optional
+                    Patterns
+                    (ast.param-pattern left)
+                    (ast.param-pattern right)
+                    rest)))
+              false)]
+          [(Clauses left right)
+            (loop
+              (list.Cons
+                (Patterns (ast.clause-pattern left) (ast.clause-pattern right))
+                (list.Cons
+                  (Bodies (ast.clause-body left) (ast.clause-body right))
+                  (optional
+                    Expressions
+                    (ast.clause-guard left)
+                    (ast.clause-guard right)
+                    rest))))]
+          [(FunctionClauses left right)
+            (loop
+              (elements
+                Patterns
+                (ast.fn-clause-patterns left)
+                (ast.fn-clause-patterns right)
+                (list.Cons
+                  (Bodies (ast.fn-clause-body left) (ast.fn-clause-body right))
+                  (optional
+                    Expressions
+                    (ast.fn-clause-guard left)
+                    (ast.fn-clause-guard right)
+                    rest))))]
+          [(Patterns left right)
+            (match (Pair (ast.pattern-kind left) (ast.pattern-kind right))
+              [(Pair ast.PatWild ast.PatWild) (loop rest)]
+              [(Pair (ast.PatBind ln lt) (ast.PatBind rn rt))
+                (if (str= ln rn)
+                  (loop (optional Types lt rt rest))
+                  false)]
+              [(Pair (ast.PatLit left) (ast.PatLit right))
+                (if (same-literal? left right) (loop rest) false)]
+              [(Pair (ast.PatCtor ln ls) (ast.PatCtor rn rs))
+                (if (same-reference? ln rn)
+                  (loop (elements Patterns ls rs rest))
+                  false)]
+              [(Pair (ast.PatOr left) (ast.PatOr right))
+                (loop (elements Patterns left right rest))]
+              [_ false])]
+          [(Expressions left right)
+            (match (Pair
+                     (ast.expr-kind (ast.unwrap-expr left))
+                     (ast.expr-kind (ast.unwrap-expr right)))
+              [(Pair (ast.ExprLit left) (ast.ExprLit right))
+                (if (same-literal? left right) (loop rest) false)]
+              [(Pair (ast.ExprVar left) (ast.ExprVar right))
+                (if (same-reference? left right)
+                  (loop rest)
+                  false)]
+              [(Pair (ast.ExprVec left) (ast.ExprVec right))
+                (loop (elements Expressions left right rest))]
+              [(Pair (ast.ExprFn lp lb) (ast.ExprFn rp rb))
+                (loop
+                  (elements Parameters lp rp (list.Cons (Bodies lb rb) rest)))]
+              [(Pair (ast.ExprMatchFn left) (ast.ExprMatchFn right))
+                (loop (elements FunctionClauses left right rest))]
+              [(Pair (ast.ExprApp lf la) (ast.ExprApp rf ra))
+                (loop
+                  (list.Cons
+                    (Expressions lf rf)
+                    (list.Cons (Expressions la ra) rest)))]
+              [(Pair (ast.ExprLet lv lb) (ast.ExprLet rv rb))
+                (loop (bindings lv rv (list.Cons (Bodies lb rb) rest)))]
+              [(Pair (ast.ExprIf lc ly ln) (ast.ExprIf rc ry rn))
+                (loop
+                  (list.Cons
+                    (Expressions lc rc)
+                    (list.Cons
+                      (Expressions ly ry)
+                      (list.Cons (Expressions ln rn) rest))))]
+              [(Pair (ast.ExprMatch le lc) (ast.ExprMatch re rc))
+                (loop
+                  (list.Cons (Expressions le re) (elements Clauses lc rc rest)))]
+              [(Pair (ast.ExprPipeline left) (ast.ExprPipeline right))
+                (loop (elements Expressions left right rest))]
+              [(Pair (ast.ExprAscribe le lt) (ast.ExprAscribe re rt))
+                (loop
+                  (list.Cons (Expressions le re) (list.Cons (Types lt rt) rest)))]
+              [_ false])])]))
+  (loop (list.Cons (Definitions left right) list.Nil)))
+
+(define (same-type? left right)
+  (define (loop work)
+    (match work
+      [list.Nil true]
+      [(list.Cons (Pair left right) rest)
+        (match (Pair (ast.type-kind left) (ast.type-kind right))
+          [(Pair (ast.TypeName left) (ast.TypeName right))
+            (if (str= left right) (loop rest) false)]
+          [(Pair (ast.TypeApp lf la) (ast.TypeApp rf ra))
+            (loop (list.Cons (Pair lf rf) (list.Cons (Pair la ra) rest)))]
+          [(Pair (ast.TypeFun la lb) (ast.TypeFun ra rb))
+            (loop (list.Cons (Pair la ra) (list.Cons (Pair lb rb) rest)))]
+          [_ false])]))
+  (loop (list.Cons (Pair left right) list.Nil)))
+(define (same-definition? left right)
+  (same-definition-using? same-type? str= left right))

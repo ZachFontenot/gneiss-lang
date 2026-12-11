@@ -4,6 +4,7 @@
 (import gneiss.compiler.core_finish as core_finish)
 (import gneiss.compiler.module_capability as capability)
 (import gneiss.compiler.module_checks as module-checks)
+(import gneiss.compiler.module_functor as functors)
 (import gneiss.compiler.ast as ast)
 (import gneiss.compiler.syntax as syntax)
 (import gneiss.compiler.core as core)
@@ -257,7 +258,32 @@
           (Err
             (if abstract?
               (diag.diagnostic sp "abstract type equation is not exposed")
-              (type_format.mismatch-diagnostic sp expected actual context))))]))
+              (let [error (type_format.mismatch-diagnostic
+                            sp
+                            expected
+                            actual
+                            context)]
+                (match (Pair a b)
+                  [(Pair (core.TyAdt expected-id _) (core.TyAdt actual-id _))
+                    (let [expected-type (get expected-id (state-types state))
+                          actual-type (get actual-id (state-types state))
+                          expected-owner (core.core-type-decl-name
+                                           expected-type)
+                          actual-owner (core.core-type-decl-name actual-type)]
+                      (if (or
+                            (str.contains-char? #\u{28} expected-owner)
+                            (str.contains-char? #\u{28} actual-owner))
+                        (diag.with-note
+                          (core.core-type-decl-span actual-type)
+                          (str-concat "Actual canonical type: " actual-owner)
+                          (diag.with-note
+                            (core.core-type-decl-span expected-type)
+                            (str-concat
+                              "Expected canonical type: "
+                              expected-owner)
+                            error))
+                        error))]
+                  [_ error])))))]))
   (define (bind-variable id ty rest state)
     (let [(Pair occurs store) (uf.occurs? id ty (state-store state))
           state (state-with-store store state)]
@@ -1120,9 +1146,9 @@
                           [(Some name)
                             (pure
                               (TargetGlobal
-                                (str.join
-                                  ""
-                                  [name "." (ast.definition-name definition)])))])
+                                (resolve.global-name
+                                  name
+                                  (ast.definition-name definition))))])
                         (fn [target]
                           (loop
                             (+ position 1)
@@ -1152,7 +1178,12 @@
               (unify-context
                 ty
                 inferred
-                sp
+                (match value
+                  [(core.Global id _ location)
+                    (if (str.starts-with? "@static-module/" id)
+                      location
+                      sp)]
+                  [_ sp])
                 (match (ast.definition-decl-span definition)
                   [None type_format.General]
                   [(Some note)
@@ -1608,6 +1639,25 @@
         (fn [ty field] (core.TyFun field ty))
         (core.TyAdt (core.ctor-id-ty id) (vec-map core.TyVar vars))
         (vec.rev (core.core-ctor-decl-fields ctor))))))
+; Constructor views retain abstract field equations but use the unchanged
+; runtime constructor. Quantifiers must follow result arguments rather than
+; first occurrence in fields (a field may mention b before a in T a b).
+(define (constructor-view-scheme scheme)
+  (define (result-type ty)
+    (match ty
+      [(core.TyFun _ result) (result-type result)]
+      [_ ty]))
+  (match (result-type (core.type-scheme-body scheme))
+    [(core.TyAdt _ arguments)
+      (core.TypeScheme
+        (vec-map
+          (fn [argument]
+            (match argument
+              [(core.TyVar variable) variable]
+              [_ (panic "constructor result parameter is not a variable")]))
+          arguments)
+        (core.type-scheme-body scheme))]
+    [_ (panic "constructor view result is not nominal")]))
 (define (known-capabilities schemes)
   (vec-fold
     (fn [out entry]
@@ -1627,11 +1677,9 @@
             [None out]
             [(Some annotation)
               (str-map-insert
-                (str.join
-                  ""
-                  [(resolve.resolved-module-name source)
-                    "."
-                    (ast.definition-name definition)])
+                (resolve.global-name
+                  (resolve.resolved-module-name source)
+                  (ast.definition-name definition))
                 (capability.annotation-capabilities annotation)
                 out)]))
         out
@@ -1656,6 +1704,7 @@
           (let [(Pair name value) entry]
             (match value
               [(resolve.ValView _ scheme) (str-map-insert name scheme out)]
+              [(resolve.ValCtorView _ scheme) (str-map-insert name scheme out)]
               [_ out])))
         out
         (str-map-entries (resolve.resolved-module-values source))))
@@ -1720,6 +1769,11 @@
               (str-map-insert
                 name
                 (Binding (TargetCtor id) (constructor-scheme types id) None)
+                bindings)]
+            [(resolve.ValCtorView id scheme)
+              (str-map-insert
+                name
+                (Binding (TargetCtor id) (constructor-view-scheme scheme) None)
                 bindings)]
             [(resolve.ValPrim op)
               (str-map-insert
@@ -1946,6 +2000,46 @@
           [(core.DepDef id _) (core.DepDef id (get id known))]))
       (core.core-def-deps definition))
     definition))
+; A parameter requirement is a typing assumption, never an executable value.
+; Resolve it once in the defining module's type scope, then quantify its fresh
+; variables and remove their temporary rigidity before ordinary body inference.
+(define (parameter-schemes source known state)
+  (let [definitions (resolve.resolved-module-defs source)]
+    (define (loop index known output state)
+      (if (int= index (vec-len definitions))
+        (Ok (Pair (Pair known (vec.builder-finish output)) state))
+        (let [definition (vec-get index definitions)
+              name (ast.definition-name definition)]
+          (if (functors.parameter-name? name)
+            (match (ast.definition-annotation definition)
+              [None
+                (fail
+                  (ast.definition-span definition)
+                  "functor parameter requirement has no scheme"
+                  state)]
+              [(Some syntax)
+                (match (annotation syntax str-map-empty true state)
+                  [(Err error) (Err error)]
+                  [(Ok (Pair (Pair ty scope) state))
+                    (let [variables (introduced str-map-empty scope)]
+                      (loop
+                        (+ index 1)
+                        (str-map-insert
+                          (resolve.global-name
+                            (resolve.resolved-module-name source)
+                            name)
+                          (core.TypeScheme variables ty)
+                          known)
+                        output
+                        (state-with-rigid
+                          (vec-fold
+                            (fn [rigid id] (int-map-remove id rigid))
+                            (state-rigid state)
+                            variables)
+                          state)))])])
+            (loop (+ index 1) known (vec.builder-push definition output) state)))))
+    (loop 0 known vec.builder-empty state)))
+
 (define (infer-with-globals-cached program globals cached)
   (let [types (vec-fold
                 (fn [types declaration]
@@ -1970,11 +2064,9 @@
                                [None declarations]
                                [(Some note)
                                  (str-map-insert
-                                   (str.join
-                                     ""
-                                     [(resolve.resolved-module-name source)
-                                       "."
-                                       (ast.definition-name definition)])
+                                   (resolve.global-name
+                                     (resolve.resolved-module-name source)
+                                     (ast.definition-name definition))
                                    note
                                    declarations)]))
                            declarations
@@ -2004,10 +2096,20 @@
                     types
                     known
                     (core.CoreProgram
-                      (resolve.resolved-program-types program)
+                      (vec.filter
+                        (fn [declaration]
+                          (not
+                            (functors.validation-name?
+                              (core.core-type-decl-name declaration))))
+                        (resolve.resolved-program-types program))
                       (vec-map
                         (refresh-dependency-schemes known)
-                        (vec.builder-finish output))))
+                        (vec.filter
+                          (fn [definition]
+                            (not
+                              (functors.validation-name?
+                                (core.core-def-id definition))))
+                          (vec.builder-finish output)))))
                   compiled)))
             (module-checks.validate
               (resolve.resolved-program-checks program)
@@ -2019,51 +2121,64 @@
               state (state-with-names
                       (resolve.resolved-module-types source)
                       state)]
-          (define (finish cached state)
-            (let [defs (inferred-module-defs cached)]
-              (loop
-                (+ index 1)
-                (remember-schemes defs known)
-                (vec-fold (fn [out def] (vec.builder-push def out)) output defs)
-                (str-map-insert name cached compiled)
-                state)))
-          (match (str-map-get name cached)
-            [(Some previous)
-              (let [relocated (relocate-module first-ty first-local previous)]
-                (finish
-                  relocated
-                  (state-with-next-local
-                    (inferred-module-next-local relocated)
-                    (state-with-store
-                      (uf.Uf (inferred-module-next-ty relocated) int-map-empty)
-                      state))))]
-            [None
-              (match (definitions
-                       (resolve.resolved-module-defs source)
-                       (module-env
-                         source
-                         known
-                         types
-                         declarations
-                         representations
-                         target-capabilities)
-                       str-map-empty
-                       (Some name)
-                       (str= name (resolve.resolved-program-entry program))
-                       state)
-                [(Err error) (Err error)]
-                [(Ok (Pair (Pair _ groups) state))
-                  (let [defs (module-definitions groups)
-                        known (remember-schemes defs known)
-                        defs (vec-map (core_finish.deps-def types known) defs)]
+          (match (parameter-schemes source known state)
+            [(Err error) (Err error)]
+            [(Ok (Pair (Pair known definitions-to-check) state))
+              (define (finish cached state)
+                (let [defs (inferred-module-defs cached)]
+                  (loop
+                    (+ index 1)
+                    (remember-schemes defs known)
+                    (vec-fold
+                      (fn [out def] (vec.builder-push def out))
+                      output
+                      defs)
+                    (str-map-insert name cached compiled)
+                    state)))
+              (match (str-map-get name cached)
+                [(Some previous)
+                  (let [relocated (relocate-module
+                                    first-ty
+                                    first-local
+                                    previous)]
                     (finish
-                      (InferredModule
-                        defs
-                        first-ty
-                        (uf.uf-next-ty (state-store state))
-                        first-local
-                        (state-next-local state))
-                      state))])]))))
+                      relocated
+                      (state-with-next-local
+                        (inferred-module-next-local relocated)
+                        (state-with-store
+                          (uf.Uf
+                            (inferred-module-next-ty relocated)
+                            int-map-empty)
+                          state))))]
+                [None
+                  (match (definitions
+                           definitions-to-check
+                           (module-env
+                             source
+                             known
+                             types
+                             declarations
+                             representations
+                             target-capabilities)
+                           str-map-empty
+                           (Some name)
+                           (str= name (resolve.resolved-program-entry program))
+                           state)
+                    [(Err error) (Err error)]
+                    [(Ok (Pair (Pair _ groups) state))
+                      (let [defs (module-definitions groups)
+                            known (remember-schemes defs known)
+                            defs (vec-map
+                                   (core_finish.deps-def types known)
+                                   defs)]
+                        (finish
+                          (InferredModule
+                            defs
+                            first-ty
+                            (uf.uf-next-ty (state-store state))
+                            first-local
+                            (state-next-local state))
+                          state))])])]))))
     (loop
       0
       globals

@@ -342,25 +342,11 @@ fn module_parse_errors_report_reasons_and_exact_offending_spans() {
     reject("(module app.Ordered)", "invalid module path", "app.Ordered");
 }
 #[test]
-fn module_forms_reach_explicit_resolution_boundary() {
-    for form in ["(define-sig S)", "(define-struct M)"] {
-        run("resolve", &format!("(module test)\n{form}")).fields("Ok");
-    }
-    {
-        let form = "(define-functor (F [K : S]))";
-        let source = format!("(module test)\n{form}");
-        let result = run("resolve", &source);
-        let diagnostic = result.fields("Err")[0].fields("Diagnostic");
-        let mut expected = span(&source, form);
-        if let Node::C(_, fields) = &mut expected {
-            fields[0] = Node::I(0);
-        }
-        assert_eq!(diagnostic[0], expected);
-        assert_eq!(
-            diagnostic[1],
-            Node::S("static functors are not implemented yet".into())
-        );
-    }
+fn all_module_forms_resolve_after_functor_elaboration() {
+    let source = "(module test) (define-sig S) (define-struct M) (define-functor (F [K : S])) (define-struct Applied (F M))";
+    run("resolve", source).fields("Ok");
+    // Complete §3.2 compilation, Core verification and execution are owned by
+    // modules_slice3; this parser harness retains the quick resolver smoke test.
 }
 #[test]
 fn nested_signatures_sharing_and_many_parameters_parse_with_bounded_frames() {

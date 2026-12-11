@@ -9,7 +9,7 @@
 (import gneiss.list as list)
 (import gneiss.str as str)
 (import gneiss.result as result)
-(export Interface capabilities checks lexical-types)
+(export Interface capabilities checks lexical-types interface-variables)
 
 ; Resolver-owned entries and references remain abstract here. Constructor and
 ; type-resolution callbacks keep this interface adapter acyclic and share the
