@@ -1056,11 +1056,34 @@
         environment
         (resolved-module-types source)))))
 (define (module-lexical-types source imports)
-  (interfaces.lexical-types
-    type-entry-arity
-    source
-    (import-state-types imports)
-    (import-state-imported-types imports)))
+  (let [types (import-state-types imports)
+        lexical (interfaces.lexical-types
+                  type-entry-arity
+                  source
+                  types
+                  (import-state-imported-types imports))]
+    ; A user instance may name Ordering through any import alias. Match
+    ; only the actual nominal type of the compiler's private ord import.
+    (match (str-map-get "$ord.Ordering" types)
+      [None lexical]
+      [(Some ordering)
+        (vec-fold
+          (fn [out entry]
+            (let [(Pair name ty) entry]
+              (if (str= (type-entry-id ty) (type-entry-id ordering))
+                (let [component (get name lexical)]
+                  (str-map-insert
+                    name
+                    (ast.type-component-with-equation
+                      (Some
+                        (ast.Type
+                          (ast.TypeName "$scope:gneiss.ord.Ordering")
+                          (ast.type-component-span component)))
+                      component)
+                    out))
+                out)))
+          lexical
+          (str-map-entries types))])))
 (define (module-lexical-values source imports)
   (let [owner (ast.module-name source)]
     (define (target name) (str.join "" ["$scope:" owner "." name]))
@@ -1137,8 +1160,15 @@
                 (check (+ index 1) (str-map-insert name true seen))))))
         (result.and-then (loop (+ index 1)) (check 0 seen)))))
   (loop 0 str-map-empty))
-(define (resolve-module source-module exports scopes expanded text)
-  (if (has-static-modules? source-module exports)
+(define (resolve-module
+          source-module
+          exports
+          scopes
+          expanded
+          static?
+          text
+          known-modules)
+  (if static?
     (result.and-then
       (fn [output]
         (result.and-then
@@ -1222,8 +1252,9 @@
         (fn [imports]
           (result.and-then
             (fn [_]
-              (modules.elaborate
+              (modules.elaborate-with-imports
                 source-module
+                known-modules
                 (import-module-environment source-module exports)
                 text
                 (module-lexical-types source-module imports)
@@ -2073,7 +2104,15 @@
         (str-map-insert key value out)))
     left
     (str-map-entries right)))
-(define (resolve-fresh-module header entry source exports scopes macros hashes)
+(define (resolve-fresh-module
+          header
+          entry
+          source
+          exports
+          scopes
+          macros
+          hashes
+          known-modules)
   (let [file (span.span-file-id (ast.module-span header))]
     (trace-bind
       str-map-empty
@@ -2102,72 +2141,80 @@
                     (parser.parse-forms
                       file
                       (syntax.hygienic-forms (macro-scopes env) expanded))
-                    (fn [source-module]
-                      (trace-bind
-                        origins
-                        (resolve-module
-                          (ast.module-with-exports None source-module)
-                          exports
-                          scopes
-                          (or
-                            expanded?
-                            (has-static-modules? source-module exports))
-                          (span.source-file-text source))
-                        (fn [pair]
-                          (let [(Pair scope (Pair own types)) pair
-                                own (exports-with-macros
-                                      (local-macros
-                                        (ast.module-name header)
+                    (fn [parsed]
+                      (let [source-module (ast.module-with-imports
+                                            (ast.module-imports header)
+                                            parsed)
+                            static? (or
+                                      (has-static-modules?
+                                        source-module
+                                        exports)
+                                      (parser.instance-reference?
+                                        (span.source-file-text source)
+                                        forms))]
+                        (trace-bind
+                          origins
+                          (resolve-module
+                            (ast.module-with-exports None source-module)
+                            exports
+                            scopes
+                            (or expanded? static?)
+                            static?
+                            (span.source-file-text source)
+                            known-modules)
+                          (fn [pair]
+                            (let [(Pair scope (Pair own types)) pair
+                                  own (exports-with-macros
+                                        (local-macros
+                                          (ast.module-name header)
+                                          env
+                                          (exports-values own))
+                                        own)]
+                              (Pair
+                                origins
+                                (result.map
+                                  (fn [selected]
+                                    (let [module-name (ast.module-name header)
+                                          selected (exports-with-allocations
+                                                     (exports-allocations own)
+                                                     (exports-with-checks
+                                                       (exports-checks own)
+                                                       selected))
+                                          imports (import-interface-hashes
+                                                    header
+                                                    hashes)
+                                          fingerprint (module-interface-hash
+                                                        module-name
+                                                        selected
+                                                        types
+                                                        scope
+                                                        source
+                                                        imports)
+                                          layout (module-interface-layout
+                                                   module-name
+                                                   selected
+                                                   types)]
+                                      (ModuleCache
+                                        source
+                                        (ast.module-with-types
+                                          (ast.module-types source-module)
+                                          header)
+                                        (str= module-name entry)
+                                        scope
+                                        (modules.merge-environment
+                                          (import-module-environment
+                                            header
+                                            exports)
+                                          (exports-modules own))
+                                        selected
+                                        types
+                                        origins
                                         env
-                                        (exports-values own))
-                                      own)]
-                            (Pair
-                              origins
-                              (result.map
-                                (fn [selected]
-                                  (let [module-name (ast.module-name header)
-                                        selected (exports-with-allocations
-                                                   (exports-allocations own)
-                                                   (exports-with-checks
-                                                     (exports-checks own)
-                                                     selected))
-                                        imports (import-interface-hashes
-                                                  header
-                                                  hashes)
-                                        fingerprint (module-interface-hash
-                                                      module-name
-                                                      selected
-                                                      types
-                                                      scope
-                                                      source
-                                                      imports)
-                                        layout (module-interface-layout
-                                                 module-name
-                                                 selected
-                                                 types)]
-                                    (ModuleCache
-                                      source
-                                      header
-                                      (str= module-name entry)
-                                      scope
-                                      (modules.merge-environment
-                                        (import-module-environment
-                                          header
-                                          exports)
-                                        (exports-modules own))
-                                      selected
-                                      types
-                                      origins
-                                      env
-                                      (or
-                                        expanded?
-                                        (has-static-modules?
-                                          source-module
-                                          exports))
-                                      fingerprint
-                                      layout
-                                      imports)))
-                                (module-exports header forms own exports)))))))))])))))))
+                                        (or expanded? static?)
+                                        fingerprint
+                                        layout
+                                        imports)))
+                                  (module-exports header forms own exports))))))))))])))))))
 ; Expanded scopes include definition-site aliases for earlier modules. Rebuild
 ; those aliases from current scopes even on a hit, so unrelated edits cannot
 ; leave stale nominal IDs in the inference environment.
@@ -2343,7 +2390,8 @@
             hashes
             registry
             instance-defs
-            instance-types)
+            instance-types
+            known-modules)
     (if (int= i (vec-len modules))
       (Pair
         origins
@@ -2422,7 +2470,8 @@
                                                  exports
                                                  scopes
                                                  macros
-                                                 hashes)])
+                                                 hashes
+                                                 known-modules)])
             origins (merge-origin-maps origins current-origins)]
         (trace-bind
           origins
@@ -2488,7 +2537,11 @@
                                   hashes)
                                 registry
                                 instance-defs
-                                instance-types)))))))))))))))
+                                instance-types
+                                (str-map-insert
+                                  name
+                                  (module-cache-header cached)
+                                  known-modules))))))))))))))))
 
   (loop
     0
@@ -2507,7 +2560,8 @@
       (fn [out declaration]
         (str-map-insert (core.core-type-decl-id declaration) declaration out))
       str-map-empty
-      prims.prelude-types)))
+      prims.prelude-types)
+    str-map-empty))
 (define (resolve-modules-traced modules entry sources)
   (let [(Pair origins outcome) (resolve-modules-cached
                                  modules
@@ -3034,7 +3088,11 @@
             (str=
               (span.diagnostic-message error)
               "signature value scheme mismatch")
-            (str= (span.diagnostic-message error) "cyclic module dependency"))
+            (or
+              (str= (span.diagnostic-message error) "cyclic module dependency")
+              (str.starts-with?
+                "ambiguous structure matching "
+                (span.diagnostic-message error))))
         (match (int-map-get
                  (span.span-file-id (span.diagnostic-span error))
                  sources)

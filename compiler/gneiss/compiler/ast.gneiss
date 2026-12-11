@@ -175,7 +175,7 @@
   [span : span.Span])
 (define-type ModExprKind
   (ModPath String)
-  (ModApply String [ModulePath]))
+  (ModApply String [ModExpr]))
 (define-record StructDef
   [name : String]
   [ascription : Option Ascription]

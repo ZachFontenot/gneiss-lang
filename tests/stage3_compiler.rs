@@ -361,6 +361,7 @@ fn s3_p4_stdlib_inventory_has_differential_coverage() {
             "uf",
             "core_finish",
             "definition_groups",
+            "derive",
             "prelude_source",
             "records",
             "scc",

@@ -21,6 +21,10 @@
   unsolved-meta
   unsolved-meta?
   rigid-var
+  index-candidates
+  add-candidate
+  Index
+  resolve-indexed
   resolve-struct
   resolve-struct-default
   resolve-outcome->diagnostic)
@@ -288,37 +292,39 @@
     [(core.TyAdt _ arguments) arguments]
     [_ []]))
 
-; Candidates are indexed by signature once per boundary, so unrelated
-; signatures are never rescanned by the recursive obligations.
+; A persistent index supports forward headers and local extensions without
+; rebuilding or scanning the candidate vector for each declaration/field.
+(define-record Index [entries : StrMap (list.List Candidate)])
+(define (head-name ty)
+  (match (type-head-key ty)
+    [(Some (Pair name _)) name]
+    [None
+      (match ty
+        [(core.TyVar id) (int->str id)]
+        [_ "->"])]))
+(define (key sig-name head) (str.join "" [sig-name ":" head]))
+(define (add-candidate indexed candidate)
+  (let [head (match (candidate-kind candidate)
+               [(CandStruct target) (head-name target)]
+               [(CandFunctor head _ _) head])
+        name (key (candidate-sig-name candidate) head)
+        table (index-entries indexed)
+        previous (match (str-map-get name table)
+                   [None list.Nil]
+                   [(Some entries) entries])]
+    (Index (str-map-insert name (list.Cons candidate previous) table))))
 (define (index-candidates candidates)
-  (define (finish table)
-    (vec.fold
-      (fn [out entry]
-        (let [(Pair name builder) entry]
-          (str-map-insert name (vec.builder-finish builder) out)))
-      str-map-empty
-      (str-map-entries table)))
-  (define (collect index table)
-    (if (int= index (vec-len candidates))
-      (finish table)
-      (let [candidate (vec-get index candidates)
-            name (candidate-sig-name candidate)
-            builder (match (str-map-get name table)
-                      [None vec.builder-empty]
-                      [(Some builder) builder])]
-        (collect
-          (+ index 1)
-          (str-map-insert name (vec.builder-push candidate builder) table)))))
-  (collect 0 str-map-empty))
+  (vec-fold add-candidate (Index str-map-empty) candidates))
 
 ; Resolution is purely lexical. Same-name candidates shadow by innermost scope
 ; depth; distinct names at any depth remain competing candidates, which is what
 ; makes an ambient IntOrd plus a user RevIntOrd ambiguous.
-(define (resolve-at max-depth depth indexed target-sig target-ty site)
+(define (resolve-at lexical max-depth depth indexed target-sig target-ty site)
   (define (resolve-functor-arguments parameter-sigs arguments index output)
     (if (int= index (vec-len parameter-sigs))
       (ArgsOk (vec.from-list (list.rev output)))
       (match (resolve-at
+               lexical
                max-depth
                (+ depth 1)
                indexed
@@ -355,7 +361,34 @@
         [(list.Cons entry rest)
           (let [(Pair candidate resolved) entry]
             (collect rest (innermost candidate resolved table)))]))
-    (let [entries (str-map-entries (collect successes str-map-empty))]
+    (let [entries (str-map-entries (collect successes str-map-empty))
+          level (fn [entry]
+                  (let [(Pair _ (Pair candidate _)) entry]
+                    (candidate-scope-depth candidate)))
+          entries (if lexical
+                    (let [best (vec-fold
+                                 (fn [depth entry]
+                                   (if (int> (level entry) depth)
+                                     (level entry)
+                                     depth))
+                                 0
+                                 entries)]
+                      (vec-filter
+                        (fn [entry] (int= (level entry) best))
+                        entries))
+                    entries)
+          entries (if (and lexical (int> (vec-len entries) 1))
+                    (str-map-entries
+                      (vec-fold
+                        (fn [out entry]
+                          (let [(Pair _ (Pair candidate resolved)) entry]
+                            (str-map-insert
+                              (candidate-canonical-path candidate)
+                              (Pair candidate resolved)
+                              out)))
+                        str-map-empty
+                        entries))
+                    entries)]
       (if (int= (vec-len entries) 0)
         (match first-failure
           [None (ResolveNotFound target-sig (core-type->string target-ty) site)]
@@ -438,34 +471,26 @@
                     (scan candidates (+ index 1) successes first-failure))])])))))
   (if (int> depth max-depth)
     (ResolveDepthExceeded target-sig (core-type->string target-ty) site)
-    (match target-ty
-      [(core.TyVar id)
-        (if (int< id 0)
-          (ResolveUnresolvedMeta target-sig site)
-          (scan
-            (match (str-map-get target-sig indexed)
-              [None []]
-              [(Some entries) entries])
-            0
-            list.Nil
-            None))]
-      [_
-        (scan
-          (match (str-map-get target-sig indexed)
-            [None []]
-            [(Some entries) entries])
-          0
-          list.Nil
-          None)])))
+    (if (unsolved-meta? target-ty)
+      (ResolveUnresolvedMeta target-sig site)
+      (match (str-map-get
+               (key target-sig (head-name target-ty))
+               (index-entries indexed))
+        [None (ResolveNotFound target-sig (core-type->string target-ty) site)]
+        [(Some entries)
+          (scan (vec.from-list (list.rev entries)) 0 list.Nil None)]))))
 
 (define (resolve-struct max-depth candidates target-sig target-ty site-span)
   (resolve-at
+    false
     max-depth
     0
     (index-candidates candidates)
     target-sig
     target-ty
     site-span))
+(define (resolve-indexed indexed target-sig target-ty site)
+  (resolve-at true default-max-depth 0 indexed target-sig target-ty site))
 (define (resolve-struct-default candidates target-sig target-ty site-span)
   (resolve-struct default-max-depth candidates target-sig target-ty site-span))
 

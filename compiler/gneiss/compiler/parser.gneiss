@@ -1,6 +1,7 @@
 (module gneiss.compiler.parser)
 (import gneiss.reader as reader)
 (import gneiss.compiler.ast as ast)
+(import gneiss.compiler.builtin_instances as builtin)
 (import gneiss.compiler.syntax as syntax)
 (import gneiss.compiler.core as core)
 (import gneiss.span as span)
@@ -13,6 +14,7 @@
   parse-forms
   parse-expr
   parse-headers
+  instance-reference?
   parse-expression-form)
 ; Parsing uses continuation-passing style: recursive descent and every
 ; continuation call are tail calls. Tree depth consumes heap closures, never
@@ -100,6 +102,8 @@
     ["~>" true]
     ["->" true]
     [_ false]))
+; The compiler module gneiss.compiler.derive is itself bootstrapped.
+(define (reserved-segment n) (and (reserved n) (not (str= n "derive"))))
 (define (byte-upper? b) (and (int>= b 65) (int<= b 90)))
 (define (byte-lower? b) (and (int>= b 97) (int<= b 122)))
 (define (byte-alnum? b)
@@ -202,14 +206,16 @@
     (fn [n]
       (if (and
             (not (str.starts-with? "/" n))
-            (vec.all? (fn [p] (and (lower p) (not (reserved p)))) (segments n)))
+            (vec.all?
+              (fn [p] (and (lower p) (not (reserved-segment p))))
+              (segments n)))
         (continuation n)
         (error s "invalid module path")))))
 (define (module-path-name? name)
   (and
     (not (str.starts-with? "/" name))
     (vec.all?
-      (fn [part] (and (lower part) (not (reserved part))))
+      (fn [part] (and (lower part) (not (reserved-segment part))))
       (segments name))))
 ; A `:with` operand names either a module (all-lowercase path) or a structure
 ; (uppercase tail, optionally module-qualified).
@@ -1198,7 +1204,7 @@
                   (not seen-upper)
                   (and
                     (lower part)
-                    (and (not (reserved part)) (go (+ index 1) false))))))))
+                    (and (not (reserved-segment part)) (go (+ index 1) false))))))))
         (if (and (not (str.starts-with? "/" name)) (go 0 false))
           (continuation name)
           (error s message))))))
@@ -1398,7 +1404,16 @@
                       arg
                       "expected module path argument"
                       (fn [name]
-                        (next (ast.ModulePath name (reader.sexp-span arg)))))]
+                        (next
+                          (ast.ModExpr
+                            (ast.ModPath name)
+                            (reader.sexp-span arg)))))]
+                  [(reader.SexpList reader.Paren _)
+                    ; Only compiler-known instance constructors extend the
+                    ; path-only grammar for static functor arguments.
+                    (match (builtin.ambient-functor-by-name (head arg))
+                      [None (error arg "expected module path argument")]
+                      [(Some _) (module-expression arg next)])]
                   [_ (error arg "expected module path argument")]))
               xs
               (fn [args]
@@ -1806,6 +1821,143 @@
             "eval requires one expression")))]))
 
 (define (parse-expression-form form) (expr form (fn [value] (Ok value))))
+; Fast negative gate for non-module files. Only uppercase instance suffixes
+; preceding a dot can introduce a direct ambient member reference.
+(define (possible-instance-reference? source)
+  (define (ends-at suffix end)
+    (let [start (- end (str-byte-len suffix))]
+      (define (same i)
+        (or
+          (int= i (str-byte-len suffix))
+          (and
+            (int= (str-byte-at i suffix) (str-byte-at (+ start i) source))
+            (same (+ i 1)))))
+      (and (int>= start 0) (same 0))))
+  (define (loop start)
+    (match (str-index-of-byte 46 start source)
+      [None false]
+      [(Some i)
+        (if (and
+              (int>= i 3)
+              (match (str-byte-at (- i 1) source)
+                [113 (ends-at "Eq" i)]
+                [100 (ends-at "Ord" i)]
+                [119 (ends-at "Show" i)]
+                [_ false]))
+          true
+          (loop (+ i 1)))]))
+  (loop 0))
+; Comments and literals must not opt an ordinary module into elaboration.
+(define (instance-reference? source forms)
+  (define (uses? form)
+    (match (node-kind form)
+      [(reader.SexpList _ parts) (vec.any? uses? parts)]
+      [(reader.SexpAtom name)
+        (and
+          (and (int> (str-byte-len name) 0) (byte-upper? (str-byte-at 0 name)))
+          (match (str.split-once "." name)
+            [(Some (Pair root _))
+              (match (builtin.ambient-structure-by-name root)
+                [(Some _) true]
+                [None false])]
+            [None false]))]
+      [_ false]))
+  (and (possible-instance-reference? source) (vec.any? uses? forms)))
+; Dependency discovery runs on the already-read forms, before module order
+; is fixed. Compiler-only qualifiers keep generated calls independent of
+; source aliases (including unrelated modules named ord or str).
+(define (instance-imports header forms)
+  (define (shadow table form)
+    (match (node-kind form)
+      [(reader.SexpList reader.Paren parts)
+        (if (and
+              (int> (vec-len parts) 1)
+              (or
+                (str= (head form) "define-struct")
+                (str= (head form) "define-functor")))
+          (let [name (vec-get 1 parts)]
+            (str-map-insert
+              (match (node-kind name)
+                [(reader.SexpAtom _) (atom-text name)]
+                [_ (head name)])
+              true
+              table))
+          table)]
+      [_ table]))
+  (let [shadowed (vec-fold
+                   (fn [out item]
+                     (match (ast.import-mode item)
+                       [(ast.Selective names)
+                         (vec-fold
+                           (fn [table name] (str-map-insert name true table))
+                           out
+                           names)]
+                       [_ out]))
+                   (vec-fold shadow str-map-empty forms)
+                   (ast.module-imports header))]
+    (define (need name found)
+      (match name
+        ["Ord" (str-map-insert "ord" true found)]
+        ["Show" (str-map-insert "str" true found)]
+        [_ found]))
+    (define (scan found form)
+      (match (node-kind form)
+        [(reader.SexpList _ parts)
+          (if (and (str= (head form) "derive") (int= (vec-len parts) 3))
+            (need (atom-text (vec-get 1 parts)) found)
+            (vec-fold scan found parts))]
+        [(reader.SexpAtom _)
+          (let [name (atom-text form)]
+            (if (and
+                  (int> (str-byte-len name) 0)
+                  (byte-upper? (str-byte-at 0 name)))
+              (let [root (match (str.split-once "." name)
+                           [None name]
+                           [(Some (Pair root _)) root])]
+                (match (str-map-get root shadowed)
+                  [(Some _) found]
+                  [None
+                    (match (builtin.ambient-structure-by-name root)
+                      [(Some entry)
+                        (need (builtin.ambient-structure-sig-name entry) found)]
+                      [None
+                        (match (builtin.ambient-functor-by-name root)
+                          [(Some entry)
+                            (need
+                              (builtin.ambient-functor-sig-name entry)
+                              found)]
+                          [None found])])]))
+              found))]
+        [_ found]))
+    (define (top found form)
+      (match (node-kind form)
+        [(reader.SexpList reader.Paren parts)
+          (if (and
+                (int>= (vec-len parts) 4)
+                (keyword-is? (vec-get 2 parts) "derive"))
+            (match (node-kind (vec-get 3 parts))
+              [(reader.SexpList reader.Bracket names)
+                (vec-fold
+                  (fn [out item] (need (atom-text item) out))
+                  found
+                  names)]
+              [_ found])
+            (scan found form))]
+        [_ found]))
+    (ast.module-with-imports
+      (vec.builder-finish
+        (vec-fold
+          (fn [out entry]
+            (let [(Pair name _) entry]
+              (vec.builder-push
+                (ast.Import
+                  (str-concat "gneiss." name)
+                  (ast.Qualified (Some (str-concat "$" name)))
+                  (ast.module-span header))
+                out)))
+          (vec.builder-push-all (ast.module-imports header) vec.builder-empty)
+          (str-map-entries (vec-fold top str-map-empty forms))))
+      header)))
 (define (parse-headers file source)
   (match (reader.read file source)
     [(Err error) (Err error)]
@@ -1819,10 +1971,30 @@
               (span.Span file 0 0)
               (reader.sexp-span (vec-get 0 forms)))
             "source must begin with (module path)"))
-        (parse-forms
-          file
-          (vec.filter
-            (fn [form]
-              (let [name (head form)]
-                (or (str= name "module") (str= name "import"))))
-            forms)))]))
+        (match (parse-forms
+                 file
+                 (vec.filter
+                   (fn [form]
+                     (let [name (head form)]
+                       (or (str= name "module") (str= name "import"))))
+                   forms))
+          [(Err error) (Err error)]
+          [(Ok header)
+            (Ok
+              (if (or
+                    (vec.any?
+                      (fn [form]
+                        (match (head form)
+                          ["define-struct" true]
+                          ["define-functor" true]
+                          [_
+                            (match (node-kind form)
+                              [(reader.SexpList _ parts)
+                                (and
+                                  (int> (vec-len parts) 2)
+                                  (keyword-is? (vec-get 2 parts) "derive"))]
+                              [_ false])]))
+                      forms)
+                    (possible-instance-reference? source))
+                (instance-imports header forms)
+                header))]))]))

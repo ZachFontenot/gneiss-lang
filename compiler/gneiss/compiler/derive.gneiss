@@ -1,0 +1,987 @@
+(module gneiss.compiler.derive)
+(import gneiss.compiler.ast as ast)
+(import gneiss.compiler.core as core)
+(import gneiss.compiler.builtin_instances as builtin)
+(import gneiss.compiler.resolve_struct as resolve)
+(import gneiss.span as span)
+(import gneiss.compiler.diag as diag)
+(import gneiss.str as str)
+(import gneiss.vec as vec)
+(import gneiss.list as list)
+(export
+  Derivation
+  elaborate-derive
+  ambient-declaration
+  ast-type->core
+  type-head-name
+  type-head-args
+  deriver-member)
+
+; Boundary-1 derivers synthesize the canonical Section-4 structure/functor body.
+; Field comparisons are classified as recursive, bare type parameter, primitive,
+; prelude container, or lexically-resolved structure/functor. Show members
+; are unary; equality and ordering members are binary.
+(define-record Derivation
+  [params : [ast.FunctorParam]]
+  [ascription : Option ast.Ascription]
+  [body : [ast.StructItem]])
+
+(define (deriver-member deriver)
+  (match deriver
+    ["Eq" "eq?"]
+    ["Ord" "compare"]
+    [_ "show"]))
+(define (is-show? deriver) (str= deriver "Show"))
+
+(define (functor-param-name type-param)
+  (let [first (str-byte-at 0 type-param)]
+    (match (int->char (- first 32))
+      [(Some upper)
+        (str-concat
+          (chars->str [upper])
+          (str-slice-bytes 1 (str-byte-len type-param) type-param))]
+      [None type-param])))
+
+; Qualify a constructor name with the target's module alias (imported types are
+; referenced via their module path, e.g. `span.Span`).
+(define (qualify-ctor target-name ctor-name)
+  (let [parts (str.split "." target-name)]
+    (if (int= (vec-len parts) 1)
+      ctor-name
+      (str.join
+        "."
+        (vec.builder-finish
+          (vec.builder-push
+            ctor-name
+            (vec.builder-push-all
+              (vec.take (- (vec-len parts) 1) parts)
+              vec.builder-empty)))))))
+
+; ---------------------------------------------------------------------------
+; Types.
+; ---------------------------------------------------------------------------
+(define (tname name location) (ast.Type (ast.TypeName name) location))
+(define (tapp left right)
+  (ast.Type (ast.TypeApp left right) (ast.type-span left)))
+(define (tarrow left right)
+  (ast.Type (ast.TypeFun left right) (ast.type-span left)))
+
+(define (type-head-name syntax)
+  (match (ast.type-kind syntax)
+    [(ast.TypeName name) name]
+    [(ast.TypeApp left _) (type-head-name left)]
+    [_ ""]))
+(define (type-head-args syntax)
+  (define (loop node out)
+    (match (ast.type-kind node)
+      [(ast.TypeApp left right) (loop left (list.Cons right out))]
+      [_ (vec.from-list out)]))
+  (loop syntax list.Nil))
+
+(define (ast-type->core syntax params)
+  (match (ast.type-kind syntax)
+    [(ast.TypeName name)
+      (match (str-map-get name params)
+        [(Some index) (core.TyVar index)]
+        [None
+          (match (core.prim-type-from-name name)
+            [(Some p) (core.TyPrim p)]
+            [None (core.TyAdt name [])])])]
+    [(ast.TypeApp _ _)
+      (let [head (type-head-name syntax)
+            args (type-head-args syntax)]
+        (if (str= head "Vec")
+          (core.TyVec (ast-type->core (vec-get 0 args) params))
+          (core.TyAdt head (vec-map (fn [a] (ast-type->core a params)) args))))]
+    [(ast.TypeFun a b)
+      (core.TyFun (ast-type->core a params) (ast-type->core b params))]))
+; ---------------------------------------------------------------------------
+; Expressions. Synthesized nodes carry the derivation span.
+; ---------------------------------------------------------------------------
+(define (evar name location) (ast.Expr (ast.ExprVar name) location))
+(define (eapp f a) (ast.Expr (ast.ExprApp f a) (ast.expr-span f)))
+(define (app2 f a b) (eapp (eapp f a) b))
+(define (eif cond then else location)
+  (ast.Expr (ast.ExprIf cond then else) location))
+(define (estr text location)
+  (ast.Expr (ast.ExprLit (core.LitString text)) location))
+(define (ebool value location)
+  (ast.Expr (ast.ExprLit (core.LitBool value)) location))
+(define (eint n location) (ast.Expr (ast.ExprLit (core.LitInt n)) location))
+(define (wildcard location) (ast.Pattern ast.PatWild location))
+(define (ctor-pat name binders location)
+  (ast.Pattern
+    (ast.PatCtor
+      name
+      (vec-map (fn [b] (ast.Pattern (ast.PatBind b None) location)) binders))
+    location))
+(define (match-expr scrutinee clauses location)
+  (ast.Expr (ast.ExprMatch scrutinee clauses) location))
+(define (clause pattern body location)
+  (ast.Clause pattern (ast.Body [] [body] location) location None))
+
+(define (cmp-lambda deriver body location)
+  (if (is-show? deriver)
+    (ast.Expr
+      (ast.ExprFn
+        [(ast.Param "$x" None location None)]
+        (ast.Body [] [body] location))
+      location)
+    (ast.Expr
+      (ast.ExprFn
+        [(ast.Param "$x" None location None)
+          (ast.Param "$y" None location None)]
+        (ast.Body [] [body] location))
+      location)))
+
+(define (combine-eq comparisons location)
+  (define (fold index acc)
+    (if (int= index (vec-len comparisons))
+      (match acc
+        [None (ebool true location)]
+        [(Some e) e])
+      (fold
+        (+ index 1)
+        (Some
+          (match acc
+            [None (vec-get index comparisons)]
+            [(Some prev)
+              (eif
+                prev
+                (vec-get index comparisons)
+                (ebool false location)
+                location)])))))
+  (fold 0 None))
+; Lexicographic left-to-right field comparison: short-circuit on the first
+; non-Eq ordering, matching gneiss.ord.Ordering constructors directly.
+(define (combine-ord comparisons location)
+  (define (fold index)
+    (if (int= index (- (vec-len comparisons) 1))
+      (vec-get index comparisons)
+      (let [first (vec-get index comparisons)
+            rest (fold (+ index 1))]
+        (match-expr
+          first
+          [(clause
+             (ast.Pattern (ast.PatCtor "$ord.Eq" []) location)
+             rest
+             location)
+            (clause
+              (ast.Pattern (ast.PatBind "$order" None) location)
+              (evar "$order" location)
+              location)]
+          location))))
+  (if (int= (vec-len comparisons) 0)
+    (evar "$ord.Eq" location)
+    (fold 0)))
+(define (show-ctor name renders location)
+  (if (int= (vec-len renders) 0)
+    (estr name location)
+    (app2
+      (evar "$str.concat" location)
+      (estr (str.join "" ["(" name " "]) location)
+      (app2
+        (evar "$str.concat" location)
+        (app2
+          (evar "$str.join" location)
+          (estr " " location)
+          (ast.Expr (ast.ExprVec renders) location))
+        (estr ")" location)))))
+
+; Primitive comparison expression over $x/$y (Show ignores $y).
+(define (primitive-comparison deriver prim-name x y location)
+  (if (is-show? deriver)
+    (match prim-name
+      ["Int" (eapp (evar "int->str" location) x)]
+      ["Bool" (eif x (estr "true" location) (estr "false" location) location)]
+      ["Char" (eapp (evar "$str.escape-char" location) x)]
+      ["String" (eapp (evar "$str.escape-string" location) x)]
+      ["Unit" (estr "()" location)]
+      [_ (panic "unexpected primitive show")])
+    (match deriver
+      ["Eq"
+        (match prim-name
+          ["Int" (app2 (evar "int=" location) x y)]
+          ["Bool" (app2 (evar "bool=" location) x y)]
+          ["Char" (app2 (evar "char=" location) x y)]
+          ["String" (app2 (evar "str=" location) x y)]
+          ["Unit" (ebool true location)]
+          [_ (panic "unexpected primitive eq")])]
+      ["Ord"
+        (match prim-name
+          ["Int" (app2 (evar "$ord.compare-int" location) x y)]
+          ["Bool" (app2 (evar "$ord.compare-bool" location) x y)]
+          ["Char" (app2 (evar "$ord.compare-char" location) x y)]
+          ["String" (app2 (evar "$ord.compare-str" location) x y)]
+          ["Unit" (evar "$ord.Eq" location)]
+          [_ (panic "unexpected primitive ord")])]
+      [_ (panic "unexpected deriver")])))
+
+(define (primitive-lambda deriver prim-name location)
+  (cmp-lambda
+    deriver
+    (primitive-comparison
+      deriver
+      prim-name
+      (evar "$x" location)
+      (evar "$y" location)
+      location)
+    location))
+
+; ---------------------------------------------------------------------------
+; Context and state.
+; ---------------------------------------------------------------------------
+(define-record Ctx
+  [deriver : String]
+  [member : String]
+  [params : [String]]
+  [param-map : StrMap String]
+  [indices : StrMap Int]
+  [candidates : resolve.Index]
+  [site : span.Span])
+(define-record FieldState
+  [nested : list.List ast.StructDef]
+  [next : Int])
+
+(define (fresh-name state)
+  (Pair
+    (str-concat "$derive" (int->str (field-state-next state)))
+    (field-state-with-next (+ 1 (field-state-next state)) state)))
+(define (add-nested state structure)
+  (field-state-with-nested
+    (list.Cons structure (field-state-nested state))
+    state))
+; Resolve a field once. Rigid parameters and recursive occurrences are
+; lexical candidates too, so nested containers keep the same self binding.
+(define (comparison-lambda ctx field-ty state)
+  (let [deriver (ctx-deriver ctx)
+        site (ast.type-span field-ty)
+        outcome (resolve.resolve-indexed
+                  (ctx-candidates ctx)
+                  deriver
+                  (ast-type->core field-ty (ctx-indices ctx))
+                  site)]
+    (match outcome
+      [(resolve.ResolveOk resolved) (resolved-lambda ctx resolved state)]
+      [failure
+        (let [error (resolve.resolve-outcome->diagnostic failure)]
+          (Err
+            (span.Diagnostic
+              (diag.rich-diagnostic-span error)
+              (diag.rich-diagnostic-message error))))])))
+
+(define (module-expression resolved)
+  (match resolved
+    [(resolve.ResolvedDirect name _ site) (ast.ModExpr (ast.ModPath name) site)]
+    [(resolve.ResolvedApply name _ args site)
+      (ast.ModExpr (ast.ModApply name (vec-map module-expression args)) site)]))
+
+(define (resolved-lambda ctx resolved state)
+  (let [location (ctx-site ctx)
+        deriver (ctx-deriver ctx)
+        member (ctx-member ctx)]
+    (define (reference name state)
+      (Ok (Pair (evar (str.join "" [name "." member]) location) state)))
+    (match resolved
+      [(resolve.ResolvedDirect name path _)
+        (if (str= path "$self")
+          (Ok (Pair (evar member location) state))
+          (if (str.starts-with? "gneiss.builtin." path)
+            (match (builtin.ambient-structure-by-name name)
+              [(Some entry)
+                (Ok
+                  (Pair
+                    (primitive-lambda deriver (primitive-name entry) location)
+                    state))]
+              [None (panic "missing ambient primitive")])
+            (reference name state)))]
+      [(resolve.ResolvedApply name path args _)
+        (if (str.starts-with? "gneiss.builtin." path)
+          (match (builtin.ambient-functor-by-name name)
+            [(Some entry)
+              (define (loop i elements state)
+                (if (int= i (vec-len args))
+                  (Ok
+                    (Pair
+                      (container-lambda
+                        deriver
+                        (builtin.ambient-functor-head entry)
+                        (vec.builder-finish elements)
+                        location)
+                      state))
+                  (match (resolved-lambda ctx (vec-get i args) state)
+                    [(Err error) (Err error)]
+                    [(Ok (Pair elem state))
+                      (loop (+ i 1) (vec.builder-push elem elements) state)])))
+              (loop 0 vec.builder-empty state)]
+            [None (panic "missing ambient functor")])
+          (let [(Pair fresh state) (fresh-name state)]
+            (reference
+              fresh
+              (add-nested
+                state
+                (ast.StructDef
+                  fresh
+                  None
+                  (ast.StructExpr (module-expression resolved))
+                  location)))))])))
+
+(define (container-lambda deriver head elements location)
+  (let [first (vec-get 0 elements)]
+    (match head
+      ["Vec" (vec-lambda deriver first location)]
+      ["Option" (option-lambda deriver first location)]
+      ["Pair" (pair-lambda deriver first (vec-get 1 elements) location)]
+      [_ (result-lambda deriver first (vec-get 1 elements) location)])))
+
+(define (option-lambda deriver elem location)
+  (let [x (evar "$x" location)
+        y (evar "$y" location)
+        e (evar "$e" location)
+        f (evar "$f" location)]
+    (cmp-lambda
+      deriver
+      (if (is-show? deriver)
+        (match-expr
+          x
+          [(clause
+             (ctor-pat "None" [] location)
+             (estr "None" location)
+             location)
+            (clause
+              (ctor-pat "Some" ["$e"] location)
+              (app2
+                (evar "$str.concat" location)
+                (estr "(Some " location)
+                (app2
+                  (evar "$str.concat" location)
+                  (eapp elem e)
+                  (estr ")" location)))
+              location)]
+          location)
+        (match-expr
+          x
+          [(clause
+             (ctor-pat "None" [] location)
+             (match-expr
+               y
+               [(clause
+                  (ctor-pat "None" [] location)
+                  (if (str= deriver "Eq")
+                    (ebool true location)
+                    (evar "$ord.Eq" location))
+                  location)
+                 (clause
+                   (wildcard location)
+                   (if (str= deriver "Eq")
+                     (ebool false location)
+                     (evar "$ord.Lt" location))
+                   location)]
+               location)
+             location)
+            (clause
+              (ctor-pat "Some" ["$e"] location)
+              (match-expr
+                y
+                [(clause
+                   (ctor-pat "Some" ["$f"] location)
+                   (app2 elem e f)
+                   location)
+                  (clause
+                    (wildcard location)
+                    (if (str= deriver "Eq")
+                      (ebool false location)
+                      (evar "$ord.Gt" location))
+                    location)]
+                location)
+              location)]
+          location))
+      location)))
+
+(define (pair-lambda deriver elem0 elem1 location)
+  (let [x (evar "$x" location)
+        y (evar "$y" location)
+        a0 (evar "$a0" location)
+        a1 (evar "$a1" location)
+        b0 (evar "$b0" location)
+        b1 (evar "$b1" location)]
+    (cmp-lambda
+      deriver
+      (match-expr
+        x
+        [(clause
+           (ctor-pat "Pair" ["$a0" "$a1"] location)
+           (if (is-show? deriver)
+             (show-ctor "Pair" [(eapp elem0 a0) (eapp elem1 a1)] location)
+             (match-expr
+               y
+               [(clause
+                  (ctor-pat "Pair" ["$b0" "$b1"] location)
+                  (match deriver
+                    ["Eq"
+                      (combine-eq
+                        [(app2 elem0 a0 b0) (app2 elem1 a1 b1)]
+                        location)]
+                    [_
+                      (combine-ord
+                        [(app2 elem0 a0 b0) (app2 elem1 a1 b1)]
+                        location)])
+                  location)]
+               location))
+           location)]
+        location)
+      location)))
+
+(define (result-lambda deriver elem-err elem-ok location)
+  (let [x (evar "$x" location)
+        y (evar "$y" location)]
+    (define (arm ctor elem)
+      (if (is-show? deriver)
+        (clause
+          (ctor-pat ctor ["$e0"] location)
+          (app2
+            (evar "$str.concat" location)
+            (estr (str-concat (str-concat "(" ctor) " ") location)
+            (app2
+              (evar "$str.concat" location)
+              (eapp elem (evar "$e0" location))
+              (estr ")" location)))
+          location)
+        (clause
+          (ctor-pat ctor ["$e0"] location)
+          (match-expr
+            y
+            [(clause
+               (ctor-pat ctor ["$f0"] location)
+               (app2 elem (evar "$e0" location) (evar "$f0" location))
+               location)
+              (clause
+                (wildcard location)
+                (if (str= deriver "Eq")
+                  (ebool false location)
+                  (if (str= ctor "Err")
+                    (evar "$ord.Lt" location)
+                    (evar "$ord.Gt" location)))
+                location)]
+            location)
+          location)))
+    (cmp-lambda
+      deriver
+      (match-expr x [(arm "Err" elem-err) (arm "Ok" elem-ok)] location)
+      location)))
+
+(define (vec-lambda deriver elem location)
+  (cmp-lambda
+    deriver
+    (if (is-show? deriver)
+      (vec-show elem location)
+      (if (str= deriver "Eq")
+        (vec-eq elem location)
+        (vec-ord elem location)))
+    location))
+
+(define (vec-show elem location)
+  (app2
+    (evar "$str.concat" location)
+    (estr "[" location)
+    (app2
+      (evar "$str.concat" location)
+      (app2
+        (evar "$str.join" location)
+        (estr " " location)
+        (app2 (evar "map" location) elem (evar "$x" location)))
+      (estr "]" location))))
+
+(define (vec-eq elem location)
+  (ast.Expr
+    (ast.ExprLet
+      []
+      (ast.Body
+        [(ast.Definition
+           "$go"
+           (Some (tarrow (tname "Int" location) (tname "Bool" location)))
+           (ast.Expr
+             (ast.ExprFn
+               [(ast.Param "$i" None location None)]
+               (ast.Body [] [(vec-eq-body elem location)] location))
+             location)
+           location
+           None)]
+        [(eif
+           (app2
+             (evar "int=" location)
+             (eapp (evar "len" location) (evar "$x" location))
+             (eapp (evar "len" location) (evar "$y" location)))
+           (eapp (evar "$go" location) (eint 0 location))
+           (ebool false location)
+           location)]
+        location))
+    location))
+(define (vec-eq-body elem location)
+  (eif
+    (app2
+      (evar "int=" location)
+      (evar "$i" location)
+      (eapp (evar "len" location) (evar "$x" location)))
+    (ebool true location)
+    (eif
+      (app2
+        elem
+        (app2 (evar "get" location) (evar "$i" location) (evar "$x" location))
+        (app2 (evar "get" location) (evar "$i" location) (evar "$y" location)))
+      (eapp
+        (evar "$go" location)
+        (app2 (evar "+" location) (evar "$i" location) (eint 1 location)))
+      (ebool false location)
+      location)
+    location))
+
+(define (vec-ord elem location)
+  (ast.Expr
+    (ast.ExprLet
+      []
+      (ast.Body
+        [(ast.Definition
+           "$go"
+           (Some
+             (tarrow
+               (tname "Int" location)
+               (tname "$scope:gneiss.ord.Ordering" location)))
+           (ast.Expr
+             (ast.ExprFn
+               [(ast.Param "$i" None location None)]
+               (ast.Body [] [(vec-ord-body elem location)] location))
+             location)
+           location
+           None)]
+        [(eapp (evar "$go" location) (eint 0 location))]
+        location))
+    location))
+(define (vec-ord-body elem location)
+  (eif
+    (app2
+      (evar "int=" location)
+      (evar "$i" location)
+      (eapp (evar "len" location) (evar "$x" location)))
+    (eif
+      (app2
+        (evar "int=" location)
+        (evar "$i" location)
+        (eapp (evar "len" location) (evar "$y" location)))
+      (evar "$ord.Eq" location)
+      (evar "$ord.Lt" location)
+      location)
+    (eif
+      (app2
+        (evar "int=" location)
+        (evar "$i" location)
+        (eapp (evar "len" location) (evar "$y" location)))
+      (evar "$ord.Gt" location)
+      (ast.Expr
+        (ast.ExprLet
+          [(Pair
+             (ast.Pattern (ast.PatBind "$c" None) location)
+             (app2
+               elem
+               (app2
+                 (evar "get" location)
+                 (evar "$i" location)
+                 (evar "$x" location))
+               (app2
+                 (evar "get" location)
+                 (evar "$i" location)
+                 (evar "$y" location))))]
+          (ast.Body
+            []
+            [(eif
+               (eapp (evar "$ord.is-eq?" location) (evar "$c" location))
+               (eapp
+                 (evar "$go" location)
+                 (app2
+                   (evar "+" location)
+                   (evar "$i" location)
+                   (eint 1 location)))
+               (evar "$c" location)
+               location)]
+            location))
+        location)
+      location)
+    location))
+
+; ---------------------------------------------------------------------------
+; Generate ordinary declarations on demand from the ambient metadata. The
+; head is authoritative (not a fixed-width suffix of StrShow, PairEq, etc.).
+(define (primitive-name entry)
+  (match (builtin.ambient-structure-target entry)
+    [(core.TyPrim primitive) (core.prim-type-name primitive)]
+    [_ (panic "invalid ambient primitive")]))
+
+(define (ambient-declaration name location)
+  (define (body deriver target lambda)
+    (let [member (deriver-member deriver)]
+      [(ast.StructAlias
+         (ast.TypeComponent
+           (ast.TypeHead "T" [] location)
+           (Some target)
+           location))
+        (ast.StructValueDecl
+          (ast.ValueDecl member (member-annotation deriver location) location))
+        (ast.StructValue (ast.Definition member None lambda location None))]))
+  (match (builtin.ambient-structure-by-name name)
+    [(Some entry)
+      (let [head (primitive-name entry)
+            deriver (builtin.ambient-structure-sig-name entry)]
+        (Some
+          (ast.TopStruct
+            (ast.StructDef
+              name
+              None
+              (ast.StructBody
+                (body
+                  deriver
+                  (tname head location)
+                  (primitive-lambda deriver head location)))
+              location))))]
+    [None
+      (match (builtin.ambient-functor-by-name name)
+        [None None]
+        [(Some entry)
+          (let [deriver (builtin.ambient-functor-sig-name entry)
+                head (builtin.ambient-functor-head entry)
+                params (vec-from-fn
+                         (vec-len
+                           (builtin.ambient-functor-parameter-sigs entry))
+                         (fn [i]
+                           (if (int= i 0) "A" "B")))
+                target (vec-fold
+                         (fn [ty p]
+                           (tapp ty (tname (str-concat p ".T") location)))
+                         (tname head location)
+                         params)
+                elements (vec-map
+                           (fn [p]
+                             (evar
+                               (str.join "" [p "." (deriver-member deriver)])
+                               location))
+                           params)]
+            (Some
+              (ast.TopFunctor
+                name
+                (vec-map
+                  (fn [p]
+                    (ast.FunctorParam
+                      p
+                      (ast.SigExpr (ast.SigPath deriver) location)
+                      location))
+                  params)
+                None
+                (body
+                  deriver
+                  target
+                  (container-lambda deriver head elements location))
+                location)))])]))
+
+; Member synthesis.
+; ---------------------------------------------------------------------------
+(define (member-annotation deriver location)
+  (let [t (tname "T" location)
+        result-type (tname
+                      (match deriver
+                        ["Eq" "Bool"]
+                        ["Ord" "$scope:gneiss.ord.Ordering"]
+                        [_ "String"])
+                      location)]
+    (if (is-show? deriver)
+      (tarrow t result-type)
+      (tarrow t (tarrow t result-type)))))
+
+(define (target-reference ctx target-name location)
+  (vec.fold
+    (fn [ty param]
+      (let [functor-name (match (str-map-get param (ctx-param-map ctx))
+                           [(Some n) n]
+                           [None (panic "missing parameter")])]
+        (tapp ty (tname (str.join "" [functor-name ".T"]) location))))
+    (tname target-name location)
+    (ctx-params ctx)))
+
+(define (synthesize-member ctx target-decl target-name state)
+  (let [location (ctx-site ctx)
+        deriver (ctx-deriver ctx)
+        member (ctx-member ctx)
+        member-type (member-annotation deriver location)]
+    (match (synthesize-clauses ctx target-decl target-name state)
+      [(Err e) (Err e)]
+      [(Ok (Pair clauses state))
+        (let [a (evar "$a" location)
+              b (evar "$b" location)
+              ctors (ast.type-decl-ctors target-decl)
+              comparison (match-expr a clauses location)
+              body (if (and (str= deriver "Ord") (int> (vec-len ctors) 1))
+                     (let [tags (vec.fold-indexed
+                                  (fn [out i ctor]
+                                    (vec.builder-push
+                                      (tag-clause target-name ctor i location)
+                                      out))
+                                  vec.builder-empty
+                                  ctors)]
+                       (ast.Expr
+                         (ast.ExprLet
+                           [(Pair
+                              (ast.Pattern (ast.PatBind "$tag" None) location)
+                              (match-expr b (vec.builder-finish tags) location))]
+                           (ast.Body [] [comparison] location))
+                         location))
+                     comparison)
+              left (ast.Param "$a" None location None)
+              parameters (if (is-show? deriver)
+                           [left]
+                           [left (ast.Param "$b" None location None)])
+              value (ast.Expr
+                      (ast.ExprFn parameters (ast.Body [] [body] location))
+                      location)]
+          (Ok
+            (Pair
+              (Pair
+                (ast.StructValueDecl
+                  (ast.ValueDecl member member-type location))
+                (ast.StructValue
+                  (ast.Definition member None value location None)))
+              state)))])))
+
+(define (synthesize-clauses ctx target-decl target-name state)
+  (let [location (ctx-site ctx)
+        ctors (ast.type-decl-ctors target-decl)
+        ctor-count (vec-len ctors)]
+    (define (loop index clauses state)
+      (if (int= index ctor-count)
+        (Ok (Pair (vec.from-list (list.rev clauses)) state))
+        (let [ctor (vec-get index ctors)
+              raw-name (ast.ctor-decl-name ctor)
+              ctor-name (qualify-ctor target-name raw-name)
+              fields (ast.ctor-decl-fields ctor)
+              xs (vec-from-fn
+                   (vec-len fields)
+                   (fn [i] (str-concat "$x" (int->str i))))
+              ys (vec-from-fn
+                   (vec-len fields)
+                   (fn [i] (str-concat "$y" (int->str i))))]
+          (match (synthesize-ctor-clause
+                   ctx
+                   state
+                   ctor-name
+                   raw-name
+                   fields
+                   xs
+                   ys
+                   index
+                   ctor-count)
+            [(Err e) (Err e)]
+            [(Ok (Pair clause state))
+              (loop (+ index 1) (list.Cons clause clauses) state)]))))
+    (loop 0 list.Nil state)))
+
+; Bind the right constructor tag once, instead of generating a quadratic
+; cross product of clauses for every pair of different constructors.
+(define (tag-clause target-name ctor index location)
+  (let [wilds (vec-from-fn
+                (vec-len (ast.ctor-decl-fields ctor))
+                (fn [_] (wildcard location)))]
+    (clause
+      (ast.Pattern
+        (ast.PatCtor (qualify-ctor target-name (ast.ctor-decl-name ctor)) wilds)
+        location)
+      (eint index location)
+      location)))
+
+(define (synthesize-ctor-clause
+          ctx
+          state
+          ctor-name
+          show-name
+          fields
+          xs
+          ys
+          index
+          ctor-count)
+  (let [location (ctx-site ctx)
+        deriver (ctx-deriver ctx)]
+    (match (synthesize-comparisons ctx state fields xs ys)
+      [(Err e) (Err e)]
+      [(Ok (Pair comparisons state))
+        (let [combined (match deriver
+                         ["Show" (show-ctor show-name comparisons location)]
+                         ["Eq" (combine-eq comparisons location)]
+                         [_ (combine-ord comparisons location)])
+              same (clause (ctor-pat ctor-name ys location) combined location)
+              inner (if (is-show? deriver)
+                      combined
+                      (match-expr
+                        (evar "$b" location)
+                        (if (int= ctor-count 1)
+                          [same]
+                          [same
+                            (clause
+                              (wildcard location)
+                              (if (str= deriver "Eq")
+                                (ebool false location)
+                                (app2
+                                  (evar "$ord.compare-int" location)
+                                  (eint index location)
+                                  (evar "$tag" location)))
+                              location)])
+                        location))]
+          (Ok
+            (Pair
+              (clause (ctor-pat ctor-name xs location) inner location)
+              state)))])))
+
+(define (synthesize-comparisons ctx state fields xs ys)
+  (define (loop index comparisons state)
+    (if (int= index (vec-len fields))
+      (Ok (Pair (vec.from-list (list.rev comparisons)) state))
+      (let [field (vec-get index fields)
+            x (evar (vec-get index xs) (ctx-site ctx))
+            y (evar (vec-get index ys) (ctx-site ctx))]
+        (match (comparison-lambda ctx field state)
+          [(Err e) (Err e)]
+          [(Ok (Pair lambda state))
+            (loop
+              (+ index 1)
+              (list.Cons
+                (if (is-show? (ctx-deriver ctx))
+                  (eapp lambda x)
+                  (app2 lambda x y))
+                comparisons)
+              state)]))))
+  (loop 0 list.Nil state))
+
+; ---------------------------------------------------------------------------
+; Functor parameters and result ascription.
+; ---------------------------------------------------------------------------
+(define (derive-functor-params deriver target-decl location)
+  (vec-map
+    (fn [param]
+      (ast.FunctorParam
+        (functor-param-name param)
+        (ast.SigExpr (ast.SigPath deriver) location)
+        location))
+    (ast.type-decl-params target-decl)))
+
+(define (derive-result-ascription deriver target-decl target-name location)
+  (let [type-params (ast.type-decl-params target-decl)]
+    (if (int= (vec-len type-params) 0)
+      None
+      (Some
+        (ast.Ascription
+          false
+          (ast.SigExpr
+            (ast.SigWhere
+              (ast.SigExpr (ast.SigPath deriver) location)
+              [(ast.Refinement
+                 (ast.TypeHead "T" [] location)
+                 (vec.fold
+                   (fn [ty param]
+                     (tapp
+                       ty
+                       (tname
+                         (str.join "" [(functor-param-name param) ".T"])
+                         location)))
+                   (tname target-name location)
+                   type-params))])
+            location))))))
+
+; ---------------------------------------------------------------------------
+; Entry point.
+; ---------------------------------------------------------------------------
+(decl
+  elaborate-derive
+  :
+  String
+  ->
+  ast.TypeDecl
+  ->
+  String
+  ->
+  resolve.Index
+  ->
+  span.Span
+  ->
+  Result
+  span.Diagnostic
+  Derivation)
+(define (elaborate-derive deriver target-decl target-name candidates site)
+  (let [location site
+        type-params (ast.type-decl-params target-decl)
+        indices (vec.fold-indexed
+                  (fn [out i param] (str-map-insert param i out))
+                  str-map-empty
+                  type-params)
+        rigid (vec.fold-indexed
+                (fn [out i param]
+                  (resolve.add-candidate
+                    out
+                    (resolve.struct-candidate
+                      (functor-param-name param)
+                      param
+                      deriver
+                      3
+                      site
+                      (core.TyVar i)
+                      false)))
+                candidates
+                type-params)
+        self (resolve.struct-candidate
+               "$self"
+               "$self"
+               deriver
+               3
+               site
+               (core.TyAdt
+                 (ast.type-decl-name target-decl)
+                 (vec-from-fn (vec-len type-params) core.TyVar))
+               false)
+        ctx (Ctx
+              deriver
+              (deriver-member deriver)
+              type-params
+              (param-map type-params)
+              indices
+              (resolve.add-candidate rigid self)
+              location)]
+    (match (synthesize-member
+             ctx
+             target-decl
+             target-name
+             (FieldState list.Nil 0))
+      [(Err e) (Err e)]
+      [(Ok (Pair (Pair value-decl value-def) state))
+        (let [alias (ast.StructAlias
+                      (ast.TypeComponent
+                        (ast.TypeHead "T" [] location)
+                        (Some (target-reference ctx target-name location))
+                        location))
+              nested (vec-map
+                       (fn [structure] (ast.StructNested structure))
+                       (vec.from-list (list.rev (field-state-nested state))))
+              body (vec.builder-finish
+                     (vec.builder-push-all
+                       [value-decl value-def]
+                       (vec.builder-push-all
+                         nested
+                         (vec.builder-push alias vec.builder-empty))))]
+          (Ok
+            (Derivation
+              (derive-functor-params deriver target-decl location)
+              (derive-result-ascription
+                deriver
+                target-decl
+                target-name
+                location)
+              body)))])))
+
+(define (param-map type-params)
+  (vec.fold
+    (fn [table param] (str-map-insert param (functor-param-name param) table))
+    str-map-empty
+    type-params))

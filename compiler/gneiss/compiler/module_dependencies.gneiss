@@ -1,5 +1,6 @@
 (module gneiss.compiler.module_dependencies)
 (import gneiss.compiler.ast as ast)
+(import gneiss.compiler.resolve_struct as instances)
 (import gneiss.span as span)
 (import gneiss.str as str)
 (import gneiss.vec as vec)
@@ -24,6 +25,7 @@
   (ReferenceDefinition ast.Definition)
   (ReferenceSignature ast.SigExpr)
   (ReferenceSigItem ast.SigItem)
+  (ReferenceModule ast.ModExpr)
   (ReferenceStruct ast.StructDef)
   (ReferenceStructItem ast.StructItem)
   (ReferenceDerive ast.DeriveSpec)
@@ -290,6 +292,17 @@
                   out)]
               [(ast.SigStruct _ signature _)
                 (loop (list.Cons (ReferenceSignature signature) rest) out)])]
+          [(ReferenceModule expression)
+            (let [at (ast.mod-expr-span expression)]
+              (match (ast.mod-expr-kind expression)
+                [(ast.ModPath name)
+                  (loop (list.Cons (ReferenceName name at true) rest) out)]
+                [(ast.ModApply name arguments)
+                  (loop
+                    (list.Cons
+                      (ReferenceName name at true)
+                      (push-work ReferenceModule arguments rest))
+                    out)]))]
           [(ReferenceStruct node)
             (let [rest (match (ast.struct-def-rhs node)
                          [(ast.StructBody items)
@@ -297,30 +310,7 @@
                          [(ast.StructDerive spec)
                            (list.Cons (ReferenceDerive spec) rest)]
                          [(ast.StructExpr expression)
-                           (match (ast.mod-expr-kind expression)
-                             [(ast.ModPath name)
-                               (list.Cons
-                                 (ReferenceName
-                                   name
-                                   (ast.mod-expr-span expression)
-                                   true)
-                                 rest)]
-                             [(ast.ModApply name arguments)
-                               (list.Cons
-                                 (ReferenceName
-                                   name
-                                   (ast.mod-expr-span expression)
-                                   true)
-                                 (vec-fold
-                                   (fn [rest argument]
-                                     (list.Cons
-                                       (ReferenceName
-                                         (ast.module-path-name argument)
-                                         (ast.module-path-span argument)
-                                         true)
-                                       rest))
-                                   rest
-                                   (vec.rev arguments)))])])]
+                           (list.Cons (ReferenceModule expression) rest)])]
               (loop
                 (match (ast.struct-def-ascription node)
                   [None rest]
@@ -383,11 +373,16 @@
 ; A reference belongs to the unit active at the scope declaring its module
 ; prefix. Persistent scope maps send deep references directly to that unit;
 ; no ancestor rescans or repeated child-summary propagation is needed.
+(define ambient-roots
+  (vec-fold
+    (fn [out entry] (str-map-insert (instances.candidate-name entry) -1 out))
+    str-map-empty
+    instances.ambient-candidates))
 (define (reference-cache source)
   (let [roots (vec-fold
                 (fn [table declaration]
                   (str-map-insert (top-name declaration) -1 table))
-                str-map-empty
+                ambient-roots
                 (ast.module-modules source))]
     (define (record-reference lexical active cache reference)
       (let [(Pair name location) reference]
@@ -505,33 +500,13 @@
                         cache
                         (list.Cons (ReferenceDerive spec) list.Nil)))]
                   [(ast.StructExpr expression)
-                    (let [references (match (ast.mod-expr-kind expression)
-                                       [(ast.ModPath name)
-                                         (list.Cons
-                                           (ReferenceName
-                                             name
-                                             (ast.mod-expr-span expression)
-                                             true)
-                                           list.Nil)]
-                                       [(ast.ModApply name arguments)
-                                         (list.Cons
-                                           (ReferenceName
-                                             name
-                                             (ast.mod-expr-span expression)
-                                             true)
-                                           (vec-fold
-                                             (fn [work argument]
-                                               (list.Cons
-                                                 (ReferenceName
-                                                   (ast.module-path-name
-                                                     argument)
-                                                   (ast.module-path-span
-                                                     argument)
-                                                   true)
-                                                 work))
-                                             list.Nil
-                                             (vec.rev arguments)))])]
-                      (loop rest (record-work lexical active cache references)))]
+                    (loop
+                      rest
+                      (record-work
+                        lexical
+                        active
+                        cache
+                        (list.Cons (ReferenceModule expression) list.Nil)))]
                   [(ast.StructBody items)
                     (let [scope (span.span-start
                                   (ast.struct-def-span structure))

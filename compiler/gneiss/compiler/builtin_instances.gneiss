@@ -107,7 +107,7 @@
     "Ord"
     "T"
     []
-    [(binary-member "compare" (named "ord.Ordering"))]
+    [(binary-member "compare" (named "$scope:gneiss.ord.Ordering"))]
     true
     empty-span))
 (define show-signature

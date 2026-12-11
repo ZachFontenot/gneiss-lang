@@ -907,6 +907,7 @@ mod library_entries {
         compiler_uf => "compiler/gneiss/compiler/uf.gneiss",
         compiler_core_finish => "compiler/gneiss/compiler/core_finish.gneiss",
         compiler_definition_groups => "compiler/gneiss/compiler/definition_groups.gneiss",
+        compiler_derive => "compiler/gneiss/compiler/derive.gneiss",
         compiler_prelude_source => "compiler/gneiss/compiler/prelude_source.gneiss",
         compiler_records => "compiler/gneiss/compiler/records.gneiss",
         compiler_scc => "compiler/gneiss/compiler/scc.gneiss",

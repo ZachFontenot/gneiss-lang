@@ -6,6 +6,10 @@
 (import gneiss.compiler.module_dependencies as dependencies)
 (import gneiss.compiler.module_functor as functors)
 (import gneiss.compiler.records as records)
+(import gneiss.compiler.derive as deriver)
+(import gneiss.compiler.builtin_instances as builtin)
+(import gneiss.compiler.resolve_struct as resolve-struct)
+(import gneiss.compiler.core as core)
 (import gneiss.span as span)
 (import gneiss.str as str)
 (import gneiss.vec as vec)
@@ -26,6 +30,8 @@
   merge-environment
   capabilities
   diagnostic-notes
+  derive-candidates
+  elaborate-with-imports
   reference-cache)
 
 (define-record View
@@ -53,8 +59,27 @@
     str-map-empty
     str-map-empty
     str-map-empty))
+; Compiler-known ambient signatures (Eq/Ord/Show/Bind) are installed into every
+; module namespace before elaboration. They are shadowable by user definitions
+; of the same name, matching prelude-shadowing rules.
+(define ambient-signatures-environment
+  (Environment
+    builtin.ambient-signature-map
+    str-map-empty
+    str-map-empty
+    str-map-empty
+    str-map-empty))
+(define ambient-signature-names
+  (vec.fold
+    (fn [table signature]
+      (str-map-insert (builtin.ambient-signature-name signature) true table))
+    str-map-empty
+    builtin.ambient-signatures))
+(define (ambient-signature-name? name)
+  (has name ambient-signature-names))
 (define-record Template
   [owner : identity.Path]
+  [public : View]
   [parameters : [ast.FunctorParam]]
   [annotation : Option ast.Ascription]
   [items : [ast.StructItem]]
@@ -73,7 +98,8 @@
   [owners : StrMap identity.Path]
   [orders : StrMap [String]]
   [schedule : vec.VecBuilder String]
-  [instances : StrMap View])
+  [instances : StrMap View]
+  [candidates : resolve-struct.Index])
 (define (merge left right)
   (vec-fold
     (fn [out entry]
@@ -1135,11 +1161,374 @@
             (vec.map SourceModule (ast.module-modules source))
             vec.builder-empty))))))
 
+; The resolver supplies expanded, cached declarations, never raw source.
+; Only type paths already visible through the ordinary imports are eligible.
+(define (derive-targets source known-modules lexical-types)
+  (define (add prefix declarations initial)
+    (vec-fold
+      (fn [out declaration]
+        (let [key (join prefix (ast.type-decl-name declaration))]
+          (if (has key lexical-types)
+            (str-map-insert key declaration out)
+            out)))
+      initial
+      declarations))
+  (vec-fold
+    (fn [out item]
+      (match (str-map-get (ast.import-path item) known-modules)
+        [None out]
+        [(Some imported)
+          (let [prefix (match (ast.import-mode item)
+                         [(ast.Qualified (Some alias)) alias]
+                         [(ast.Qualified None) (ast.import-path item)]
+                         [_ ""])]
+            (add prefix (ast.module-types imported) out))]))
+    (add "" (ast.module-types source) str-map-empty)
+    (ast.module-imports source)))
+
+(define (derive-spec declaration)
+  (match declaration
+    [(ast.TopStruct item)
+      (match (ast.struct-def-rhs item)
+        [(ast.StructDerive spec) (Some spec)]
+        [_ None])]
+    [(ast.TopFunctorDerive _ _ spec _) (Some spec)]
+    [_ None]))
+
+(define (generated-location declaration)
+  (match (derive-spec declaration)
+    [None None]
+    [(Some spec)
+      (if (str=
+            (dependencies.top-name declaration)
+            (str-concat
+              (ast.derive-spec-target spec)
+              (ast.derive-spec-deriver spec)))
+        (Some (ast.derive-spec-deriver-span spec))
+        None)]))
+
+(define (public-equation name types)
+  (match (str-map-get name types)
+    [None None]
+    [(Some item) (ast.type-component-equation item)]))
+(define (resolve-derive-target targets environment name location)
+  (define (unknown ignored) (fail location (str-concat "unknown type " name)))
+  (match (str-map-get name targets)
+    [(Some target) (Ok target)]
+    [None
+      (match (public-equation name (environment-types environment))
+        [(Some equation)
+          (if (str.starts-with? "$opaque:" (deriver.type-head-name equation))
+            (fail location "cannot derive for opaque type")
+            (unknown ()))]
+        [None
+          (match (str-map-get name (environment-structures environment))
+            [(Some view)
+              (if (int> (str-map-len (view-representations view)) 0)
+                (fail location "cannot derive for opaque type")
+                (unknown ()))]
+            [None (unknown ())])])]))
+
+; Public equations use definition-site $scope paths. Map them back into
+; the requester's lexical spelling before comparing field types.
+(define (visible-head source head)
+  (match (str.strip-prefix
+           (str.join "" ["$scope:" (ast.module-name source) "."])
+           head)
+    [(Some local) local]
+    [None
+      (define (loop index)
+        (if (int= index (vec-len (ast.module-imports source)))
+          head
+          (let [item (vec-get index (ast.module-imports source))]
+            (match (str.strip-prefix
+                     (str.join "" ["$scope:" (ast.import-path item) "."])
+                     head)
+              [None (loop (+ index 1))]
+              [(Some local)
+                (match (ast.import-mode item)
+                  [(ast.Qualified (Some alias)) (join alias local)]
+                  [(ast.Qualified None) (join (ast.import-path item) local)]
+                  [_ local])]))))
+      (loop 0)]))
+
+(define (parameter-signature param)
+  (match (ast.sig-expr-kind (ast.functor-param-signature param))
+    [(ast.SigPath name) name]
+    [_ ""]))
+
+(define ambient-index
+  (resolve-struct.index-candidates resolve-struct.ambient-candidates))
+
+; Test the declared member scheme against the standard signature, using
+; the actual definition-site spelling of Ordering. Unannotated members
+; are checked by inference when their generated calls are lowered.
+(define (matches-instance? items component signature member)
+  (define (check actual required)
+    (let [at (ast.value-decl-span actual)
+          sig-name (builtin.ambient-signature-name signature)]
+      (define (matches annotation)
+        (match (signatures.match-signature
+                 [(ast.SigType component) (ast.SigValue actual)]
+                 [(ast.SigValue (ast.ValueDecl member annotation at))]
+                 at)
+          [(Ok _) true]
+          [_ false]))
+      (if (str= sig-name "Ord")
+        (match (ast.type-kind (ast.value-decl-annotation actual))
+          [(ast.TypeFun _ rest)
+            (match (ast.type-kind rest)
+              [(ast.TypeFun _ result)
+                (let [name (deriver.type-head-name result)
+                      t (named-type "T" at)]
+                  (and
+                    (or
+                      (str= name "Ordering")
+                      (str.ends-with? ".Ordering" name))
+                    (matches
+                      (ast.Type
+                        (ast.TypeFun t (ast.Type (ast.TypeFun t result) at))
+                        at))))]
+              [_ false])]
+          [_ false])
+        (matches (builtin.ambient-member-annotation required)))))
+  (match (vec.find
+           (fn [item]
+             (match item
+               [(ast.SigValue value) (str= member (ast.value-decl-name value))]
+               [_ false]))
+           items)
+    [(Some (ast.SigValue actual))
+      (match (vec.find
+               (fn [candidate]
+                 (str= member (builtin.ambient-member-name candidate)))
+               (builtin.ambient-signature-members signature))
+        [(Some required) (check actual required)]
+        [None false])]
+    [_ true]))
+
+(define (add-instance out name path sig-name at head target parameters)
+  (resolve-struct.add-candidate
+    out
+    (if (int= (vec-len parameters) 0)
+      (resolve-struct.struct-candidate name path sig-name 1 at target false)
+      (resolve-struct.functor-candidate
+        name
+        path
+        sig-name
+        1
+        at
+        head
+        parameters
+        target
+        false))))
+
+; Header-only candidates are needed before ensure visits the definition,
+; e.g. a record can precede the ADT on which its derived members depend.
+; Ascribed modules enter only through their projected public views.
+(define (header-candidates source targets initial)
+  (vec-fold
+    (fn [out declaration]
+      (let [name (dependencies.top-name declaration)
+            path (identity.encode-path
+                   (identity.Root (ast.module-name source) name))
+            at (ast.top-decl-span declaration)]
+        (define (ordinary items params)
+          (let [types (vec-fold
+                        (fn [table item]
+                          (match item
+                            [(ast.StructAlias component)
+                              (str-map-insert
+                                (ast.type-head-name
+                                  (ast.type-component-head component))
+                                component
+                                table)]
+                            [_ table]))
+                        str-map-empty
+                        items)
+                values (vec-fold
+                         (fn [table item]
+                           (match item
+                             [(ast.StructValue value)
+                               (str-map-insert
+                                 (ast.definition-name value)
+                                 name
+                                 table)]
+                             [_ table]))
+                         str-map-empty
+                         items)
+                interface (vec.filter-map
+                            (fn [item]
+                              (match item
+                                [(ast.StructValueDecl value)
+                                  (Some (ast.SigValue value))]
+                                [_ None]))
+                            items)]
+            (component-candidates
+              source
+              out
+              name
+              path
+              params
+              types
+              values
+              interface)))
+        (define (derived spec)
+          (let [head (ast.derive-spec-target spec)
+                sig-name (ast.derive-spec-deriver spec)]
+            (match (str-map-get head targets)
+              [None out]
+              [(Some target)
+                (let [arity (vec-len (ast.type-decl-params target))]
+                  (add-instance
+                    out
+                    name
+                    path
+                    sig-name
+                    at
+                    head
+                    (core.TyAdt head (vec-from-fn arity core.TyVar))
+                    (vec-from-fn arity (fn [_] sig-name))))])))
+        (match declaration
+          [(ast.TopStruct item)
+            (match (ast.struct-def-ascription item)
+              [(Some _) out]
+              [None
+                (match (ast.struct-def-rhs item)
+                  [(ast.StructDerive spec) (derived spec)]
+                  [(ast.StructBody items) (ordinary items [])]
+                  [_ out])])]
+          [(ast.TopFunctor _ params None items _) (ordinary items params)]
+          [(ast.TopFunctorDerive _ None spec _) (derived spec)]
+          [_ out])))
+    initial
+    (ast.module-modules source)))
+
+; Only the public result of template validation is inspected here, never
+; a hidden body or its representation map. Aliases retain canonical owners.
+(define (view-candidates source out name view params)
+  (component-candidates
+    source
+    out
+    name
+    (identity.encode-path (view-owner view))
+    params
+    (view-types view)
+    (view-values view)
+    (view-items view)))
+(define (component-candidates source out name path params types values items)
+  (define (candidate out signature)
+    (let [sig-name (builtin.ambient-signature-name signature)
+          component-name (builtin.ambient-signature-type-head signature)
+          member (if (str= sig-name "Bind")
+                   "and-then"
+                   (deriver.deriver-member sig-name))]
+      (if (not (has member values))
+        out
+        (match (str-map-get component-name types)
+          [None out]
+          [(Some component)
+            (let [at (ast.type-component-span component)
+                  arity (vec-len
+                          (ast.type-head-params
+                            (ast.type-component-head component)))]
+              (match (ast.type-component-equation component)
+                [None out]
+                [(Some equation)
+                  (let [head (visible-head
+                               source
+                               (deriver.type-head-name equation))
+                        args (deriver.type-head-args equation)
+                        count (vec-len params)]
+                    (if (or
+                          (not
+                            (matches-instance? items component signature member))
+                          (or
+                            (or
+                              (str.starts-with? "$opaque:" head)
+                              (str.starts-with? "$hidden:" head))
+                            (or
+                              (not
+                                (int=
+                                  arity
+                                  (vec-len
+                                    (builtin.ambient-signature-type-params
+                                      signature))))
+                              (and
+                                (int> count 0)
+                                (not (int= count (vec-len args)))))))
+                      out
+                      (let [target (if (int> count 0)
+                                     (core.TyAdt
+                                       head
+                                       (vec-from-fn count core.TyVar))
+                                     (deriver.ast-type->core
+                                       (vec-fold
+                                         (fn [ty arg]
+                                           (ast.Type (ast.TypeApp ty arg) at))
+                                         (named-type head at)
+                                         args)
+                                       str-map-empty))]
+                        (add-instance
+                          out
+                          name
+                          path
+                          sig-name
+                          at
+                          head
+                          target
+                          (vec-map parameter-signature params)))))]))]))))
+  (if (str.starts-with? "@" name)
+    out
+    (vec-fold candidate out builtin.ambient-signatures)))
+
+(define (derive-candidates source environment)
+  (let [structures (vec-fold
+                     (fn [out entry]
+                       (let [(Pair name view) entry]
+                         (view-candidates source out name view [])))
+                     ambient-index
+                     (str-map-entries (environment-structures environment)))]
+    (vec-fold
+      (fn [out entry]
+        (let [(Pair name template) entry]
+          (view-candidates
+            source
+            out
+            name
+            (template-public template)
+            (template-parameters template))))
+      structures
+      (str-map-entries (environment-functors environment)))))
+
 (define (elaborate source initial text lexical-types lexical-values)
+  (elaborate-with-imports
+    source
+    str-map-empty
+    initial
+    text
+    lexical-types
+    lexical-values))
+(define (elaborate-with-imports
+          source
+          known-modules
+          initial
+          text
+          lexical-types
+          lexical-values)
   (let [file (ast.module-name source)
         declarations (ast.module-modules source)
         units (source-units source)
         reference-cache (reference-cache source)
+        initial (merge-environment ambient-signatures-environment initial)
+        targets (if (vec.any?
+                      (fn [item]
+                        (match (derive-spec item)
+                          [None false]
+                          [_ true]))
+                      declarations)
+                  (derive-targets source known-modules lexical-types)
+                  str-map-empty)
         constructors (vec-fold
                        (fn [table declaration]
                          (vec-fold
@@ -1165,7 +1554,9 @@
               name (ast.type-decl-name declaration)]
           (define (module-name? name)
             (or
-              (has name (environment-signatures initial))
+              (and
+                (not (ambient-signature-name? name))
+                (has name (environment-signatures initial)))
               (or
                 (has name (environment-structures initial))
                 (has name (environment-functors initial)))))
@@ -1200,13 +1591,23 @@
                   (has name table)
                   (or (has name lexical-types) (has name constructors)))
                 (or
-                  (has name (environment-signatures initial))
+                  (and
+                    (not (ambient-signature-name? name))
+                    (has name (environment-signatures initial)))
                   (or
                     (has name (environment-structures initial))
                     (has name (environment-functors initial)))))
-            (fail
-              (name-location name (ast.top-decl-span declaration) text)
-              "duplicate module name")
+            (match (match (generated-location declaration)
+                     [None
+                       (match (str-map-get name table)
+                         [None None]
+                         [(Some earlier) (generated-location earlier)])]
+                     [found found])
+              [(Some location) (fail location "duplicate derived name")]
+              [None
+                (fail
+                  (name-location name (ast.top-decl-span declaration) text)
+                  "duplicate module name")])
             (collect-declarations
               (+ i 1)
               (str-map-insert name declaration table))))))
@@ -1649,7 +2050,8 @@
                                                   (build-owners build))
                                                 (build-orders build)
                                                 (build-schedule build)
-                                                (build-instances build))]
+                                                (build-instances build)
+                                                (build-candidates build))]
                                     (result.and-then
                                       (fn [answer]
                                         (let [(Pair build interface) answer]
@@ -1780,6 +2182,7 @@
             str-map-empty))))
     (define (check-template
               name
+              canonical-owner
               parameters
               annotation
               items
@@ -1794,7 +2197,8 @@
               (fn [answer]
                 (let [(Pair view build) answer
                       template (Template
-                                 owner
+                                 canonical-owner
+                                 view
                                  parameters
                                  annotation
                                  items
@@ -1872,7 +2276,7 @@
         [None (fail location "unknown functor")]
         [(Some template)
           (let [parameters (template-parameters template)]
-            (define (arguments-loop index local owners)
+            (define (arguments-loop index local owners build)
               (if (int= index (vec-len arguments))
                 (let [owner (identity.Apply
                               (template-owner template)
@@ -1928,49 +2332,73 @@
                       build)))
                 (let [argument (vec-get index arguments)
                       parameter (vec-get index parameters)
-                      at (ast.module-path-span argument)]
+                      at (ast.mod-expr-span argument)]
                   (result.and-then
-                    (fn [view]
-                      (result.and-then
-                        (fn [requested]
-                          (match (signatures.match-signature
-                                   (view-items view)
-                                   requested
-                                   at)
-                            [(Err error)
-                              (fail
-                                at
-                                (str-concat
-                                  "functor argument signature mismatch: "
-                                  (span.diagnostic-message error)))]
-                            [(Ok _)
-                              (result.and-then
-                                (fn [view]
-                                  (arguments-loop
-                                    (+ index 1)
-                                    (add-structure
-                                      (ast.functor-param-name parameter)
-                                      view
-                                      local)
-                                    (vec.builder-push (view-owner view) owners)))
-                                (project
-                                  view
-                                  requested
-                                  false
-                                  (join
-                                    prefix
-                                    (ast.functor-param-name parameter))
-                                  at))]))
-                        (normalize-signature
-                          (environment-signatures local)
-                          (signature-types local (template-types template))
-                          (ast.functor-param-signature parameter))))
-                    (lookup-view (ast.module-path-name argument) environment at)))))
+                    (fn [argument-view]
+                      (let [(Pair view build) argument-view]
+                        (result.and-then
+                          (fn [requested]
+                            (match (signatures.match-signature
+                                     (view-items view)
+                                     requested
+                                     at)
+                              [(Err error)
+                                (fail
+                                  at
+                                  (str-concat
+                                    "functor argument signature mismatch: "
+                                    (span.diagnostic-message error)))]
+                              [(Ok _)
+                                (result.and-then
+                                  (fn [view]
+                                    (arguments-loop
+                                      (+ index 1)
+                                      (add-structure
+                                        (ast.functor-param-name parameter)
+                                        view
+                                        local)
+                                      (vec.builder-push
+                                        (view-owner view)
+                                        owners)
+                                      build))
+                                  (project
+                                    view
+                                    requested
+                                    false
+                                    (join
+                                      prefix
+                                      (ast.functor-param-name parameter))
+                                    at))]))
+                          (normalize-signature
+                            (environment-signatures local)
+                            (signature-types local (template-types template))
+                            (ast.functor-param-signature parameter)))))
+                    (match (ast.mod-expr-kind argument)
+                      [(ast.ModPath path)
+                        (result.map
+                          (fn [view] (Pair view build))
+                          (lookup-view path environment at))]
+                      [(ast.ModApply inner args)
+                        (let [child (join
+                                      prefix
+                                      (str-concat "$arg" (int->str index)))]
+                          (application
+                            inner
+                            args
+                            at
+                            child
+                            environment
+                            (build-with-schedule
+                              (vec.builder-push
+                                (group-key child)
+                                (build-schedule build))
+                              build)))])))))
             (if (int= (vec-len parameters) (vec-len arguments))
               (arguments-loop
                 0
                 (template-environment template)
-                vec.builder-empty)
+                vec.builder-empty
+                build)
               (fail
                 location
                 (str.join
@@ -1979,6 +2407,54 @@
                     (int->str (vec-len parameters))
                     ", got "
                     (int->str (vec-len arguments))]))))]))
+    (define (expand-derive declaration spec environment candidates)
+      (let [deriver (ast.derive-spec-deriver spec)
+            target-name (ast.derive-spec-target spec)
+            location (ast.derive-spec-target-span spec)
+            functor? (match declaration
+                       [(ast.TopFunctorDerive _ _ _ _) true]
+                       [_ false])]
+        (if (not (builtin.is-ambient-deriver? deriver))
+          (fail (ast.derive-spec-deriver-span spec) "unknown deriver")
+          (match (resolve-derive-target
+                   targets
+                   environment
+                   target-name
+                   location)
+            [(Err error) (Err error)]
+            [(Ok target)
+              (let [mono (int= (vec-len (ast.type-decl-params target)) 0)]
+                (if (if functor? mono (not mono))
+                  (fail
+                    location
+                    (if functor?
+                      "deriver arity mismatch: cannot derive monomorphic type as functor; use define-struct"
+                      "deriver arity mismatch: cannot derive parameterized type as structure; use define-functor"))
+                  (result.map
+                    (fn [derived]
+                      (let [body (deriver.derivation-body derived)]
+                        (match declaration
+                          [(ast.TopStruct item)
+                            (ast.TopStruct
+                              (ast.struct-def-with-rhs
+                                (ast.StructBody body)
+                                item))]
+                          [(ast.TopFunctorDerive name annotation _ sp)
+                            (ast.TopFunctor
+                              name
+                              (deriver.derivation-params derived)
+                              (match annotation
+                                [None (deriver.derivation-ascription derived)]
+                                [_ annotation])
+                              body
+                              sp)]
+                          [_ (panic "invalid derive declaration")])))
+                    (deriver.elaborate-derive
+                      deriver
+                      target
+                      target-name
+                      candidates
+                      (ast.derive-spec-span spec)))))]))))
     (define (structure
               text
               reference-cache
@@ -2025,9 +2501,7 @@
               lexical-types
               build)]
           [(ast.StructDerive spec)
-            (fail
-              (ast.derive-spec-span spec)
-              "derive elaboration is not implemented yet")]
+            (fail (ast.derive-spec-span spec) "derive is file-top-level only")]
           [(ast.StructExpr expression)
             (match (ast.mod-expr-kind expression)
               [(ast.ModPath name)
@@ -2054,7 +2528,9 @@
       (fn [table]
         (define (ensure name location active environment build)
           (if (or
-                (has name (environment-signatures environment))
+                (and
+                  (not (ambient-signature-name? name))
+                  (has name (environment-signatures environment)))
                 (or
                   (has name (environment-structures environment))
                   (has name (environment-functors environment))))
@@ -2063,11 +2539,60 @@
               (fail
                 (header-name-location false name location text)
                 "cyclic module dependency")
-              (match (str-map-get name table)
+              (match (match (str-map-get name table)
+                       [None (deriver.ambient-declaration name location)]
+                       [found found])
                 [None (Ok (Pair environment build))]
                 [(Some declaration)
-                  (let [active (str-map-insert name true active)]
-                    (define (finish environment build)
+                  ; Validation stays requester-local, but ambient implementations
+                  ; and functor arguments must link under a single project owner.
+                  (let [active (str-map-insert name true active)
+                        ambient? (not (has name table))
+                        owner (identity.Root
+                                (if ambient? "gneiss.builtin" file)
+                                name)
+                        prefix (if ambient?
+                                 (identity.instance-prefix owner)
+                                 name)]
+                    (define (finish declaration environment build)
+                      (result.map
+                        (fn [answer]
+                          (let [(Pair environment build) answer]
+                            (if (and
+                                  (has name table)
+                                  (int> (str-map-len targets) 0))
+                              (let [out (build-candidates build)
+                                    updated (match (str-map-get
+                                                     name
+                                                     (environment-structures
+                                                       environment))
+                                              [(Some view)
+                                                (view-candidates
+                                                  source
+                                                  out
+                                                  name
+                                                  view
+                                                  [])]
+                                              [None
+                                                (match (str-map-get
+                                                         name
+                                                         (environment-functors
+                                                           environment))
+                                                  [(Some template)
+                                                    (view-candidates
+                                                      source
+                                                      out
+                                                      name
+                                                      (template-public template)
+                                                      (template-parameters
+                                                        template))]
+                                                  [None out])])]
+                                (Pair
+                                  environment
+                                  (build-with-candidates updated build)))
+                              answer)))
+                        (emit declaration environment build)))
+                    (define (emit declaration environment build)
                       (match declaration
                         [(ast.TopSig name items sp)
                           (result.map
@@ -2092,15 +2617,15 @@
                                   (add-structure name view environment)
                                   (build-with-schedule
                                     (vec.builder-push
-                                      (group-key name)
+                                      (group-key prefix)
                                       (build-schedule build))
                                     build))))
                             (structure
                               text
                               reference-cache
                               item
-                              name
-                              (identity.Root file name)
+                              prefix
+                              owner
                               environment
                               lexical-values
                               lexical-types
@@ -2108,19 +2633,23 @@
                         [(ast.TopFunctor name parameters annotation items sp)
                           (check-template
                             name
+                            owner
                             parameters
                             annotation
                             items
                             sp
                             environment
                             build)]
-                        [(ast.TopFunctorDerive _ _ spec _)
-                          (fail
-                            (ast.derive-spec-span spec)
-                            "derive elaboration is not implemented yet")]))
-                    (define (dependencies index references environment build)
+                        [(ast.TopFunctorDerive _ _ _ _)
+                          (panic "unexpanded derive")]))
+                    (define (dependencies
+                              index
+                              references
+                              environment
+                              build
+                              next)
                       (if (int= index (vec-len references))
-                        (finish environment build)
+                        (next environment build)
                         (let [(Pair target reference-span) (vec-get
                                                              index
                                                              references)]
@@ -2131,7 +2660,8 @@
                                   (+ index 1)
                                   references
                                   environment
-                                  build)))
+                                  build
+                                  next)))
                             (ensure
                               target
                               reference-span
@@ -2144,7 +2674,24 @@
                         reference-cache
                         (ast.top-decl-span declaration))
                       environment
-                      build))]))))
+                      build
+                      (fn [environment build]
+                        (match (derive-spec declaration)
+                          [None (finish declaration environment build)]
+                          [(Some spec)
+                            (result.and-then
+                              (fn [derived]
+                                (dependencies
+                                  0
+                                  (dependencies.references derived)
+                                  environment
+                                  build
+                                  (finish derived)))
+                              (expand-derive
+                                declaration
+                                spec
+                                environment
+                                (build-candidates build)))]))))]))))
         (define (loop index environment build)
           (if (int= index (vec-len units))
             (let [(Pair values types) (bindings environment)]
@@ -2221,7 +2768,13 @@
             str-map-empty
             str-map-empty
             vec.builder-empty
-            str-map-empty)))
+            str-map-empty
+            (if (int= (str-map-len targets) 0)
+              ambient-index
+              (header-candidates
+                source
+                targets
+                (derive-candidates source initial))))))
       (check-file-types 0))))
 
 (define (same-span a b)
@@ -2397,8 +2950,58 @@
                 out)))
           vec.builder-empty
           all)))))
+; The plain module diagnostic crosses the resolver boundary without notes.
+; Recover competing local headers in the same error-only path as cycles.
+(define (ambiguity-notes source text error)
+  (let [targets (vec-fold
+                  (fn [out item]
+                    (str-map-insert (ast.type-decl-name item) item out))
+                  str-map-empty
+                  (ast.module-types source))
+        index (header-candidates source targets ambient-index)
+        message (span.diagnostic-message error)
+        candidates (vec-fold
+                     (fn [out entry]
+                       (let [(Pair _ entries) entry]
+                         (list.foldl
+                           (fn [out candidate]
+                             (match (resolve-struct.candidate-kind candidate)
+                               [(resolve-struct.CandStruct target)
+                                 (if (str=
+                                       message
+                                       (str.join
+                                         ""
+                                         ["ambiguous structure matching "
+                                           (resolve-struct.candidate-sig-name
+                                             candidate)
+                                           " for "
+                                           (resolve-struct.core-type->string
+                                             target)]))
+                                   (str-map-insert
+                                     (resolve-struct.candidate-name candidate)
+                                     true
+                                     out)
+                                   out)]
+                               [_ out]))
+                           out
+                           entries)))
+                     str-map-empty
+                     (str-map-entries (resolve-struct.index-entries index)))]
+    (vec.filter-map
+      (fn [declaration]
+        (let [name (dependencies.top-name declaration)]
+          (if (has name candidates)
+            (Some
+              (Pair
+                (name-location name (ast.top-decl-span declaration) text)
+                (str.join "" ["candidate `" name "`"])))
+            None)))
+      (ast.module-modules source))))
 (define (diagnostic-notes source text error)
   (match (span.diagnostic-message error)
     ["cyclic module dependency" (cycle-notes source text error)]
     ["signature value scheme mismatch" (value-notes source text error)]
-    [_ []]))
+    [message
+      (if (str.starts-with? "ambiguous structure matching " message)
+        (ambiguity-notes source text error)
+        [])]))
