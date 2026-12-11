@@ -287,8 +287,58 @@ fn format_response(command: &str, payload: &[Sexp]) -> String {
         "gc" => format!("GC reclaimed: heap={}, revisions={}, code-chunks={}, snapshots={} (live: revisions={}, code-chunks={}, snapshots={})", value(items,"heap-freed"),value(items,"revisions-freed"),value(items,"code-chunks-freed"),value(items,"snapshots-freed"),value(items,"live-revisions"),value(items,"live-code-chunks"),value(items,"live-snapshots")),
         "doc" => format_doc(items),
         "inspect" => format_inspect(items),
+        "test" => format_tests(items),
         _ => items.iter().map(text).collect::<Vec<_>>().join(" "),
     }
+}
+fn format_tests(items: &[Sexp]) -> String {
+    let mut lines = Vec::new();
+    for entries in items.iter().filter_map(|item| {
+        let fields = list(item);
+        (fields.first().and_then(Sexp::atom) == Some("test")).then_some(fields)
+    }) {
+        if value(entries, "cached") == "true" {
+            continue;
+        }
+        let name = entries.get(1).map(text).unwrap_or_default();
+        let module = value(entries, "module");
+        let display = if module.is_empty() {
+            name
+        } else {
+            format!("{module}.{name}")
+        };
+        let elapsed = value(entries, "elapsed-us")
+            .parse::<f64>()
+            .unwrap_or(0.0)
+            / 1000.0;
+        if value(entries, "status") == "pass" {
+            lines.push(format!("PASS {display} ({elapsed:.1}ms)"));
+        } else {
+            let reason = value(entries, "reason");
+            let location = location_text(entries);
+            lines.push(format!(
+                "FAIL {display}: {reason}{}",
+                if location.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({location})")
+                }
+            ));
+        }
+    }
+    let cached = value(items, "cached");
+    if cached.parse::<usize>().unwrap_or(0) > 0 {
+        lines.push(format!("cached: {cached}"));
+    }
+    lines.push(format!(
+        "passed: {}  failed: {}  cached: {}  executed: {}  elapsed: {}ms",
+        value(items, "passed"),
+        value(items, "failed"),
+        value(items, "cached"),
+        value(items, "executed"),
+        value(items, "elapsed-ms")
+    ));
+    lines.join("\n")
 }
 fn format_doc(items: &[Sexp]) -> String {
     let mut out = format!(
@@ -466,7 +516,7 @@ fn required<'a>(input: &'a str, usage: &str) -> Result<&'a str, String> {
         Ok(input)
     }
 }
-const HELP: &str = ",help | ,status | ,module <name> | ,modules | ,load <path>\n,bind <name> <expr> | ,release <name> | ,roots | ,inspect <root> | ,doc <symbol> | ,gc\n,repair [commit | release <root> | replace <root> <expr> | migrate <root> <extract> => <construct> | shelve | discard | rebase [<id>]]\n,quit | ,shutdown";
+const HELP: &str = ",help | ,status | ,module <name> | ,modules | ,load <path>\n,bind <name> <expr> | ,release <name> | ,roots | ,inspect <root> | ,doc <symbol> | ,gc\n,test [<module> | --all | --fresh]\n,repair [commit | release <root> | replace <root> <expr> | migrate <root> <extract> => <construct> | shelve | discard | rebase [<id>]]\n,quit | ,shutdown";
 struct Client {
     transport: Box<dyn Transport>,
     id: i64,
@@ -574,6 +624,9 @@ impl Client {
         {
             return Err(format!(",{command} takes one argument"));
         }
+        if command == "test" && arg.split_whitespace().count() > 1 {
+            return Err(",test takes at most one argument".into());
+        }
         let result = match command {
             "help" => return Ok((HELP.into(), false)),
             "quit" | "shutdown" => {
@@ -647,6 +700,24 @@ impl Client {
             )?,
             "roots" => self.request("list-roots", "")?,
             "gc" => self.request("gc-revisions", "")?,
+            "test" => {
+                let argument = arg.trim();
+                let (module, only_affected, fresh) = match argument {
+                    "" => (Some(self.module.clone()), true, false),
+                    "--all" => (None, false, false),
+                    "--fresh" => (None, true, true),
+                    name => (Some(name.to_owned()), true, false),
+                };
+                let fields = format!(
+                    "{} (only-affected {}) (fresh {})",
+                    module
+                        .map(|module| format!("(module {})", quote(&module)))
+                        .unwrap_or_default(),
+                    only_affected,
+                    fresh
+                );
+                self.request("run-tests", &fields)?
+            }
             "load" => {
                 let path = required(arg.trim(), ",load <path>")?;
                 let source = fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
@@ -779,6 +850,7 @@ const COMMANDS: &[&str] = &[
     ",inspect",
     ",doc",
     ",gc",
+    ",test",
     ",repair",
     ",quit",
     ",shutdown",
@@ -877,6 +949,12 @@ impl rustyline::completion::Completer for ReplHelper {
             [] if prefix.starts_with(',') => COMMANDS.to_vec(),
             [",repair"] => REPAIRS.to_vec(),
             [",module"] => self.modules.iter().map(String::as_str).collect(),
+            [",test"] => self
+                .modules
+                .iter()
+                .map(String::as_str)
+                .chain(["--all", "--fresh"])
+                .collect(),
             [",inspect" | ",release"] | [",repair", "release" | "replace" | "migrate"] => {
                 self.roots.iter().map(String::as_str).collect()
             }
@@ -1078,7 +1156,7 @@ pub(crate) fn run(
                 buffer.clear();
                 continue;
             }
-            let named = forms.iter().all(|f| matches!(&f.kind, sexp_scan::SexpKind::List(_, xs) if matches!(xs.first().and_then(|x| x.atom()), Some("define" | "define-fn" | "decl" | "define-type" | "define-record" | "define-sig" | "define-struct" | "define-functor"))));
+            let named = forms.iter().all(|f| matches!(&f.kind, sexp_scan::SexpKind::List(_, xs) if matches!(xs.first().and_then(|x| x.atom()), Some("define" | "define-fn" | "define-test" | "decl" | "define-type" | "define-record" | "define-sig" | "define-struct" | "define-functor"))));
             if named {
                 let fields = format!(
                     "(module {}) (source {})",
@@ -1155,6 +1233,19 @@ mod tests {
         assert!(closure.contains("code-status: anonymous"), "{closure}");
         assert!(closure.contains("bias : Int = 3"), "{closure}");
         assert!(closure.contains("Root(\"f\")"), "{closure}");
+        let tests = response(
+            "test",
+            "(tests (passed 2) (failed 1) (cached 1) (executed 2) (elapsed-ms 7) \
+             (test \"parse\" (module \"app\") (status pass) (cached false) (elapsed-us 1200)) \
+             (test \"query\" (module \"app\") (status fail) (cached false) (elapsed-us 800) \
+                   (reason \"expected 3, got 4\") \
+                   (location ((path \"app.gneiss\") (line 2) (col 1) (span ((start 8) (end 9)))))) \
+             (test \"auth\" (module \"app\") (status pass) (cached true) (elapsed-us 0)))",
+        );
+        assert_eq!(
+            tests,
+            "PASS app.parse (1.2ms)\nFAIL app.query: expected 3, got 4 (app.gneiss:2:1 (8..9))\ncached: 1\npassed: 2  failed: 1  cached: 1  executed: 2  elapsed: 7ms"
+        );
     }
 
     use super::*;
@@ -1220,6 +1311,9 @@ mod tests {
             (",he", vec![",help"]),
             (",repair ", REPAIRS.to_vec()),
             (",module a", vec!["app"]),
+            (",test ", vec!["--all", "--fresh", "app", "user"]),
+            (",test a", vec!["app"]),
+            (",test --", vec!["--all", "--fresh"]),
             (",inspect ", vec!["saved"]),
             (",release s", vec!["saved"]),
             (",repair migrate ", vec!["saved"]),

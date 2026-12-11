@@ -232,6 +232,7 @@
 (define (body-form? head)
   (match head
     ["define" true]
+    ["define-test" true]
     ["fn" true]
     ["define-type" true]
     ["define-record" true]
@@ -445,6 +446,8 @@
     ["when" (has-child? 2 nodes)]
     ["unless" (has-child? 2 nodes)]
     ["define" (or (definition-break? nodes) (function-body-newline? nodes))]
+    ["define-test"
+      (or (definition-break? nodes) (function-body-newline? nodes))]
     ["fn" (definition-break? nodes)]
     ["match" (has-child? 2 nodes)]
     ["define-fn" (has-child? 2 nodes)]

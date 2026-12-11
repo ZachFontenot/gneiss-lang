@@ -11,6 +11,7 @@ use crate::{
 enum Kind {
     Decl,
     Value,
+    Test,
     Type,
     Macro,
     Sig,
@@ -29,6 +30,7 @@ fn item(form: &Sexp) -> Option<(&str, Kind)> {
         "define-struct" => Kind::Struct,
         "define-functor" => Kind::Functor,
         "define" | "define-fn" => Kind::Value,
+        "define-test" => Kind::Test,
         "define-type" | "define-record" => Kind::Type,
         _ => return None,
     };

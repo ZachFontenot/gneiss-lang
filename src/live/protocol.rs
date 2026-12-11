@@ -49,6 +49,12 @@ fn unsigned(s: &Sexp) -> WireResult<u64> {
         _ => Err(invalid("expected non-negative integer or decimal string")),
     }
 }
+fn boolean(s: &Sexp) -> WireResult<bool> {
+    match s.kind {
+        SexpKind::Lit(Literal::Bool(value)) => Ok(value),
+        _ => Err(invalid("expected boolean")),
+    }
+}
 struct Request<'a> {
     id: i64,
     op: &'a str,
@@ -463,6 +469,26 @@ fn evaluate(s: &mut LiveSession, r: &Request, expr: &str) -> WireResult<String> 
         field("revision", quote(&out.revision.0.to_string()))
     ))
 }
+fn run_tests_request(s: &mut LiveSession, r: &Request) -> WireResult<String> {
+    let module = r.optional("module")?;
+    if let Some(module) = module {
+        require_module(s, module)?;
+    }
+    let only_affected = match r.fields.get("only-affected") {
+        Some(value) => boolean(value)?,
+        None => true,
+    };
+    let fresh = match r.fields.get("fresh") {
+        Some(value) => boolean(value)?,
+        None => false,
+    };
+    let report = s
+        .run_tests(module, only_affected, fresh)
+        .map_err(|diagnostic| {
+            WireError::diagnostic("invalid-request", diagnostic, |at| active_location(s, at))
+        })?;
+    Ok(tests(s, &report))
+}
 fn dispatch(s: &mut LiveSession, r: &Request) -> WireResult<String> {
     Ok(match r.op {
         "status" => {
@@ -492,6 +518,7 @@ fn dispatch(s: &mut LiveSession, r: &Request) -> WireResult<String> {
         }
         "shutdown" => "(shutdown true)".into(),
         "eval" => return evaluate(s, r, r.text("expr")?),
+        "run-tests" => return run_tests_request(s, r),
         "call-root" => {
             let root = r.text("root")?;
             if !s.roots.contains_key(root) {

@@ -481,7 +481,7 @@ With prefix argument FORCE, select the module even if it is not loaded."
     (insert source)
     (goto-char (point-min))
     (forward-comment (point-max))
-    (looking-at "(\\(?:define\\|define-fn\\|define-type\\|define-record\\|define-syntax\\|define-sig\\|define-struct\\|define-functor\\|decl\\)[ \t\n([]")))
+    (looking-at "(\\(?:define\\|define-fn\\|define-test\\|define-type\\|define-record\\|define-syntax\\|define-sig\\|define-struct\\|define-functor\\|decl\\)[ \t\n([]")))
 (defun gneiss-repl--compile-errors-p (fields)
   (let ((conditions (gneiss-repl--field 'conditions fields)))
     (and conditions (cl-every (lambda (item) (eq (car item) 'compile-error)) conditions))))
@@ -535,6 +535,52 @@ With prefix argument FORCE, select the module even if it is not loaded."
 (defun gneiss-repl--eval-result (payload)
   (format "=> %s : %s" (gneiss-repl--field 'value payload) (gneiss-repl--field 'ty payload)))
 
+(defun gneiss-repl--test-entries (payload)
+  "Return the individual test entries from a `run-tests' PAYLOAD."
+  (seq-filter (lambda (item) (eq (car-safe item) 'test)) (cdr payload)))
+
+(defun gneiss-repl--tests-summary (payload)
+  "Format counts from a `run-tests' PAYLOAD."
+  (format "tests: %s passed, %s failed, %s cached, %s executed (%sms)"
+          (gneiss-repl--field 'passed payload)
+          (gneiss-repl--field 'failed payload)
+          (gneiss-repl--field 'cached payload)
+          (gneiss-repl--field 'executed payload)
+          (gneiss-repl--field 'elapsed-ms payload)))
+
+(defun gneiss-repl--test-diagnostics (payload)
+  "Convert failed tests in PAYLOAD to clickable compile-error conditions."
+  (delq nil
+        (mapcar
+         (lambda (item)
+           (when (equal (gneiss-repl--field 'status item) 'fail)
+             `(compile-error
+               (location ,(gneiss-repl--field 'location item))
+               (title "TEST FAILURE")
+               (message ,(or (gneiss-repl--field 'reason item) "test failed"))
+               (span ,(gneiss-repl--field 'span item)))))
+         (gneiss-repl--test-entries payload))))
+
+(defun gneiss-repl--present-tests (s payload)
+  "Show test failures in S and return the one-line test summary."
+  (let ((failures (gneiss-repl--test-diagnostics payload)))
+    (when failures
+      (gneiss-errors--display s failures "Gneiss test failures")))
+  (gneiss-repl--tests-summary payload))
+
+(gneiss-repl--defcommand gneiss-repl-run-tests (&optional all)
+  "Run cached pure live tests for the current module.
+With prefix argument ALL, run the full suite over all loaded modules."
+  (interactive "P")
+  (let* ((s (gneiss-repl--current))
+         (module (unless all (gneiss-live--module)))
+         (fields (if all
+                     '((only-affected . false))
+                   `((module . ,module))))
+         (payload (gneiss-repl-request-sync 'run-tests fields s)))
+    (message "%s" (gneiss-repl--present-tests s payload))
+    payload))
+
 (defun gneiss-repl--eval-output (payload)
   "Format captured streams in PAYLOAD, each ending on its own line."
   (mapconcat (lambda (key)
@@ -555,7 +601,7 @@ With prefix argument FORCE, select the module even if it is not loaded."
 (defconst gneiss-repl--help
   ",help  ,status  ,modules  ,module <name>  ,load <path>
 ,bind <name> <expr>  ,release <name>  ,roots  ,inspect <root>
-,doc <symbol>  ,gc  ,repair (opens checklist)  ,quit  ,shutdown"
+,doc <symbol>  ,gc  ,test [<module> | --all | --fresh]  ,repair (opens checklist)  ,quit  ,shutdown"
   "Concise shared comma-command summary.")
 
 (defun gneiss-repl--meta-argument (command argument)
@@ -620,6 +666,16 @@ Return `disconnected' when the command closes the connection."
                       'release-root `((root . ,(gneiss-repl--meta-argument command argument))) s)))
       ("inspect" (gneiss-live-inspect-root (gneiss-repl--meta-argument command argument)) "")
       ("doc" (gneiss-live-describe-symbol (gneiss-repl--meta-argument command argument)) "")
+      ("test"
+       (let* ((argument (string-trim argument))
+              (fields (cond ((string-empty-p argument) `((module . ,module)))
+                            ((equal argument "--all") '((only-affected . false)))
+                            ((equal argument "--fresh") '((fresh . true)))
+                            ((string-match-p "[ \t\n]" argument)
+                             (user-error ",test takes at most one argument"))
+                            (t `((module . ,argument)))))
+              (payload (gneiss-repl-request-sync 'run-tests fields s)))
+         (gneiss-repl--present-tests s payload)))
       ("repair" (gneiss-live-show-repair) "")
       ((or "quit" "shutdown")
        (when (equal command "shutdown")
@@ -671,6 +727,7 @@ Return `disconnected' when the command closes the connection."
 (defvar gneiss-repl-mode-map
   (let ((map (make-sparse-keymap)))
     (define-key map (kbd "C-c C-c") #'gneiss-repl-interrupt)
+    (define-key map (kbd "C-c C-t") #'gneiss-repl-run-tests)
     map)
   "Keymap for `gneiss-repl-mode'.")
 
@@ -947,7 +1004,7 @@ Top-level definitions route to `define-form' (or the active repair candidate)."
       t)))
 (defconst gneiss-repl--meta-commands
   '(",help" ",status" ",module" ",roots" ",modules" ",inspect" ",doc" ",gc"
-    ",bind" ",release" ",load" ",repair" ",quit" ",shutdown")
+    ",test" ",bind" ",release" ",load" ",repair" ",quit" ",shutdown")
   "REPL comma meta-commands offered for completion.")
 (defun gneiss-live--completion-table (s module include-roots)
   "Return cached `(LABEL . FIELDS)' completion alist for MODULE in session S."
@@ -1181,13 +1238,13 @@ Top-level definitions route to `define-form' (or the active repair candidate)."
                          (list 'gneiss-repair-item item 'mouse-face 'highlight
                                'help-echo "RET or mouse-1: visit repair item"))))
 
-(defun gneiss-errors--display (s conditions)
+(defun gneiss-errors--display (s conditions &optional title)
   (with-current-buffer (get-buffer-create "*gneiss-errors*")
     (gneiss-errors-mode)
     (setq gneiss-repl--buffer-session s)
     (let ((inhibit-read-only t))
       (erase-buffer)
-      (insert (propertize "Gneiss compile errors" 'face 'bold)
+      (insert (propertize (or title "Gneiss compile errors") 'face 'bold)
               (propertize "     RET visit source   q close\n\n" 'face 'shadow))
       (dolist (item conditions)
         (let ((start (point)))
@@ -1727,6 +1784,7 @@ Return non-nil when the server supplied an updated checklist."
   (let ((map (make-sparse-keymap)))
     (dolist (binding '(("C-c C-c" . gneiss-live-define-form) ("C-c C-r" . gneiss-live-eval-region)
                        ("C-c C-k" . gneiss-live-load-module)
+                       ("C-c C-t" . gneiss-repl-run-tests)
                        ("C-c C-e" . gneiss-live-eval-last-sexp) ("C-x C-e" . gneiss-live-eval-last-sexp)
                        ("C-c C-z" . gneiss-live-switch-to-repl) ("C-c C-d d" . gneiss-live-describe-symbol)
                        ("C-c C-d t" . gneiss-live-type-at-point) ("C-c C-i" . gneiss-live-inspect-root)

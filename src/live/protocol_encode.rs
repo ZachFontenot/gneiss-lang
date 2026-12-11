@@ -50,6 +50,36 @@ pub(super) fn span(s: Span) -> String {
         field("end", s.end),
     ])
 }
+fn test_result(session: &LiveSession, result: &TestResult) -> String {
+    let mut fields = vec![
+        field("module", quote(&result.module)),
+        field("status", result.status.as_str()),
+        field("cached", result.cached),
+        field("elapsed-us", result.elapsed_us),
+    ];
+    if let Some(reason) = &result.reason {
+        fields.push(field("reason", quote(reason)));
+    }
+    if let Some(at) = result.span {
+        fields.push(field("span", span(at)));
+        fields.push(field("location", active_location(session, at)));
+    }
+    format!("(test {} {})", quote(&result.name), fields.join(" "))
+}
+pub(super) fn tests(session: &LiveSession, report: &TestRunReport) -> String {
+    let mut fields = vec![
+        field("passed", report.passed),
+        field("failed", report.failed),
+        field("cached", report.cached),
+        field("executed", report.executed),
+        field("elapsed-ms", report.elapsed_ms),
+    ];
+    fields.extend(report.tests.iter().map(|result| test_result(session, result)));
+    format!("(tests {})", fields.join(" "))
+}
+fn affected_tests(session: &LiveSession) -> Option<String> {
+    (session.test_count() > 0).then(|| field("affected-tests", session.affected_test_count()))
+}
 pub(super) fn location(l: &SourceLocation) -> String {
     list([
         field("path", optional(&l.path)),
@@ -515,10 +545,13 @@ pub(super) fn publish(session: &LiveSession, p: &PublishOutcome) -> String {
             updated_defs,
             unchanged_defs,
         } => format!(
-            "(published {} {} {})",
+            "(published {} {} {}{})",
             field("gen", unsigned(new_gen.0)),
             field("updated-defs", defs(updated_defs)),
-            field("unchanged-defs", defs(unchanged_defs))
+            field("unchanged-defs", defs(unchanged_defs)),
+            affected_tests(session)
+                .map(|field| format!(" {field}"))
+                .unwrap_or_default()
         ),
         PublishOutcome::NeedsRepair {
             candidate,
@@ -540,13 +573,20 @@ fn candidate_result(
     cs: &[Condition],
 ) -> String {
     format!(
-        "({tag} {} {} {})",
+        "({tag} {} {} {}{})",
         field("candidate", unsigned(candidate.0)),
         field("base-gen", unsigned(base_gen.0)),
         field(
             "conditions",
             conditions(session, &session.candidates[&candidate], cs)
-        )
+        ),
+        if tag == "updated" {
+            affected_tests(session)
+                .map(|field| format!(" {field}"))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        }
     )
 }
 pub(super) fn repair_outcome(session: &LiveSession, r: &RepairOutcome) -> String {
@@ -570,12 +610,15 @@ pub(super) fn repair_outcome(session: &LiveSession, r: &RepairOutcome) -> String
             replaced_roots,
             released_roots,
         } => format!(
-            "(committed {} {} {} {} {})",
+            "(committed {} {} {} {} {}{})",
             field("gen", unsigned(new_gen.0)),
             field("updated-defs", defs(updated_defs)),
             field("unchanged-defs", defs(unchanged_defs)),
             field("replaced-roots", strings(replaced_roots)),
-            field("released-roots", strings(released_roots))
+            field("released-roots", strings(released_roots)),
+            affected_tests(session)
+                .map(|field| format!(" {field}"))
+                .unwrap_or_default()
         ),
     }
 }

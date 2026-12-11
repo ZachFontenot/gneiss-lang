@@ -358,6 +358,8 @@
   (should (gneiss-repl--top-level-form-p "; doc\n(decl f : Int -> Int)\n(define (f x) x)"))
   (should (gneiss-repl--top-level-form-p "(define-type Color Red Blue)"))
   (should (gneiss-repl--top-level-form-p "(define-record Point [x : Int])"))
+  (should (gneiss-repl--top-level-form-p "(define-test parse-empty (int= 0 (vec-len [])))"))
+  (should (gneiss-repl--top-level-form-p "; Attached docs\n(define-test panic-test (panic \"boom\"))"))
   (dolist (form '("(define-sig Ord (type T))"
                   "(define-struct IntOrd (define compare -))"
                   "(define-functor (MakeMap [K : Ord]) (define empty 0))"
@@ -365,6 +367,47 @@
     (should (gneiss-repl--top-level-form-p (concat "; Attached docs\n" form))))
   (should-not (gneiss-repl--top-level-form-p "(+ 1 2)"))
   (should-not (gneiss-repl--top-level-form-p "(let [x 1] x)")))
+
+(ert-deftest gneiss-repl-run-tests-summary-and-failures ()
+  (let* ((session (gneiss-repl--make-session :candidate 1 :base-gen 1))
+         (payload '(tests (passed 1) (failed 1) (cached 1) (executed 1) (elapsed-ms 3)
+                    (test "parse" (module "app") (status pass) (cached false) (elapsed-us 1200))
+                    (test "query" (module "app") (status fail) (cached false) (elapsed-us 10)
+                          (reason "expected 3, got 4")
+                          (span ((file-id 0) (start 4) (end 5)))
+                          (location ((path "app.gneiss") (file-id 0)
+                                     (span ((file-id 0) (start 4) (end 5)))
+                                     (line 2) (col 1))))))
+         sent echo)
+    (save-window-excursion
+      (with-temp-buffer
+        (gneiss-mode)
+        (insert "(module app)")
+        (use-local-map gneiss-live-mode-map)
+        (cl-letf (((symbol-function 'gneiss-repl--current) (lambda () session))
+                  ((symbol-function 'gneiss-repl-request-sync)
+                   (lambda (op fields &optional _session)
+                     (setq sent (cons op fields))
+                     payload))
+                  ((symbol-function 'message)
+                   (lambda (format &rest args) (setq echo (apply #'format format args)))))
+          (should (equal (gneiss-repl-run-tests) payload))
+          (should (eq (car sent) 'run-tests))
+          (should (equal (cdr sent) '((module . "app"))))
+          (should (string-match-p "1 passed, 1 failed, 1 cached, 1 executed" echo))
+          (gneiss-repl-run-tests t)
+          (should (equal (cdr sent) '((only-affected . false))))))
+      (with-current-buffer "*gneiss-errors*"
+        (should (string-match-p "Gneiss test failures" (buffer-string)))
+        (should (string-match-p "expected 3, got 4" (buffer-string)))
+        (should (string-match-p "app.gneiss:2:1" (buffer-string)))))
+    (kill-buffer "*gneiss-errors*")))
+
+(ert-deftest gneiss-repl-run-tests-keybindings ()
+  (should (eq (lookup-key gneiss-live-mode-map (kbd "C-c C-t"))
+              #'gneiss-repl-run-tests))
+  (should (eq (lookup-key gneiss-repl-mode-map (kbd "C-c C-t"))
+              #'gneiss-repl-run-tests)))
 
 (ert-deftest gneiss-live-module-members-send-enclosing-file-form ()
   (dolist (example

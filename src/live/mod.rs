@@ -21,6 +21,8 @@ pub mod repair;
 pub use repair::*;
 pub mod splice;
 pub mod store;
+pub mod test_cache;
+pub use test_cache::*;
 use crate::{
     core::{ir::*, verify},
     diag::{Diagnostic, Result},
@@ -40,6 +42,17 @@ use std::{
     rc::Rc,
 };
 pub use store::*;
+
+/// Default cooperative fuel for one pure live test. Evidence-based tests are
+/// tiny; a non-terminating test is bounded rather than allowed to lock a server.
+const TEST_FUEL: u64 = 10_000_000;
+
+struct DiscoveredTest {
+    module: String,
+    name: String,
+    def: CoreDef,
+    key: TestKey,
+}
 
 #[derive(Clone, Debug)]
 pub struct EvalOutput {
@@ -91,6 +104,7 @@ pub struct LiveSession {
     sysroot: Option<crate::project::Sysroot>,
     cache_disabled: bool,
     formatter: Rc<std::cell::RefCell<Option<formatter::WarmFormatter>>>,
+    test_cache: TestVerdictCache,
 }
 impl LiveSession {
     /// Heap roots shared by explicit and automatic collections.
@@ -153,6 +167,7 @@ impl LiveSession {
             sysroot: None,
             cache_disabled: false,
             formatter: Rc::new(std::cell::RefCell::new(None)),
+            test_cache: TestVerdictCache::new(),
         };
         match session.publish(sources) {
             PublishOutcome::Published { .. } => Ok(session),
@@ -516,11 +531,152 @@ impl LiveSession {
         self.active_gen = Rc::new(generation);
         self.core = core;
         self.sources = sources;
+        let keys = self.test_keys();
+        let affected = self.test_cache.affected_count(&keys);
+        self.test_cache.note_generation(&keys, affected);
         Ok(PublishOutcome::Published {
             new_gen,
             updated_defs,
             unchanged_defs,
         })
+    }
+    fn discover_tests(&self, module: Option<&str>) -> Vec<DiscoveredTest> {
+        let mut tests: Vec<_> = self
+            .core
+            .defs
+            .iter()
+            .filter(|def| is_test_def(def))
+            .filter_map(|def| {
+                let (module_name, name) = test_name_parts(&def.id)?;
+                if module.is_some_and(|wanted| wanted != module_name) {
+                    return None;
+                }
+                let key = compute_test_key(def, &self.core, &self.active_gen.revisions);
+                Some(DiscoveredTest {
+                    module: module_name.to_owned(),
+                    name: name.to_owned(),
+                    def: def.clone(),
+                    key,
+                })
+            })
+            .collect();
+        tests.sort_by(|a, b| (&a.module, &a.name).cmp(&(&b.module, &b.name)));
+        tests
+    }
+    fn test_keys(&self) -> Vec<TestKey> {
+        self.discover_tests(None)
+            .into_iter()
+            .map(|test| test.key)
+            .collect()
+    }
+    pub fn test_count(&self) -> usize {
+        self.core.defs.iter().filter(|def| is_test_def(def)).count()
+    }
+    /// Number of tests affected by the most recently published generation.
+    pub fn affected_test_count(&self) -> usize {
+        self.test_cache.last_affected()
+    }
+    /// Run cached pure live tests in deterministic `(module, name)` order.
+    ///
+    /// Cache hits never cross the VM boundary, so unrelated tests are exact
+    /// 0 ms cache hits. Every executed test runs under [`SandboxHostIo`] with a
+    /// cooperative fuel budget and the active server cancellation flag.
+    pub fn run_tests(
+        &mut self,
+        module: Option<&str>,
+        only_affected: bool,
+        fresh: bool,
+    ) -> Result<TestRunReport> {
+        if let Some(module) = module {
+            if !self.active_gen.modules.contains_key(module) {
+                return Err(Diagnostic::new(
+                    Span::default(),
+                    format!("unknown module {module}"),
+                ));
+            }
+        }
+        let _ = only_affected;
+        let tests = self.discover_tests(module);
+        let started = std::time::Instant::now();
+        let mut vm = self.vm.clone();
+        vm.set_host_io(Rc::new(crate::vm::host_io::SandboxHostIo));
+        vm.fuel = Some(vm.fuel.unwrap_or(TEST_FUEL));
+        vm.cancel = self.vm.cancel.clone();
+        vm.set_live_roots(self.retained_values());
+        let mut report = TestRunReport::default();
+        for test in tests {
+            let cached = if fresh {
+                None
+            } else {
+                self.test_cache.lookup(test.key)
+            };
+            let (cached, verdict) = match cached {
+                Some(verdict) => (true, verdict),
+                None => {
+                    let verdict = self.execute_test(&mut vm, &test.def);
+                    if !matches!(
+                        &verdict,
+                        TestVerdict::Fail { reason, .. } if reason == "execution interrupted"
+                    ) {
+                        self.test_cache.insert(test.key, verdict.clone());
+                    }
+                    (false, verdict)
+                }
+            };
+            if cached {
+                report.cached += 1;
+            } else {
+                report.executed += 1;
+            }
+            let status = if verdict.is_pass() {
+                report.passed += 1;
+                TestStatus::Pass
+            } else {
+                report.failed += 1;
+                TestStatus::Fail
+            };
+            report.tests.push(TestResult {
+                name: test.name,
+                module: test.module,
+                status,
+                cached,
+                elapsed_us: if cached { 0 } else { verdict.elapsed_us() },
+                reason: verdict.reason().map(str::to_owned),
+                span: verdict.span(),
+            });
+        }
+        report.elapsed_ms = started.elapsed().as_millis() as u64;
+        Ok(report)
+    }
+    fn execute_test(&self, vm: &mut Vm, def: &CoreDef) -> TestVerdict {
+        let started = std::time::Instant::now();
+        let Some(global) = self.active_gen.table.definitions.get(&def.id).copied() else {
+            return TestVerdict::Fail {
+                reason: "test definition is unavailable".into(),
+                span: Some(def.span),
+                elapsed_us: started.elapsed().as_micros() as u64,
+            };
+        };
+        match vm.call(Value::Global(global), Value::Unit) {
+            Ok(Value::Bool(true)) => TestVerdict::Pass {
+                elapsed_us: started.elapsed().as_micros() as u64,
+            },
+            Ok(Value::Bool(false)) => TestVerdict::Fail {
+                reason: "test returned false".into(),
+                span: Some(def.span),
+                elapsed_us: started.elapsed().as_micros() as u64,
+            },
+            Ok(_) => TestVerdict::Fail {
+                reason: "test did not return Bool".into(),
+                span: Some(def.span),
+                elapsed_us: started.elapsed().as_micros() as u64,
+            },
+            Err(trap) => TestVerdict::Fail {
+                reason: trap.message,
+                span: Some(trap.span),
+                elapsed_us: started.elapsed().as_micros() as u64,
+            },
+        }
     }
     pub fn eval(
         &mut self,

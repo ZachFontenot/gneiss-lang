@@ -76,9 +76,12 @@ impl LiveServer {
             self.in_flight.store(false, Ordering::SeqCst);
             let was_cancelled = self.cancel.swap(false, Ordering::SeqCst);
             self.last_interrupted = was_cancelled
-                && result
+                && (result
                     .0
-                    .contains("(err runtime-trap \"execution interrupted\"");
+                    .contains("(err runtime-trap \"execution interrupted\"")
+                    || result
+                        .0
+                        .contains("(reason \"execution interrupted\")"));
         }
         result
     }
