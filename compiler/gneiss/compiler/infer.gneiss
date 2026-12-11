@@ -26,7 +26,8 @@
   InferredModule
   PreparedInfer
   prepare-infer-eval
-  infer-prepared-eval)
+  infer-prepared-eval
+  infer-prepared-eval-static)
 
 (define-type Target
   (TargetLocal Int)
@@ -1841,7 +1842,7 @@
         next-ty (initial-next-ty globals type-decls)]
     (PreparedInfer owner types type-names env globals next-ty)))
 (decl
-  infer-prepared-eval
+  infer-prepared-eval-static
   :
   PreparedInfer
   ->
@@ -1852,8 +1853,8 @@
   ->
   Result
   diag.RichDiagnostic
-  core.CoreProgram)
-(define (infer-prepared-eval prepared expr roots)
+  (Pair core.TypeScheme core.CoreProgram))
+(define (infer-prepared-eval-static prepared expr roots)
   (let [owner (prepared-infer-owner prepared)
         types (prepared-infer-types prepared)
         base-env (prepared-infer-env prepared)
@@ -1921,15 +1922,36 @@
                                         (group-items group)))
                                     (Pair known vec.builder-empty)
                                     groups)]
-          (core_finish.publish-program
-            types
-            known
-            (core.CoreProgram
-              []
-              (vec-map
-                (core_finish.deps-def types known)
-                (vec.builder-finish output))))))
+          (let [definitions (vec.builder-finish output)]
+            (Pair
+              (core.core-def-scheme (vec-get 0 definitions))
+              (core_finish.publish-program
+                types
+                known
+                (core.CoreProgram
+                  []
+                  (vec-map (core_finish.deps-def types known) definitions)))))))
       (definitions [eval-def] env str-map-empty (Some owner) false state))))
+; The public compatibility entry point returns only independently verifiable Core.
+(decl
+  infer-prepared-eval
+  :
+  PreparedInfer
+  ->
+  ast.Expr
+  ->
+  StrMap
+  core.TypeScheme
+  ->
+  Result
+  diag.RichDiagnostic
+  core.CoreProgram)
+(define (infer-prepared-eval prepared expr roots)
+  (result.map
+    (fn [answer]
+      (let [(Pair _ program) answer]
+        program))
+    (infer-prepared-eval-static prepared expr roots)))
 (decl
   infer-with-globals
   :

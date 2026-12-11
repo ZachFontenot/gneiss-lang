@@ -886,3 +886,35 @@ both bootstrap gates and canonical self-formatting, plus
 `cargo clippy --all-targets -- -D warnings`. The 26 source-level Slice 2 tests
 share the frontend; parallel test durations include queue and startup waits, so
 the serial audit above separates those costs from individual module requests.
+
+## Static module Slice 4
+
+`modules_slice4` owns the self-hosted live acceptance cases M-P10, M-P11,
+M-P13 and M-N23. One frontend and session share qualified eval, public metadata,
+compatible comparator edits, documented batch replacement and atomic two-step
+layout migration/GC. The roughly three-second debug cold frontend initialization
+is justified by this distinct live acceptance path; candidate edits reuse its
+compiler cache. The separate terminal process owns actual `,doc`, `,inspect`
+and `,repair` command routing and rendering. The dogfood CLI case owns production
+launcher compilation/Core verification, execution and canonical formatting of
+`examples/modules/`; its two cold compiler processes take roughly seven seconds
+combined. These cases do not duplicate bootstrap fixed-point checks.
+
+The focused Emacs static-module integration case takes roughly three seconds,
+including a real server startup. It owns qualified CAPF/xref and C-c C-c layout
+publication into `*gneiss-repair*`, replacement, commit and heap inspection.
+The separate mock ERT case isolates exact UpperCase token bounds, immediate
+namespace filtering and eldoc requests without another compiler startup.
+
+The Slice 4 acceptance run passed all 643 tests with
+`GNEISS_REQUIRE_FORMAL=1 cargo test -- -Z unstable-options --report-time --nocapture`.
+The nightly test runner's timing flag changes reporting only. New-case timings
+were 2.95 s shared frontend initialization plus 1.22 s live workflow, 3.46 s for
+the terminal transcript, and 6.77 s for dogfood CLI checks. Default scheduling
+includes shared-service queue waits; 135 reported tests exceeded two seconds,
+including the existing bootstrap, repeated fresh-cache comparisons and compiler
+corpus owners documented above. No existing test was removed or weakened.
+Clippy passed with warnings denied; all 51 live-client ERT tests passed in
+35.82 s, including the new real static-module repair case. Strict byte compilation
+of the changed Emacs client also passed. After Clippy's formatting-only cleanup,
+the three Slice 4 acceptance tests were rerun and passed.

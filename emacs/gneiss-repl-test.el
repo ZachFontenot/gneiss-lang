@@ -955,6 +955,84 @@
        (when-let* ((stderr (get-buffer "*gneiss-server-stderr*"))) (kill-buffer stderr))
        (delete-directory directory t))))
 
+(ert-deftest gneiss-live-static-module-repair-and-qualified-queries ()
+  (gneiss-repl-test--with-startup-project
+    (with-current-buffer buffer
+      (erase-buffer)
+      (insert "(module app)\n"
+              "(define-sig Ord (type T) (decl compare : T -> T -> Int))\n"
+              "; Integer ordering.\n"
+              "(define-struct IntOrd (type T = Int) (decl compare : T -> T -> Int) (define compare -))\n"
+              "(define-functor (MakeMap [K : Ord])\n"
+              "  (type Key = K.T) (define-type (Map v) Empty (Entry Key v))\n"
+              "  ; Construct one entry.\n"
+              "  (decl singleton : Key -> v -> Map v)\n"
+              "  (define (singleton key value) (Entry key value)))\n"
+              "(define-struct IntMap (MakeMap IntOrd))\n"
+              "(define-sig MapSig (type Key) (type (Map v)) (decl singleton : Key -> v -> Map v))\n"
+              "(define-struct OpaqueIntMap :seal (MapSig :where [Key Int]) IntMap)\n"
+              "(decl make : Int -> IntMap.Map Bool) (define (make key) (IntMap.singleton key true))\n")
+      (save-buffer))
+    (gneiss-jack-in directory file)
+    (should (equal (gneiss-repl-test--eval "(IntOrd.compare 3 1)") "2"))
+    (gneiss-repl-request-sync 'eval '((module . "app") (expr . "(IntMap.singleton 1 true)") (bind-root . "m")))
+    (with-current-buffer "*gneiss-repl*"
+      (goto-char (point-max))
+      (insert "IntMap.")
+      (let* ((capf (gneiss-live-completion-at-point))
+             (names (all-completions "IntMap." (nth 2 capf))))
+        (should (member "IntMap.singleton" names))
+        (should (member "IntMap.Empty" names)))
+      (delete-region (process-mark (gneiss-repl--session-process gneiss-repl--session)) (point-max))
+      (insert "OpaqueIntMap.")
+      (let* ((capf (gneiss-live-completion-at-point))
+             (names (all-completions "OpaqueIntMap." (nth 2 capf))))
+        (should (member "OpaqueIntMap.singleton" names))
+        (should-not (member "OpaqueIntMap.Empty" names))
+        (should-not (member "OpaqueIntMap.Entry" names)))
+      (insert "singleton")
+      (let (shown done)
+        (gneiss-live-eldoc-function (lambda (text) (setq shown text done t)))
+        (gneiss-repl-test--wait (lambda () done))
+        (should (string-match-p "OpaqueIntMap.Map" shown)))
+      (delete-region (process-mark (gneiss-repl--session-process gneiss-repl--session)) (point-max))
+      (insert "OpaqueIntMap.Empty")
+      (let (shown done)
+        (gneiss-live-eldoc-function (lambda (text) (setq shown text done t)))
+        (gneiss-repl-test--wait (lambda () done))
+        (should-not shown))
+      (delete-region (process-mark (gneiss-repl--session-process gneiss-repl--session)) (point-max)))
+    (with-current-buffer buffer
+      (let* ((items (xref-backend-definitions 'gneiss-live "IntMap.singleton"))
+             (location (xref-item-location (car items))))
+        (should (= (length items) 1))
+        (should (equal (xref-file-location-file location) file)))
+      (let ((references (xref-backend-references 'gneiss-live "IntMap.singleton")))
+        (should (= (length references) 1))
+        (should (equal (xref-file-location-file (xref-item-location (car references))) file)))
+      (goto-char (point-min))
+      (search-forward "(Entry Key v)")
+      (replace-match "(Entry Key v String)" t t)
+      (search-forward "(Entry key value)")
+      (replace-match "(Entry key value \"\")" t t)
+      (backward-char 2)
+      (should (eq (car (gneiss-live-define-form)) 'needs-repair)))
+    (with-current-buffer "*gneiss-repair*"
+      (should (string-match-p "m" (buffer-string)))
+      (should (string-match-p "root \"m\"  changed type app.MakeMap(app.IntOrd).Map" (buffer-string))))
+    (let* ((session gneiss-repl--session)
+           (fields `((candidate . ,(gneiss-repl--session-candidate session))
+                     (expected-gen . ,(gneiss-repl--session-base-gen session)))))
+      (gneiss-repl-request-sync 'repair-replace-root
+                                (append fields '((root . "m") (module . "app")
+                                                 (expr . "(IntMap.singleton 2 false)"))))
+      (gneiss-repl-request-sync 'repair-retry fields))
+    (should (equal (gneiss-repl-test--eval
+                    "(match m [IntMap.Empty 0] [(IntMap.Entry key value label) key])") "2"))
+    (gneiss-live-inspect-root "m")
+    (with-current-buffer "*gneiss-inspect*"
+      (should (string-match-p "app.MakeMap(app.IntOrd)" (buffer-string))))))
+
 (ert-deftest gneiss-inspect-pinned-and-following-closures ()
   (gneiss-repl-test--with-startup-project
     (gneiss-jack-in directory)
@@ -1481,6 +1559,58 @@
               (with-temp-buffer
                 (should (equal (all-completions "gneiss.str." table) '("gneiss.str.len")))
                 (should (test-completion "str-byte-len" table))))))
+      (delete-process process))))
+
+(ert-deftest gneiss-repl-static-module-path-bounds-and-info ()
+  (let* ((process (make-pipe-process :name "gneiss-module-capf-test" :noquery t))
+         (session (gneiss-repl--make-session :process process :module "app")))
+    (unwind-protect
+        (with-temp-buffer
+          (gneiss-repl-mode)
+          (setq gneiss-repl--buffer-session session)
+          (set-process-buffer process (current-buffer))
+          (set-marker (process-mark process) (point-min))
+          (cl-letf (((symbol-function 'gneiss-live--completion-table)
+                     (lambda (&rest _)
+                       '(("IntMap.empty") ("IntMap.Empty") ("IntMap.Map")
+                         ("OpaqueIntMap.empty") ("OpaqueIntMap.Map")
+                         ("ordered.IntOrd.compare") ("Outer.Inner")
+                         ("Outer.Inner.compare") ("Outer.Inner.Deep.compare")
+                         ("other.IntMap.empty")))))
+            (dolist (case '(("IntMap." "IntMap.empty" "IntMap.Empty" "IntMap.Map")
+                            ("IntMap.e" "IntMap.empty")
+                            ("OpaqueIntMap." "OpaqueIntMap.empty" "OpaqueIntMap.Map")
+                            ("ordered.IntOrd.c" "ordered.IntOrd.compare")
+                            ("Outer." "Outer.Inner")
+                            ("Outer.Inner." "Outer.Inner.compare")))
+              (erase-buffer)
+              (insert "(" (car case))
+              (let* ((capf (gneiss-live-completion-at-point))
+                     (table (nth 2 capf)))
+                (should (= (nth 0 capf) 2))
+                (should (= (nth 1 capf) (point-max)))
+                (should (equal (all-completions (car case) table) (cdr case)))))
+            (erase-buffer)
+            (insert "(ordered.IntOrd.compare)")
+            (backward-char 4)
+            (let ((capf (gneiss-live-completion-at-point)))
+              (should (= (nth 0 capf) 2))
+              (should (= (nth 1 capf) (1- (point-max)))))
+            (should (equal (xref-backend-identifier-at-point 'gneiss-live)
+                           "ordered.IntOrd.compare"))
+            (let (shown requested)
+              (cl-letf (((symbol-function 'gneiss-repl--current) (lambda () session))
+                        ((symbol-function 'gneiss-repl-request)
+                         (lambda (op fields callback &optional _session)
+                           (setq requested (list op fields))
+                           (funcall callback
+                                    '(ok ((canonical-name "app.ordered.IntOrd.compare")
+                                          (ty "Int -> Int -> Int")
+                                          (doc "Compare integer keys.")))))))
+                (gneiss-live-eldoc-function (lambda (text) (setq shown text))))
+              (should (eq (car requested) 'describe-symbol))
+              (should (equal (cdr (assq 'name (cadr requested))) "ordered.IntOrd.compare"))
+              (should (equal shown "app.ordered.IntOrd.compare : Int -> Int -> Int — Compare integer keys.")))))
       (delete-process process))))
 
 (ert-deftest gneiss-repair-buffer-focuses-window-and-first-item ()

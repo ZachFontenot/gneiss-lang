@@ -350,6 +350,10 @@ fn format_inspect(items: &[Sexp]) -> String {
     for key in [
         "kind",
         "gc-id",
+        "type-id",
+        "created-gen",
+        "origin-revision",
+        "revision",
         "code-status",
         "active-revision",
         "ctor-name",
@@ -789,6 +793,9 @@ const SPECIAL_FORMS: &[&str] = &[
     "define-type",
     "define-record",
     "define-syntax",
+    "define-sig",
+    "define-struct",
+    "define-functor",
     "syntax-rules",
     "let",
     "fn",
@@ -892,7 +899,15 @@ impl rustyline::completion::Completer for ReplHelper {
             }
         };
         // Literal prefix matching keeps qualified namespaces exact.
-        choices.retain(|name| name.starts_with(prefix));
+        let structure_qualifier = prefix.rsplit_once('.').and_then(|(path, _)| {
+            path.split('.')
+                .any(|segment| segment.starts_with(|c: char| c.is_ascii_uppercase()))
+                .then_some(path.len() + 1)
+        });
+        choices.retain(|name| {
+            name.starts_with(prefix)
+                && structure_qualifier.is_none_or(|start| !name[start..].contains('.'))
+        });
         choices.sort_unstable();
         choices.dedup();
         Ok((start, choices.into_iter().map(str::to_owned).collect()))
@@ -1063,7 +1078,7 @@ pub(crate) fn run(
                 buffer.clear();
                 continue;
             }
-            let named = forms.iter().all(|f| matches!(&f.kind, sexp_scan::SexpKind::List(_, xs) if matches!(xs.first().and_then(|x| x.atom()), Some("define" | "define-fn" | "decl" | "define-type" | "define-record"))));
+            let named = forms.iter().all(|f| matches!(&f.kind, sexp_scan::SexpKind::List(_, xs) if matches!(xs.first().and_then(|x| x.atom()), Some("define" | "define-fn" | "decl" | "define-type" | "define-record" | "define-sig" | "define-struct" | "define-functor"))));
             if named {
                 let fields = format!(
                     "(module {}) (source {})",
@@ -1192,6 +1207,11 @@ mod tests {
                 "str=".into(),
                 "other.str.len".into(),
                 "answer".into(),
+                "IntMap.empty".into(),
+                "IntMap.Empty".into(),
+                "Outer.Inner".into(),
+                "Outer.Inner.compare".into(),
+                "ordered.IntOrd.compare".into(),
             ],
         };
         let history = rustyline::history::DefaultHistory::new();
@@ -1207,6 +1227,11 @@ mod tests {
             (",repair release ", vec!["saved"]),
             ("(ans", vec!["answer"]),
             ("(str.", vec!["str.len"]),
+            ("(IntMap.", vec!["IntMap.Empty", "IntMap.empty"]),
+            ("(IntMap.e", vec!["IntMap.empty"]),
+            ("(Outer.", vec!["Outer.Inner"]),
+            ("(Outer.Inner.", vec!["Outer.Inner.compare"]),
+            ("(ordered.IntOrd.c", vec!["ordered.IntOrd.compare"]),
             (",bind value (str.", vec!["str.len"]),
             (",repair replace saved (str.", vec!["str.len"]),
             (",repair migrate saved (f saved) => (str.", vec!["str.len"]),
@@ -1217,6 +1242,9 @@ mod tests {
                     "define-fn",
                     "define-record",
                     "define-syntax",
+                    "define-sig",
+                    "define-struct",
+                    "define-functor",
                     "define-type",
                 ],
             ),

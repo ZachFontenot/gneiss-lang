@@ -5,10 +5,14 @@
 (import gneiss.compiler.core as core)
 (import gneiss.compiler.module_capability as capability)
 (import gneiss.compiler.module_functor as functors)
+(import gneiss.compiler.modules as modules)
+(import gneiss.compiler.module_rewrite as module-rewrite)
+(import gneiss.compiler.module_identity as identity)
 (import gneiss.compiler.diag as diag)
 (import gneiss.compiler.parser as parser)
 (import gneiss.compiler.resolve as resolve)
 (import gneiss.compiler.infer as infer)
+(import gneiss.compiler.type_format as type-format)
 (import gneiss.compiler.sexp as sexp)
 (import gneiss.reader as reader)
 (import gneiss.span as span)
@@ -135,6 +139,9 @@
                              ["define-fn" true]
                              ["define-type" true]
                              ["define-record" true]
+                             ["define-sig" true]
+                             ["define-struct" true]
+                             ["define-functor" true]
                              [_ false])
                   docs (match (Pair name comments)
                          [(Pair (Some name) (list.Cons _ _))
@@ -421,6 +428,277 @@
 ; Metadata describes the published generation, excluding validation-only types
 ; and their constructor aliases even when an imported definition-site scope
 ; carries those aliases under a different spelling.
+; Public views are rendered independently of erased Core representation types.
+; A single name table and explicit stacks keep nested metadata linear in output.
+(define-type PublicTypeWork
+  (PublicType ast.Type Int)
+  (PublicText String))
+(define (public-type names ty)
+  (define (loop work out)
+    (match work
+      [list.Nil (str.builder-finish out)]
+      [(list.Cons item rest)
+        (match item
+          [(PublicText text) (loop rest (str.builder-push text out))]
+          [(PublicType ty precedence)
+            (define (binary
+                      priority
+                      left
+                      left-priority
+                      separator
+                      right
+                      right-priority)
+              (let [wrapped (int> precedence priority)]
+                (loop
+                  (list.Cons
+                    (PublicType left left-priority)
+                    (list.Cons
+                      (PublicText separator)
+                      (list.Cons
+                        (PublicType right right-priority)
+                        (if wrapped
+                          (list.Cons (PublicText ")") rest)
+                          rest))))
+                  (if wrapped (str.builder-push "(" out) out))))
+            (match (ast.type-kind ty)
+              [(ast.TypeName name)
+                (loop
+                  rest
+                  (str.builder-push
+                    (match (str-map-get name names)
+                      [(Some public) public]
+                      [None
+                        (if (str.starts-with? "$scope:" name)
+                          (str-slice-bytes 7 (str-byte-len name) name)
+                          name)])
+                    out))]
+              [(ast.TypeApp left right) (binary 1 left 1 " " right 2)]
+              [(ast.TypeFun left right) (binary 0 left 1 " -> " right 0)])])]))
+  (loop (list.Cons (PublicType ty 0) list.Nil) str.builder-empty))
+(define (public-type-head ty)
+  (match (ast.type-kind ty)
+    [(ast.TypeName name) name]
+    [(ast.TypeApp left _) (public-type-head left)]
+    [_ ""]))
+(define (module-symbols environment scope)
+  (define names
+    (vec-fold
+      (fn [out entry]
+        (let [(Pair name component) entry]
+          (match (ast.type-component-equation component)
+            [None out]
+            [(Some equation)
+              (let [head (public-type-head equation)]
+                (if (or
+                      (str.starts-with? "$opaque:" head)
+                      (or
+                        (str.starts-with? "$scope:" head)
+                        (str.starts-with? "@static-module/" head)))
+                  (str-map-insert head name out)
+                  out))])))
+      str-map-empty
+      (str-map-entries (modules.environment-types environment))))
+  (define (entry name kind canonical description location target)
+    (group
+      [(sexp.string name)
+        (sexp.string kind)
+        (sexp.string canonical)
+        (sexp.string description)
+        (sexp.source-span location)
+        (match target
+          [None (sexp.tag "none" [])]
+          [(Some value) (sexp.tag "some" [(value-doc value)])])]))
+  (define (lookup target)
+    (match (str-map-get target (resolve.resolved-module-values scope))
+      [(Some value) (Some value)]
+      [None
+        (str-map-get
+          (str-concat "$scope:" target)
+          (resolve.resolved-module-values scope))]))
+  (define (join prefix name) (str.join "" [prefix "." name]))
+  (define (component-text prefix component)
+    (let [head (ast.type-component-head component)
+          name (if (str= prefix "")
+                 (ast.type-head-name head)
+                 (join prefix (ast.type-head-name head)))
+          params (ast.type-head-params head)]
+      (str.join
+        ""
+        ["type "
+          name
+          (if (int= (vec-len params) 0)
+            ""
+            (str-concat " " (str.join " " params)))
+          (match (ast.type-component-equation component)
+            [None ""]
+            [(Some equation)
+              (if (str.starts-with? "$opaque:" (public-type-head equation))
+                ""
+                (str-concat " = " (public-type names equation)))])])))
+  (define (signature-text items)
+    (str.builder-finish
+      (str.builder-push
+        ")"
+        (vec-fold
+          (fn [out item]
+            (str.builder-push
+              (match item
+                [(ast.SigType component)
+                  (str-concat
+                    " ("
+                    (str-concat (component-text "" component) ")"))]
+                [(ast.SigValue declaration)
+                  (str.join
+                    ""
+                    [" (decl "
+                      (ast.value-decl-name declaration)
+                      " : "
+                      (public-type
+                        names
+                        (ast.value-decl-annotation declaration))
+                      ")"])]
+                [(ast.SigStruct name _ _) (str.join "" [" (struct " name ")"])])
+              out))
+          (str.builder-push "(sig" str.builder-empty)
+          items))))
+  (define (items prefix view out)
+    (let [owner (identity.display-path (modules.view-owner view))
+          out (vec-fold
+                (fn [out item]
+                  (match item
+                    [(ast.SigType component)
+                      (let [head (ast.type-component-head component)
+                            name (ast.type-head-name head)]
+                        (vec.builder-push
+                          (entry
+                            (join prefix name)
+                            "type"
+                            (join owner name)
+                            (component-text prefix component)
+                            (ast.type-component-span component)
+                            None)
+                          out))]
+                    [(ast.SigValue declaration)
+                      (let [name (ast.value-decl-name declaration)]
+                        (vec.builder-push
+                          (entry
+                            (join prefix name)
+                            "def"
+                            (join owner name)
+                            (public-type
+                              names
+                              (ast.value-decl-annotation declaration))
+                            (ast.value-decl-span declaration)
+                            (match (str-map-get name (modules.view-values view))
+                              [None None]
+                              [(Some target) (lookup target)]))
+                          out))]
+                    [_ out]))
+                out
+                (modules.view-items view))]
+      (vec-fold
+        (fn [out member]
+          (let [(Pair name target) member]
+            (if (and
+                  (not (str.starts-with? "$hidden:" target))
+                  (and
+                    (int> (str-byte-len name) 0)
+                    (and
+                      (int>= (str-byte-at 0 name) 65)
+                      (int<= (str-byte-at 0 name) 90))))
+              (vec.builder-push
+                (entry
+                  (join prefix name)
+                  "ctor"
+                  (join owner name)
+                  (match (str-map-get target (modules.view-schemes view))
+                    [None "constructor"]
+                    [(Some (Pair _ annotation)) (public-type names annotation)])
+                  (match (str-map-get name (modules.view-locations view))
+                    [None (span.Span 0 0 0)]
+                    [(Some location) location])
+                  (lookup target))
+                out)
+              out)))
+        out
+        (str-map-entries (modules.view-values view)))))
+  (define (loop work out)
+    (match work
+      [list.Nil (group (vec.builder-finish out))]
+      [(list.Cons (Pair prefix view) rest)
+        (loop
+          (vec-fold
+            (fn [work child]
+              (let [(Pair name nested) child]
+                (list.Cons (Pair (join prefix name) nested) work)))
+            rest
+            (str-map-entries (modules.view-nested view)))
+          (items
+            prefix
+            view
+            (vec.builder-push
+              (entry
+                prefix
+                "struct"
+                (identity.display-path (modules.view-owner view))
+                (signature-text (modules.view-items view))
+                (span.Span 0 0 0)
+                None)
+              out)))]))
+  (loop
+    (vec-fold
+      (fn [work item] (list.Cons item work))
+      list.Nil
+      (str-map-entries (modules.environment-structures environment)))
+    (vec-fold
+      (fn [out item]
+        (let [(Pair name template) item]
+          (vec.builder-push
+            (entry
+              name
+              "functor"
+              (identity.display-path (modules.template-owner template))
+              (str.join
+                ""
+                ["functor "
+                  name
+                  " "
+                  (str.join
+                    " "
+                    (vec-map
+                      (fn [parameter]
+                        (str.join
+                          ""
+                          ["["
+                            (ast.functor-param-name parameter)
+                            " : "
+                            (match (ast.sig-expr-kind
+                                     (ast.functor-param-signature parameter))
+                              [(ast.SigPath name) name]
+                              [_ "sig"])
+                            "]"]))
+                      (modules.template-parameters template)))])
+              (span.Span 0 0 0)
+              None)
+            out)))
+      (vec-fold
+        (fn [out item]
+          (let [(Pair name signature) item]
+            (vec.builder-push
+              (entry
+                name
+                "sig"
+                name
+                (match (ast.sig-expr-kind signature)
+                  [(ast.SigBody items) (signature-text items)]
+                  [_ "sig"])
+                (ast.sig-expr-span signature)
+                None)
+              out)))
+        vec.builder-empty
+        (str-map-entries (modules.environment-signatures environment)))
+      (str-map-entries (modules.environment-functors environment)))))
+
 (define (metadata-scope published-types published-defs scope)
   (define (known-type id)
     (match (str-map-get id published-types)
@@ -454,8 +732,19 @@
         str-map-empty
         (str-map-entries (resolve.resolved-module-values scope)))
       scope)))
-(define (metadata cached resolved published)
-  (let [published-types (vec-fold
+(define (artifact-names artifacts)
+  (vec-fold
+    (fn [out entry]
+      (let [(Pair _ artifact) entry]
+        (str-map-insert
+          (ast.module-name (resolve.module-cache-header artifact))
+          artifact
+          out)))
+    str-map-empty
+    (str-map-entries artifacts)))
+(define (metadata cached artifacts resolved published)
+  (let [artifacts (artifact-names artifacts)
+        published-types (vec-fold
                           (fn [out item]
                             (str-map-insert
                               (core.core-type-decl-id item)
@@ -500,6 +789,11 @@
                                       [(Some scope) scope]
                                       [_ (panic "resolved module metadata")])
                               docs (documentation cst forms)
+                              environment (match (str-map-get name artifacts)
+                                            [None modules.empty-environment]
+                                            [(Some artifact)
+                                              (resolve.module-cache-environment
+                                                artifact)])
                               exports (match (ast.module-exports source-module)
                                         [(Some exports) exports]
                                         [None
@@ -556,6 +850,11 @@
                                                     (public-scope-entries
                                                       (resolve.resolved-module-types
                                                         scope))))])
+                                             (sexp.tag
+                                               "module-symbols"
+                                               [(module-symbols
+                                                  environment
+                                                  scope)])
                                              (sexp.tag
                                                "exports"
                                                [(strings exports)])
@@ -668,7 +967,8 @@
 (define-record PreparedEval
   [macros : expand.MacroEnv]
   [type-decls : [core.CoreTypeDecl]]
-  [infer : infer.PreparedInfer])
+  [infer : infer.PreparedInfer]
+  [environment : modules.Environment])
 (define-record PrepareEvalRequest
   [owner : String]
   [values : StrMap resolve.ValueRef]
@@ -785,7 +1085,7 @@
                           (resolved-cache-with-metadata cached-metadata cache))))
                     (result.map-err
                       diag.from-diagnostic
-                      (metadata metadata-cache resolved program)))
+                      (metadata metadata-cache modules resolved program)))
                   (Ok (Pair (sexp.tag "ok" base) cache)))))
             (result.map-err
               (fn [error]
@@ -832,12 +1132,14 @@
         (str-map-insert (core.core-type-decl-id declaration) true out))
       str-map-empty
       (prepare-eval-request-type-decls request)))
-  (define (finish env owner scopes)
+  (define (finish env owner scopes environment declarations)
     (let [owner (resolve.definition-site-scope owner scopes)
           values (vec-fold
                    (fn [out entry]
                      (let [(Pair name value) entry]
-                       (str-map-insert name value out)))
+                       (match (str-map-get name out)
+                         [(Some _) out]
+                         [None (str-map-insert name value out)])))
                    (vec-fold
                      (fn [out entry]
                        (let [(Pair name value) entry]
@@ -875,8 +1177,9 @@
             owner-name
             values
             types
-            (prepare-eval-request-type-decls request)
-            (prepare-eval-request-globals request))))))
+            declarations
+            (prepare-eval-request-globals request))
+          environment))))
   (define (from-cache cache)
     (let [scopes (resolved-cache-scopes cache)
           owner (match (str-map-get owner-name scopes)
@@ -885,16 +1188,54 @@
           macros (match (str-map-get owner-name (resolved-cache-macros cache))
                    [None expand.prelude-macros]
                    [(Some macros) macros])]
-      (finish macros owner scopes)))
+      (let [environment (match (str-map-get
+                                 owner-name
+                                 (artifact-names (resolved-cache-modules cache)))
+                          [None modules.empty-environment]
+                          [(Some artifact)
+                            (resolve.module-cache-environment artifact)])
+            declarations (vec-fold
+                           (fn [out entry]
+                             (let [(Pair _ artifact) entry]
+                               (vec-fold
+                                 (fn [out declaration]
+                                   (if (capability.opaque?
+                                         (core.core-type-decl-id declaration))
+                                     (vec.builder-push declaration out)
+                                     out))
+                                 out
+                                 (resolve.module-cache-types artifact))))
+                           (vec.builder-push-all
+                             (prepare-eval-request-type-decls request)
+                             vec.builder-empty)
+                           (str-map-entries (resolved-cache-modules cache)))]
+        (finish
+          macros
+          owner
+          scopes
+          environment
+          (vec.builder-finish declarations)))))
   (match cached
     [(Some cache) (from-cache cache)]
     [None
       (if (int= (str-map-len (prepare-eval-request-sources request)) 0)
-        (finish expand.prelude-macros base str-map-empty)
-        (let [(Pair _ loaded) (resolve.resolve-sources
+        (finish
+          expand.prelude-macros
+          base
+          str-map-empty
+          modules.empty-environment
+          (prepare-eval-request-type-decls request))
+        (let [(Pair _ loaded) (resolve.resolve-sources-cached
+                                owner-name
+                                str-map-empty
                                 (prepare-eval-request-sources request))]
           (result.and-then
-            (fn [resolved] (from-cache (resolved-cache-from resolved)))
+            (fn [answer]
+              (let [(Pair resolved (Pair artifacts _)) answer]
+                (from-cache
+                  (resolved-cache-with-modules
+                    artifacts
+                    (resolved-cache-from resolved)))))
             (result.map-err diag.from-diagnostic loaded))))]))
 (define (eval-diagnostic origins error)
   (let [location (diag.rich-diagnostic-span error)
@@ -908,7 +1249,7 @@
         [None []]
         [(Some origins) (syntax.origin-notes origins)])
       error)))
-(define (eval-prepared include-types prepared expr-text file-id roots)
+(define (eval-prepared-static include-types prepared expr-text file-id roots)
   (let [env (prepared-eval-macros prepared)
         macros (if (int= (str-map-len roots) 0)
                  env
@@ -923,19 +1264,38 @@
       (fn [expanded]
         (let [(Pair expr origins) expanded]
           (result.map
-            (fn [program]
-              (if include-types
-                (core.CoreProgram
-                  (prepared-eval-type-decls prepared)
-                  (core.core-program-defs program))
-                program))
+            (fn [answer]
+              (let [(Pair scheme program) answer]
+                (Pair
+                  scheme
+                  (if include-types
+                    (core.CoreProgram
+                      (prepared-eval-type-decls prepared)
+                      (core.core-program-defs program))
+                    program))))
             (result.map-err
               (eval-diagnostic origins)
-              (infer.infer-prepared-eval
-                (prepared-eval-infer prepared)
-                expr
-                roots)))))
+              (result.and-then
+                (fn [expr]
+                  (infer.infer-prepared-eval-static
+                    (prepared-eval-infer prepared)
+                    expr
+                    roots))
+                (result.map-err
+                  diag.from-diagnostic
+                  (module-rewrite.rewrite-expr
+                    (modules.environment-values
+                      (prepared-eval-environment prepared))
+                    (modules.environment-types
+                      (prepared-eval-environment prepared))
+                    expr)))))))
       (expanded-eval macros file-id expr-text))))
+(define (eval-prepared include-types prepared expr-text file-id roots)
+  (result.map
+    (fn [answer]
+      (let [(Pair _ program) answer]
+        program))
+    (eval-prepared-static include-types prepared expr-text file-id roots)))
 (decl compile-eval : EvalRequest -> Result diag.RichDiagnostic core.CoreProgram)
 (define (compile-eval request)
   (result.and-then
@@ -1667,6 +2027,32 @@
   (Option PreparedEval))
 (define (prepare-eval-from-cache cache text)
   (prepare-eval-request (Some cache) text))
+(define (eval-public-type prepared scheme)
+  (let [infer (prepared-eval-infer prepared)
+        names (vec-fold
+                (fn [out entry]
+                  (let [(Pair public component) entry]
+                    (match (ast.type-component-equation component)
+                      [None out]
+                      [(Some equation)
+                        (let [head (public-type-head equation)]
+                          (match (str-map-get
+                                   head
+                                   (infer.prepared-infer-type-names infer))
+                            [None out]
+                            [(Some entry)
+                              (str-map-insert
+                                (resolve.type-entry-id entry)
+                                public
+                                out)]))])))
+                str-map-empty
+                (str-map-entries
+                  (modules.environment-types
+                    (prepared-eval-environment prepared))))]
+    (type-format.describe-public-type
+      (core.type-scheme-body scheme)
+      (infer.prepared-infer-types infer)
+      names)))
 (decl run-prepared-eval : PreparedEval -> String -> String)
 (define (run-prepared-eval prepared text)
   (format-response
@@ -1682,20 +2068,33 @@
                       (result.and-then
                         (fn [roots]
                           (result.map
-                            (fn [program]
-                              (sexp.tag
-                                "ok"
-                                [(sexp.tag
-                                   "core"
-                                   [(sexp.Atom (sexp.format-core program))])]))
-                            (eval-prepared false prepared expr file roots)))
+                            (fn [answer]
+                              (let [(Pair scheme program) answer]
+                                (sexp.tag
+                                  "ok"
+                                  [(sexp.tag
+                                     "static-type"
+                                     [(sexp.string
+                                        (eval-public-type prepared scheme))])
+                                    (sexp.tag
+                                      "static-scheme"
+                                      [(sexp.SchemeDoc scheme)])
+                                    (sexp.tag
+                                      "core"
+                                      [(sexp.Atom (sexp.format-core program))])])))
+                            (eval-prepared-static
+                              false
+                              prepared
+                              expr
+                              file
+                              roots)))
                         (result.map-err
                           diag.from-diagnostic
                           (field
                             request
                             fields
                             "roots"
-                            (decode-map sexp.decode-scheme)))))
+                            (decode-map sexp.decode-static-scheme)))))
                     (result.map-err
                       diag.from-diagnostic
                       (field request fields "file-id" sexp.decode-int))))
@@ -1749,5 +2148,12 @@
   (vec.filter
     (fn [entry]
       (let [(Pair name _) entry]
-        (not (or (str.starts-with? "$scope:" name) (str.starts-with? "@" name)))))
+        (not
+          (or
+            (str.starts-with? "$scope:" name)
+            (or
+              (str.starts-with? "$view:" name)
+              (or
+                (str.starts-with? "$opaque:" name)
+                (str.starts-with? "@" name)))))))
     (str-map-entries table)))

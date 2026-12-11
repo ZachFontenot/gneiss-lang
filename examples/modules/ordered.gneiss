@@ -1,0 +1,100 @@
+(module modules.ordered)
+(import gneiss.ord as ord)
+(export Ord MapSig SetSig IntOrd RevIntOrd StrOrd MakePairOrd MakeMap MakeSet)
+
+; An ordering supplies a key type and an explicit comparator.
+(define-sig Ord
+  (type T)
+  (decl compare : T -> T -> ord.Ordering))
+
+; Clients can insert and find entries without seeing their representation.
+(define-sig MapSig
+  (type Key)
+  (type (Map v))
+  (decl empty : Map v)
+  (decl singleton : Key -> v -> Map v)
+  (decl insert : Key -> v -> Map v -> Map v)
+  (decl lookup : Key -> Map v -> Option v))
+
+; Set operations retain the ordering's item type through a sharing equation.
+(define-sig SetSig
+  (type Item)
+  (type Set)
+  (decl empty : Set)
+  (decl insert : Item -> Set -> Set)
+  (decl contains? : Item -> Set -> Bool))
+
+; Ascending integer order.
+(define-struct IntOrd
+  (type T = Int)
+  (decl compare : T -> T -> ord.Ordering)
+  (define compare ord.compare-int))
+
+; A distinct module identity with descending integer order.
+(define-struct RevIntOrd
+  (type T = Int)
+  (decl compare : T -> T -> ord.Ordering)
+  (define (compare x y) (ord.compare-int y x)))
+
+; Lexicographic string order.
+(define-struct StrOrd
+  (type T = String)
+  (decl compare : T -> T -> ord.Ordering)
+  (define compare ord.compare-str))
+
+; Compare the first component, using the second to break ties.
+(define-functor (MakePairOrd [A : Ord] [B : Ord])
+  (define-record T
+    [first : A.T]
+    [second : B.T])
+  (decl compare : T -> T -> ord.Ordering)
+  (define (compare x y)
+    (let [first-order (A.compare (t-first x) (t-first y))]
+      (if (ord.is-eq? first-order)
+        (B.compare (t-second x) (t-second y))
+        first-order))))
+
+; A persistent association list: lookup is linear, insert prepends a shadow.
+; This deliberately small implementation demonstrates modules, not map speed.
+(define-functor (MakeMap [K : Ord])
+  (type Key = K.T)
+  (define-type (Map v)
+    Empty
+    (Entry Key v (Map v)))
+  (decl empty : Map v)
+  (define empty Empty)
+  (decl singleton : Key -> v -> Map v)
+  (define (singleton key value) (Entry key value Empty))
+  (decl insert : Key -> v -> Map v -> Map v)
+  (define (insert key value entries) (Entry key value entries))
+  (decl lookup : Key -> Map v -> Option v)
+  (define (lookup key entries)
+    (match entries
+      [Empty None]
+      [(Entry candidate value rest)
+        (if (ord.is-eq? (K.compare key candidate))
+          (Some value)
+          (lookup key rest))])))
+
+; An opaque result exposes Item = K.T, but hides Empty and Member.
+; The list representation makes membership and duplicate checking linear.
+(define-functor (MakeSet [K : Ord]) :seal (SetSig :where [Item K.T])
+  (type Item = K.T)
+  (define-type Set
+    Empty
+    (Member Item Set))
+  (decl empty : Set)
+  (define empty Empty)
+  (decl contains? : Item -> Set -> Bool)
+  (define (contains? item items)
+    (match items
+      [Empty false]
+      [(Member candidate rest)
+        (if (ord.is-eq? (K.compare item candidate))
+          true
+          (contains? item rest))]))
+  (decl insert : Item -> Set -> Set)
+  (define (insert item items)
+    (if (contains? item items)
+      items
+      (Member item items))))

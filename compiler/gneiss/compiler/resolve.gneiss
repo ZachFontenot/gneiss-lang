@@ -1360,6 +1360,7 @@
   [header : ast.Module]
   [entry : Bool]
   [scope : ResolvedModule]
+  [environment : modules.Environment]
   [exports : Exports]
   [types : [core.CoreTypeDecl]]
   [origins : StrMap [syntax.Origin]]
@@ -1429,6 +1430,9 @@
                                     header
                                     (str= (ast.module-name header) entry)
                                     scope
+                                    (modules.merge-environment
+                                      (import-module-environment header exports)
+                                      (exports-modules own))
                                     (exports-with-allocations
                                       (exports-allocations own)
                                       (exports-with-checks

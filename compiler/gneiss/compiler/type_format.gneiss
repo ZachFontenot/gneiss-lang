@@ -10,6 +10,7 @@
   classify
   describe-pair
   describe-pair-named
+  describe-public-type
   Expectation
   mismatch-diagnostic)
 
@@ -90,6 +91,11 @@
 (define (describe-pair left right types)
   (describe-pair-named left right types int-map-empty))
 (define (describe-pair-named left right types annotations)
+  (describe-pair-with-names left right types annotations str-map-empty))
+(define (describe-public-type ty types names)
+  (let [(Pair text _) (describe-pair-with-names ty ty types int-map-empty names)]
+    text))
+(define (describe-pair-with-names left right types annotations explicit-names)
   (define initial-names
     (vec-fold
       (fn [names entry]
@@ -107,7 +113,13 @@
           (str-map-insert name true reserved)))
       str-map-empty
       (int-map-entries initial-names)))
-  (define type-names (diagnostic-type-names left right types))
+  (define type-names
+    (vec-fold
+      (fn [out entry]
+        (let [(Pair id name) entry]
+          (str-map-insert id name out)))
+      (diagnostic-type-names left right types)
+      (str-map-entries explicit-names)))
   (define (var-name index)
     (if (int< index 26)
       (chars->str [(option.unwrap-or #\a (int->char (+ 97 index)))])

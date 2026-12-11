@@ -43,6 +43,9 @@ pub use store::*;
 
 #[derive(Clone, Debug)]
 pub struct EvalOutput {
+    /// Compiler-owned static type, including sealed module capabilities.
+    pub static_scheme: Option<String>,
+    pub static_type: Option<String>,
     pub value: Value,
     pub ty: CoreType,
     pub stdout: String,
@@ -553,6 +556,7 @@ impl LiveSession {
         let span = forms[0].span;
         let eval_id = DefId(format!("$eval.{}", self.next_snapshot));
         let mut root_schemes = BTreeMap::new();
+        let mut static_roots = BTreeMap::new();
         let mut globals: BTreeMap<_, _> = self
             .core
             .defs
@@ -561,6 +565,9 @@ impl LiveSession {
             .collect();
         let mut root_ids = BTreeMap::new();
         for root in self.roots.values() {
+            if let Some(scheme) = &root.static_scheme {
+                static_roots.insert(DefId(root.name.clone()), scheme.clone());
+            }
             let id = DefId(format!("$root.{}", root.name));
             let mut vars = BTreeSet::new();
             crate::types::lower::free(&root.ty, &mut vars);
@@ -573,16 +580,22 @@ impl LiveSession {
             // Fresh local IDs are chosen after inference below.
             root_ids.insert(id, root.clone());
         }
-        let mut inferred = self.frontend.compile_eval(&EvalRequest {
-            sources: &self.sources,
-            module: &module,
-            expr_source,
-            file_id,
-            module_scope: scope,
-            type_decls: &self.core.types,
-            globals: &globals,
-            roots: &root_schemes,
-        })?;
+        let compiled = self.frontend.compile_eval_with_static_roots(
+            &EvalRequest {
+                sources: &self.sources,
+                module: &module,
+                expr_source,
+                file_id,
+                module_scope: scope,
+                type_decls: &self.core.types,
+                globals: &globals,
+                roots: &root_schemes,
+            },
+            &static_roots,
+        )?;
+        let mut inferred = compiled.core;
+        let static_scheme = compiled.static_scheme;
+        let static_type = compiled.static_type;
         if inferred.defs.len() != 1 {
             return Err(Diagnostic::new(
                 span,
@@ -661,6 +674,8 @@ impl LiveSession {
         verify::verify_def(&self.core, &def)?;
         if check_only {
             return Ok(EvalOutput {
+                static_scheme,
+                static_type,
                 value: Value::Unit,
                 ty: result_ty,
                 stdout: String::new(),
@@ -726,6 +741,8 @@ impl LiveSession {
             self.roots.insert(
                 name.to_owned(),
                 LiveRoot {
+                    static_scheme: static_scheme.clone(),
+                    static_type: static_type.clone(),
                     name: name.to_owned(),
                     value,
                     ty: result_ty.clone(),
@@ -735,6 +752,8 @@ impl LiveSession {
             );
         }
         let output = EvalOutput {
+            static_scheme,
+            static_type,
             value,
             ty: result_ty,
             stdout: vm.stdout.clone(),

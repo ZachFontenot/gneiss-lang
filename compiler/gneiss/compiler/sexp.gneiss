@@ -16,6 +16,7 @@
   format-doc
   decode-type
   decode-scheme
+  decode-static-scheme
   decode-type-decl
   decode-string
   decode-type-id
@@ -282,7 +283,7 @@
     (match values
       [(list.Cons value rest) (pop-types (- n 1) rest (list.Cons value out))]
       [_ (panic "type decoder stack invariant")])))
-(define (decode-type node)
+(define (decode-type-with decode-id node)
   (define (loop work values)
     (match work
       [list.Nil
@@ -341,7 +342,7 @@
                                     (vec.rev args))
                                   values))
                               (decode-list (vec-get 2 parts))))
-                          (decode-type-id (vec-get 1 parts)))
+                          (decode-id (vec-get 1 parts)))
                         (bad current "invalid nominal type"))]
                     [_
                       (let [count (match name
@@ -364,7 +365,7 @@
                           (bad current "invalid Core type")))])))
               (decode-list current))])]))
   (loop (list.Cons (DecodeVisit node) list.Nil) list.Nil))
-(define (decode-scheme node)
+(define (decode-scheme-with decode-type node)
   (result.and-then
     (fn [parts]
       (if (and (str= (head parts) "scheme") (int= (vec-len parts) 3))
@@ -379,6 +380,19 @@
           (decode-list (vec-get 1 parts)))
         (bad node "invalid Core scheme")))
     (decode-list node)))
+(define (decode-type node) (decode-type-with decode-type-id node))
+(define (decode-scheme node) (decode-scheme-with decode-type node))
+; Private compiler-service metadata may retain static capability identities.
+; The public Core decoder continues to require ordinary hexadecimal TypeIds.
+(define (decode-static-id node)
+  (result.and-then
+    (fn [id]
+      (if (str.starts-with? "$opaque:" id)
+        (Ok id)
+        (decode-type-id node)))
+    (decode-string node)))
+(define (decode-static-scheme node)
+  (decode-scheme-with (decode-type-with decode-static-id) node))
 (define (decode-span node)
   (result.and-then
     (fn [parts]

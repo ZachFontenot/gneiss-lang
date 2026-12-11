@@ -32,6 +32,9 @@ pub enum SymbolKind {
     Type,
     Record,
     Prim,
+    Sig,
+    Struct,
+    Functor,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SourceLocation {
@@ -188,6 +191,44 @@ impl LiveSession {
             deps: vec![],
             dependents: vec![],
         };
+        if let Some(public) = scope.module_symbols.get(name) {
+            let public = if prefer_type {
+                public
+            } else {
+                public.constructor.as_deref().unwrap_or(public)
+            };
+            info.kind = match public.kind.as_str() {
+                "sig" => SymbolKind::Sig,
+                "struct" => SymbolKind::Struct,
+                "functor" => SymbolKind::Functor,
+                "type" if public.constructor.is_some() => SymbolKind::Record,
+                "type" => SymbolKind::Type,
+                "ctor" => SymbolKind::Ctor,
+                _ => SymbolKind::Def,
+            };
+            info.canonical_name = public.canonical_name.clone();
+            info.formatted_type = Some(public.formatted_type.clone());
+            let span = scope
+                .forms
+                .iter()
+                .find(|f| f.name.as_deref() == Some(name))
+                .map_or(public.span, |f| f.span);
+            info.location = self.source_location(span);
+            info.doc = scope.docs.get(name).cloned().or_else(|| public.doc.clone());
+            match &public.target {
+                Some(ValueRef::Global(id)) => {
+                    info.revision_id = self.active_gen.revisions.get(id).copied();
+                }
+                Some(ValueRef::Ctor(id)) if public.formatted_type == "constructor" => {
+                    info.formatted_type = Some(format_type(
+                        &self.ctor_scheme(*id).body,
+                        &self.active_gen.types,
+                    ));
+                }
+                _ => {}
+            }
+            return Ok(info);
+        }
         // Types win the shared namespace for nominal record constructors.
         if let Some((id, _)) = scope.types.get(name).filter(|_| prefer_type) {
             let t = &self.active_gen.types[id];
@@ -341,13 +382,19 @@ impl LiveSession {
             .modules
             .get(module)
             .ok_or_else(|| InfoError::UnknownModule(module.into()))?;
-        let names: BTreeSet<_> = m.values.keys().chain(m.types.keys()).collect();
+        let names: BTreeSet<_> = m
+            .values
+            .keys()
+            .chain(m.types.keys())
+            .chain(m.module_symbols.keys())
+            .collect();
         let mut symbols = Vec::new();
         for name in names {
             let s = self.describe_symbol(module, name)?;
-            if s.canonical_name
-                .rsplit_once('.')
-                .is_some_and(|(owner, _)| owner == module)
+            if m.module_symbols.contains_key(name)
+                || s.canonical_name
+                    .rsplit_once('.')
+                    .is_some_and(|(owner, _)| owner == module)
             {
                 symbols.push(s);
             }
@@ -361,6 +408,11 @@ impl LiveSession {
                 {
                     symbols.push(s);
                 }
+            }
+        }
+        for (name, public) in &m.module_symbols {
+            if public.constructor.is_some() {
+                symbols.push(self.describe_symbol_inner(module, name, false)?);
             }
         }
         symbols.sort_by(|a, b| a.canonical_name.cmp(&b.canonical_name));
@@ -383,7 +435,13 @@ impl LiveSession {
         m.values
             .keys()
             .chain(m.types.keys())
+            .chain(m.module_symbols.keys())
             .filter(|n| n.starts_with(prefix))
+            .filter(|n| {
+                prefix
+                    .rsplit_once('.')
+                    .is_none_or(|(owner, _)| !n[owner.len() + 1..].contains('.'))
+            })
             .collect::<BTreeSet<_>>()
             .into_iter()
             .map(|name| {
@@ -612,7 +670,27 @@ impl LiveSession {
                     best = Some(TypeAtInfo {
                         span,
                         ty: result_ty.clone(),
-                        formatted_type: format_type(result_ty, &self.active_gen.types),
+                        // A qualified selection retains its public parametric signature.
+                        // Specializing from erased Core here would reveal sealed equations.
+                        formatted_type: if matches!(
+                            e,
+                            CoreExpr::Global { .. } | CoreExpr::Ctor { .. }
+                        ) {
+                            m.source
+                                .get(span.start as usize..span.end as usize)
+                                .and_then(|name| m.module_symbols.get(name))
+                                .map(|symbol| {
+                                    symbol
+                                        .constructor
+                                        .as_deref()
+                                        .unwrap_or(symbol)
+                                        .formatted_type
+                                        .clone()
+                                })
+                                .unwrap_or_else(|| format_type(result_ty, &self.active_gen.types))
+                        } else {
+                            format_type(result_ty, &self.active_gen.types)
+                        },
                         symbol: match e {
                             CoreExpr::Global { id, .. } => Some(id.clone()),
                             _ => None,
@@ -637,6 +715,28 @@ impl LiveSession {
         })
     }
     pub fn find_references(&self, target: ReferenceTarget) -> Vec<ReferenceLocation> {
+        let target = match target {
+            ReferenceTarget::Def(id) => {
+                let resolved = self
+                    .active_gen
+                    .modules
+                    .values()
+                    .flat_map(|m| m.module_symbols.values())
+                    .find_map(|s| {
+                        if s.canonical_name == id.0 {
+                            match &s.target {
+                                Some(ValueRef::Global(target)) => Some(target.clone()),
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(id);
+                ReferenceTarget::Def(resolved)
+            }
+            target => target,
+        };
         fn has_type(t: &CoreType, id: TypeId) -> bool {
             match t {
                 CoreType::Adt(t, args) => *t == id || args.iter().any(|t| has_type(t, id)),

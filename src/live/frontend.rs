@@ -1,5 +1,5 @@
 //! Language-neutral compiler service and independently checked metadata.
-use super::store::{LoadedModule, TopLevelForm, TypeMetadata};
+use super::store::{LoadedModule, ModuleSymbol, TopLevelForm, TypeMetadata};
 use crate::{
     cache,
     core::{ir::*, sexp, verify},
@@ -66,6 +66,12 @@ pub struct EvalRequest<'a> {
     pub globals: &'a BTreeMap<DefId, TypeScheme>,
     pub roots: &'a BTreeMap<DefId, TypeScheme>,
 }
+/// Static metadata stays opaque to Rust; only `core` crosses the verifier boundary.
+pub struct CompiledEval {
+    pub core: CoreProgram,
+    pub static_scheme: Option<String>,
+    pub static_type: Option<String>,
+}
 #[derive(Default)]
 pub struct PartialAnalysis {
     pub schemes: BTreeMap<DefId, TypeScheme>,
@@ -85,6 +91,18 @@ pub trait Frontend {
         Ok(result)
     }
     fn compile_eval(&self, req: &EvalRequest<'_>) -> Result<CoreProgram>;
+    fn compile_eval_with_static_roots(
+        &self,
+        req: &EvalRequest<'_>,
+        _static_roots: &BTreeMap<DefId, String>,
+    ) -> Result<CompiledEval> {
+        self.compile_eval(req).map(|core| CompiledEval {
+            core,
+            static_scheme: None,
+            static_type: None,
+        })
+    }
+
     fn recover_project(
         &self,
         sources: &BTreeMap<String, String>,
@@ -151,6 +169,23 @@ pub fn validate_compiled_project(project: &CompiledProject) -> Result<()> {
                     ))
                 }
                 ValueRef::Ctor(id) => check_ctor(id)?,
+                _ => {}
+            }
+        }
+        for symbol in module
+            .module_symbols
+            .values()
+            .flat_map(|symbol| std::iter::once(symbol).chain(symbol.constructor.as_deref()))
+        {
+            check_span(symbol.span)?;
+            match &symbol.target {
+                Some(ValueRef::Global(id)) if !defs.contains(id) => {
+                    return Err(Diagnostic::new(
+                        symbol.span,
+                        "frontend metadata references a nonexistent DefId",
+                    ));
+                }
+                Some(ValueRef::Ctor(id)) => check_ctor(id)?,
                 _ => {}
             }
         }
@@ -370,6 +405,7 @@ pub fn module_metadata(
                 docs,
                 param_spans: collect_parameters(file_id, &source.text)?,
                 pattern_binders: collect_patterns(&ast, &scope.values, &source.text),
+                module_symbols: BTreeMap::new(),
             },
         );
     }
@@ -882,7 +918,11 @@ impl SelfHostedFrontend {
         service.vm.collect(&[]);
         result
     }
-    fn eval_cached(&self, req: &EvalRequest<'_>) -> Result<String> {
+    fn eval_cached(
+        &self,
+        req: &EvalRequest<'_>,
+        static_roots: &BTreeMap<DefId, String>,
+    ) -> Result<String> {
         let mut service = self.service.borrow_mut();
         service.sync_live_roots();
         let prepared = if let Some(cached) = &service.cached_eval {
@@ -1005,10 +1045,20 @@ impl SelfHostedFrontend {
             }
         };
         let eval_text = format!(
-            "(eval-expr (expr {}) (file-id {}) (roots {}))",
+            "(eval-expr (expr {}) (file-id {}) (roots ({})))",
             quote(req.expr_source),
             req.file_id,
-            schemes_doc(req.roots),
+            req.roots
+                .iter()
+                .map(|(name, scheme)| {
+                    let encoded = static_roots
+                        .get(name)
+                        .cloned()
+                        .unwrap_or_else(|| sexp::format_scheme(scheme));
+                    format!("({} {encoded})", quote(&name.0))
+                })
+                .collect::<Vec<_>>()
+                .join(" "),
         );
         service.vm.fuel = Some(2_000_000_000);
         let result = (|| {
@@ -1203,6 +1253,159 @@ fn tagged<'a>(node: &'a Sexp, name: &str) -> Result<&'a [Sexp]> {
         })
         .ok_or_else(invalid)
 }
+// Source-only provenance is indexed once at the metadata boundary. This scanner
+// treats atoms as opaque and does not extend the frozen seed grammar.
+fn enrich_module_symbols(modules: &mut BTreeMap<String, LoadedModule>) -> Result<()> {
+    if modules
+        .values()
+        .all(|module| module.module_symbols.is_empty())
+    {
+        return Ok(());
+    }
+    use crate::sexp_scan::{self, SexpKind};
+    let mut locations = BTreeMap::new();
+    let mut docs = BTreeMap::new();
+    let mut definition_docs = BTreeMap::new();
+    let mut imports = BTreeMap::new();
+    for (owner, module) in modules.iter() {
+        let forms = sexp_scan::read(module.file_id, &module.source)?;
+        let mut aliases = BTreeMap::new();
+        let mut work: Vec<_> = forms
+            .iter()
+            .enumerate()
+            .map(|(index, form)| {
+                (
+                    owner.clone(),
+                    form,
+                    index
+                        .checked_sub(1)
+                        .map_or(0, |i| forms[i].span.end as usize),
+                )
+            })
+            .collect();
+        while let Some((prefix, form, previous_end)) = work.pop() {
+            let SexpKind::List(_, parts) = &form.kind else {
+                continue;
+            };
+            let head = parts.first().and_then(|p| p.atom()).unwrap_or("");
+            if head == "import" {
+                if let Some(path) = parts.get(1).and_then(|p| p.atom()) {
+                    let alias = parts
+                        .windows(2)
+                        .find(|p| p[0].atom() == Some("as"))
+                        .and_then(|p| p[1].atom())
+                        .unwrap_or_else(|| path.rsplit('.').next().unwrap());
+                    aliases.insert(alias.to_owned(), path.to_owned());
+                    aliases.insert(path.to_owned(), path.to_owned());
+                }
+            }
+            if !matches!(
+                head,
+                "decl"
+                    | "define"
+                    | "define-fn"
+                    | "define-type"
+                    | "define-record"
+                    | "define-sig"
+                    | "define-struct"
+                    | "define-functor"
+                    | "type"
+            ) {
+                continue;
+            }
+            let Some(name_node) = parts.get(1) else {
+                continue;
+            };
+            let name_node = match &name_node.kind {
+                SexpKind::List(_, names) => match names.first() {
+                    Some(name) => name,
+                    None => continue,
+                },
+                _ => name_node,
+            };
+            let Some(name) = name_node.atom() else {
+                continue;
+            };
+            let full_name = format!("{prefix}.{name}");
+            let doc =
+                super::splice::leading_doc(&module.source, previous_end, form.span.start as usize)
+                    .map(|(_, doc)| doc);
+            if let Some(doc) = &doc {
+                docs.insert(name_node.span, doc.clone());
+            }
+            if matches!(head, "define" | "define-fn") {
+                if let Some(doc) = &doc {
+                    definition_docs.insert(full_name.clone(), doc.clone());
+                }
+            }
+            // Declarations carry the public type and attached documentation.
+            let location = if matches!(head, "define-struct" | "define-functor" | "define-sig") {
+                form.span
+            } else {
+                name_node.span
+            };
+            if head == "decl" || !locations.contains_key(&full_name) {
+                locations.insert(full_name.clone(), (location, doc));
+            }
+            if matches!(head, "define-struct" | "define-functor") {
+                work.extend(parts.iter().enumerate().skip(2).map(|(index, child)| {
+                    (full_name.clone(), child, parts[index - 1].span.end as usize)
+                }));
+            }
+        }
+        imports.insert(owner.clone(), aliases);
+    }
+    for (name, (span, doc)) in &mut locations {
+        if let Some(definition_doc) = definition_docs.get(name) {
+            *doc = Some(definition_doc.clone());
+            docs.insert(*span, definition_doc.clone());
+        }
+    }
+    for (owner, module) in modules.iter_mut() {
+        for (name, public) in &mut module.module_symbols {
+            let aliases = &imports[owner];
+            let lexical = aliases
+                .iter()
+                .filter_map(|(alias, target)| {
+                    name.strip_prefix(alias)
+                        .filter(|suffix| suffix.starts_with('.'))
+                        .map(|suffix| (alias.len(), format!("{target}{suffix}")))
+                })
+                .max_by_key(|(length, _)| *length)
+                .map_or_else(|| format!("{owner}.{name}"), |(_, name)| name);
+            if let Some((span, doc)) = locations
+                .get(&lexical)
+                .or_else(|| locations.get(&public.canonical_name))
+            {
+                public.span = *span;
+                public.doc = doc.clone();
+                if public.kind == "sig" {
+                    public.canonical_name = lexical;
+                }
+            } else {
+                public.doc = docs.get(&public.span).cloned();
+            }
+            if let Some(constructor) = &mut public.constructor {
+                constructor.span = public.span;
+                constructor.doc = public.doc.clone();
+            }
+        }
+    }
+    Ok(())
+}
+
+fn decode_value(node: &Sexp) -> Result<ValueRef> {
+    let v = list(node)?;
+    Ok(match v.first().and_then(Sexp::atom) {
+        Some("global") if v.len() == 2 => ValueRef::Global(DefId(string(&v[1])?)),
+        Some("prim") if v.len() == 2 => ValueRef::Prim(crate::vm::prims::PrimOp(string(&v[1])?)),
+        Some("ctor") if v.len() == 3 => ValueRef::Ctor(CtorId {
+            ty: tid(&v[1])?,
+            tag: u16::try_from(number(&v[2])?).map_err(|_| invalid())?,
+        }),
+        _ => return Err(invalid()),
+    })
+}
 fn decode_values(node: &Sexp) -> Result<BTreeMap<String, ValueRef>> {
     list(node)?
         .iter()
@@ -1211,18 +1414,7 @@ fn decode_values(node: &Sexp) -> Result<BTreeMap<String, ValueRef>> {
             if p.len() != 2 {
                 return Err(invalid());
             }
-            let v = list(&p[1])?;
-            let value = match v.first().and_then(Sexp::atom) {
-                Some("global") if v.len() == 2 => ValueRef::Global(DefId(string(&v[1])?)),
-                Some("prim") if v.len() == 2 => {
-                    ValueRef::Prim(crate::vm::prims::PrimOp(string(&v[1])?))
-                }
-                Some("ctor") if v.len() == 3 => ValueRef::Ctor(CtorId {
-                    ty: tid(&v[1])?,
-                    tag: u16::try_from(number(&v[2])?).map_err(|_| invalid())?,
-                }),
-                _ => return Err(invalid()),
-            };
+            let value = decode_value(&p[1])?;
             Ok((string(&p[0])?, value))
         })
         .collect()
@@ -1339,6 +1531,51 @@ impl Frontend for SelfHostedFrontend {
                     docs,
                     param_spans: BTreeMap::new(),
                     pattern_binders: vec![],
+                    module_symbols: list(field(item, "module-symbols")?)?
+                        .iter()
+                        .map(|item| {
+                            let p = list(item)?;
+                            if p.len() != 6 {
+                                return Err(invalid());
+                            }
+                            Ok((
+                                string(&p[0])?,
+                                ModuleSymbol {
+                                    kind: string(&p[1])?,
+                                    canonical_name: string(&p[2])?,
+                                    formatted_type: string(&p[3])?,
+                                    span: span(&p[4])?,
+                                    target: optional(&p[5], decode_value)?,
+                                    doc: None,
+                                    constructor: None,
+                                },
+                            ))
+                        })
+                        .collect::<Result<Vec<_>>>()?
+                        .into_iter()
+                        .fold(
+                            BTreeMap::<String, ModuleSymbol>::new(),
+                            |mut symbols, (name, mut symbol)| {
+                                match symbols.remove(&name) {
+                                    Some(mut previous)
+                                        if previous.kind == "type" && symbol.kind == "ctor" =>
+                                    {
+                                        previous.constructor = Some(Box::new(symbol));
+                                        symbols.insert(name, previous);
+                                    }
+                                    Some(previous)
+                                        if previous.kind == "ctor" && symbol.kind == "type" =>
+                                    {
+                                        symbol.constructor = Some(Box::new(previous));
+                                        symbols.insert(name, symbol);
+                                    }
+                                    _ => {
+                                        symbols.insert(name, symbol);
+                                    }
+                                }
+                                symbols
+                            },
+                        ),
                 },
             );
         }
@@ -1435,6 +1672,7 @@ impl Frontend for SelfHostedFrontend {
                 .pattern_binders
                 .push(entry);
         }
+        enrich_module_symbols(&mut modules)?;
         let project = CompiledProject {
             core,
             entry: string(field(&node, "entry")?)?,
@@ -1446,13 +1684,25 @@ impl Frontend for SelfHostedFrontend {
         Ok(project)
     }
     fn compile_eval(&self, req: &EvalRequest<'_>) -> Result<CoreProgram> {
-        let text = self.eval_cached(req)?;
+        self.compile_eval_with_static_roots(req, &BTreeMap::new())
+            .map(|compiled| compiled.core)
+    }
+    fn compile_eval_with_static_roots(
+        &self,
+        req: &EvalRequest<'_>,
+        static_roots: &BTreeMap<DefId, String>,
+    ) -> Result<CompiledEval> {
+        let text = self.eval_cached(req, static_roots)?;
         let node = response(&text)?;
-        let mut program = sexp::parse_core(0, raw(field(&node, "core")?, &text)?)?;
-        if program.types.is_empty() && !req.type_decls.is_empty() {
-            program.types = req.type_decls.to_vec();
+        let mut core = sexp::parse_core(0, raw(field(&node, "core")?, &text)?)?;
+        if core.types.is_empty() && !req.type_decls.is_empty() {
+            core.types = req.type_decls.to_vec();
         }
-        Ok(program)
+        Ok(CompiledEval {
+            core,
+            static_scheme: Some(raw(field(&node, "static-scheme")?, &text)?.into()),
+            static_type: Some(string(field(&node, "static-type")?)?),
+        })
     }
     fn recover_project(
         &self,

@@ -198,7 +198,7 @@ impl Candidate {
     }
 }
 fn expression_span(file: u32, source: &str) -> Result<Span> {
-    match lexer::read(file, source)?.as_slice() {
+    match sexp_scan::read(file, source)?.as_slice() {
         [form] => Ok(form.span),
         _ => Err(Diagnostic::new(
             Span::new(file, 0, source.len()),
@@ -249,6 +249,8 @@ fn nonportable(ty: &CoreType, types: Option<&BTreeMap<TypeId, CoreTypeDecl>>) ->
 
 fn eval_root(name: &str, output: EvalOutput) -> LiveRoot {
     LiveRoot {
+        static_scheme: output.static_scheme,
+        static_type: output.static_type,
         name: name.to_owned(),
         value: output.value,
         ty: output.ty,

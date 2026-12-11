@@ -150,6 +150,8 @@ pub struct InspectedValue {
     pub gc_id: Option<GcId>,
     pub details: ValueDetails,
     pub retaining_paths: Vec<RetainingPath>,
+    pub created_gen: Option<super::GenId>,
+    pub origin_revision: Option<RevisionId>,
 }
 impl LiveSession {
     pub fn release_root(&mut self, name: &str) -> Result<LiveRoot, InspectError> {
@@ -165,7 +167,13 @@ impl LiveSession {
             .roots
             .get(name)
             .ok_or_else(|| InspectError::UnknownRoot(name.into()))?;
-        self.inspect_value(root.value, Some(root.ty.clone()))
+        let mut inspected = self.inspect_value(root.value, Some(root.ty.clone()))?;
+        if let Some(ty) = &root.static_type {
+            inspected.formatted_type = Some(ty.clone());
+        }
+        inspected.created_gen = Some(root.created_gen);
+        inspected.origin_revision = root.origin_revision;
+        Ok(inspected)
     }
     pub fn inspect_gc_id(&self, gc_id: GcId) -> Result<InspectedValue, InspectError> {
         self.vm
@@ -194,7 +202,22 @@ impl LiveSession {
         (
             ty.map_or_else(|| format!("type {}", ctor.ty.0), |ty| ty.name.clone()),
             ty.and_then(|ty| ty.ctors.iter().find(|c| c.id == ctor))
-                .map_or_else(|| format!("ctor {}", ctor.tag), |c| c.name.clone()),
+                .map_or_else(
+                    || format!("ctor {}", ctor.tag),
+                    |c| {
+                        if c.name.starts_with("@static-module/") {
+                            let member = c.name.rsplit('.').next().unwrap_or(&c.name);
+                            let owner =
+                                ty.and_then(|ty| ty.name.rsplit_once('.').map(|(owner, _)| owner));
+                            owner.map_or_else(
+                                || member.to_owned(),
+                                |owner| format!("{owner}.{member}"),
+                            )
+                        } else {
+                            c.name.clone()
+                        }
+                    },
+                ),
         )
     }
     pub(super) fn preview(&self, value: Value) -> ValuePreview {
@@ -459,6 +482,8 @@ impl LiveSession {
             gc_id: preview.gc_id,
             details,
             retaining_paths,
+            created_gen: None,
+            origin_revision: None,
         })
     }
 }

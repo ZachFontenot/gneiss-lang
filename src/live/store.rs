@@ -49,6 +49,18 @@ pub struct LoadedModule {
     pub docs: BTreeMap<String, String>,
     pub param_spans: BTreeMap<Span, Vec<Span>>,
     pub pattern_binders: Vec<super::frontend::PatternEntry>,
+    pub module_symbols: BTreeMap<String, ModuleSymbol>,
+}
+/// Public static module metadata; representation equations never enter this table.
+#[derive(Clone, Debug)]
+pub struct ModuleSymbol {
+    pub kind: String,
+    pub canonical_name: String,
+    pub formatted_type: String,
+    pub span: Span,
+    pub target: Option<ValueRef>,
+    pub doc: Option<String>,
+    pub constructor: Option<Box<ModuleSymbol>>,
 }
 /// Source-ordered index, including structural forms such as imports/exports.
 #[derive(Clone, Debug)]
@@ -79,6 +91,9 @@ pub struct Generation {
 }
 #[derive(Clone, Debug)]
 pub struct LiveRoot {
+    /// Compiler-owned capability scheme retained independently of erased runtime type.
+    pub static_scheme: Option<String>,
+    pub static_type: Option<String>,
     pub name: String,
     pub value: Value,
     pub ty: CoreType,
@@ -358,7 +373,7 @@ pub fn revision_id_for_def(def: &CoreDef, known: &BTreeMap<DefId, RevisionId>) -
 
 /// Extract only the contiguous comment block immediately before a form.
 pub fn leading_doc(source: &str, span: Span) -> Option<String> {
-    let forms = crate::syntax::lexer::read(span.file_id, source).ok()?;
+    let forms = crate::sexp_scan::read(span.file_id, source).ok()?;
     let previous_end = forms
         .iter()
         .take_while(|form| form.span.end <= span.start)
@@ -681,6 +696,9 @@ mod tests {
             .filter(|(id, _)| id.0 != "app.entry")
             .map(|(id, rev)| (id.clone(), *rev))
             .collect();
-        assert_eq!(revision_id_for_def(&entry, &base_revisions), expected[&entry.id]);
+        assert_eq!(
+            revision_id_for_def(&entry, &base_revisions),
+            expected[&entry.id]
+        );
     }
 }

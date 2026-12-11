@@ -95,6 +95,9 @@ pub(super) fn symbol_kind(k: SymbolKind) -> &'static str {
         SymbolKind::Type => "type",
         SymbolKind::Record => "record",
         SymbolKind::Prim => "prim",
+        SymbolKind::Sig => "sig",
+        SymbolKind::Struct => "struct",
+        SymbolKind::Functor => "functor",
     }
 }
 pub(super) fn symbol(s: &SymbolInfo) -> String {
@@ -211,6 +214,16 @@ pub(super) fn inspected(v: &InspectedValue) -> String {
         field("ty", optional(&v.formatted_type)),
         field("gc-id", gc(v.gc_id)),
         field("retaining-paths", list(v.retaining_paths.iter().map(path))),
+        field(
+            "created-gen",
+            v.created_gen
+                .map_or_else(|| "nil".into(), |id| unsigned(id.0)),
+        ),
+        field(
+            "origin-revision",
+            v.origin_revision
+                .map_or_else(|| "nil".into(), |id| quote(&id.0.to_string())),
+        ),
     ];
     match &v.details {
         ValueDetails::Scalar => (),

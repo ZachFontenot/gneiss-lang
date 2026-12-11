@@ -1,0 +1,50 @@
+(module modules.main)
+(import modules.ordered as ordered)
+(import gneiss.ord as ord)
+
+; Applications with the same functor and canonical arguments share identity.
+(define-struct IntOrdAlias ordered.IntOrd)
+(define-struct IntMap (ordered.MakeMap ordered.IntOrd))
+(define-struct AliasMap (ordered.MakeMap IntOrdAlias))
+(define-struct ReverseMap (ordered.MakeMap ordered.RevIntOrd))
+
+; Keep integer keys public while hiding the Map equation and constructors.
+(define-struct OpaqueIntMap :seal (ordered.MapSig :where [Key Int]) IntMap)
+(define-struct StringSet (ordered.MakeSet ordered.StrOrd))
+(define-struct PairOrd (ordered.MakePairOrd ordered.IntOrd ordered.RevIntOrd))
+(define-struct PairMap (ordered.MakeMap PairOrd))
+
+; The alias accepts the same nominal value without conversion.
+(decl original : IntMap.Map String)
+(define original (IntMap.singleton 1 "one"))
+(decl alias : AliasMap.Map String)
+(define alias original)
+
+; Run small checks of aliases, abstraction, lookup, sets and ordered pairs.
+(decl main : [String] -> Int)
+(define (main _)
+  (let [numbers (OpaqueIntMap.insert 2 "two" OpaqueIntMap.empty)
+        names (StringSet.insert
+                "Ada"
+                (StringSet.insert "Grace" StringSet.empty))
+        pair (PairOrd.T 1 9)
+        pairs (PairMap.singleton pair "pair")
+        alias-ok (match (AliasMap.lookup 1 alias)
+                   [(Some value) (str= value "one")]
+                   [None false])
+        opaque-ok (match (OpaqueIntMap.lookup 2 numbers)
+                    [(Some value) (str= value "two")]
+                    [None false])
+        pair-ok (match (PairMap.lookup pair pairs)
+                  [(Some value) (str= value "pair")]
+                  [None false])
+        set-ok (StringSet.contains? "Ada" names)
+        reverse-ok (ord.is-gt? (ordered.RevIntOrd.compare 1 2))
+        order-ok (ord.is-lt? (PairOrd.compare pair (PairOrd.T 1 8)))]
+    (if (and
+          alias-ok
+          (and opaque-ok (and pair-ok (and set-ok (and reverse-ok order-ok)))))
+      (let [_ (io-println
+                "Static modules: maps, sets, aliases and sealed views passed.")]
+        0)
+      1)))

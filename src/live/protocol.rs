@@ -448,7 +448,10 @@ fn evaluate(s: &mut LiveSession, r: &Request, expr: &str) -> WireResult<String> 
         field("kind", kind(preview.kind)),
         field(
             "ty",
-            quote(&info::format_type(&out.ty, &s.active_gen.types))
+            quote(
+                &out.static_type
+                    .unwrap_or_else(|| info::format_type(&out.ty, &s.active_gen.types))
+            )
         ),
         field(
             "gc-id",
@@ -536,7 +539,12 @@ fn dispatch(s: &mut LiveSession, r: &Request) -> WireResult<String> {
                 field("name", quote(&root.name)),
                 field(
                     "ty",
-                    quote(&info::format_type(&root.ty, &s.active_gen.types))
+                    quote(
+                        &root
+                            .static_type
+                            .clone()
+                            .unwrap_or_else(|| info::format_type(&root.ty, &s.active_gen.types))
+                    )
                 ),
                 field("summary", quote(&p.summary)),
                 field("created-gen", number(root.created_gen.0)),

@@ -988,6 +988,7 @@ Top-level definitions route to `define-form' (or the active repair candidate)."
     ((or 'value 'root) 'variable)
     ('ctor 'constructor)
     ((or 'type 'record) 'struct)
+    ((or 'sig 'struct 'functor) 'module)
     ('keyword 'keyword)
     (_ 'text)))
 (defun gneiss-live--repl-meta-capf (s limit)
@@ -1049,10 +1050,18 @@ Top-level definitions route to `define-form' (or the active repair candidate)."
                                         string))
                                      (dot (cl-position ?. prefix :from-end t))
                                      (qualifier (and dot (substring prefix 0 (1+ dot))))
+                                     (structure-path
+                                      (and qualifier
+                                           (let ((case-fold-search nil))
+                                             (string-match-p "\\(?:\\`\\|\\.\\)[A-Z]" qualifier))))
                                      (filtered
                                       (if qualifier
                                           (cl-remove-if-not
-                                           (lambda (c) (string-prefix-p qualifier c))
+                                           (lambda (c)
+                                             (and (string-prefix-p qualifier c)
+                                                  (or (not structure-path)
+                                                      (not (string-match-p
+                                                            "\\." c (length qualifier))))))
                                            candidates)
                                         candidates)))
                                 (complete-with-action action filtered string pred))))))
