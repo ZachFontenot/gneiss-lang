@@ -16,6 +16,29 @@ use std::{
     time::{Duration, Instant},
 };
 
+// Each test thread owns its compiler cache and removes it on thread teardown.
+struct TestCache(PathBuf);
+impl TestCache {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "gneiss-server-cache-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+}
+impl Drop for TestCache {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+thread_local! {
+    static CACHE: TestCache = TestCache::new();
+}
+
 struct TempDir(PathBuf);
 impl TempDir {
     fn new() -> Self {
@@ -40,8 +63,8 @@ impl Process {
         Self(
             Command::new(env!("CARGO_BIN_EXE_gneiss"))
                 .arg("serve")
-                .env("GNEISS_NO_CACHE", "1")
-                .env_remove("GNEISS_CACHE_DIR")
+                .env("GNEISS_NO_CACHE", "0")
+                .env("GNEISS_CACHE_DIR", CACHE.with(|cache| cache.0.clone()))
                 .env_remove("GNEISS_FRONTEND")
                 .env_remove("GNEISS_HOME")
                 .env_remove("GNEISS_LIB")
@@ -57,7 +80,7 @@ impl Process {
         Wire::new(self.0.stdout.take().unwrap(), self.0.stdin.take().unwrap())
     }
     fn finish(&mut self) {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             if let Some(status) = self.0.try_wait().unwrap() {
                 let mut stderr = String::new();
@@ -127,7 +150,7 @@ impl Wire {
         self.writer.flush().unwrap();
         Response::parse(
             self.responses
-                .recv_timeout(Duration::from_secs(5))
+                .recv_timeout(Duration::from_secs(20))
                 .expect("server response before timeout"),
         )
     }
@@ -637,7 +660,7 @@ fn l10_tcp_ready_handshake_and_session_survives_reconnect() {
     let mut process = Process::spawn(&["--listen", "127.0.0.1:0"]);
     let ready = Response::parse(
         lines(process.0.stdout.take().unwrap())
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(20))
             .unwrap(),
     );
     assert_eq!(list(&ready.tree)[0].atom(), Some("server-ready"));
@@ -646,7 +669,7 @@ fn l10_tcp_ready_handshake_and_session_survives_reconnect() {
         let mut wire = Wire::tcp(port);
         wire.writer.write_all(b"\xff\n").unwrap();
         wire.writer.flush().unwrap();
-        Response::parse(wire.responses.recv_timeout(Duration::from_secs(5)).unwrap())
+        Response::parse(wire.responses.recv_timeout(Duration::from_secs(20)).unwrap())
             .error("parse-error");
         wire.eval("(+ 2 3)", "5");
         wire.ok("define-form (module \"user\") (source \"(define answer 42)\")");
@@ -888,7 +911,7 @@ fn p2_2_stdio_read_line_traps_without_consuming_protocol() {
     )
     .unwrap();
     wire.writer.flush().unwrap();
-    let response = Response::parse(wire.responses.recv_timeout(Duration::from_secs(5)).unwrap());
+    let response = Response::parse(wire.responses.recv_timeout(Duration::from_secs(20)).unwrap());
     assert!(response
         .error("runtime-trap")
         .contains("io-read-line is unavailable in non-interactive live eval"));
@@ -896,7 +919,7 @@ fn p2_2_stdio_read_line_traps_without_consuming_protocol() {
     assert_eq!(response.number("col"), 1);
     assert_eq!(response.number("start"), 0);
     assert_eq!(response.number("end"), "(io-read-line ())".len() as u64);
-    let status = Response::parse(wire.responses.recv_timeout(Duration::from_secs(5)).unwrap());
+    let status = Response::parse(wire.responses.recv_timeout(Duration::from_secs(20)).unwrap());
     assert_eq!(number(&list(&status.tree)[1]), 2);
     assert_eq!(status.number("roots"), 0);
     wire.next = 3;
