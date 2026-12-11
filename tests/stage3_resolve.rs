@@ -380,6 +380,7 @@ impl Canon for resolve::Program {
                 ),
                 // Stage 0 has no macro provenance, macro environments, or
                 // static-module signature obligations.
+                Node::V(vec![]), // No lexical instance environments in Stage 0.
                 Node::V(vec![]),
                 Node::V(vec![]),
                 Node::V(vec![]),
@@ -908,6 +909,7 @@ mod library_entries {
         compiler_core_finish => "compiler/gneiss/compiler/core_finish.gneiss",
         compiler_definition_groups => "compiler/gneiss/compiler/definition_groups.gneiss",
         compiler_derive => "compiler/gneiss/compiler/derive.gneiss",
+        compiler_elaborators => "compiler/gneiss/compiler/elaborators.gneiss",
         compiler_prelude_source => "compiler/gneiss/compiler/prelude_source.gneiss",
         compiler_records => "compiler/gneiss/compiler/records.gneiss",
         compiler_scc => "compiler/gneiss/compiler/scc.gneiss",

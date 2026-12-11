@@ -1402,7 +1402,9 @@
                                                           resolved)
                                                         (resolve.resolved-program-macros
                                                           resolved)
-                                                        [])]
+                                                        []
+                                                        (resolve.resolved-program-instances
+                                                          resolved))]
                                           (match (result.map-err
                                                    (fn [error]
                                                      (diag.with-origins
@@ -2498,7 +2500,8 @@
     (resolve.resolved-program-sources resolved)
     (resolve.resolved-program-origins resolved)
     (resolve.resolved-program-macros resolved)
-    (resolve.resolved-program-checks resolved)))
+    (resolve.resolved-program-checks resolved)
+    (resolve.resolved-program-instances resolved)))
 (define (schemes-preserved module-name names old-defs new-defs)
   (vec.all?
     (fn [name]
@@ -2542,7 +2545,8 @@
                             (int-map-insert file source int-map-empty)
                             str-map-empty
                             str-map-empty
-                            [])
+                            []
+                            str-map-empty)
         filtered-modules (str-map-insert path artifact str-map-empty)]
     (metadata int-map-empty filtered-modules filtered-resolved published)))
 (define (delta-result-doc defs entries)

@@ -73,7 +73,8 @@
   [sources : IntMap span.SourceFile]
   [origins : StrMap [syntax.Origin]]
   [macros : StrMap expand.MacroEnv]
-  [checks : [module-checks.Check]])
+  [checks : [module-checks.Check]]
+  [instances : StrMap (Pair ast.Module modules.Environment)])
 (define-record Exports
   [values : StrMap ValueRef]
   [types : StrMap TypeEntry]
@@ -2416,7 +2417,26 @@
                           out
                           (exports-checks (module-cache-exports item)))))
                     str-map-empty
-                    (str-map-entries cache)))))
+                    (str-map-entries cache))))
+              (vec-fold
+                (fn [out entry]
+                  (let [(Pair _ item) entry
+                        env (module-cache-environment item)
+                        header (module-cache-header item)]
+                    (if (and
+                          (int=
+                            0
+                            (str-map-len (modules.environment-structures env)))
+                          (int=
+                            0
+                            (str-map-len (modules.environment-functors env))))
+                      out
+                      (str-map-insert
+                        (ast.module-name header)
+                        (Pair header env)
+                        out))))
+                str-map-empty
+                (str-map-entries cache)))
             (Pair cache hits))))
       (let [header (vec-get i modules)
             name (ast.module-name header)
@@ -2656,6 +2676,64 @@
           (scan (+ index 1))))))
   (scan 0))
 
+; Private aliases establish module order before inference chooses an instance.
+; No user spelling (including local ord/vec aliases) is used by generated calls.
+(define (instance-header file text)
+  (define (scan found form)
+    (match (reader.sexp-kind form)
+      [(reader.SexpList delimiter parts)
+        (vec-fold
+          scan
+          (match delimiter
+            [reader.Paren
+              (match (form-head form)
+                ["show" (str-map-insert "str" true found)]
+                ["sort"
+                  (str-map-insert "vec" true (str-map-insert "ord" true found))]
+                ["compare" (str-map-insert "ord" true found)]
+                [_ found])]
+            [_ found])
+          parts)]
+      [_ found]))
+  (result.map
+    (fn [header]
+      (if (or
+            (str.starts-with? "gneiss." (ast.module-name header))
+            (not
+              (or
+                (str.contains? "show" text)
+                (or (str.contains? "sort" text) (str.contains? "compare" text)))))
+        header
+        (match (reader.read file text)
+          [(Err _) header]
+          [(Ok forms)
+            (ast.module-with-imports
+              (vec.builder-finish
+                (vec-fold
+                  (fn [out entry]
+                    (let [(Pair name _) entry
+                          alias (str-concat "$" name)]
+                      (if (vec.any?
+                            (fn [item]
+                              (match (ast.import-mode item)
+                                [(ast.Qualified (Some actual))
+                                  (str= actual alias)]
+                                [_ false]))
+                            (ast.module-imports header))
+                        out
+                        (vec.builder-push
+                          (ast.Import
+                            (str-concat "gneiss." name)
+                            (ast.Qualified (Some alias))
+                            (ast.module-span header))
+                          out))))
+                  (vec.builder-push-all
+                    (ast.module-imports header)
+                    vec.builder-empty)
+                  (str-map-entries (vec-fold scan str-map-empty forms))))
+              header)])))
+    (parser.parse-headers file text)))
+
 ; Suspended import indices replace recursive loader calls, keeping frames bounded.
 (define-type LoadFrame (LoadFrame ast.Module Int))
 (define (load-imports entry roots sources)
@@ -2723,7 +2801,7 @@
                                                   path
                                                   text)
                                                 sources)]
-                                  (match (parser.parse-headers next-id text)
+                                  (match (instance-header next-id text)
                                     [(Err diagnostic)
                                       (Pair sources (Err diagnostic))]
                                     [(Ok sub)
@@ -2803,7 +2881,7 @@
                       0
                       (span.source-file 0 path text)
                       int-map-empty)]
-        (match (parser.parse-headers 0 text)
+        (match (instance-header 0 text)
           [(Err diagnostic) (Pair sources (Err diagnostic))]
           [(Ok entry)
             (load-imports
@@ -2884,9 +2962,38 @@
     (visit 0 list.Nil str-map-empty str-map-empty vec.builder-empty)))
 
 (define (order-source-modules modules)
+  ; An in-memory client may supply only the edited file. Speculative private
+  ; imports must not reject a shadowed call or a primitive-only program.
+  (define (available header item)
+    (match (ast.import-mode item)
+      [(ast.Qualified (Some alias))
+        (or
+          (not
+            (and
+              (str.starts-with? "$" alias)
+              (int=
+                (span.span-start (ast.import-span item))
+                (span.span-start (ast.module-span header)))))
+          (has (ast.import-path item) modules))]
+      [_ true]))
+  (define (prune out entry)
+    (let [(Pair name header) entry
+          imports (ast.module-imports header)]
+      (if (vec.all? (available header) imports)
+        out
+        (str-map-insert
+          name
+          (ast.module-with-imports
+            (vec-filter (available header) imports)
+            header)
+          out))))
   (result.map-err
     module-alloc.plain-error
-    (order-source-modules-rich None false int-map-empty modules)))
+    (order-source-modules-rich
+      None
+      false
+      int-map-empty
+      (vec-fold prune modules (str-map-entries modules)))))
 ; This compatibility bridge runs only after the legacy import ordering failed.
 ; Module-free programs retain the frozen seed's reason and primary span.
 (define (static-module-sources? sources)
@@ -3152,8 +3259,8 @@
                        [(Some cached)
                          (if (module-cache-matches index path text cached)
                            (Ok (module-cache-header cached))
-                           (parser.parse-headers index text))]
-                       [None (parser.parse-headers index text)])]
+                           (instance-header index text))]
+                       [None (instance-header index text)])]
           (match header
             [(Err diagnostic)
               (Pair sources (Pair str-map-empty (Err diagnostic)))]

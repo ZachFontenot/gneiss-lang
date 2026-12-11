@@ -10,6 +10,8 @@
 (import gneiss.compiler.core as core)
 (import gneiss.compiler.prims as prims)
 (import gneiss.compiler.resolve as resolve)
+(import gneiss.compiler.elaborators as elab)
+(import gneiss.compiler.resolve_struct as instances)
 (import gneiss.compiler.exhaust as exhaust)
 (import gneiss.compiler.uf as uf)
 (import gneiss.compiler.diag as diag)
@@ -43,6 +45,28 @@
 (define-record Env
   [globals : StrMap Binding]
   [locals : StrMap Binding])
+(define-record Boundary
+  [scope : elab.Scope]
+  [known : StrMap core.TypeScheme]
+  [members : StrMap Binding]
+  [generated : StrMap Binding]
+  [shared : StrMap Bool]
+  [defs : vec.VecBuilder core.CoreDef]
+  [checked : IntMap (Pair core.CoreExpr core.CoreType)]
+  [next : Int]
+  [pending : list.List (Pair core.CoreType core.CoreType)])
+(define (boundary scope known)
+  (Boundary
+    scope
+    known
+    str-map-empty
+    str-map-empty
+    str-map-empty
+    vec.builder-empty
+    int-map-empty
+    0
+    list.Nil))
+(define ambient (elab.scope "" None str-map-empty str-map-empty))
 (define-record State
   [store : uf.Uf]
   [next-local : Int]
@@ -50,7 +74,8 @@
   [weak-globals : list.List Int]
   [types : StrMap core.CoreTypeDecl]
   [names : StrMap resolve.TypeEntry]
-  [annotation-names : IntMap String])
+  [annotation-names : IntMap String]
+  [boundary : Boundary])
 (define (pure value state) (Ok (Pair value state)))
 (define (then action continuation state)
   (match (action state)
@@ -750,6 +775,500 @@
                                                 outcome)
                                               result))))))))))))))))))))))
   action)
+; Delay declaration constraints until a type-directed call actually needs
+; them. Ordinary functions retain the usual declaration-site diagnostics.
+(define (function-body expected params contents env scope state)
+  (define (loop index ty pending)
+    (if (int= index (vec-len params))
+      (let [b (state-boundary state)]
+        (match (expected-body
+                 (Some ty)
+                 contents
+                 env
+                 scope
+                 (state-with-boundary (boundary-with-pending pending b) state))
+          [(Err error) (Err error)]
+          [(Ok (Pair answer state))
+            (let [next (state-boundary state)]
+              (pure
+                answer
+                (match (boundary-pending next)
+                  [list.Nil state]
+                  [_
+                    (state-with-boundary
+                      (boundary-with-pending (boundary-pending b) next)
+                      state)])))]))
+      (match ty
+        [(core.TyFun input output)
+          (let [(Pair _ actual) (vec-get index params)]
+            (loop (+ index 1) output (list.Cons (Pair actual input) pending)))]
+        [_ (body contents env scope state)])))
+  (match expected
+    [None (body contents env scope state)]
+    [(Some ty) (loop 0 ty (boundary-pending (state-boundary state)))]))
+(define (activate-context sp state)
+  (define (loop pending state)
+    (match pending
+      [list.Nil (pure () state)]
+      [(list.Cons (Pair actual input) rest)
+        (then (unify actual input sp) (fn [_] (loop rest)) state)]))
+  (let [b (state-boundary state)]
+    (loop
+      (boundary-pending b)
+      (state-with-boundary (boundary-with-pending list.Nil b) state))))
+
+; A checked argument is opaque to every subsequent expression traversal.
+(define (infer-arg env scope argument state)
+  (match (then
+           (activate-context (ast.expr-span argument))
+           (fn [_] (expr argument env scope))
+           state)
+    [(Err error) (Err error)]
+    [(Ok (Pair answer state))
+      (let [(Pair _ ty) answer
+            b (state-boundary state)
+            id (boundary-next b)]
+        (pure
+          (Pair ty (ast.Expr (ast.ExprChecked id) (ast.expr-span argument)))
+          (state-with-boundary
+            (boundary-with-next
+              (+ id 1)
+              (boundary-with-checked
+                (int-map-insert id answer (boundary-checked b))
+                b))
+            state)))]))
+
+(define (member-binding id env b)
+  (match (str-map-get id (boundary-generated b))
+    [(Some binding) (Some binding)]
+    [None
+      (match (str-map-get id (env-globals env))
+        [(Some binding) (Some binding)]
+        [None
+          (match (str-map-get id (boundary-known b))
+            [(Some scheme) (Some (Binding (TargetGlobal id) scheme None))]
+            [None None])])]))
+
+; Link just the definitions in this demand. Earlier requesters may already
+; own an inner instance, even when it has no source-level alias here.
+(define (link-demand env b defs)
+  (define (step acc definition)
+    (let [(Pair globals (Pair pending shared)) acc
+          name (ast.definition-name definition)]
+      (if (functors.validation-name? name)
+        acc
+        (match (member-binding name env b)
+          [None
+            (Pair globals (Pair (vec.builder-push definition pending) shared))]
+          [(Some binding)
+            (Pair
+              (str-map-insert name binding globals)
+              (Pair
+                pending
+                (if (has name (boundary-known b))
+                  (str-map-insert name true shared)
+                  shared)))]))))
+  (vec-fold
+    step
+    (Pair (env-globals env) (Pair vec.builder-empty (boundary-shared b)))
+    defs))
+
+; Instance definitions form closed global groups. Run their normal inference
+; and finalization with a separate UF, preserving the caller's live metas.
+(define (demand selected member env sp state)
+  (let [b (state-boundary state)
+        key (str.join "." [(instances.resolved-struct->string selected) member])]
+    (match (str-map-get key (boundary-members b))
+      [(Some binding) (pure binding state)]
+      [None
+        (match (elab.materialize (boundary-scope b) selected member sp)
+          [(Err error) (Err error)]
+          [(Ok (Pair id defs))
+            (define (finish b state)
+              (match (member-binding id env b)
+                [None
+                  (fail
+                    sp
+                    (str-concat "unavailable structure member " id)
+                    state)]
+                [(Some binding)
+                  (pure
+                    binding
+                    (state-with-boundary
+                      (boundary-with-members
+                        (str-map-insert key binding (boundary-members b))
+                        b)
+                      state))]))
+            (let [(Pair globals (Pair pending shared)) (link-demand env b defs)
+                  pending (vec.builder-finish pending)
+                  b (boundary-with-shared shared b)]
+              (if (int= (vec-len pending) 0)
+                (finish b state)
+                (let [inner (state-with-names
+                              (match (str-map-get
+                                       "$ord.Ordering"
+                                       (state-names state))
+                                [None (state-names state)]
+                                [(Some t)
+                                  (str-map-insert
+                                    "$scope:gneiss.ord.Ordering"
+                                    t
+                                    (state-names state))])
+                              (state-with-rigid
+                                int-map-empty
+                                (state-with-store
+                                  (uf.reset (state-store state))
+                                  state)))]
+                  (match (definitions
+                           pending
+                           (Env globals str-map-empty)
+                           str-map-empty
+                           (Some (elab.scope-owner (boundary-scope b)))
+                           false
+                           inner)
+                    [(Err error) (Err error)]
+                    [(Ok (Pair (Pair generated groups) inner))
+                      (let [defs (module-definitions groups)
+                            b (boundary-with-defs
+                                (vec.builder-push-all defs (boundary-defs b))
+                                (boundary-with-generated
+                                  (vec-fold
+                                    (fn [table def]
+                                      (let [id (core.core-def-id def)]
+                                        (str-map-insert
+                                          id
+                                          (get id (env-globals generated))
+                                          table)))
+                                    (boundary-generated b)
+                                    defs)
+                                  b))]
+                        (finish
+                          b
+                          (state-with-next-local
+                            (state-next-local inner)
+                            (state-with-store
+                              (uf.uf-with-next-ty
+                                (uf.uf-next-ty (state-store inner))
+                                (state-store state))
+                              state))))]))))])])))
+
+(define (select-member protocol member path ty env site state)
+  (match (elab.select
+           (boundary-scope (state-boundary state))
+           protocol
+           path
+           ty
+           (state-types state)
+           (state-rigid state)
+           site)
+    [(Err error) (Err error)]
+    [(Ok selected) (demand selected member env site state)]))
+
+; Unannotated structure members also have to implement the public protocol.
+; Check the instantiated member, not merely the spelling of its field.
+(define (member-call op path binding ty operands env scope sp state)
+  (define (apply-checked function result state)
+    (then
+      (each
+        (fn [arg]
+          (let [(Pair _ checked) arg]
+            (then
+              (expr checked env scope)
+              (fn [answer]
+                (let [(Pair value _) answer]
+                  (pure value))))))
+        operands)
+      (fn [values]
+        (pure
+          (Pair
+            (vec-fold (fn [f arg] (core.App f arg sp)) function values)
+            result)))
+      state))
+  (define (sort-call comparator expected state)
+    (match (member-binding "gneiss.vec.sort-by" env (state-boundary state))
+      [None (fail sp "sort requires gneiss.vec.sort-by" state)]
+      [(Some sort-by)
+        (then
+          (reference sort-by sp)
+          (fn [answer]
+            (let [(Pair function actual) answer
+                  items (core.TyVec ty)]
+              (then
+                (unify actual (core.TyFun expected (core.TyFun items items)) sp)
+                (fn [_] (apply-checked (core.App function comparator sp) items)))))
+          state)]))
+  (define (check result)
+    (let [expected (core.TyFun
+                     ty
+                     (if (str= op "show")
+                       result
+                       (core.TyFun ty result)))]
+      (then
+        (reference binding sp)
+        (fn [answer]
+          (let [(Pair function actual) answer]
+            (fn [state]
+              (match (unify expected actual sp state)
+                [(Err error)
+                  (match path
+                    [None (Err error)]
+                    [(Some p)
+                      (fail
+                        (ast.module-path-span p)
+                        (str-concat
+                          ":with structure does not match "
+                          (elab.signature op))
+                        state)])]
+                [(Ok (Pair _ state))
+                  (if (str= op "sort")
+                    (sort-call function expected state)
+                    (apply-checked function result state))]))))
+        state)))
+  (match op
+    ["show" (check (core.TyPrim core.PrimString))]
+    ["eq?" (check (core.TyPrim core.PrimBool))]
+    [_
+      (match (str-map-get "$ord.Ordering" (state-names state))
+        [(Some entry) (check (core.TyAdt (resolve.type-entry-id entry) []))]
+        [None (fail sp "Ord requires gneiss.ord.Ordering" state)])]))
+
+(define (elaborate op path args env scope sp)
+  (define (target operands)
+    (let [(Pair ty _) (vec-get 0 operands)]
+      (if (str= op "sort")
+        (then
+          fresh
+          (fn [item]
+            (then
+              (unify (core.TyVec item) ty (ast.expr-span (vec-get 0 args)))
+              (fn [_] (zonk item)))))
+        (if (int= 1 (vec-len operands))
+          (zonk ty)
+          (let [(Pair other arg) (vec-get 1 operands)]
+            (then (unify ty other (ast.expr-span arg)) (fn [_] (zonk ty))))))))
+  (if (not
+        (int= (vec-len args) (if (or (str= op "show") (str= op "sort")) 1 2)))
+    (fail sp (str-concat "wrong number of arguments to " op))
+    (then
+      (each (infer-arg env scope) args)
+      (fn [operands]
+        (then
+          (target operands)
+          (fn [ty]
+            (then
+              (select-member
+                (elab.signature op)
+                (if (str= op "sort") "compare" op)
+                path
+                ty
+                env
+                (if (and
+                      (str= op "sort")
+                      (match ty
+                        [(core.TyVar _) false]
+                        [_ true]))
+                  (ast.expr-span (vec-get 0 args))
+                  sp))
+              (fn [binding]
+                (member-call op path binding ty operands env scope sp)))))))))
+
+(define (do-head ty expected path env sp state)
+  (define (choose ty state)
+    (match ty
+      [(core.TyAdt id _)
+        (if (or (str= id prims.option-type-id) (str= id prims.result-type-id))
+          (pure (Pair id None) state)
+          (if (str=
+                "gneiss.parse.Parser"
+                (core.core-type-decl-name (get id (state-types state))))
+            (match (member-binding
+                     "gneiss.parse.and-then"
+                     env
+                     (state-boundary state))
+              [(Some binding) (pure (Pair id (Some binding)) state)]
+              [None (fail sp "missing gneiss.parse.and-then" state)])
+            (then
+              (select-member "Bind" "and-then" None ty env sp)
+              (fn [binding] (pure (Pair id (Some binding))))
+              state)))]
+      [(core.TyVar _)
+        (fail sp "cannot resolve do: monadic type is not yet known" state)]
+      [_
+        (fail
+          sp
+          (str-concat
+            "no in-scope structure matching Bind for "
+            (instances.core-type->string ty))
+          state)]))
+  (match path
+    [(Some p)
+      (then
+        (select-member "Bind" "and-then" path ty env sp)
+        (fn [binding]
+          (match (core.type-scheme-body (binding-scheme binding))
+            [(core.TyFun _ (core.TyFun (core.TyAdt id _) _))
+              (pure (Pair id (Some binding)))]
+            [_
+              (fail
+                (ast.module-path-span p)
+                ":with structure does not match Bind")]))
+        state)]
+    [None
+      (match (Pair ty expected)
+        [(Pair (core.TyVar _) (Some context))
+          (then (resolve-head context) choose state)]
+        [_ (choose ty state)])]))
+
+(define (do-pattern syntax input binder env scope continuation state)
+  (match (parameter-pattern syntax input env scope str-map-empty state)
+    [(Err error) (Err error)]
+    [(Ok (Pair (Pair typed (Pair inner _)) state))
+      (then
+        (continuation inner)
+        (fn [answer]
+          (let [(Pair value output) answer
+                site (ast.pattern-span syntax)]
+            (then
+              (zonk-pattern typed)
+              (fn [pat]
+                (then
+                  (zonk input)
+                  (fn [input]
+                    (fn [state]
+                      (match (exhaust.compile
+                               (state-types state)
+                               (state-next-local state)
+                               site
+                               output
+                               [(exhaust.Column
+                                  (core.Local binder [] site)
+                                  input)]
+                               [(exhaust.Row [pat] value 0 [])])
+                        [(Err error) (Err (diag.from-diagnostic error))]
+                        [(Ok result)
+                          (pure
+                            (exhaust.compile-outcome-expr result)
+                            (state-with-next-local
+                              (exhaust.compile-outcome-next-local result)
+                              state))]))))))))
+        state)]))
+
+(define (do-chain id bind error output bindings first contents env scope)
+  (let [result (elab.monad id error output)]
+    (define (emit input binder value rhs site)
+      (match bind
+        [None
+          (then
+            (if (str= id prims.result-type-id)
+              local
+              (pure binder))
+            (fn [err-id]
+              (pure
+                (Pair
+                  (elab.bind-case
+                    id
+                    error
+                    input
+                    output
+                    rhs
+                    value
+                    binder
+                    err-id
+                    site)
+                  result))))]
+        [(Some binding)
+          (then
+            (reference binding site)
+            (fn [answer]
+              (let [(Pair function ty) answer
+                    expected (core.TyFun
+                               (core.TyFun input result)
+                               (core.TyFun (elab.monad id error input) result))]
+                (then
+                  (unify expected ty site)
+                  (fn [_]
+                    (pure
+                      (Pair
+                        (core.App
+                          (core.App
+                            function
+                            (core.Lam binder input value site)
+                            site)
+                          rhs
+                          site)
+                        result)))))))]))
+    (define (loop index env)
+      (if (int= index (vec-len bindings))
+        (then
+          (expected-body (Some result) contents env scope)
+          (fn [answer]
+            (let [(Pair _ ty) answer]
+              (then
+                (unify result ty (ast.body-span contents))
+                (fn [_] (pure answer))))))
+        (let [(Pair syntax original) (vec-get index bindings)
+              site (ast.expr-span original)]
+          (then
+            fresh
+            (fn [input]
+              (let [expected (elab.monad id error input)]
+                (then
+                  (expected-expr
+                    (Some expected)
+                    (if (int= index 0) first original)
+                    env
+                    scope)
+                  (fn [answer]
+                    (let [(Pair rhs ty) answer]
+                      (then
+                        (unify expected ty site)
+                        (fn [_]
+                          (then
+                            local
+                            (fn [binder]
+                              (then
+                                (do-pattern
+                                  syntax
+                                  input
+                                  binder
+                                  env
+                                  scope
+                                  (loop (+ index 1)))
+                                (fn [value] (emit input binder value rhs site))))))))))))))))
+    (loop 0 env)))
+
+(define (elaborate-do path bindings contents expected env scope sp)
+  (if (int= 0 (vec-len bindings))
+    (expected-body expected contents env scope)
+    (let [(Pair _ first) (vec-get 0 bindings)]
+      (then
+        (infer-arg env scope first)
+        (fn [answer]
+          (let [(Pair ty checked) answer]
+            (then
+              (resolve-head ty)
+              (fn [ty]
+                (then
+                  (do-head ty expected path env sp)
+                  (fn [choice]
+                    (let [(Pair id bind) choice]
+                      (then
+                        fresh
+                        (fn [error]
+                          (then
+                            fresh
+                            (fn [output]
+                              (do-chain
+                                id
+                                bind
+                                error
+                                output
+                                bindings
+                                checked
+                                contents
+                                env
+                                scope))))))))))))))))
+
 ; Flatten a curried call once so every argument retains its source span and index.
 (define (application expression env scope)
   (define (collect current args)
@@ -851,11 +1370,28 @@
                               (+ index 1)
                               (core.App function value call-span)
                               result-type)))))))))))))
-    (then
-      (expr head env scope)
-      (fn [answer]
-        (let [(Pair function ty) answer]
-          (loop 0 function ty))))))
+    (define (ordinary _)
+      (then
+        (expr head env scope)
+        (fn [answer]
+          (let [(Pair function ty) answer]
+            (loop 0 function ty)))))
+    (match name
+      [(Some op)
+        (if (and (elab.operator? op) (not (option.is-some? (lookup op env))))
+          (elaborate
+            op
+            None
+            (vec-map
+              (fn [arg]
+                (let [(Pair e _) arg]
+                  e))
+              arguments)
+            env
+            scope
+            (ast.expr-span expression))
+          (ordinary ()))]
+      [_ (ordinary ())])))
 
 (define (origin-error origins error)
   (if (vec.any?
@@ -880,23 +1416,26 @@
     (if (int= (vec-len expressions) 0)
       action
       (at-expression (vec-get (- (vec-len expressions) 1) expressions) action))))
-(define (expr expression env scope)
+(define (expr expression env scope) (expected-expr None expression env scope))
+(define (expected-expr expected expression env scope)
   (let [sp (ast.expr-span expression)]
     (match (ast.expr-kind expression)
       [(ast.ExprOrigin origins inner)
-        (at-origins origins (expr inner env scope))]
+        (at-origins origins (expected-expr expected inner env scope))]
       [(ast.ExprLit literal)
         (pure (Pair (core.Lit literal sp) (core.literal-ty literal)))]
       [(ast.ExprVar name)
         (match (lookup name env)
           [(Some binding) (reference binding sp)]
           [None
-            (suggest.unknown
-              sp
-              "UNKNOWN VALUE"
-              "value"
-              name
-              (binding-candidates false env))])]
+            (if (elab.operator? name)
+              (fail sp (str-concat name " must be fully applied"))
+              (suggest.unknown
+                sp
+                "UNKNOWN VALUE"
+                "value"
+                name
+                (binding-candidates false env)))])]
       [(ast.ExprVec expressions)
         (then
           fresh
@@ -940,7 +1479,7 @@
             (fn [parameters]
               (let [(Pair env params) parameters]
                 (then
-                  (body contents env scope)
+                  (function-body expected params contents env scope)
                   (fn [answer] (pure (wrap-lambdas sp params answer))))))))]
       [(ast.ExprIf condition-syntax yes-syntax no-syntax)
         (then
@@ -957,10 +1496,10 @@
                     type_format.Condition))
                 (fn [_]
                   (then
-                    (expr yes-syntax env scope)
+                    (expected-expr expected yes-syntax env scope)
                     (fn [yes]
                       (then
-                        (expr no-syntax env scope)
+                        (expected-expr expected no-syntax env scope)
                         (fn [no]
                           (let [(Pair yes at) yes
                                 (Pair no bt) no]
@@ -980,7 +1519,7 @@
           (annotation-type annotation scope)
           (fn [annotated]
             (then
-              (expr value-syntax env scope)
+              (expected-expr (Some annotated) value-syntax env scope)
               (fn [answer]
                 (let [(Pair value inferred) answer]
                   (then
@@ -998,11 +1537,23 @@
       [(ast.ExprLet bindings contents)
         (let-bindings bindings 0 contents env scope)]
       [(ast.ExprPipeline stages) (pipeline stages env scope sp)]
-      [(ast.ExprDo _ _ _) (fail sp "do elaboration is not implemented yet")]
-      [(ast.ExprElabWith _ _ _)
-        (fail sp "elaborator calls are not implemented yet")]
-      [(ast.ExprChecked _)
-        (fail sp "checked expression is not implemented yet")]
+      [(ast.ExprDo path bindings contents)
+        (elaborate-do path bindings contents expected env scope sp)]
+      [(ast.ExprElabWith op path args)
+        (elaborate op (Some path) args env scope sp)]
+      [(ast.ExprChecked id)
+        (fn [state]
+          (match (int-map-get id (boundary-checked (state-boundary state)))
+            [(Some answer)
+              (let [b (state-boundary state)]
+                (pure
+                  answer
+                  (state-with-boundary
+                    (boundary-with-checked
+                      (int-map-remove id (boundary-checked b))
+                      b)
+                    state)))]
+            [None (fail sp "invalid checked expression" state)]))]
       [(ast.ExprMatch scrutinee clauses)
         (then
           (expr scrutinee env scope)
@@ -1207,7 +1758,13 @@
         sp (ast.definition-span definition)
         ty (checking-ty checking)]
     (then
-      (expr (ast.definition-value definition) env (checking-scope checking))
+      (expected-expr
+        (match (ast.definition-annotation definition)
+          [None None]
+          [_ (Some ty)])
+        (ast.definition-value definition)
+        env
+        (checking-scope checking))
       (fn [answer]
         (let [(Pair value inferred) answer]
           (then
@@ -1618,7 +2175,8 @@
             body
             (group-span group))]
         [_ (panic "nonlocal local binding")]))))
-(define (body contents env scope)
+(define (body contents env scope) (expected-body None contents env scope))
+(define (expected-body expected contents env scope)
   (then
     (definitions (ast.body-defs contents) env scope None false)
     (fn [answer]
@@ -1629,7 +2187,13 @@
             (fail (ast.body-span contents) "empty body" state)
             (let [expression (vec-get index expressions)]
               (then
-                (expr expression env scope)
+                (expected-expr
+                  (if (int= (+ index 1) (vec-len expressions))
+                    expected
+                    None)
+                  expression
+                  env
+                  scope)
                 (fn [answer]
                   (let [(Pair value ty) answer]
                     (if (int= (+ index 1) (vec-len expressions))
@@ -1933,7 +2497,8 @@
                 list.Nil
                 types
                 (prepared-infer-type-names prepared)
-                int-map-empty)
+                int-map-empty
+                (boundary ambient known))
         eval-def (ast.Definition "$eval" None expr (ast.expr-span expr) None)]
     (result.map
       (fn [pair]
@@ -2013,6 +2578,7 @@
 ; closed and instantiation replaces their quantifiers with fresh IDs.
 (define-record InferredModule
   [defs : [core.CoreDef]]
+  [shared : StrMap Bool]
   [first-ty : Int]
   [next-ty : Int]
   [first-local : Int]
@@ -2297,14 +2863,51 @@
               name (resolve.resolved-module-name source)
               first-ty (uf.uf-next-ty (state-store state))
               first-local (state-next-local state)
-              state (state-with-names
-                      (resolve.resolved-module-types source)
-                      state)]
+              state (state-with-boundary
+                      (boundary
+                        (match (str-map-get
+                                 name
+                                 (resolve.resolved-program-instances program))
+                          [None ambient]
+                          [context
+                            (elab.scope
+                              name
+                              context
+                              (resolve.resolved-module-types source)
+                              types)])
+                        known)
+                      (state-with-names
+                        (resolve.resolved-module-types source)
+                        state))]
           (match (parameter-schemes source known state)
             [(Err error) (Err error)]
             [(Ok (Pair (Pair known definitions-to-check) state))
               (define (finish cached state)
-                (let [defs (inferred-module-defs cached)]
+                (let [defs (inferred-module-defs cached)
+                      duplicate? (fn [def]
+                                   (let [id (core.core-def-id def)]
+                                     (and
+                                       (str.starts-with? "@static-module/" id)
+                                       (has id known))))
+                      cached (if (vec.any? duplicate? defs)
+                               (inferred-module-with-shared
+                                 (vec-fold
+                                   (fn [out def]
+                                     (if (duplicate? def)
+                                       (str-map-insert
+                                         (core.core-def-id def)
+                                         true
+                                         out)
+                                       out))
+                                   (inferred-module-shared cached)
+                                   defs)
+                                 (inferred-module-with-defs
+                                   (vec-filter
+                                     (fn [def] (not (duplicate? def)))
+                                     defs)
+                                   cached))
+                               cached)
+                      defs (inferred-module-defs cached)]
                   (loop
                     (+ index 1)
                     (remember-schemes defs known)
@@ -2314,7 +2917,19 @@
                       defs)
                     (str-map-insert name cached compiled)
                     state)))
-              (match (str-map-get name cached)
+              ; An unchanged requester must take over a shared fragment when
+              ; the earlier module that supplied it drops its last demand.
+              (match (match (str-map-get name cached)
+                       [None None]
+                       [(Some previous)
+                         (if (vec.all?
+                               (fn [entry]
+                                 (let [(Pair id _) entry]
+                                   (has id known)))
+                               (str-map-entries
+                                 (inferred-module-shared previous)))
+                           (Some previous)
+                           None)])
                 [(Some previous)
                   (let [relocated (relocate-module
                                     first-ty
@@ -2345,7 +2960,10 @@
                            state)
                     [(Err error) (Err error)]
                     [(Ok (Pair (Pair _ groups) state))
-                      (let [defs (module-definitions groups)
+                      (let [defs (vec.builder-finish
+                                   (vec.builder-push-all
+                                     (module-definitions groups)
+                                     (boundary-defs (state-boundary state))))
                             known (remember-schemes defs known)
                             defs (vec-map
                                    (core_finish.deps-def types known)
@@ -2353,6 +2971,7 @@
                         (finish
                           (InferredModule
                             defs
+                            (boundary-shared (state-boundary state))
                             first-ty
                             (uf.uf-next-ty (state-store state))
                             first-local
@@ -2372,7 +2991,8 @@
         list.Nil
         types
         str-map-empty
-        int-map-empty))))
+        int-map-empty
+        (boundary ambient globals)))))
 
 (define (relocate-module first-ty first-local cached)
   (let [ty-offset (- first-ty (inferred-module-first-ty cached))
@@ -2399,6 +3019,7 @@
                 (core.core-def-deps definition)
                 (core.core-def-span definition))))
           (inferred-module-defs cached))
+        (inferred-module-shared cached)
         first-ty
         (+ ty-offset (inferred-module-next-ty cached))
         first-local

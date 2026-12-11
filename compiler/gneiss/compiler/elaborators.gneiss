@@ -1,0 +1,232 @@
+(module gneiss.compiler.elaborators)
+(import gneiss.compiler.ast as ast)
+(import gneiss.compiler.core as core)
+(import gneiss.compiler.diag as diag)
+(import gneiss.compiler.modules as modules)
+(import gneiss.compiler.resolve as resolve)
+(import gneiss.compiler.resolve_struct as instances)
+(import gneiss.compiler.prims as prims)
+(import gneiss.str as str)
+(import gneiss.vec as vec)
+(import gneiss.list as list)
+(import gneiss.result as result)
+(export Scope scope operator? signature select materialize monad bind-case)
+
+(define (operator? name)
+  (match name
+    ["show" true]
+    ["eq?" true]
+    ["compare" true]
+    ["sort" true]
+    [_ false]))
+(define (signature name)
+  (match name
+    ["show" "Show"]
+    ["eq?" "Eq"]
+    ["do" "Bind"]
+    [_ "Ord"]))
+
+(define-record Scope
+  [owner : String]
+  [environment : modules.Environment]
+  [index : instances.Index]
+  [explicit : StrMap instances.Candidate])
+
+; Boundary 1 uses source paths. Translate both sides to nominal names through
+; the resolved public type table, never through a representation equation.
+(define (nominal types id)
+  (match (str-map-get id types)
+    [None id]
+    [(Some declaration) (core.core-type-decl-name declaration)]))
+(define (normalize head variable ty)
+  (define (go t) (normalize head variable t))
+  (match ty
+    [(core.TyAdt id args) (core.TyAdt (head id) (vec-map go args))]
+    [(core.TyVec t) (core.TyVec (go t))]
+    [(core.TyVar id) (variable id)]
+    [_ ty]))
+(define (bind-head ty)
+  (match ty
+    [(core.TyAdt id _) (core.TyAdt id [])]
+    [_ ty]))
+(define (explicit-key name protocol) (str.join "." [name protocol]))
+(define (scope owner context names types)
+  (define (head name)
+    (match (str-map-get name names)
+      [None name]
+      [(Some entry) (nominal types (resolve.type-entry-id entry))]))
+  (define (normalized-kind protocol kind)
+    (match kind
+      [(instances.CandStruct target)
+        (let [ty (normalize head core.TyVar target)]
+          (instances.CandStruct (if (str= protocol "Bind") (bind-head ty) ty)))]
+      [(instances.CandFunctor name params target)
+        (instances.CandFunctor (head name) params target)]))
+  ; Same-name declarations hide ambient entries. Differently named defaults
+  ; compete at the module level, so a reverse comparator requires :with.
+  (define (add env out candidate)
+    (let [(Pair index explicit) out
+          name (instances.candidate-name candidate)
+          protocol (instances.candidate-sig-name candidate)]
+      (if (and
+            (int= 0 (instances.candidate-scope-depth candidate))
+            (or
+              (present name (modules.environment-structures env))
+              (present name (modules.environment-functors env))))
+        out
+        (let [kind (normalized-kind
+                     protocol
+                     (instances.candidate-kind candidate))
+              candidate (instances.candidate-with-kind
+                          kind
+                          (instances.candidate-with-scope-depth 1 candidate))]
+          (Pair
+            (instances.add-candidate index candidate)
+            (match kind
+              [(instances.CandStruct _)
+                (str-map-insert (explicit-key name protocol) candidate explicit)]
+              [_ explicit]))))))
+  (define (finish env pair)
+    (let [(Pair index explicit) pair]
+      (Scope owner env index explicit)))
+  (let [initial (Pair (instances.Index str-map-empty) str-map-empty)]
+    (match context
+      [None
+        (finish
+          modules.empty-environment
+          (vec-fold
+            (add modules.empty-environment)
+            initial
+            instances.ambient-candidates))]
+      [(Some (Pair header env))
+        (finish
+          env
+          (vec-fold
+            (fn [out entry]
+              (let [(Pair _ items) entry]
+                (list.foldl (add env) out items)))
+            initial
+            (str-map-entries
+              (instances.index-entries (modules.derive-candidates header env)))))])))
+(define (present name table)
+  (match (str-map-get name table)
+    [None false]
+    [_ true]))
+
+(define (select scope protocol path ty types rigid site)
+  (match path
+    [(Some p)
+      (let [name (ast.module-path-name p)
+            name (match (str.strip-prefix "$hidden:" name)
+                   [(Some path) path]
+                   [None name])
+            at (ast.module-path-span p)]
+        (match (str-map-get (explicit-key name protocol) (scope-explicit scope))
+          [None
+            (Err
+              (diag.diagnostic
+                at
+                (str-concat ":with structure does not match " protocol)))]
+          [(Some c)
+            (Ok
+              (instances.ResolvedDirect
+                name
+                (instances.candidate-canonical-path c)
+                at))]))]
+    [None
+      (let [target (normalize
+                     (nominal types)
+                     (fn [id]
+                       (match (int-map-get id rigid)
+                         [None (instances.unsolved-meta id)]
+                         [_ (core.TyVar id)]))
+                     (if (str= protocol "Bind") (bind-head ty) ty))]
+        (match (instances.resolve-indexed
+                 (scope-index scope)
+                 protocol
+                 target
+                 site)
+          [(instances.ResolveOk selected) (Ok selected)]
+          [failure (Err (instances.resolve-outcome->diagnostic failure))]))]))
+
+; Demand exactly the same applicative fragment as an explicit structure alias.
+; The alias itself has no runtime identity and never enters the public scope.
+(define (module-expression selected)
+  (match selected
+    [(instances.ResolvedDirect name _ sp) (ast.ModExpr (ast.ModPath name) sp)]
+    [(instances.ResolvedApply name _ args sp)
+      (ast.ModExpr (ast.ModApply name (vec-map module-expression args)) sp)]))
+(define (materialize scope selected member sp)
+  (let [env (scope-environment scope)]
+    (define (target name env)
+      (str-map-get
+        (str.join "." [name member])
+        (modules.environment-values env)))
+    (match (match selected
+             [(instances.ResolvedDirect name _ _) (target name env)]
+             [_ None])
+      [(Some id) (Ok (Pair id []))]
+      [None
+        (let [alias (ast.StructDef
+                      "$demand"
+                      None
+                      (ast.StructExpr (module-expression selected))
+                      core.empty-span)
+              source (ast.Module
+                       (scope-owner scope)
+                       []
+                       None
+                       []
+                       []
+                       sp
+                       [(ast.TopStruct alias)])]
+          (result.and-then
+            (fn [output]
+              (match (target "$demand" (modules.output-environment output))
+                [None (Err (diag.diagnostic sp "missing structure member"))]
+                [(Some id)
+                  (let [actual (match (str-map-get
+                                        "$demand"
+                                        (modules.environment-structures
+                                          (modules.output-environment output)))
+                                 [(Some view)
+                                   (match (str-map-get
+                                            id
+                                            (modules.view-schemes view))
+                                     [(Some (Pair target _)) target]
+                                     [_ id])]
+                                 [_ id])]
+                    (Ok
+                      (Pair
+                        actual
+                        (ast.module-defs (modules.output-source output)))))]))
+            (result.map-err
+              diag.from-diagnostic
+              (modules.elaborate source env "" str-map-empty str-map-empty))))])))
+
+(define (monad id error value)
+  (core.TyAdt
+    id
+    (if (str= id prims.result-type-id)
+      [error value]
+      [value])))
+
+; Option and Result need no library imports. Only the success arm evaluates
+; the continuation; Err is rebuilt at the result type with the same error.
+(define (bind-case id error input output rhs value binder err-id sp)
+  (let [result? (str= id prims.result-type-id)
+        failure (core.CtorId id 0)
+        ctor (core.Ctor failure (if result? [error output] [output]) sp)]
+    (core.Case
+      rhs
+      (monad id error input)
+      (monad id error output)
+      [(core.ArmCtor
+         failure
+         (if result? [(Pair err-id error)] [])
+         (if result?
+           (core.App ctor (core.Local err-id [] sp) sp)
+           ctor))
+        (core.ArmCtor (core.CtorId id 1) [(Pair binder input)] value)]
+      None
+      sp)))
