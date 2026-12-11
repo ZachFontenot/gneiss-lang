@@ -1,0 +1,267 @@
+(module gneiss.compiler.builtin_instances)
+(import gneiss.compiler.ast as ast)
+(import gneiss.compiler.core as core)
+(import gneiss.span as span)
+(import gneiss.str as str)
+(import gneiss.vec as vec)
+(export
+  ScopeLevel
+  Ambient
+  Lexical
+  Local
+  scope-level-depth
+  AmbientMember
+  AmbientSignature
+  AmbientStructure
+  AmbientFunctor
+  AmbientCandidates
+  ambient-span
+  ambient-signatures
+  ambient-signature-by-name
+  ambient-signature-values
+  is-ambient-deriver?
+  ambient-signature-members
+  ambient-signature-member-names
+  ambient-signature-type-head
+  ambient-signature-type-params
+  ambient-signature-components
+  ambient-signature->sig-expr
+  ambient-signature-map
+  ambient-structures
+  ambient-structure-values
+  ambient-structure-by-name
+  ambient-functors
+  ambient-functor-values
+  ambient-functor-by-name
+  ambient-candidates
+  ambient-candidate-count)
+
+; Ambient entries are compiler-known bindings installed into every module
+; namespace before elaboration. They are shadowable by user definitions of the
+; same name, matching the prelude shadowing rules in modules-contract.md.
+(define-type ScopeLevel
+  Ambient
+  Lexical
+  Local)
+(define (scope-level-depth level)
+  (match level
+    [Ambient 0]
+    [Lexical 1]
+    [Local 2]))
+(define empty-span (span.Span 0 0 0))
+(define ambient-span empty-span)
+
+(define-record AmbientMember
+  [name : String]
+  [annotation : ast.Type])
+(define-record AmbientSignature
+  [name : String]
+  [type-head : String]
+  [type-params : [String]]
+  [members : [AmbientMember]]
+  [deriver? : Bool]
+  [span : span.Span])
+(define-record AmbientStructure
+  [name : String]
+  [canonical-path : String]
+  [sig-name : String]
+  [target : core.CoreType]
+  [backing : String]
+  [scope : ScopeLevel]
+  [span : span.Span])
+(define-record AmbientFunctor
+  [name : String]
+  [canonical-path : String]
+  [sig-name : String]
+  [head : String]
+  [parameter-sigs : [String]]
+  [target : core.CoreType]
+  [scope : ScopeLevel]
+  [span : span.Span])
+(define-record AmbientCandidates
+  [structures : [AmbientStructure]]
+  [functors : [AmbientFunctor]])
+
+; Surface type helpers keep the ambient signatures ordinary ast.SigExpr values,
+; so Wave 2 can install them into modules.Environment without a second format.
+(define (named name) (ast.Type (ast.TypeName name) empty-span))
+(define (applied-name name argument)
+  (ast.Type (ast.TypeApp (named name) argument) empty-span))
+(define (function-type argument result)
+  (ast.Type (ast.TypeFun argument result) empty-span))
+(define (member name annotation) (AmbientMember name annotation))
+(define (bind-type variable) (applied-name "M" (named variable)))
+(define (binary-member name result)
+  (member name (function-type (named "T") (function-type (named "T") result))))
+
+(define eq-signature
+  (AmbientSignature
+    "Eq"
+    "T"
+    []
+    [(binary-member "eq?" (named "Bool"))]
+    true
+    empty-span))
+(define ord-signature
+  (AmbientSignature
+    "Ord"
+    "T"
+    []
+    [(binary-member "compare" (named "ord.Ordering"))]
+    true
+    empty-span))
+(define show-signature
+  (AmbientSignature
+    "Show"
+    "T"
+    []
+    [(member "show" (function-type (named "T") (named "String")))]
+    true
+    empty-span))
+(define bind-signature
+  (AmbientSignature
+    "Bind"
+    "M"
+    ["a"]
+    [(member "pure" (function-type (named "a") (bind-type "a")))
+      (member
+        "and-then"
+        (function-type
+          (function-type (named "a") (bind-type "b"))
+          (function-type (bind-type "a") (bind-type "b"))))]
+    false
+    empty-span))
+
+(define ambient-signature-values
+  [eq-signature ord-signature show-signature bind-signature])
+(define ambient-signature-table
+  (vec.fold
+    (fn [table signature]
+      (str-map-insert (ambient-signature-name signature) signature table))
+    str-map-empty
+    ambient-signature-values))
+(define ambient-signatures ambient-signature-values)
+(define (ambient-signature-by-name name)
+  (str-map-get name ambient-signature-table))
+(define (is-ambient-deriver? name)
+  (match (ambient-signature-by-name name)
+    [None false]
+    [(Some signature) (ambient-signature-deriver? signature)]))
+(define (ambient-signature-member-names signature)
+  (vec-map ambient-member-name (ambient-signature-members signature)))
+(define (ambient-signature-components signature)
+  (let [location (ambient-signature-span signature)
+        head (ast.TypeHead
+               (ambient-signature-type-head signature)
+               (ambient-signature-type-params signature)
+               location)
+        component (ast.TypeComponent head None location)]
+    (vec.builder-finish
+      (vec-fold
+        (fn [builder item] (vec.builder-push item builder))
+        (vec.builder-push (ast.SigType component) vec.builder-empty)
+        (vec-map
+          (fn [entry]
+            (ast.SigValue
+              (ast.ValueDecl
+                (ambient-member-name entry)
+                (ambient-member-annotation entry)
+                location)))
+          (ambient-signature-members signature))))))
+(define (ambient-signature->sig-expr signature)
+  (ast.SigExpr
+    (ast.SigBody (ambient-signature-components signature))
+    (ambient-signature-span signature)))
+(define ambient-signature-map
+  (vec.fold
+    (fn [table signature]
+      (str-map-insert
+        (ambient-signature-name signature)
+        (ambient-signature->sig-expr signature)
+        table))
+    str-map-empty
+    ambient-signature-values))
+
+; The primitive structures are arity-0 and manifest a concrete target type.
+(define (structure name sig-name target backing)
+  (AmbientStructure
+    name
+    (str.join "" ["gneiss.builtin." name])
+    sig-name
+    target
+    backing
+    Ambient
+    empty-span))
+(define int-target (core.TyPrim core.PrimInt))
+(define bool-target (core.TyPrim core.PrimBool))
+(define char-target (core.TyPrim core.PrimChar))
+(define string-target (core.TyPrim core.PrimString))
+(define unit-target (core.TyPrim core.PrimUnit))
+(define ambient-structure-values
+  [(structure "IntEq" "Eq" int-target "int=")
+    (structure "IntOrd" "Ord" int-target "ord.compare-int")
+    (structure "IntShow" "Show" int-target "int->str")
+    (structure "BoolEq" "Eq" bool-target "bool=")
+    (structure "BoolOrd" "Ord" bool-target "ord.compare-bool")
+    (structure "BoolShow" "Show" bool-target "bool->str")
+    (structure "CharEq" "Eq" char-target "char=")
+    (structure "CharOrd" "Ord" char-target "ord.compare-char")
+    (structure "CharShow" "Show" char-target "str.escape-char")
+    (structure "StrEq" "Eq" string-target "str=")
+    (structure "StrOrd" "Ord" string-target "ord.compare-str")
+    (structure "StrShow" "Show" string-target "str.escape-string")
+    (structure "UnitEq" "Eq" unit-target "unit-eq")
+    (structure "UnitOrd" "Ord" unit-target "ord.compare-unit")
+    (structure "UnitShow" "Show" unit-target "unit-show")])
+(define ambient-structure-table
+  (vec.fold
+    (fn [table entry]
+      (str-map-insert (ambient-structure-name entry) entry table))
+    str-map-empty
+    ambient-structure-values))
+(define ambient-structures ambient-structure-values)
+(define (ambient-structure-by-name name)
+  (str-map-get name ambient-structure-table))
+
+; Each functor has one obligation per type parameter. The target pattern records
+; the shape Step 5 matches against; TyVar placeholders are rigid parameters.
+(define (functor name sig-name head parameter-sigs target)
+  (AmbientFunctor
+    name
+    (str.join "" ["gneiss.builtin." name])
+    sig-name
+    head
+    parameter-sigs
+    target
+    Ambient
+    empty-span))
+(define option-param (core.TyVar 0))
+(define option-target (core.TyAdt "Option" [option-param]))
+(define result-target (core.TyAdt "Result" [(core.TyVar 0) (core.TyVar 1)]))
+(define pair-target (core.TyAdt "Pair" [(core.TyVar 0) (core.TyVar 1)]))
+(define vec-target (core.TyVec (core.TyVar 0)))
+(define ambient-functor-values
+  [(functor "OptionEq" "Eq" "Option" ["Eq"] option-target)
+    (functor "OptionOrd" "Ord" "Option" ["Ord"] option-target)
+    (functor "OptionShow" "Show" "Option" ["Show"] option-target)
+    (functor "ResultEq" "Eq" "Result" ["Eq" "Eq"] result-target)
+    (functor "ResultOrd" "Ord" "Result" ["Ord" "Ord"] result-target)
+    (functor "ResultShow" "Show" "Result" ["Show" "Show"] result-target)
+    (functor "PairEq" "Eq" "Pair" ["Eq" "Eq"] pair-target)
+    (functor "PairOrd" "Ord" "Pair" ["Ord" "Ord"] pair-target)
+    (functor "PairShow" "Show" "Pair" ["Show" "Show"] pair-target)
+    (functor "VecEq" "Eq" "Vec" ["Eq"] vec-target)
+    (functor "VecOrd" "Ord" "Vec" ["Ord"] vec-target)
+    (functor "VecShow" "Show" "Vec" ["Show"] vec-target)])
+(define ambient-functor-table
+  (vec.fold
+    (fn [table entry] (str-map-insert (ambient-functor-name entry) entry table))
+    str-map-empty
+    ambient-functor-values))
+(define ambient-functors ambient-functor-values)
+(define (ambient-functor-by-name name)
+  (str-map-get name ambient-functor-table))
+(define ambient-candidates
+  (AmbientCandidates ambient-structure-values ambient-functor-values))
+(define ambient-candidate-count
+  (+ (vec-len ambient-structure-values) (vec-len ambient-functor-values)))

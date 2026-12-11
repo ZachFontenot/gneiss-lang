@@ -923,6 +923,8 @@ mod library_entries {
         compiler_module_functor => "compiler/gneiss/compiler/module_functor.gneiss",
         compiler_module_instances => "compiler/gneiss/compiler/module_instances.gneiss",
         compiler_module_interfaces => "compiler/gneiss/compiler/module_interfaces.gneiss",
+        compiler_builtin_instances => "compiler/gneiss/compiler/builtin_instances.gneiss",
+        compiler_resolve_struct => "compiler/gneiss/compiler/resolve_struct.gneiss",
     }
 
     #[test]

@@ -1,0 +1,515 @@
+(module gneiss.compiler.resolve_struct)
+(import gneiss.compiler.builtin_instances as builtin)
+(import gneiss.compiler.core as core)
+(import gneiss.compiler.diag as diag)
+(import gneiss.span as span)
+(import gneiss.str as str)
+(import gneiss.vec as vec)
+(import gneiss.list as list)
+(export
+  default-max-depth
+  CandidateKind
+  Candidate
+  ResolvedStruct
+  ResolveOutcome
+  struct-candidate
+  functor-candidate
+  ambient-candidates
+  resolved-struct->string
+  resolved-struct-canonical-path
+  core-type->string
+  unsolved-meta
+  unsolved-meta?
+  rigid-var
+  resolve-struct
+  resolve-struct-default
+  resolve-outcome->diagnostic)
+
+(define default-max-depth 16)
+
+; A structure candidate realizes a complete target type. A functor candidate
+; matches a head constructor and carries one recursive signature obligation per
+; type parameter. The result pattern is metadata for inspection and rendering.
+(define-type CandidateKind
+  (CandStruct core.CoreType)
+  (CandFunctor String [String] core.CoreType))
+(define-record Candidate
+  [name : String]
+  [canonical-path : String]
+  [sig-name : String]
+  [kind : CandidateKind]
+  [scope-depth : Int]
+  [span : span.Span]
+  [opaque-target : Bool])
+(define-type ResolvedStruct
+  (ResolvedDirect String String span.Span)
+  (ResolvedApply String String [ResolvedStruct] span.Span))
+(define-type ResolveOutcome
+  (ResolveOk ResolvedStruct)
+  (ResolveNotFound String String span.Span)
+  (ResolveAmbiguous String String [Candidate] span.Span)
+  (ResolveUnresolvedMeta String span.Span)
+  (ResolveDepthExceeded String String span.Span))
+(define-type ArgOutcome
+  (ArgsOk [ResolvedStruct])
+  (ArgsFailure ResolveOutcome))
+
+(define (struct-candidate
+          name
+          canonical-path
+          sig-name
+          depth
+          location
+          target
+          opaque)
+  (Candidate
+    name
+    canonical-path
+    sig-name
+    (CandStruct target)
+    depth
+    location
+    opaque))
+(define (functor-candidate
+          name
+          canonical-path
+          sig-name
+          depth
+          location
+          head
+          parameter-sigs
+          target
+          opaque)
+  (Candidate
+    name
+    canonical-path
+    sig-name
+    (CandFunctor head parameter-sigs target)
+    depth
+    location
+    opaque))
+
+; A rigid skolem (a functor parameter) uses a non-negative TyVar id. An unsolved
+; metavariable uses a negative id, so the two can never be confused.
+(define (unsolved-meta id) (core.TyVar (- 0 (+ id 1))))
+(define (rigid-var id) (core.TyVar id))
+(define (unsolved-meta? ty)
+  (match ty
+    [(core.TyVar id) (int< id 0)]
+    [_ false]))
+
+(define ambient-candidates
+  (vec.builder-finish
+    (vec-fold
+      (fn [builder entry]
+        (vec.builder-push
+          (functor-candidate
+            (builtin.ambient-functor-name entry)
+            (builtin.ambient-functor-canonical-path entry)
+            (builtin.ambient-functor-sig-name entry)
+            (builtin.scope-level-depth (builtin.ambient-functor-scope entry))
+            (builtin.ambient-functor-span entry)
+            (builtin.ambient-functor-head entry)
+            (builtin.ambient-functor-parameter-sigs entry)
+            (builtin.ambient-functor-target entry)
+            false)
+          builder))
+      (vec-fold
+        (fn [builder entry]
+          (vec.builder-push
+            (struct-candidate
+              (builtin.ambient-structure-name entry)
+              (builtin.ambient-structure-canonical-path entry)
+              (builtin.ambient-structure-sig-name entry)
+              (builtin.scope-level-depth
+                (builtin.ambient-structure-scope entry))
+              (builtin.ambient-structure-span entry)
+              (builtin.ambient-structure-target entry)
+              false)
+            builder))
+        vec.builder-empty
+        builtin.ambient-structures)
+      builtin.ambient-functors)))
+
+; Diagnostic type rendering uses an explicit work stack and one string builder.
+(define-type TypeWork
+  (TypeText String)
+  (TypeNode core.CoreType))
+(define (push-type-arguments arguments rest)
+  (vec-fold
+    (fn [work argument]
+      (list.Cons (TypeText " ") (list.Cons (TypeNode argument) work)))
+    rest
+    (vec.rev arguments)))
+(define (core-type->string ty)
+  (define (loop work out)
+    (match work
+      [list.Nil (str.builder-finish out)]
+      [(list.Cons job rest)
+        (match job
+          [(TypeText text) (loop rest (str.builder-push text out))]
+          [(TypeNode node)
+            (match node
+              [(core.TyVar id)
+                (loop
+                  rest
+                  (str.builder-push
+                    (if (int< id 0)
+                      "_"
+                      (str-concat "t" (int->str id)))
+                    out))]
+              [(core.TyPrim primitive)
+                (loop
+                  rest
+                  (str.builder-push (core.prim-type-name primitive) out))]
+              [(core.TyVec element)
+                (loop
+                  (list.Cons (TypeNode element) (list.Cons (TypeText "]") rest))
+                  (str.builder-push "[" out))]
+              [(core.TyIntMap element)
+                (loop
+                  (list.Cons (TypeNode element) (list.Cons (TypeText "]") rest))
+                  (str.builder-push "IntMap[" out))]
+              [(core.TyStrMap element)
+                (loop
+                  (list.Cons (TypeNode element) (list.Cons (TypeText "]") rest))
+                  (str.builder-push "StrMap[" out))]
+              [(core.TyFun argument result)
+                (loop
+                  (list.Cons
+                    (TypeNode argument)
+                    (list.Cons
+                      (TypeText " -> ")
+                      (list.Cons
+                        (TypeNode result)
+                        (list.Cons (TypeText ")") rest))))
+                  (str.builder-push "(" out))]
+              [(core.TyAdt name arguments)
+                (if (int= (vec-len arguments) 0)
+                  (loop rest (str.builder-push name out))
+                  (loop
+                    (list.Cons
+                      (TypeText name)
+                      (push-type-arguments arguments rest))
+                    out))])])]))
+  (loop (list.Cons (TypeNode ty) list.Nil) str.builder-empty))
+
+(define-type ResolvedWork
+  (ResolvedText String)
+  (ResolvedNode ResolvedStruct))
+(define (push-resolved-arguments arguments rest)
+  (vec.fold
+    (fn [work entry]
+      (let [(Pair index argument) entry]
+        (list.Cons
+          (ResolvedText (if (int= index 0) "" ", "))
+          (list.Cons (ResolvedNode argument) work))))
+    rest
+    (vec.rev (vec.enumerate arguments))))
+(define (resolved-struct->string resolved)
+  (define (loop work out)
+    (match work
+      [list.Nil (str.builder-finish out)]
+      [(list.Cons job rest)
+        (match job
+          [(ResolvedText text) (loop rest (str.builder-push text out))]
+          [(ResolvedNode node)
+            (match node
+              [(ResolvedDirect name _ _)
+                (loop rest (str.builder-push name out))]
+              [(ResolvedApply name _ arguments _)
+                (loop
+                  (list.Cons
+                    (ResolvedText name)
+                    (list.Cons
+                      (ResolvedText "(")
+                      (push-resolved-arguments
+                        arguments
+                        (list.Cons (ResolvedText ")") rest))))
+                  out)])])]))
+  (loop (list.Cons (ResolvedNode resolved) list.Nil) str.builder-empty))
+(define (resolved-struct-canonical-path resolved)
+  (match resolved
+    [(ResolvedDirect _ path _) path]
+    [(ResolvedApply _ path _ _) path]))
+
+(define (type-equal? left right)
+  (define (loop work)
+    (match work
+      [list.Nil true]
+      [(list.Cons pair rest)
+        (let [(Pair left right) pair]
+          (match (Pair left right)
+            [(Pair (core.TyVar a) (core.TyVar b))
+              (if (and (int= a b) (int>= a 0))
+                (loop rest)
+                false)]
+            [(Pair (core.TyPrim a) (core.TyPrim b))
+              (if (str= (core.prim-type-name a) (core.prim-type-name b))
+                (loop rest)
+                false)]
+            [(Pair (core.TyVec a) (core.TyVec b))
+              (loop (list.Cons (Pair a b) rest))]
+            [(Pair (core.TyIntMap a) (core.TyIntMap b))
+              (loop (list.Cons (Pair a b) rest))]
+            [(Pair (core.TyStrMap a) (core.TyStrMap b))
+              (loop (list.Cons (Pair a b) rest))]
+            [(Pair (core.TyFun a b) (core.TyFun c d))
+              (loop (list.Cons (Pair a c) (list.Cons (Pair b d) rest)))]
+            [(Pair (core.TyAdt a a-arguments) (core.TyAdt b b-arguments))
+              (if (and
+                    (str= a b)
+                    (int= (vec-len a-arguments) (vec-len b-arguments)))
+                (loop
+                  (vec.fold-indexed
+                    (fn [work index argument]
+                      (list.Cons
+                        (Pair argument (vec-get index b-arguments))
+                        work))
+                    rest
+                    a-arguments))
+                false)]
+            [_ false]))]))
+  (loop (list.Cons (Pair left right) list.Nil)))
+
+(define (type-head-key ty)
+  (match ty
+    [(core.TyPrim primitive) (Some (Pair (core.prim-type-name primitive) 0))]
+    [(core.TyVec _) (Some (Pair "Vec" 1))]
+    [(core.TyIntMap _) (Some (Pair "IntMap" 1))]
+    [(core.TyStrMap _) (Some (Pair "StrMap" 1))]
+    [(core.TyAdt name arguments) (Some (Pair name (vec-len arguments)))]
+    [_ None]))
+(define (type-head-arguments ty)
+  (match ty
+    [(core.TyVec element) [element]]
+    [(core.TyIntMap element) [element]]
+    [(core.TyStrMap element) [element]]
+    [(core.TyAdt _ arguments) arguments]
+    [_ []]))
+
+; Candidates are indexed by signature once per boundary, so unrelated
+; signatures are never rescanned by the recursive obligations.
+(define (index-candidates candidates)
+  (define (finish table)
+    (vec.fold
+      (fn [out entry]
+        (let [(Pair name builder) entry]
+          (str-map-insert name (vec.builder-finish builder) out)))
+      str-map-empty
+      (str-map-entries table)))
+  (define (collect index table)
+    (if (int= index (vec-len candidates))
+      (finish table)
+      (let [candidate (vec-get index candidates)
+            name (candidate-sig-name candidate)
+            builder (match (str-map-get name table)
+                      [None vec.builder-empty]
+                      [(Some builder) builder])]
+        (collect
+          (+ index 1)
+          (str-map-insert name (vec.builder-push candidate builder) table)))))
+  (collect 0 str-map-empty))
+
+; Resolution is purely lexical. Same-name candidates shadow by innermost scope
+; depth; distinct names at any depth remain competing candidates, which is what
+; makes an ambient IntOrd plus a user RevIntOrd ambiguous.
+(define (resolve-at max-depth depth indexed target-sig target-ty site)
+  (define (resolve-functor-arguments parameter-sigs arguments index output)
+    (if (int= index (vec-len parameter-sigs))
+      (ArgsOk (vec.from-list (list.rev output)))
+      (match (resolve-at
+               max-depth
+               (+ depth 1)
+               indexed
+               (vec-get index parameter-sigs)
+               (vec-get index arguments)
+               site)
+        [(ResolveOk resolved)
+          (resolve-functor-arguments
+            parameter-sigs
+            arguments
+            (+ index 1)
+            (list.Cons resolved output))]
+        [failure (ArgsFailure failure)])))
+  (define (innermost candidate resolved table)
+    (match (str-map-get (candidate-name candidate) table)
+      [None
+        (str-map-insert
+          (candidate-name candidate)
+          (Pair candidate resolved)
+          table)]
+      [(Some (Pair previous _))
+        (if (int>=
+              (candidate-scope-depth candidate)
+              (candidate-scope-depth previous))
+          (str-map-insert
+            (candidate-name candidate)
+            (Pair candidate resolved)
+            table)
+          table)]))
+  (define (finish successes first-failure)
+    (define (collect entries table)
+      (match entries
+        [list.Nil table]
+        [(list.Cons entry rest)
+          (let [(Pair candidate resolved) entry]
+            (collect rest (innermost candidate resolved table)))]))
+    (let [entries (str-map-entries (collect successes str-map-empty))]
+      (if (int= (vec-len entries) 0)
+        (match first-failure
+          [None (ResolveNotFound target-sig (core-type->string target-ty) site)]
+          [(Some failure) failure])
+        (if (int= (vec-len entries) 1)
+          (let [(Pair _ (Pair _ resolved)) (vec-get 0 entries)]
+            (ResolveOk resolved))
+          (ResolveAmbiguous
+            target-sig
+            (core-type->string target-ty)
+            (vec-map
+              (fn [entry]
+                (let [(Pair _ (Pair candidate _)) entry]
+                  candidate))
+              entries)
+            site)))))
+  (define (scan candidates index successes first-failure)
+    (if (int= index (vec-len candidates))
+      (finish successes first-failure)
+      (let [candidate (vec-get index candidates)]
+        (if (candidate-opaque-target candidate)
+          (scan candidates (+ index 1) successes first-failure)
+          (match (candidate-kind candidate)
+            [(CandStruct target)
+              (if (type-equal? target target-ty)
+                (scan
+                  candidates
+                  (+ index 1)
+                  (list.Cons
+                    (Pair
+                      candidate
+                      (ResolvedDirect
+                        (candidate-name candidate)
+                        (candidate-canonical-path candidate)
+                        site))
+                    successes)
+                  first-failure)
+                (scan candidates (+ index 1) successes first-failure))]
+            [(CandFunctor head parameter-sigs _)
+              (match (type-head-key target-ty)
+                [None (scan candidates (+ index 1) successes first-failure)]
+                [(Some (Pair actual-head arity))
+                  (if (and
+                        (str= actual-head head)
+                        (int= arity (vec-len parameter-sigs)))
+                    (match (resolve-functor-arguments
+                             parameter-sigs
+                             (type-head-arguments target-ty)
+                             0
+                             list.Nil)
+                      [(ArgsOk arguments)
+                        (scan
+                          candidates
+                          (+ index 1)
+                          (list.Cons
+                            (Pair
+                              candidate
+                              (ResolvedApply
+                                (candidate-name candidate)
+                                (candidate-canonical-path candidate)
+                                arguments
+                                site))
+                            successes)
+                          first-failure)]
+                      [(ArgsFailure
+                         (ResolveNotFound missing-sig missing-type missing-site))
+                        (scan
+                          candidates
+                          (+ index 1)
+                          successes
+                          (match first-failure
+                            [None
+                              (Some
+                                (ResolveNotFound
+                                  missing-sig
+                                  missing-type
+                                  missing-site))]
+                            [(Some _) first-failure]))]
+                      [(ArgsFailure failure) failure])
+                    (scan candidates (+ index 1) successes first-failure))])])))))
+  (if (int> depth max-depth)
+    (ResolveDepthExceeded target-sig (core-type->string target-ty) site)
+    (match target-ty
+      [(core.TyVar id)
+        (if (int< id 0)
+          (ResolveUnresolvedMeta target-sig site)
+          (scan
+            (match (str-map-get target-sig indexed)
+              [None []]
+              [(Some entries) entries])
+            0
+            list.Nil
+            None))]
+      [_
+        (scan
+          (match (str-map-get target-sig indexed)
+            [None []]
+            [(Some entries) entries])
+          0
+          list.Nil
+          None)])))
+
+(define (resolve-struct max-depth candidates target-sig target-ty site-span)
+  (resolve-at
+    max-depth
+    0
+    (index-candidates candidates)
+    target-sig
+    target-ty
+    site-span))
+(define (resolve-struct-default candidates target-sig target-ty site-span)
+  (resolve-struct default-max-depth candidates target-sig target-ty site-span))
+
+(define (candidate-note candidate)
+  (diag.SecondarySpan
+    (candidate-span candidate)
+    (str.join "" ["candidate `" (candidate-name candidate) "`"])))
+(define (resolve-outcome->diagnostic outcome)
+  (match outcome
+    [(ResolveOk resolved)
+      (diag.diagnostic
+        (match resolved
+          [(ResolvedDirect _ _ location) location]
+          [(ResolvedApply _ _ _ location) location])
+        (str.join "" ["resolved structure " (resolved-struct->string resolved)]))]
+    [(ResolveNotFound target-sig target-type location)
+      (diag.with-hint
+        "Add an in-scope structure or use an explicit `:with` structure."
+        (diag.with-label
+          (str.join "" ["missing " target-sig " structure"])
+          (diag.diagnostic
+            location
+            (str.join
+              ""
+              ["no in-scope structure matching " target-sig " for " target-type]))))]
+    [(ResolveAmbiguous target-sig target-type candidates location)
+      (diag.RichDiagnostic
+        location
+        (str.join
+          ""
+          ["ambiguous structure matching " target-sig " for " target-type])
+        None
+        (Some "ambiguous structure")
+        (vec-map candidate-note candidates)
+        (Some "Use an explicit `:with` structure or shadow one candidate."))]
+    [(ResolveUnresolvedMeta target-sig location)
+      (diag.with-hint
+        "Add a type annotation or use an explicit `:with` structure."
+        (diag.diagnostic
+          location
+          (str.join "" ["cannot resolve " target-sig ": type is not yet known"])))]
+    [(ResolveDepthExceeded target-sig target-type location)
+      (diag.with-hint
+        (str.join
+          ""
+          ["Resolving " target-sig " for " target-type " exceeded the budget."])
+        (diag.diagnostic location "structure resolution depth exceeded"))]))
