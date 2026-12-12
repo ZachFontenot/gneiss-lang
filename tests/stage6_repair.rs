@@ -2,8 +2,9 @@ use gneiss::{
     core::ir::{CoreType, DefId, PrimType, TypeScheme},
     diag::Diagnostic,
     live::{
-        CandidateId, CandidateStatus, Condition, GenId, LiveSession, ObstacleTarget, PathStep,
-        PublishOutcome, RepairAction, RepairError, RepairOutcome, RetainingPath,
+        CandidateId, CandidateStatus, Condition, GenId, InspectError, LiveSession, ObstacleTarget,
+        PathStep, PublishOutcome, RepairAction, RepairError, RepairOutcome, RetainingPath,
+        RootPlan,
     },
     span::Span,
     vm::heap::{Object, Value},
@@ -815,6 +816,110 @@ fn migration(candidate: CandidateId, root: &str, extract: &str, expr: &str) -> R
         extract_module: None,
         bind: None,
     }
+}
+
+fn box_repair() -> (LiveSession, CandidateId) {
+    let mut live = session(&format!(
+        "{BOX_V1}\n(decl scale : Int -> Int)\n(define (scale n) (* n 2))"
+    ));
+    live.eval(None, "(Box 42)", Some("r_box")).unwrap();
+    let (candidate, conditions) = needs(live.define_form("app", BOX_V2));
+    assert!(matches!(&conditions[..],
+        [Condition::LiveValueObstacle { root, .. }] if root == "r_box"));
+    (live, candidate)
+}
+
+fn stage_box_release(live: &mut LiveSession, candidate: CandidateId) {
+    live.repair(RepairAction::ReleaseRoot {
+        candidate,
+        expected_gen: GenId(1),
+        root: "r_box".into(),
+    })
+    .unwrap();
+    assert!(matches!(
+        live.candidate(candidate).unwrap().root_plan.get("r_box"),
+        Some(RootPlan::Release)
+    ));
+}
+
+#[test]
+fn rebase_prunes_a_release_satisfied_before_compatible_publication() {
+    let (mut live, candidate) = box_repair();
+    stage_box_release(&mut live, candidate);
+    live.release_root("r_box").unwrap();
+    assert!(matches!(
+        live.define_form("app", "(define (scale n) (* n 3))"),
+        PublishOutcome::Published {
+            new_gen: GenId(2),
+            ..
+        }
+    ));
+    let active = live.active_gen.id;
+    assert!(matches!(
+        live.repair(RepairAction::Rebase { candidate }).unwrap(),
+        RepairOutcome::Rebased { base_gen, conditions, .. }
+            if base_gen == active && conditions.is_empty()
+    ));
+    assert!(live.candidate(candidate).unwrap().root_plan.is_empty());
+    edit(
+        &mut live,
+        candidate,
+        "(decl size : Int) (define size (box-n (Box 42 \"new\")))",
+    );
+    commit(&mut live, candidate, 3);
+    assert_eq!(value(&mut live, "(scale size)"), Value::Int(126));
+}
+
+#[test]
+fn define_form_prunes_a_release_satisfied_in_the_same_generation() {
+    let (mut live, candidate) = box_repair();
+    stage_box_release(&mut live, candidate);
+    live.release_root("r_box").unwrap();
+    assert_eq!(live.active_gen.id, GenId(1));
+    edit(
+        &mut live,
+        candidate,
+        "(decl size : Int) (define size (box-n (Box 42 \"new\")))",
+    );
+    assert!(live.candidate(candidate).unwrap().root_plan.is_empty());
+    commit(&mut live, candidate, 2);
+    assert_eq!(value(&mut live, "size"), Value::Int(42));
+}
+
+#[test]
+fn rebase_prunes_a_replacement_for_an_externally_released_root() {
+    let (mut live, candidate) = box_repair();
+    let replace = migration(candidate, "r_box", "(box-n r_box)", "(Box old \"new\")");
+    live.repair(replace.clone()).unwrap();
+    assert!(matches!(
+        live.candidate(candidate).unwrap().root_plan.get("r_box"),
+        Some(RootPlan::Replace { .. })
+    ));
+    live.release_root("r_box").unwrap();
+    for action in [
+        replace,
+        RepairAction::ReleaseRoot {
+            candidate,
+            expected_gen: GenId(1),
+            root: "r_box".into(),
+        },
+    ] {
+        assert!(matches!(
+            live.repair(action).unwrap_err(),
+            RepairError::UnknownRoot(root) if root == "r_box"
+        ));
+    }
+    assert!(matches!(
+        live.repair(RepairAction::Rebase { candidate }).unwrap(),
+        RepairOutcome::Rebased { base_gen: GenId(1), conditions, .. } if conditions.is_empty()
+    ));
+    assert!(live.candidate(candidate).unwrap().root_plan.is_empty());
+    commit(&mut live, candidate, 2);
+    assert_eq!(
+        live.inspect_root("r_box").unwrap_err(),
+        InspectError::UnknownRoot("r_box".into())
+    );
+    assert_eq!(value(&mut live, "(box-n (Box 42 \"new\"))"), Value::Int(42));
 }
 
 #[test]

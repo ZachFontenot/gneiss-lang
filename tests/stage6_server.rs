@@ -2,6 +2,7 @@
 use gneiss::{
     core::ir::Literal,
     syntax::lexer::{read, Sexp, SexpKind},
+    vm::heap::GcId,
 };
 use std::{
     fs,
@@ -587,6 +588,41 @@ fn repair_conditions_resolve_candidate_files_and_readable_types() {
 }
 
 #[test]
+fn wire_inspect_gc_rejects_reclaimed_handle_after_slot_reuse() {
+    let _timing = Timing::new("wire heap slot reuse");
+    let mut process = Process::spawn(&["--stdio", "--frontend", "seed", "--no-stdlib"]);
+    let mut wire = process.wire();
+    let old = wire.ok(r#"eval (expr "(fn [x] (+ x 1))") (bind-root "r")"#);
+    let old_id = GcId(old.number("gc-id"));
+    let rebound = wire.ok(r#"eval (expr "(fn [x] (+ x 2))") (bind-root "r")"#);
+    assert_ne!(GcId(rebound.number("gc-id")).slot(), old_id.slot());
+    assert!(wire.ok("gc-revisions").number("heap-freed") > 0);
+
+    let closure = "(fn [x] (* x k))";
+    let source = format!("(decl scale : Int -> Int) (define scale (let [k 3] {closure}))");
+    wire.ok(&format!(
+        "define-form (module \"user\") (source {})",
+        quote(&source)
+    ))
+    .contains("published");
+    let new = wire.ok(r#"eval (expr "scale") (bind-root "scale_root")"#);
+    let new_id = GcId(new.number("gc-id"));
+    assert_eq!(new_id.slot(), old_id.slot());
+    assert_ne!(new_id, old_id);
+    let stale = wire.request(&format!("inspect-gc (gc-id {})", old_id.0));
+    assert_eq!(
+        stale.error("unknown-gc-id"),
+        format!("unknown gc-id {}", old_id.0)
+    );
+    let inspected = wire.ok(&format!("inspect-gc (gc-id {})", new_id.0));
+    assert_eq!(inspected.number("gc-id"), new_id.0);
+    assert_eq!(inspected.field("kind").atom(), Some("closure"));
+    assert_eq!(string(inspected.field("source-excerpt")), closure);
+    wire.ok("shutdown");
+    process.finish();
+}
+
+#[test]
 fn ln7_invalid_requests_preserve_session_and_return_exact_codes() {
     let _timing = Timing::new("invalid wire requests");
     let mut process = Process::spawn(&["--stdio"]);
@@ -649,6 +685,11 @@ fn ln7_invalid_requests_preserve_session_and_return_exact_codes() {
     wire.eval("42", "42");
     wire.ok("find-references (type-id \"18446744073709551615\")");
     wire.ok("why-live (revision \"18446744073709551615\")");
+    assert_eq!(
+        wire.request("inspect-gc (gc-id \"18446744073709551615\")")
+            .error("unknown-gc-id"),
+        "unknown gc-id 18446744073709551615"
+    );
     wire.ok("status").contains("(gen 1)");
     wire.ok("shutdown");
     process.finish();
@@ -669,8 +710,12 @@ fn l10_tcp_ready_handshake_and_session_survives_reconnect() {
         let mut wire = Wire::tcp(port);
         wire.writer.write_all(b"\xff\n").unwrap();
         wire.writer.flush().unwrap();
-        Response::parse(wire.responses.recv_timeout(Duration::from_secs(20)).unwrap())
-            .error("parse-error");
+        Response::parse(
+            wire.responses
+                .recv_timeout(Duration::from_secs(20))
+                .unwrap(),
+        )
+        .error("parse-error");
         wire.eval("(+ 2 3)", "5");
         wire.ok("define-form (module \"user\") (source \"(define answer 42)\")");
         wire.ok("describe-symbol (module \"user\") (name \"answer\")")
@@ -911,7 +956,11 @@ fn p2_2_stdio_read_line_traps_without_consuming_protocol() {
     )
     .unwrap();
     wire.writer.flush().unwrap();
-    let response = Response::parse(wire.responses.recv_timeout(Duration::from_secs(20)).unwrap());
+    let response = Response::parse(
+        wire.responses
+            .recv_timeout(Duration::from_secs(20))
+            .unwrap(),
+    );
     assert!(response
         .error("runtime-trap")
         .contains("io-read-line is unavailable in non-interactive live eval"));
@@ -919,7 +968,11 @@ fn p2_2_stdio_read_line_traps_without_consuming_protocol() {
     assert_eq!(response.number("col"), 1);
     assert_eq!(response.number("start"), 0);
     assert_eq!(response.number("end"), "(io-read-line ())".len() as u64);
-    let status = Response::parse(wire.responses.recv_timeout(Duration::from_secs(20)).unwrap());
+    let status = Response::parse(
+        wire.responses
+            .recv_timeout(Duration::from_secs(20))
+            .unwrap(),
+    );
     assert_eq!(number(&list(&status.tree)[1]), 2);
     assert_eq!(status.number("roots"), 0);
     wire.next = 3;
@@ -1160,9 +1213,8 @@ fn repl_eval_fuel_defaults_to_unlimited_and_honors_config_cap() {
         trapped.text
     );
     session.vm.fuel = Some(10_000);
-    let recovered = Response::parse(
-        protocol::handle(&mut session, r#"(req 3 eval (expr "(spin 10 0)"))"#).0,
-    );
+    let recovered =
+        Response::parse(protocol::handle(&mut session, r#"(req 3 eval (expr "(spin 10 0)"))"#).0);
     assert_eq!(string(recovered.field("value")), "10");
 }
 
@@ -1221,9 +1273,7 @@ fn cached_self_hosted_eval_preserves_macros_root_shadowing_and_invalidation() {
         .0,
     );
     assert_eq!(string(r3.field("value")), "11");
-    let r4 = Response::parse(
-        protocol::handle(&mut session, r#"(req 4 eval (expr "(+ r 2)"))"#).0,
-    );
+    let r4 = Response::parse(protocol::handle(&mut session, r#"(req 4 eval (expr "(+ r 2)"))"#).0);
     assert_eq!(string(r4.field("value")), "13");
 
     // Redefining a form invalidates the cached context so the new definition is observed.

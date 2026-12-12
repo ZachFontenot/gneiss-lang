@@ -445,10 +445,10 @@ impl LiveSession {
         // With verified Core, analyze supplied its exact type declarations.
         let types = compiled.map(|_| &candidate.recovered_types);
         for (root, plan) in &candidate.root_plan {
-            if !self.roots.contains_key(root) {
-                return Err(RepairError::UnknownRoot(root.clone()));
-            }
             if let RootPlan::Replace { module, expr, .. } = plan {
+                if !self.roots.contains_key(root) {
+                    return Err(RepairError::UnknownRoot(root.clone()));
+                }
                 let binding = self.extract_root(root, plan, types, true)?;
                 if let Some(compiled) = compiled {
                     let scope =
@@ -705,14 +705,14 @@ impl LiveSession {
                 candidate.sources = sources;
                 candidate.base_gen = self.active_gen.id;
                 candidate.status = CandidateStatus::Open;
-                for root in candidate.root_plan.keys() {
-                    if !self.roots.contains_key(root) {
-                        return Err(RepairError::UnknownRoot(root.clone()));
-                    }
-                }
             }
             RetryCommit { .. } => (),
         }
+        // An external release satisfies a staged release. Rebase also drops
+        // replacements for roots that no longer exist in the live session.
+        candidate.root_plan.retain(|root, plan| {
+            self.roots.contains_key(root) || (!rebase && matches!(plan, RootPlan::Replace { .. }))
+        });
         let skipped = candidate.root_plan.keys().cloned().collect();
         let (prepared, conditions, recovered_types) =
             analysis::analyze(self, &candidate.sources, &skipped);

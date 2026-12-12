@@ -40,8 +40,8 @@ fn defs(items: &[DefId]) -> String {
 fn optional(s: &Option<String>) -> String {
     s.as_deref().map(quote).unwrap_or_else(|| "nil".into())
 }
-fn gc(id: Option<crate::vm::heap::GcId>) -> String {
-    id.map_or_else(|| "nil".into(), |id| id.0.to_string())
+pub(super) fn gc(id: Option<crate::vm::heap::GcId>) -> String {
+    id.map_or_else(|| "nil".into(), |id| unsigned(id.0))
 }
 pub(super) fn span(s: Span) -> String {
     list([
@@ -74,7 +74,12 @@ pub(super) fn tests(session: &LiveSession, report: &TestRunReport) -> String {
         field("executed", report.executed),
         field("elapsed-ms", report.elapsed_ms),
     ];
-    fields.extend(report.tests.iter().map(|result| test_result(session, result)));
+    fields.extend(
+        report
+            .tests
+            .iter()
+            .map(|result| test_result(session, result)),
+    );
     format!("(tests {})", fields.join(" "))
 }
 fn affected_tests(session: &LiveSession) -> Option<String> {
@@ -641,7 +646,7 @@ pub(super) fn retention(r: &RetentionReason) -> String {
             "(live-closure {} {} {} {})",
             field("root", quote(root)),
             field("path", path(p)),
-            field("gc-id", gc_id.0),
+            field("gc-id", unsigned(gc_id.0)),
             field("code-id", code_id.0)
         ),
         RetentionReason::LiveConstant {
@@ -651,7 +656,7 @@ pub(super) fn retention(r: &RetentionReason) -> String {
         } => format!(
             "(live-constant {} {} {})",
             field("def", quote(&def_id.0)),
-            field("gc-id", gc_id.0),
+            field("gc-id", unsigned(gc_id.0)),
             field("code-id", code_id.0)
         ),
         RetentionReason::LiveRootOrigin { root } => {

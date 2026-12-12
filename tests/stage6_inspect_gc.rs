@@ -189,8 +189,8 @@ fn inspection_covers_scalars_collections_and_partial_values() {
         if entries[0].0 == "a" && entries[1].0 == "z" && entries[1].1.summary == "7")
     );
     assert_eq!(
-        live.inspect_gc_id(GcId(u32::MAX)).unwrap_err(),
-        gneiss::live::InspectError::UnknownGcId(GcId(u32::MAX))
+        live.inspect_gc_id(GcId(u64::from(u32::MAX))).unwrap_err(),
+        gneiss::live::InspectError::UnknownGcId(GcId(u64::from(u32::MAX)))
     );
     assert_eq!(
         live.inspect_root("missing").unwrap_err(),
@@ -692,6 +692,43 @@ mod l7 {
         vm::heap::Value,
     };
     use std::collections::BTreeMap;
+
+    #[test]
+    fn reclaimed_closure_handle_stays_unknown_after_slot_reuse() {
+        let mut live =
+            LiveSession::from_sources(BTreeMap::from([("app".into(), "(module app)".into())]))
+                .unwrap();
+        live.eval(None, "(fn [x] (+ x 1))", Some("r")).unwrap();
+        let old_id = live.inspect_root("r").unwrap().gc_id.unwrap();
+        live.eval(None, "(fn [x] (+ x 2))", Some("r")).unwrap();
+        let rebound_id = live.inspect_root("r").unwrap().gc_id.unwrap();
+        assert_ne!(rebound_id.slot(), old_id.slot());
+        assert!(live.gc_revisions().heap_freed > 0);
+
+        let closure = "(fn [x] (* x k))";
+        assert!(matches!(
+            live.define_form(
+                "app",
+                &format!("(decl scale : Int -> Int) (define scale (let [k 3] {closure}))")
+            ),
+            PublishOutcome::Published { .. }
+        ));
+        live.eval(None, "scale", Some("scale_root")).unwrap();
+        let new_id = live.inspect_root("scale_root").unwrap().gc_id.unwrap();
+        assert_eq!(new_id.slot(), old_id.slot());
+        assert_ne!(new_id, old_id);
+        assert_eq!(
+            live.inspect_gc_id(old_id).unwrap_err(),
+            InspectError::UnknownGcId(old_id)
+        );
+        let inspected = live.inspect_gc_id(new_id).unwrap();
+        assert_eq!(inspected.gc_id, Some(new_id));
+        assert!(matches!(
+            inspected.details,
+            ValueDetails::Closure { source_excerpt, .. } if source_excerpt.as_deref() == Some(closure)
+        ));
+        assert_eq!(live.inspect_root("r").unwrap().gc_id, Some(rebound_id));
+    }
 
     #[test]
     fn l7_old_closure_provenance_and_complete_reclamation() {

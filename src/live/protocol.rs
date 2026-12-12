@@ -459,10 +459,7 @@ fn evaluate(s: &mut LiveSession, r: &Request, expr: &str) -> WireResult<String> 
                     .unwrap_or_else(|| info::format_type(&out.ty, &s.active_gen.types))
             )
         ),
-        field(
-            "gc-id",
-            preview.gc_id.map_or("nil".into(), |id| id.0.to_string())
-        ),
+        field("gc-id", gc(preview.gc_id)),
         field("stdout", quote(&out.stdout)),
         field("stderr", quote(&out.stderr)),
         field("gen", number(out.gen.0)),
@@ -689,8 +686,7 @@ fn dispatch(s: &mut LiveSession, r: &Request) -> WireResult<String> {
         ),
         "inspect-root" => inspected(&s.inspect_root(r.text("root")?).map_err(inspect_error)?),
         "inspect-gc" => {
-            let id = u32::try_from(r.number("gc-id")?)
-                .map_err(|_| WireError::new("unknown-gc-id", "gc-id exceeds u32"))?;
+            let id = r.number("gc-id")?;
             inspected(&s.inspect_gc_id(GcId(id)).map_err(inspect_error)?)
         }
         "why-live" => list(

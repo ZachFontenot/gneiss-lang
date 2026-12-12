@@ -11,8 +11,20 @@ use std::{
     ops::Range,
     sync::{Arc, LazyLock},
 };
+/// Heap handle with a slot index in the low bits and its epoch in the high bits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct GcId(pub u32);
+pub struct GcId(pub u64);
+impl GcId {
+    pub fn slot(self) -> usize {
+        (self.0 as u32) as usize
+    }
+    pub fn epoch(self) -> u32 {
+        (self.0 >> 32) as u32
+    }
+    pub(crate) fn from_parts(slot: u32, epoch: u32) -> Self {
+        Self((u64::from(epoch) << 32) | u64::from(slot))
+    }
+}
 /// Stable handle into the generation's definition-name registry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct GlobalId(pub u32);
@@ -25,6 +37,8 @@ pub enum Value {
     Heap(GcId),
     Global(GlobalId),
 }
+const _: () = assert!(size_of::<Value>() <= 16);
+
 #[derive(Clone, Debug)]
 pub enum Object {
     Remote(RemoteHandle),
@@ -214,7 +228,7 @@ enum Slot {
     },
 }
 
-const SLOT_BYTES: usize = size_of::<Option<Slot>>() + size_of::<u64>();
+const SLOT_BYTES: usize = size_of::<Option<Slot>>() + size_of::<u64>() + size_of::<u32>();
 
 // Used only for standalone object diagnostics. Allocation and collection use
 // the interned node slots below, so neither retraverses a shared subtree.
@@ -247,6 +261,8 @@ pub struct Heap {
     byte_buffers: HashMap<usize, GcId>,
     free: Vec<u32>,
     generations: Vec<u64>,
+    // Keep epoch history even for trimmed tail slots, which may be allocated again.
+    slot_epochs: Vec<u32>,
     next_generation: u64,
     pub collections: usize,
     pub reclaimed: usize,
@@ -269,6 +285,7 @@ impl Clone for Heap {
             byte_buffers: self.byte_buffers.clone(),
             free: self.free.clone(),
             generations: self.generations.clone(),
+            slot_epochs: self.slot_epochs.clone(),
             next_generation: self.next_generation,
             collections: self.collections,
             reclaimed: self.reclaimed,
@@ -328,50 +345,68 @@ impl Heap {
             .next_generation
             .checked_add(1)
             .expect("heap generation space exhausted");
-        let bytes = slot.bytes();
-        let id = if let Some(id) = self.free.pop() {
-            self.slots[id as usize] = Some(slot);
-            self.generations[id as usize] = self.next_generation;
-            id
+        let index = self.free.last().copied().unwrap_or_else(|| {
+            u32::try_from(self.slots.len()).expect("heap handle space exhausted")
+        });
+        let epoch = if let Some(epoch) = self.slot_epochs.get_mut(index as usize) {
+            *epoch = epoch.checked_add(1).expect("heap slot epoch exhausted");
+            *epoch
         } else {
-            let id = u32::try_from(self.slots.len()).expect("heap handle space exhausted");
+            self.slot_epochs.push(1);
+            1
+        };
+        let bytes = slot.bytes();
+        if self.free.pop().is_some() {
+            self.slots[index as usize] = Some(slot);
+            self.generations[index as usize] = self.next_generation;
+        } else {
             self.slots.push(Some(slot));
             self.generations.push(self.next_generation);
-            id
-        };
+        }
         self.live_bytes += bytes;
         self.peak_live_bytes = self.peak_live_bytes.max(self.live_bytes);
-        GcId(id)
+        GcId::from_parts(index, epoch)
     }
     pub fn get_opt(&self, id: GcId) -> Option<&Object> {
-        match self.slots.get(id.0 as usize)?.as_ref()? {
+        let slot = self.slots.get(id.slot())?.as_ref()?;
+        if id.epoch() == 0 || self.slot_epochs[id.slot()] != id.epoch() {
+            return None;
+        }
+        match slot {
             Slot::Object(o) => Some(o),
             Slot::MapNode { .. } | Slot::ByteBuffer { .. } => None,
         }
     }
     pub fn alloc_generation(&self, id: GcId) -> Option<u64> {
         self.get_opt(id)?;
-        Some(self.generations[id.0 as usize])
+        Some(self.generations[id.slot()])
     }
     pub fn get_with_gen(&self, id: GcId, generation: u64) -> Option<&Object> {
-        (self.alloc_generation(id)? == generation).then(|| self.get(id))
+        let object = self.get_opt(id)?;
+        (self.generations[id.slot()] == generation).then_some(object)
     }
     pub fn live_ids(&self) -> Vec<GcId> {
         self.slots
             .iter()
             .enumerate()
-            .filter_map(|(i, slot)| matches!(slot, Some(Slot::Object(_))).then_some(GcId(i as u32)))
+            .filter(|(_, slot)| matches!(slot, Some(Slot::Object(_))))
+            .map(|(i, _)| GcId::from_parts(i as u32, self.slot_epochs[i]))
             .collect()
     }
     pub fn get(&self, id: GcId) -> &Object {
-        self.get_opt(id).expect("live GC handle")
+        debug_assert_eq!(self.slot_epochs[id.slot()], id.epoch());
+        let Some(Slot::Object(object)) = &self.slots[id.slot()] else {
+            panic!("expected a live GC object");
+        };
+        object
     }
     pub(super) fn update_handle<T>(
         &mut self,
         id: GcId,
         update: impl FnOnce(&mut Object) -> T,
     ) -> T {
-        let Some(Slot::Object(object)) = &mut self.slots[id.0 as usize] else {
+        debug_assert_eq!(self.slot_epochs[id.slot()], id.epoch());
+        let Some(Slot::Object(object)) = &mut self.slots[id.slot()] else {
             unreachable!()
         };
         let before = object.approx_bytes();
@@ -383,7 +418,8 @@ impl Heap {
     /// Recursive closures tie the knot after allocation. Exposing a slice
     /// keeps the charged environment capacity fixed.
     pub(super) fn closure_captures_mut(&mut self, id: GcId) -> &mut [Value] {
-        let Some(Slot::Object(Object::Closure { env, .. })) = &mut self.slots[id.0 as usize] else {
+        debug_assert_eq!(self.slot_epochs[id.slot()], id.epoch());
+        let Some(Slot::Object(Object::Closure { env, .. })) = &mut self.slots[id.slot()] else {
             unreachable!("expected a live recursive closure")
         };
         env
@@ -417,7 +453,8 @@ impl Heap {
             })
             .collect();
         while let Some(id) = todo.pop() {
-            let n = id.0 as usize;
+            let n = id.slot();
+            debug_assert_eq!(self.slot_epochs[n], id.epoch());
             if !marks[n] {
                 marks[n] = true;
                 match self.slots[n].as_ref().expect("live GC handle") {
@@ -603,7 +640,7 @@ mod tests {
         let mut heap = Heap::default();
         let mut text = String::with_capacity(8192);
         text.push_str("root");
-        let slot_bytes = size_of::<Option<Slot>>() + size_of::<u64>();
+        let slot_bytes = size_of::<Option<Slot>>() + size_of::<u64>() + size_of::<u32>();
         let text_bytes = text.capacity();
         let root = heap.alloc(Object::String(text));
         let hole = heap.alloc(Object::Vector(vec![]));
@@ -622,7 +659,7 @@ mod tests {
         let high_water = expected + 150_001 * slot_bytes;
         assert_eq!(heap.live_bytes(), high_water);
         // Keep the tail for one sweep so the interior holes also grow the
-        // free list. Releasing it must trim all three backing arrays.
+        // free list. Releasing it trims the slab, generations, and free list.
         assert_eq!(heap.collect([parent, last]), 150_000);
         assert_eq!(heap.slots_len(), 150_003);
         assert_eq!(heap.live_bytes(), expected + slot_bytes);
@@ -639,8 +676,16 @@ mod tests {
         assert!(
             matches!(heap.get_with_gen(parent_id, parent_gen), Some(Object::Vector(v)) if v == &[root])
         );
-        assert_eq!(heap.alloc(Object::Vector(vec![])), hole);
+        let (Value::Heap(hole_id), Value::Heap(reused)) =
+            (hole, heap.alloc(Object::Vector(vec![])))
+        else {
+            unreachable!()
+        };
+        assert_eq!(reused.slot(), hole_id.slot());
+        assert_eq!(reused.epoch(), hole_id.epoch() + 1);
+        assert!(heap.get_opt(hole_id).is_none());
         let cloned = heap.clone();
+        assert_eq!(cloned.live_ids(), vec![root_id, reused, parent_id]);
         assert_eq!(
             cloned.live_bytes(),
             cloned.slots.iter().flatten().map(Slot::bytes).sum()
@@ -661,7 +706,9 @@ mod tests {
         let Value::Heap(reused) = heap.alloc(Object::String("new".into())) else {
             unreachable!()
         };
-        assert_eq!(reused, id);
+        assert_eq!(reused.slot(), id.slot());
+        assert_eq!(reused.epoch(), id.epoch() + 1);
+        assert!(heap.get_opt(id).is_none());
         let new_generation = heap.alloc_generation(reused).unwrap();
         assert!(new_generation > generation);
         assert!(heap.get_with_gen(reused, generation).is_none());

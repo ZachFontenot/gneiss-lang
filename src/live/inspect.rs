@@ -177,16 +177,13 @@ impl LiveSession {
         Ok(inspected)
     }
     pub fn inspect_gc_id(&self, gc_id: GcId) -> Result<InspectedValue, InspectError> {
-        self.vm
-            .heap
-            .get_opt(gc_id)
-            .ok_or(InspectError::UnknownGcId(gc_id))?;
+        let value = Value::Heap(gc_id);
         let ty = self
             .roots
             .values()
-            .find(|root| root.value == Value::Heap(gc_id))
+            .find(|root| root.value == value)
             .map(|root| root.ty.clone());
-        self.inspect_value(Value::Heap(gc_id), ty)
+        self.inspect_value(value, ty)
     }
     fn excerpt(&self, revision: RevisionId, span: Span) -> Option<String> {
         let revision = self.revisions.get(&revision)?;
