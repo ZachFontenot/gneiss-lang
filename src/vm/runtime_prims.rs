@@ -90,7 +90,7 @@ impl Vm {
         }
         Err(self.trap("expected String"))
     }
-    fn bytes_view(&self, value: &Value) -> RuntimeResult<BytesView<'_>> {
+    pub(super) fn bytes_view(&self, value: &Value) -> RuntimeResult<BytesView<'_>> {
         if let Value::Heap(id) = value {
             if let Some(view) = self.heap.get(*id).bytes_view() {
                 return Ok(view);
@@ -167,7 +167,7 @@ impl Vm {
             v.into_iter().collect(),
         ))
     }
-    fn result(&mut self, v: std::result::Result<Value, String>) -> Value {
+    pub(super) fn result(&mut self, v: std::result::Result<Value, String>) -> Value {
         let (tag, v) = match v {
             Ok(v) => (1, v),
             Err(s) => (0, self.string(s)),
@@ -231,10 +231,10 @@ impl Vm {
             .map(|byte| Value::Int(i64::from(*byte)))
             .ok_or_else(|| self.trap("string byte index out of bounds"))
     }
-    pub(crate) fn primitive(&mut self, op: PrimId, a: &[Value]) -> RuntimeResult<Value> {
+    pub(crate) fn primitive(&mut self, op: PrimId, a: &[Value]) -> RuntimeResult<Option<Value>> {
         use PrimId::*;
         use Value as V;
-        Ok(match op {
+        Ok(Some(match op {
             Add => self.checked_int(&a[0], &a[1], i64::checked_add, false)?,
             Sub => self.checked_int(&a[0], &a[1], i64::checked_sub, false)?,
             Mul => self.checked_int(&a[0], &a[1], i64::checked_mul, false)?,
@@ -264,7 +264,10 @@ impl Vm {
             | ChanTryRecv | ChanClose | Select | FlowRead | FlowWrite | FlowClose
             | FlowCloseSource | ClockNowMs | ClockSleepMs | WithEnv | MockClock | MockSource
             | MockSink | MockContents | MockEnv => {
-                return Err(self.trap("concurrency runtime not implemented yet"))
+                // CallPrim temporarily borrows the operand stack. Commit only
+                // after it has restored the suspended caller's result slot.
+                self.request = Some((op, a.to_vec()));
+                return Ok(None);
             }
             Neg => V::Int(
                 self.int_value(&a[0])?
@@ -566,6 +569,6 @@ impl Vm {
             | VecAny | VecAll | VecFind => {
                 unreachable!("primitive handled by VM dispatch")
             }
-        })
+        }))
     }
 }

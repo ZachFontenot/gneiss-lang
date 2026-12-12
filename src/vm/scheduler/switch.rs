@@ -1,0 +1,238 @@
+use super::*;
+
+#[derive(Clone, Copy)]
+pub(super) enum Role {
+    Body,
+    Fork(GcId),
+    Release,
+}
+
+// A scope's parent edge is the continuation parked on it. Closed scopes
+// leave the table entirely; a handle's monotone ID can never reopen one.
+#[derive(Clone, Default)]
+pub(super) struct Scope {
+    caller: Option<TaskId>,
+    pub(super) normal: BTreeSet<TaskId>,
+    daemons: BTreeSet<TaskId>,
+    cancelling: bool,
+    failure: Option<Trap>,
+    pub(super) value: Option<Value>,
+    pub(super) hooks: Vec<Value>,
+}
+impl Scheduler {
+    pub(super) fn scope(&mut self, id: ScopeId) -> &mut Scope {
+        self.scopes.get_mut(&id).unwrap()
+    }
+    pub(super) fn open(&mut self, caller: Option<TaskId>) -> ScopeId {
+        let id = self.next_scope;
+        self.next_scope = id.checked_add(1).expect("switch IDs exhausted");
+        self.scopes.insert(
+            id,
+            Scope {
+                caller,
+                ..Default::default()
+            },
+        );
+        id
+    }
+}
+impl Vm {
+    fn start_task(&mut self, scope: ScopeId, role: Role, f: Value, arg: Value) -> TaskId {
+        self.scheduler.spawn(Task::new(
+            scope,
+            role,
+            Registers {
+                span: self.span,
+                start: Some((f, arg)),
+                ..Default::default()
+            },
+        ))
+    }
+    pub(super) fn switch_op(
+        &mut self,
+        id: TaskId,
+        op: PrimId,
+        args: &[Value],
+    ) -> RuntimeResult<Action> {
+        use PrimId::*;
+        match op {
+            WithSwitch => {
+                let scope = self.scheduler.open(Some(id));
+                let handle = self.heap.alloc(Object::Switch(scope));
+                let body = self.start_task(scope, Role::Body, args[0], handle);
+                self.scheduler.scope(scope).normal.insert(body);
+                Ok(Action::Park(Wait::Scope(scope)))
+            }
+            FiberFork | FiberForkDaemon | SwitchOnRelease => {
+                let Object::Switch(scope) = *self.object(args[0])?.1 else {
+                    return Err(self.trap("expected Switch"));
+                };
+                match self.scheduler.scopes.get(&scope) {
+                    None => return Err(self.trap("switch is closed")),
+                    Some(s) if s.cancelling => return Err(self.trap("switch is cancelling")),
+                    _ => {}
+                }
+                if op == SwitchOnRelease {
+                    self.scheduler.scope(scope).hooks.push(args[1]);
+                    return Ok(Action::Return(Value::Unit));
+                }
+                let value = self
+                    .heap
+                    .alloc(Object::Fiber(self.scheduler.next_task, None));
+                let Value::Heap(handle) = value else {
+                    unreachable!()
+                };
+                let child = self.start_task(scope, Role::Fork(handle), args[1], Value::Unit);
+                let owner = self.scheduler.scope(scope);
+                if op == FiberFork {
+                    owner.normal.insert(child);
+                } else {
+                    owner.daemons.insert(child);
+                }
+                self.scheduler.ready.push_back(child);
+                Ok(Action::Return(value))
+            }
+            FiberAwait | FiberCancel => {
+                let Object::Fiber(target, result) = *self.object(args[0])?.1 else {
+                    return Err(self.trap("expected Fiber"));
+                };
+                if op == FiberCancel {
+                    if result.is_none() {
+                        self.cancel_tasks(vec![target]);
+                    }
+                    Ok(Action::Return(Value::Unit))
+                } else if let Some(value) = result {
+                    Ok(Action::Return(value))
+                } else {
+                    self.scheduler.task(target).joiners.push_back(id);
+                    Ok(Action::Park(Wait::Await(target)))
+                }
+            }
+            FiberYield => Ok(Action::Yield),
+            _ => unreachable!(),
+        }
+    }
+    fn begin_cancel(&mut self, scope: ScopeId, pending: &mut Vec<TaskId>) {
+        let s = self.scheduler.scope(scope);
+        if s.cancelling {
+            return;
+        }
+        s.cancelling = true;
+        pending.extend(&s.normal);
+        pending.extend(&s.daemons);
+    }
+    pub(super) fn cancel_scope(&mut self, scope: ScopeId) {
+        let mut pending = vec![];
+        self.begin_cancel(scope, &mut pending);
+        self.cancel_tasks(pending);
+    }
+    // Revoke the entire subtree before another bytecode instruction can run.
+    // Ready fibers already have a queue slot. Callers waiting for a nested
+    // drain keep their edge until the last masked release has returned.
+    fn cancel_tasks(&mut self, mut pending: Vec<TaskId>) {
+        while let Some(id) = pending.pop() {
+            let task = self.scheduler.task(id);
+            if task.cancelled {
+                continue;
+            }
+            task.cancelled = true;
+            match task.wait.take() {
+                None => continue,
+                Some(Wait::Scope(scope)) => {
+                    task.wait = Some(Wait::Scope(scope));
+                    self.begin_cancel(scope, &mut pending);
+                    continue;
+                }
+                Some(Wait::Timer(ticket, ..)) => {
+                    self.scheduler.clocks.cancel_ticket(ticket);
+                }
+                Some(Wait::Channel { cases, ticket, .. }) => self.unlink_cases(id, ticket, &cases),
+                Some(Wait::Await(target)) => {
+                    self.scheduler.task(target).joiners.retain(|&x| x != id)
+                }
+                Some(Wait::Host(_)) => self.scheduler.host.cancel(id),
+            }
+            self.scheduler.ready.push_back(id);
+        }
+    }
+    pub(super) fn abort_blocked_cleanup(&mut self) {
+        let ids = self
+            .scheduler
+            .tasks
+            .iter()
+            .filter_map(|(&id, t)| (!matches!(t.wait, Some(Wait::Scope(_)))).then_some(id))
+            .collect();
+        self.cancel_tasks(ids);
+    }
+    fn fiber_result(&mut self, value: Option<Value>, failure: Option<&Trap>) -> Value {
+        if let Some(error) = failure {
+            let msg = self.string(error.message.clone());
+            let trapped = self.adt(prims::FIBER_ERROR, 0, vec![msg]);
+            self.adt(prims::RESULT, 0, vec![trapped])
+        } else if let Some(value) = value {
+            self.result(Ok(value))
+        } else {
+            let cancelled = self.adt(prims::FIBER_ERROR, 1, vec![]);
+            self.adt(prims::RESULT, 0, vec![cancelled])
+        }
+    }
+    pub(super) fn finish_task(
+        &mut self,
+        id: TaskId,
+        result: RuntimeResult<Option<Value>>,
+    ) -> Option<RuntimeResult<Value>> {
+        let task = self.scheduler.tasks.remove(&id).unwrap();
+        let scope = task.scope;
+        let owner = self.scheduler.scope(scope);
+        owner.normal.remove(&id);
+        owner.daemons.remove(&id);
+        let value = result.as_ref().ok().copied().flatten();
+        match task.role {
+            Role::Body => owner.value = value,
+            Role::Release => {}
+            Role::Fork(handle) => {
+                let outcome = self.fiber_result(value, result.as_ref().err());
+                self.heap.update_handle(handle, |object| {
+                    let Object::Fiber(_, slot) = object else {
+                        unreachable!()
+                    };
+                    assert!(slot.replace(outcome).is_none());
+                });
+                for waiter in task.joiners {
+                    self.scheduler.wake(waiter, outcome);
+                }
+            }
+        }
+        if let Err(trap) = result {
+            self.scheduler.last_trap = Some(trap.clone());
+            self.scheduler.scope(scope).failure.get_or_insert(trap);
+            self.cancel_scope(scope);
+        }
+        if !self.scheduler.scopes[&scope].normal.is_empty() {
+            return None;
+        }
+        if !self.scheduler.scopes[&scope].daemons.is_empty() {
+            self.cancel_scope(scope);
+            return None;
+        }
+        let owner = self.scheduler.scope(scope);
+        owner.cancelling = true;
+        if let Some(hook) = owner.hooks.pop() {
+            // Not in either child set: cancellation cannot target a release.
+            let release = self.start_task(scope, Role::Release, hook, Value::Unit);
+            self.scheduler.ready.push_back(release);
+            return None;
+        }
+        let closed = self.scheduler.scopes.remove(&scope).unwrap();
+        if let Some(caller) = closed.caller {
+            let outcome = self.fiber_result(closed.value, closed.failure.as_ref());
+            self.scheduler.wake(caller, outcome);
+            None
+        } else {
+            Some(match closed.failure {
+                Some(trap) => Err(trap),
+                None => closed.value.ok_or_else(|| self.trap("execution cancelled")),
+            })
+        }
+    }
+}

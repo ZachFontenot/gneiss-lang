@@ -49,6 +49,7 @@ pub enum InspectError {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ValueKind {
+    Opaque,
     Int,
     Bool,
     Unit,
@@ -238,6 +239,7 @@ impl LiveSession {
                     Object::Prim { .. } => ValueKind::PartialPrim,
                     Object::IntMap(_) => ValueKind::IntMap,
                     Object::StrMap(_) => ValueKind::StrMap,
+                    _ => ValueKind::Opaque,
                 },
                 Some(id),
             ),
@@ -299,6 +301,7 @@ impl LiveSession {
                     Object::StrMap(map) => map_summary(map, |key, value| {
                         format!("{key:?} => {}", self.summary(value, visited, depth + 1))
                     }),
+                    handle => format!("<{}>", handle.opaque_name()),
                 };
                 visited.remove(&id);
                 result
@@ -454,6 +457,7 @@ impl LiveSession {
                         entries,
                     }
                 }
+                _ => ValueDetails::Scalar,
             },
             _ => ValueDetails::Scalar,
         };

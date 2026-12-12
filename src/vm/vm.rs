@@ -46,9 +46,23 @@ impl NativeFrame {
     }
 }
 #[derive(Clone, Debug)]
-enum Frame {
+pub(super) enum Frame {
     Byte(CallFrame),
     Native(NativeFrame),
+}
+impl Frame {
+    pub(super) fn roots(&self) -> impl Iterator<Item = Value> + '_ {
+        let native = match self {
+            Self::Byte(_) => None,
+            Self::Native(frame) => Some(frame),
+        };
+        native.into_iter().flat_map(|f| {
+            [f.func, f.acc]
+                .into_iter()
+                .chain(f.items)
+                .chain(f.output.iter().copied())
+        })
+    }
 }
 
 const MIN_GC_OBJECTS: usize = 1024;
@@ -63,7 +77,10 @@ pub struct Vm {
     pub heap: Heap,
     pub stack: Vec<Value>,
     pub locals: Vec<Value>,
-    frames: Vec<Frame>,
+    pub(super) frames: Vec<Frame>,
+    pub(super) scheduler: super::scheduler::Scheduler,
+    pub(super) request: Option<(PrimId, Vec<Value>)>,
+    pub(super) partial_steps: u64,
     pub generation: Rc<GenTable>,
     program: Rc<Program>,
     globals: Vec<Option<Value>>,
@@ -101,6 +118,9 @@ impl Vm {
             stack: vec![],
             locals: vec![],
             frames: vec![],
+            scheduler: Default::default(),
+            request: None,
+            partial_steps: 0,
             globals,
             functions,
             function_entries: Default::default(),
@@ -349,24 +369,8 @@ impl Vm {
             .chain(pins)
             .chain(self.live_roots.iter())
             .copied()
-            .chain(
-                self.frames
-                    .iter()
-                    .filter_map(|f| {
-                        if let Frame::Native(f) = f {
-                            Some(f)
-                        } else {
-                            None
-                        }
-                    })
-                    .flat_map(|f| {
-                        [f.func, f.acc]
-                            .into_iter()
-                            .chain(f.items)
-                            .chain(f.output.iter().copied())
-                    }),
-            );
-        let freed = self.heap.collect(roots);
+            .chain(self.frames.iter().flat_map(Frame::roots));
+        let freed = self.heap.collect(roots.chain(self.scheduler.roots()));
         self.gc_threshold = self.heap.live().saturating_mul(2).max(MIN_GC_OBJECTS);
         self.gc_byte_threshold = self.heap.live_bytes().saturating_mul(2).max(MIN_GC_BYTES);
         freed
@@ -383,18 +387,28 @@ impl Vm {
     }
 
     fn execute(&mut self) -> RuntimeResult<Value> {
+        self.schedule()
+    }
+
+    pub(super) fn run_slice(&mut self, remaining: &mut u64) -> RuntimeResult<Option<Value>> {
         let program = Rc::clone(&self.program);
         let mut live_code: Option<(usize, Rc<Code>)> = None;
         // A poll can fall between the Closure and Return steps of an
         // elided partial application. Finish charging them before the next
         // argument, at the same application span as the curried path.
-        let mut partial_steps = 0;
         loop {
-            if self.frames.is_empty() {
-                return self.pop();
+            if self.request.is_some() {
+                return Ok(None);
             }
-            let mut limit = self.fuel.unwrap_or(u64::MAX);
+            if self.frames.is_empty() {
+                return self.pop().map(Some);
+            }
+            if *remaining == 0 {
+                return Ok(None);
+            }
+            let mut limit = self.fuel.unwrap_or(u64::MAX).min(*remaining);
             if limit == 0 {
+                self.scheduler.interrupted = true;
                 return Err(self.trap("execution fuel exhausted"));
             }
             if let Some(cancel) = &self.cancel {
@@ -404,13 +418,15 @@ impl Vm {
                     if let Some(fuel) = &mut self.fuel {
                         *fuel -= 1;
                     }
+                    self.scheduler.interrupted = true;
                     return Err(self.trap("execution interrupted"));
                 }
                 limit = limit.min(until_poll);
             }
-            if partial_steps != 0 {
-                let used = limit.min(partial_steps);
-                partial_steps -= used;
+            if self.partial_steps != 0 {
+                let used = limit.min(self.partial_steps);
+                self.partial_steps -= used;
+                *remaining -= used;
                 self.charge(used);
                 continue;
             }
@@ -439,6 +455,7 @@ impl Vm {
                         &program.code[code_idx]
                     };
                     let mut cursor = f.clone();
+                    let mut partial_steps = 0;
                     let result = self.run_chunk(
                         &code.instructions,
                         &mut cursor,
@@ -446,6 +463,7 @@ impl Vm {
                         &mut used,
                         &mut partial_steps,
                     );
+                    self.partial_steps = partial_steps;
                     // Calls publish the suspended caller before dispatch. A trapping
                     // straight-line operation still points past the offending opcode.
                     if result.is_err() {
@@ -459,6 +477,7 @@ impl Vm {
                 }
             };
             self.charge(used);
+            *remaining -= used;
             result?;
         }
     }
@@ -934,7 +953,12 @@ impl Vm {
             _ => false,
         }
     }
-    fn dispatch(&mut self, mut func: Value, arg: Value, base: usize) -> RuntimeResult<()> {
+    pub(super) fn dispatch(
+        &mut self,
+        mut func: Value,
+        arg: Value,
+        base: usize,
+    ) -> RuntimeResult<()> {
         while let Value::Global(id) = func {
             func = if self.functions[id.0 as usize] {
                 self.function_entries
@@ -1025,7 +1049,7 @@ impl Vm {
                 let len = usize::try_from(n).map_err(|_| self.trap("vector too large"))?;
                 (args[1], None, len, Value::Unit)
             }
-            _ => return self.primitive(op, args).map(Some),
+            _ => return self.primitive(op, args),
         };
         self.frames.push(Frame::Native(NativeFrame {
             kind: op,

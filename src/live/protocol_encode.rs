@@ -207,6 +207,7 @@ pub(super) fn kind(k: ValueKind) -> &'static str {
         ValueKind::PartialPrim => "partial-prim",
         ValueKind::IntMap => "int-map",
         ValueKind::StrMap => "str-map",
+        ValueKind::Opaque => "opaque",
         ValueKind::Global => "global",
     }
 }

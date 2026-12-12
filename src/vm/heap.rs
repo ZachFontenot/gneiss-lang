@@ -1,4 +1,9 @@
 use super::pmap::{MapKey, PersistentMap};
+use super::{
+    clock::ClockId,
+    flow::{FsId, NetId},
+    scheduler::{Channel, Endpoint},
+};
 use crate::{core::ir::*, vm::prims::PrimId};
 use std::{
     collections::HashMap,
@@ -21,6 +26,14 @@ pub enum Value {
 }
 #[derive(Clone, Debug)]
 pub enum Object {
+    Switch(u64),
+    Fiber(u32, Option<Value>),
+    Chan(Box<Channel>),
+    Source(Box<Endpoint>),
+    Sink(Box<Endpoint>),
+    Clock(ClockId, bool),
+    Fs(FsId),
+    Net(NetId),
     String(String),
     Bytes {
         buf: Arc<[u8]>,
@@ -86,6 +99,19 @@ fn byte_buffer_payload(len: usize) -> usize {
 }
 
 impl Object {
+    pub(crate) fn opaque_name(&self) -> &'static str {
+        match self {
+            Self::Switch(_) => "Switch",
+            Self::Fiber(..) => "Fiber",
+            Self::Chan(_) => "Chan",
+            Self::Source(_) => "Source",
+            Self::Sink(_) => "Sink",
+            Self::Clock(..) => "Clock",
+            Self::Fs(_) => "Fs",
+            Self::Net(_) => "Net",
+            _ => unreachable!(),
+        }
+    }
     pub(super) fn bytes(data: impl AsRef<[u8]> + Into<Arc<[u8]>>) -> Self {
         let len = data.as_ref().len();
         if len == 0 {
@@ -124,6 +150,9 @@ impl Object {
     /// other Gneiss values are handles and do not include their targets.
     pub fn approx_bytes(&self) -> usize {
         let payload = match self {
+            Self::Chan(c) => c.bytes(),
+            Self::Source(e) | Self::Sink(e) => e.bytes(),
+            Self::Switch(_) | Self::Fiber(..) | Self::Clock(..) | Self::Fs(_) | Self::Net(_) => 0,
             Self::String(s) => s.capacity(),
             Self::Bytes { buf, .. } => SLOT_BYTES + byte_buffer_payload(buf.len()),
             Self::Vector(v)
@@ -152,7 +181,15 @@ impl Object {
             Self::IntMap(m) => todo.extend(m.root_id().map(|root| heap.map_nodes[&root])),
             Self::StrMap(m) => todo.extend(m.root_id().map(|root| heap.map_nodes[&root])),
             Self::Bytes { buf, .. } => todo.push(heap.byte_buffers[&(buf.as_ptr() as usize)]),
-            Self::String(_) => {}
+            Self::Fiber(_, result) => result.iter().for_each(mark),
+            Self::Chan(channel) => channel.values().for_each(mark),
+            Self::String(_)
+            | Self::Switch(_)
+            | Self::Clock(..)
+            | Self::Source(_)
+            | Self::Sink(_)
+            | Self::Fs(_)
+            | Self::Net(_) => {}
         }
     }
 }
@@ -322,6 +359,20 @@ impl Heap {
     }
     pub fn get(&self, id: GcId) -> &Object {
         self.get_opt(id).expect("live GC handle")
+    }
+    pub(super) fn update_handle<T>(
+        &mut self,
+        id: GcId,
+        update: impl FnOnce(&mut Object) -> T,
+    ) -> T {
+        let Some(Slot::Object(object)) = &mut self.slots[id.0 as usize] else {
+            unreachable!()
+        };
+        let before = object.approx_bytes();
+        let result = update(object);
+        self.live_bytes = self.live_bytes - before + object.approx_bytes();
+        self.peak_live_bytes = self.peak_live_bytes.max(self.live_bytes);
+        result
     }
     /// Recursive closures tie the knot after allocation. Exposing a slice
     /// keeps the charged environment capacity fixed.

@@ -143,9 +143,20 @@ pub(super) fn scan_roots<'a>(
                         });
                     }
                 }
-                Object::Vector(_) | Object::Prim { .. } | Object::IntMap(_) | Object::StrMap(_) => {
-                }
-                Object::String(_) | Object::Bytes { .. } => {}
+                Object::Vector(_)
+                | Object::Prim { .. }
+                | Object::IntMap(_)
+                | Object::StrMap(_)
+                | Object::String(_)
+                | Object::Bytes { .. }
+                | Object::Switch(_)
+                | Object::Fiber(..)
+                | Object::Chan(_)
+                | Object::Source(_)
+                | Object::Sink(_)
+                | Object::Clock(..)
+                | Object::Fs(_)
+                | Object::Net(_) => {}
             }
         }
         // Empty containers and phantom type parameters have no concrete ADT
@@ -292,7 +303,19 @@ pub(super) fn retaining_values(
             Some(Object::StrMap(map)) => {
                 map.for_each(&mut |key, value| enqueue(*value, PathStep::StrMapValue(key.clone())))
             }
-            Some(Object::String(_) | Object::Bytes { .. }) | None => {}
+            Some(Object::Fiber(_, Some(value))) => enqueue(
+                *value,
+                PathStep::AdtField {
+                    ctor: "Fiber".into(),
+                    field: 0,
+                },
+            ),
+            Some(Object::Chan(channel)) => {
+                for (index, value) in channel.values().enumerate() {
+                    enqueue(*value, PathStep::VecIndex(index));
+                }
+            }
+            _ => {}
         }
     }
     result
