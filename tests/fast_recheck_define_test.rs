@@ -311,18 +311,14 @@ fn define_test_is_file_top_level_only() {
 }
 
 #[test]
-fn sandbox_capability_calls_reach_the_concurrency_stub() {
+fn sandbox_capability_calls_execute_in_define_test() {
     let call = "(mock-clock 0)";
     let source = format!("(module app)\n(define-test clock-test (int= 0 (clock-now-ms {call})))\n");
     let mut live = session(&[("app", &source)]);
     let results = live.run_tests(None, true, false).unwrap();
     let test = find_test(&results, "app", "clock-test");
-    assert_eq!(test.status, TestStatus::Fail);
-    assert_eq!(
-        test.reason.as_deref(),
-        Some("concurrency runtime not implemented yet")
-    );
-    assert_eq!(test.span, Some(span_of(&source, call)));
+    assert_eq!(test.status, TestStatus::Pass);
+    assert_eq!(test.reason, None);
 }
 
 #[test]

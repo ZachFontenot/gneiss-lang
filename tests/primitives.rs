@@ -13,13 +13,14 @@ fn execute(expr: &str) -> (i64, String) {
     (n, vm.stdout)
 }
 #[test]
-fn concurrency_stub_traps_at_the_saturated_call() {
-    let call = "(fiber-yield ())";
-    let source = format!("(module primitives) (define (main args) {call} 0)");
+fn concurrency_primitives_execute_and_report_invalid_capacity() {
+    assert_eq!(execute("(fiber-yield ()) 0").0, 0);
+    let call = "(chan-make -1)";
+    let source = format!("(module primitives) (define (main args) (let [_ {call}] 0))");
     let core = infer::infer(&resolve::resolve_source(&source).unwrap()).unwrap();
     let mut vm = Vm::new(compile::compile(&core).unwrap());
     let trap = vm.run(&DefId("primitives.main".into()), &[]).unwrap_err();
-    assert_eq!(trap.message, "concurrency runtime not implemented yet");
+    assert_eq!(trap.message, "negative channel capacity");
     let start = source.find(call).unwrap();
     assert_eq!(
         trap.span,
