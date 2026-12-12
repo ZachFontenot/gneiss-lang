@@ -7,6 +7,7 @@ and acceptance evidence of a milestone; consult the living specifications first.
 
 - [Language design and bootstrap](language-and-bootstrap.md)
 - [Core language and trust-boundary contract](core-contract.md)
+- [Structured concurrency and Phase 2 proofs](concurrency-contract.md)
 - [Static ML module system](modules-contract.md)
 - [Macros and type-directed elaboration](macros-elaboration-contract.md)
 

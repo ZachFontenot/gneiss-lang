@@ -10,4 +10,6 @@ import GneissCore.Soundness
 import GneissCore.Modules
 import GneissCore.ModulesElaborate
 import GneissCore.ModuleExamples
+import GneissCore.Concurrency
+import GneissCore.ConcurrencyExamples
 import GneissCore.Audit

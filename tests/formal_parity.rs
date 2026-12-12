@@ -7,12 +7,98 @@ use gneiss::{
     vm::prims::{self, PrimOp},
 };
 use std::{
+    collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
     process::Command,
     sync::atomic::{AtomicUsize, Ordering},
     time::Instant,
 };
+
+fn check_lean_sources(dir: &Path) {
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() && !path.file_name().unwrap().to_string_lossy().starts_with('.') {
+            check_lean_sources(&path);
+        } else if path.extension().is_some_and(|ext| ext == "lean") {
+            let source = fs::read_to_string(&path).unwrap();
+            for token in source.split(|c: char| !c.is_alphanumeric() && c != '_') {
+                assert!(
+                    !matches!(token, "sorry" | "admit" | "axiom" | "native_decide"),
+                    "forbidden Lean token {token} in {}",
+                    path.display()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn concurrency_theorems_and_lean_axioms_are_audited() {
+    let formal = Path::new(env!("CARGO_MANIFEST_DIR")).join("formal");
+    check_lean_sources(&formal);
+    let modules = formal.join("GneissCore");
+    let audit = fs::read_to_string(modules.join("Audit.lean")).unwrap();
+    let audited: BTreeSet<_> = audit
+        .lines()
+        .filter_map(|line| line.strip_prefix("#print axioms "))
+        .collect();
+    for (file, namespace) in [
+        ("Concurrency.lean", "GneissCore.Concurrency"),
+        (
+            "ConcurrencyExamples.lean",
+            "GneissCore.Concurrency.Examples",
+        ),
+    ] {
+        let source = fs::read_to_string(modules.join(file)).unwrap();
+        for line in source.lines() {
+            let mut words = line.split("--").next().unwrap().split_whitespace();
+            if words.clone().any(|w| w == "private") {
+                continue; // Checked transitively by the public theorem using it.
+            }
+            if words.any(|w| matches!(w, "theorem" | "lemma")) {
+                let name = words.next().unwrap().trim_end_matches(':');
+                let full = format!("{namespace}.{name}");
+                assert!(audited.contains(full.as_str()), "missing audit for {full}");
+            }
+        }
+    }
+    if std::env::var("GNEISS_REQUIRE_FORMAL").as_deref() != Ok("1") {
+        return;
+    }
+    // Lake replays cached #print messages, including multiline dependency lists.
+    let lake = std::env::var_os("HOME")
+        .map(|home| PathBuf::from(home).join(".elan/bin/lake"))
+        .filter(|path| path.is_file())
+        .unwrap_or_else(|| "lake".into());
+    let output = Command::new(lake)
+        .current_dir(formal)
+        .args(["build", "GneissCore.Audit"])
+        .output()
+        .unwrap();
+    let log = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.status.success(), "{log}");
+    for message in log.split("depends on axioms: [").skip(1) {
+        let (dependencies, _) = message.split_once(']').expect("incomplete axiom list");
+        for dep in dependencies.split(',').map(str::trim) {
+            assert!(
+                matches!(dep, "propext" | "Classical.choice" | "Quot.sound"),
+                "unexpected Lean dependency {dep}"
+            );
+        }
+    }
+    for name in audited {
+        assert!(
+            log.contains(&format!("'{name}' depends on axioms: ["))
+                || log.contains(&format!("'{name}' does not depend on any axioms")),
+            "missing kernel audit output for {name}"
+        );
+    }
+}
 
 fn verifier() -> Option<PathBuf> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("formal/.lake/build/bin/gneiss-verify");

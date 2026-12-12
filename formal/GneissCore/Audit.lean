@@ -1,4 +1,6 @@
 import GneissCore.ModuleExamples
+import GneissCore.Concurrency
+import GneissCore.ConcurrencyExamples
 import GneissCore.BytesView
 import GneissCore.HeapSpec
 import GneissCore.SoundnessExamples
@@ -490,3 +492,27 @@ import GneissCore.OperationalExamples
 #print axioms GneissCore.Modules.Examples.initial_module_program_verifies
 #print axioms GneissCore.Modules.Examples.edited_module_program_verifies
 #print axioms GneissCore.Modules.Examples.sealed_expression_hides_map
+
+-- Structured concurrency and worker isolation
+#print axioms GneissCore.Concurrency.forest_acyclic
+#print axioms GneissCore.Concurrency.step_preserves_wf
+#print axioms GneissCore.Concurrency.steps_preserves_wf
+#print axioms GneissCore.Concurrency.allocation_monotone
+#print axioms GneissCore.Concurrency.cancel_monotone
+#print axioms GneissCore.Concurrency.done_fiber_irreversible
+#print axioms GneissCore.Concurrency.closed_switch_cannot_fork
+#print axioms GneissCore.Concurrency.open_switch_fork_step
+#print axioms GneissCore.Concurrency.cancel_propagates_to_subtree
+#print axioms GneissCore.Concurrency.root_cancel_terminates_blocked_waiters
+#print axioms GneissCore.Concurrency.close_switch_no_orphans
+#print axioms GneissCore.Concurrency.trap_isolated_to_switch
+#print axioms GneissCore.Concurrency.live_fiber_values_reachable
+#print axioms GneissCore.Concurrency.channel_values_reachable
+#print axioms GneissCore.Concurrency.hook_values_reachable
+#print axioms GneissCore.Concurrency.copy_rejects_local_switch
+#print axioms GneissCore.Concurrency.relocated_slot
+#print axioms GneissCore.Concurrency.copy_pure_value_preserves_typing_and_disjoint_heap
+#print axioms GneissCore.Concurrency.Examples.producer_consumer
+#print axioms GneissCore.Concurrency.Examples.trap_cleanup
+#print axioms GneissCore.Concurrency.Examples.escaped_fork_rejected
+#print axioms GneissCore.Concurrency.Examples.bytes_copy
