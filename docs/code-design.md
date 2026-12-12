@@ -23,7 +23,7 @@ Gneiss runs on an unoptimized bytecode VM with **no constant hoisting, allocatio
   - On hot identifier/token checks, prefer ASCII byte scanning (`str-byte-at`) or direct indexing over `str->chars` + `vec-slice`.
 - **Use $O(\log N)$ maps, not linear scans:** Symbol, type, definition, and SCC tables must use `StrMap` / `IntMap` rather than linear vector scans inside loops.
 - **Readable, maintainable code:** Use descriptive binding names in compiler passes, extract shared helpers instead of duplicating >15-line branches, and prefer explicit work stacks or threaded accumulators over deeply nested CPS where clearer.
-- **User-facing Gneiss examples:** Always include an explicit `decl` for every top-level `define` or `define-fn` (including constants and helper functions). Leave `examples/basic.gneiss` untouched unless explicitly requested.
+- **User-facing Gneiss examples:** Always include an explicit `decl` for every top-level `define` or `define-fn` (including constants and helper functions).
 
 ## 3. Testing & Behavior-Checking Standards
 

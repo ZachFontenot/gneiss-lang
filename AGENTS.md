@@ -24,9 +24,9 @@ Determine your role before editing any file:
 - **`#![forbid(unsafe_code)]`** across the entire crate.
 - **Frozen Stage 0 seed (`src/syntax/`, `src/resolve.rs`, `src/types/`):** Bootstrap/recovery only. Never add new language features in Rust; implement them in `compiler/gneiss/compiler/*`.
 - **Rust trust boundary (`src/core/`, `src/vm/`):** `core::verify` stays syntax-directed (zero unification, generalization, or pattern-matrix compilation); every `CoreProgram` and SCC delta must pass `core::verify`; `CoreDef.deps` must stay exact and minimal.
-- **Deterministic builds:** Use ordered collections (`BTreeMap`, `BTreeSet`) in compiler, resolver, and serializer passes.
+- **Deterministic builds:** Use ordered collections (`BTreeMap`, `BTreeSet`) instead of `HashMap`/`HashSet` wherever iteration order affects emitted Core IR, `TypeId`/`RevisionId` hashes, or diagnostics.
 - **Spec-first:** Never drift surface, Core, VM, live, or formal semantics without updating the owning contract in [docs/README.md](docs/README.md).
-- **Baseline & examples:** Leave `examples/basic.gneiss` untouched unless asked; include an explicit `decl` for every top-level `define` or `define-fn` in user-facing Gneiss code examples.
+- **Examples:** Include an explicit `decl` for every top-level `define` or `define-fn` in user-facing Gneiss code examples.
 
 ---
 
