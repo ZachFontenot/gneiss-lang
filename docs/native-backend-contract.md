@@ -95,8 +95,8 @@ Do **not** formalize Cranelift CLIF lowering, Mach-O/ELF linking, or Rust C-ABI 
 
 - **`RtVal` (`u64`):**
   - `0x0`: **`TRAP_SENTINEL`** (never a valid heap pointer or tagged scalar).
-  - `v & 1 == 1`: **Immediate scalar (zero RC traffic)** — 63-bit signed `Int` (`-2^62..=2^62 - 1`), `Bool`, `Char`, `Unit`, and nullary ADT constructors (`None`, `Cancelled`, `ChanClosed`, etc.).
-  - `v & 1 == 0` (non-null): 8-byte-aligned `*mut RtHeader` heap pointer. Integers outside `[-2^62, 2^62 - 1]` box transparently into `RtInt64 { hdr, val: i64 }` so full 64-bit `i64` checked overflow and bitwise semantics match the VM bit-for-bit; monomorphic arithmetic unboxes to raw `i64` inside basic blocks.
+  - `v & 1 == 1`: **Immediate scalar (zero RC traffic)** — 62-bit signed `Int` (`-2^61..=2^61 - 1`, low bits `01`), and `Bool`, `Char`, `Unit`, and nullary ADT constructors (`None`, `Cancelled`, `ChanClosed`, etc., low bits `11`).
+  - `v & 1 == 0` (non-null): 8-byte-aligned `*mut RtHeader` heap pointer. Integers outside `[-2^61, 2^61 - 1]` box transparently into `RtInt64 { hdr, val: i64 }` so full 64-bit `i64` checked overflow and bitwise semantics match the VM bit-for-bit; monomorphic arithmetic unboxes to raw `i64` inside basic blocks.
 - **`RtHeader` (8 bytes, `#[repr(C)]`):**
   - `rc: i32` (Phase 3a sequential / `--workers=1`) or `AtomicI32` (Phase 3b M:N; `fetch_add(1, Relaxed)`, `fetch_sub(1, Release)` + `fence(Acquire)` on `1 -> 0`, `is_unique := load(Acquire) == 1`). `rc == 0` marks immortal static constants (`is_unique` ALWAYS checks `rc == 1`, never `<= 1`).
   - `size_class: u16`, `obj_fields: u8`, `tag: u8`.
