@@ -10,11 +10,10 @@ use std::{
     time::Duration,
 };
 
-// Each heap endpoint owns its table, so unreachable mock input and captured
-// bytes are reclaimed with the handle, including in cloned live checkpoints.
+// Charge the table's buffered bytes to the owning heap handle.
 #[derive(Clone, Debug)]
 pub struct Endpoint {
-    table: FlowTable,
+    id: u32,
     live: bool,
     closed: bool,
     size: usize,
@@ -23,35 +22,13 @@ impl Endpoint {
     pub(crate) fn bytes(&self) -> usize {
         size_of::<Self>() + self.size
     }
-    fn source(input: Option<Vec<u8>>, sandbox: bool) -> Object {
-        let mut table = FlowTable::default();
-        let size = input.as_ref().map_or(0, Vec::len);
-        let live = input.is_none() && !sandbox;
-        if let Some(input) = input {
-            table.create_mock_source(input);
-        } else {
-            table.create_live_stdin(sandbox);
-        }
-        Object::Source(Box::new(Self {
-            table,
+    fn new(id: u32, live: bool, size: usize) -> Box<Self> {
+        Box::new(Self {
+            id,
             live,
             closed: false,
             size,
-        }))
-    }
-    fn sink(live: bool, sandbox: bool) -> Object {
-        let mut table = FlowTable::default();
-        if live {
-            table.create_live_stdout(sandbox);
-        } else {
-            table.create_mock_sink();
-        }
-        Object::Sink(Box::new(Self {
-            table,
-            live,
-            closed: false,
-            size: 0,
-        }))
+        })
     }
 }
 
@@ -71,8 +48,12 @@ fn adapter() -> mpsc::Sender<Job> {
     let (tx, rx) = mpsc::channel::<Job>();
     std::thread::spawn(move || {
         let mut table = FlowTable::default();
-        let source = table.create_live_stdin(false);
-        let sink = table.create_live_stdout(false);
+        let (Ok(source), Ok(sink)) = (
+            table.create_live_stdin(false),
+            table.create_live_stdout(false),
+        ) else {
+            return; // A disconnected adapter reports a host stream error.
+        };
         let host = StdHostIo::streaming();
         for job in rx {
             if job.cancelled.load(Ordering::Acquire) {
@@ -135,6 +116,36 @@ impl HostRequests {
 }
 
 impl Vm {
+    /// Number of clock, endpoint and authority entries held by this VM.
+    pub fn capability_count(&self) -> usize {
+        self.scheduler.clocks.count() + self.scheduler.authorities.count()
+    }
+    pub(in crate::vm) fn sweep_capabilities(&mut self) {
+        if self.capability_count() == 0 {
+            return;
+        }
+        let mut clocks = BTreeSet::new();
+        let mut flows = BTreeSet::new();
+        for id in self.heap.live_ids() {
+            match self.heap.get(id) {
+                Object::Clock(clock, _) => {
+                    clocks.insert(*clock);
+                }
+                Object::Source(e) | Object::Sink(e) => {
+                    flows.insert(e.id);
+                }
+                Object::Fs(fs) => {
+                    flows.insert(fs.0);
+                }
+                Object::Net(net) => {
+                    flows.insert(net.0);
+                }
+                _ => {}
+            }
+        }
+        self.scheduler.clocks.sweep_unreachable(clocks);
+        self.scheduler.authorities.sweep_unreachable(&flows);
+    }
     pub(super) fn poll_completions(&mut self) {
         let mut done = Vec::new();
         if self.scheduler.clocks.has_pending_timers() {
@@ -158,7 +169,7 @@ impl Vm {
             false
         });
         done.sort_unstable_by_key(|(id, _)| match self.scheduler.tasks[id].wait {
-            Some(Wait::Host(ticket) | Wait::Timer(_, _, ticket)) => ticket,
+            Some(Wait::Host(ticket) | Wait::Timer(_, ticket)) => ticket,
             _ => unreachable!(),
         });
         for (id, result) in done {
@@ -171,17 +182,9 @@ impl Vm {
         let live = clocks
             .next_live_deadline()
             .map(|d| d.saturating_duration_since(std::time::Instant::now()));
-        let virtual_delay = self
-            .scheduler
-            .tasks
-            .values()
-            .filter_map(|t| match t.wait {
-                Some(Wait::Timer(_, Some((clock, deadline)), _)) => Some(Duration::from_millis(
-                    (deadline - clocks.now_ms(clock).unwrap()) as u64,
-                )),
-                _ => None,
-            })
-            .min();
+        let virtual_delay = clocks
+            .virtual_delay_ms()
+            .map(|ms| Duration::from_millis(ms as u64));
         if virtual_delay.is_some_and(|d| live.is_none_or(|l| d <= l)) {
             for (_, id) in clocks.advance_idle_virtual() {
                 self.scheduler.wake(id, Value::Unit);
@@ -195,11 +198,26 @@ impl Vm {
         std::thread::park_timeout(live.unwrap_or(bound).min(bound));
         true
     }
-    fn env(&mut self, clock: Value, input: Value, output: Value, denied: bool) -> Value {
-        let table = &mut self.scheduler.authorities;
-        let fs = self.heap.alloc(Object::Fs(table.create_fs(denied)));
-        let net = self.heap.alloc(Object::Net(table.create_net(denied)));
-        self.adt(prims::ENV, 0, vec![clock, fs, net, input, output])
+    fn env(
+        &mut self,
+        clock: Value,
+        input: Value,
+        output: Value,
+        denied: bool,
+    ) -> RuntimeResult<Value> {
+        let fs = self
+            .scheduler
+            .authorities
+            .create_fs(denied)
+            .map_err(|e| self.trap(e.to_string()))?;
+        let net = self
+            .scheduler
+            .authorities
+            .create_net(denied)
+            .map_err(|e| self.trap(e.to_string()))?;
+        let fs = self.heap.alloc(Object::Fs(fs));
+        let net = self.heap.alloc(Object::Net(net));
+        Ok(self.adt(prims::ENV, 0, vec![clock, fs, net, input, output]))
     }
     fn flow_result(&mut self, result: Reply) -> Value {
         let value =
@@ -218,17 +236,32 @@ impl Vm {
             WithEnv => {
                 let clocks = &mut self.scheduler.clocks;
                 let clock = if sandbox {
-                    clocks.create_virtual(0).unwrap()
+                    clocks.create_virtual(0)
                 } else {
                     clocks.create_live()
-                };
+                }
+                .map_err(|e| self.trap(e.to_string()))?;
                 let clock = self.heap.alloc(Object::Clock(clock, sandbox));
-                let input = self.heap.alloc(Endpoint::source(None, sandbox));
-                let output = self.heap.alloc(Endpoint::sink(true, sandbox));
-                let env = self.env(clock, input, output, sandbox);
+                let source = self
+                    .scheduler
+                    .authorities
+                    .create_live_stdin(sandbox)
+                    .map_err(|e| self.trap(e.to_string()))?;
+                let sink = self
+                    .scheduler
+                    .authorities
+                    .create_live_stdout(sandbox)
+                    .map_err(|e| self.trap(e.to_string()))?;
+                let input = self
+                    .heap
+                    .alloc(Object::Source(Endpoint::new(source.0, !sandbox, 0)));
+                let output = self
+                    .heap
+                    .alloc(Object::Sink(Endpoint::new(sink.0, true, 0)));
+                let env = self.env(clock, input, output, sandbox)?;
                 return Ok(Action::Call(args[0], env));
             }
-            MockEnv => self.env(args[0], args[1], args[2], true),
+            MockEnv => self.env(args[0], args[1], args[2], true)?,
             MockClock => {
                 let start = self.int_value(&args[0])?;
                 let clock = self
@@ -239,18 +272,19 @@ impl Vm {
                 self.heap.alloc(Object::Clock(clock, true))
             }
             ClockNowMs | ClockSleepMs => {
-                let Object::Clock(clock, virtual_time) = *self.object(args[0])?.1 else {
+                let Object::Clock(clock, _) = *self.object(args[0])?.1 else {
                     return Err(self.trap("expected Clock"));
                 };
-                let now = self
-                    .scheduler
-                    .clocks
-                    .now_ms(clock)
-                    .map_err(|e| self.trap(e.to_string()))?;
                 if op == ClockNowMs {
+                    let now = self
+                        .scheduler
+                        .clocks
+                        .now_ms(clock)
+                        .map_err(|e| self.trap(e.to_string()))?;
                     return Ok(Action::Return(Value::Int(now)));
                 }
                 let delay = self.int_value(&args[1])?;
+                let order = self.ticket()?;
                 return match self
                     .scheduler
                     .clocks
@@ -258,25 +292,36 @@ impl Vm {
                     .map_err(|e| self.trap(e.to_string()))?
                 {
                     SleepOutcome::Yield => Ok(Action::Yield),
-                    SleepOutcome::Parked(ticket) => Ok(Action::Park(Wait::Timer(
-                        ticket,
-                        virtual_time.then(|| (clock, now + delay)),
-                        self.scheduler.ticket(),
-                    ))),
+                    SleepOutcome::Parked(ticket) => Ok(Action::Park(Wait::Timer(ticket, order))),
                 };
             }
             MockSource => {
                 let data = self.bytes_view(&args[0])?.contents().to_vec();
-                self.heap.alloc(Endpoint::source(Some(data), true))
+                let size = data.len();
+                let id = self
+                    .scheduler
+                    .authorities
+                    .create_mock_source(data)
+                    .map_err(|e| self.trap(e.to_string()))?;
+                self.heap
+                    .alloc(Object::Source(Endpoint::new(id.0, false, size)))
             }
-            MockSink => self.heap.alloc(Endpoint::sink(false, true)),
+            MockSink => {
+                let id = self
+                    .scheduler
+                    .authorities
+                    .create_mock_sink()
+                    .map_err(|e| self.trap(e.to_string()))?;
+                self.heap.alloc(Object::Sink(Endpoint::new(id.0, false, 0)))
+            }
             MockContents => {
                 let Object::Sink(sink) = self.object(args[0])?.1 else {
                     return Err(self.trap("expected Sink"));
                 };
-                let bytes = sink
-                    .table
-                    .mock_contents(SinkId(0))
+                let bytes = self
+                    .scheduler
+                    .authorities
+                    .mock_contents(SinkId(sink.id))
                     .map_err(|e| self.trap(e.to_string()))?;
                 self.heap.alloc(Object::bytes(bytes))
             }
@@ -307,21 +352,22 @@ impl Vm {
                     } else {
                         StreamOp::Write(data)
                     };
+                    let ticket = self.ticket()?;
                     self.scheduler
                         .host
                         .submit(id, request, self.host_io.capture_in_vm_buffer());
-                    return Ok(Action::Park(Wait::Host(self.scheduler.ticket())));
+                    return Ok(Action::Park(Wait::Host(ticket)));
                 }
+                let table = &mut self.scheduler.authorities;
                 let result = self
                     .heap
                     .update_handle(handle, |object| match (op, object) {
-                        (FlowRead, Object::Source(e)) => e
-                            .table
-                            .read(SourceId(0), limit, &*self.host_io)
+                        (FlowRead, Object::Source(e)) => table
+                            .read(SourceId(e.id), limit, &*self.host_io)
                             .map(|r| r.map(Some)),
                         (FlowWrite, Object::Sink(e)) => {
-                            let result = e.table.write(
-                                SinkId(0),
+                            let result = table.write(
+                                SinkId(e.id),
                                 &data,
                                 &*self.host_io,
                                 &mut self.stdout,
@@ -333,11 +379,11 @@ impl Vm {
                         }
                         (FlowCloseSource, Object::Source(e)) => {
                             e.closed = true;
-                            e.table.close_source(SourceId(0)).map(|r| r.map(|_| None))
+                            table.close_source(SourceId(e.id)).map(|r| r.map(|_| None))
                         }
                         (FlowClose, Object::Sink(e)) => {
                             e.closed = true;
-                            e.table.close_sink(SinkId(0)).map(|r| r.map(|_| None))
+                            table.close_sink(SinkId(e.id)).map(|r| r.map(|_| None))
                         }
                         _ => unreachable!(),
                     })

@@ -1,4 +1,5 @@
 //! Flow endpoints and filesystem/network authority tokens.
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 
 use super::host_io::HostIo;
@@ -13,6 +14,7 @@ pub struct FsId(pub u32);
 pub struct NetId(pub u32);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FlowTrap {
+    IdExhausted,
     NonPositiveReadLimit,
     ExpectedMockSink,
     InvalidSource,
@@ -21,6 +23,7 @@ pub enum FlowTrap {
 impl std::fmt::Display for FlowTrap {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
+            Self::IdExhausted => "flow IDs exhausted",
             Self::NonPositiveReadLimit => "nonpositive read limit",
             Self::ExpectedMockSink => "expected mock sink",
             Self::InvalidSource => "invalid source handle",
@@ -52,59 +55,81 @@ struct Sink {
 }
 #[derive(Clone, Debug, Default)]
 pub struct FlowTable {
-    sources: Vec<Source>,
-    sinks: Vec<Sink>,
-    filesystems: Vec<bool>,
-    networks: Vec<bool>,
+    next_id: u32,
+    sources: BTreeMap<SourceId, Source>,
+    sinks: BTreeMap<SinkId, Sink>,
+    filesystems: BTreeMap<FsId, bool>,
+    networks: BTreeMap<NetId, bool>,
 }
 impl FlowTable {
-    fn add_source(&mut self, kind: SourceKind) -> SourceId {
-        let id = SourceId(u32::try_from(self.sources.len()).expect("source IDs exhausted"));
-        self.sources.push(Source {
-            kind,
-            closed: false,
-        });
-        id
+    pub(super) fn count(&self) -> usize {
+        self.sources.len() + self.sinks.len() + self.filesystems.len() + self.networks.len()
     }
-    fn add_sink(&mut self, kind: SinkKind) -> SinkId {
-        let id = SinkId(u32::try_from(self.sinks.len()).expect("sink IDs exhausted"));
-        self.sinks.push(Sink {
-            kind,
-            closed: false,
-        });
-        id
+    // All four kinds share one monotone ID space.
+    pub(super) fn sweep_unreachable(&mut self, live: &BTreeSet<u32>) {
+        self.sources.retain(|id, _| live.contains(&id.0));
+        self.sinks.retain(|id, _| live.contains(&id.0));
+        self.filesystems.retain(|id, _| live.contains(&id.0));
+        self.networks.retain(|id, _| live.contains(&id.0));
     }
-    pub fn create_mock_source(&mut self, bytes: Vec<u8>) -> SourceId {
+    fn allocate_id(&mut self) -> Result<u32, FlowTrap> {
+        let id = self.next_id;
+        self.next_id = id.checked_add(1).ok_or(FlowTrap::IdExhausted)?;
+        Ok(id)
+    }
+    fn add_source(&mut self, kind: SourceKind) -> Result<SourceId, FlowTrap> {
+        let id = SourceId(self.allocate_id()?);
+        self.sources.insert(
+            id,
+            Source {
+                kind,
+                closed: false,
+            },
+        );
+        Ok(id)
+    }
+    fn add_sink(&mut self, kind: SinkKind) -> Result<SinkId, FlowTrap> {
+        let id = SinkId(self.allocate_id()?);
+        self.sinks.insert(
+            id,
+            Sink {
+                kind,
+                closed: false,
+            },
+        );
+        Ok(id)
+    }
+    pub fn create_mock_source(&mut self, bytes: Vec<u8>) -> Result<SourceId, FlowTrap> {
         self.add_source(SourceKind::Finite { bytes, position: 0 })
     }
-    pub fn create_mock_sink(&mut self) -> SinkId {
+    pub fn create_mock_sink(&mut self) -> Result<SinkId, FlowTrap> {
         self.add_sink(SinkKind::Mock(Vec::new()))
     }
-    pub fn create_live_stdin(&mut self, sandbox: bool) -> SourceId {
+    pub fn create_live_stdin(&mut self, sandbox: bool) -> Result<SourceId, FlowTrap> {
         if sandbox {
             self.create_mock_source(Vec::new())
         } else {
             self.add_source(SourceKind::Stdin)
         }
     }
-    pub fn create_live_stdout(&mut self, _sandbox: bool) -> SinkId {
+    pub fn create_live_stdout(&mut self, _sandbox: bool) -> Result<SinkId, FlowTrap> {
         self.add_sink(SinkKind::Stdout)
     }
-    pub fn create_fs(&mut self, sandbox: bool) -> FsId {
-        let id = FsId(u32::try_from(self.filesystems.len()).expect("fs IDs exhausted"));
-        self.filesystems.push(sandbox);
-        id
+    pub fn create_fs(&mut self, sandbox: bool) -> Result<FsId, FlowTrap> {
+        let id = FsId(self.allocate_id()?);
+        self.filesystems.insert(id, sandbox);
+        Ok(id)
     }
-    pub fn create_net(&mut self, sandbox: bool) -> NetId {
-        let id = NetId(u32::try_from(self.networks.len()).expect("net IDs exhausted"));
-        self.networks.push(sandbox);
-        id
+    pub fn create_net(&mut self, sandbox: bool) -> Result<NetId, FlowTrap> {
+        let id = NetId(self.allocate_id()?);
+        self.networks.insert(id, sandbox);
+        Ok(id)
     }
     pub fn is_fs_denied(&self, id: FsId) -> bool {
-        self.filesystems.get(id.0 as usize).copied().unwrap_or(true)
+        self.filesystems.get(&id).copied().unwrap_or(true)
     }
     pub fn is_net_denied(&self, id: NetId) -> bool {
-        self.networks.get(id.0 as usize).copied().unwrap_or(true)
+        self.networks.get(&id).copied().unwrap_or(true)
     }
     pub fn read(
         &mut self,
@@ -115,10 +140,7 @@ impl FlowTable {
         if limit <= 0 {
             return Err(FlowTrap::NonPositiveReadLimit);
         }
-        let source = self
-            .sources
-            .get_mut(id.0 as usize)
-            .ok_or(FlowTrap::InvalidSource)?;
+        let source = self.sources.get_mut(&id).ok_or(FlowTrap::InvalidSource)?;
         if source.closed {
             return Ok(Err("flow closed".into()));
         }
@@ -155,10 +177,7 @@ impl FlowTable {
         host_io: &dyn HostIo,
         vm_stdout: &mut String,
     ) -> Result<Result<(), String>, FlowTrap> {
-        let sink = self
-            .sinks
-            .get_mut(id.0 as usize)
-            .ok_or(FlowTrap::InvalidSink)?;
+        let sink = self.sinks.get_mut(&id).ok_or(FlowTrap::InvalidSink)?;
         if sink.closed {
             return Ok(Err("flow closed".into()));
         }
@@ -177,25 +196,17 @@ impl FlowTable {
     }
     pub fn close_source(&mut self, id: SourceId) -> Result<Result<(), String>, FlowTrap> {
         self.sources
-            .get_mut(id.0 as usize)
+            .get_mut(&id)
             .ok_or(FlowTrap::InvalidSource)?
             .closed = true;
         Ok(Ok(()))
     }
     pub fn close_sink(&mut self, id: SinkId) -> Result<Result<(), String>, FlowTrap> {
-        self.sinks
-            .get_mut(id.0 as usize)
-            .ok_or(FlowTrap::InvalidSink)?
-            .closed = true;
+        self.sinks.get_mut(&id).ok_or(FlowTrap::InvalidSink)?.closed = true;
         Ok(Ok(()))
     }
     pub fn mock_contents(&self, id: SinkId) -> Result<Vec<u8>, FlowTrap> {
-        match &self
-            .sinks
-            .get(id.0 as usize)
-            .ok_or(FlowTrap::InvalidSink)?
-            .kind
-        {
+        match &self.sinks.get(&id).ok_or(FlowTrap::InvalidSink)?.kind {
             SinkKind::Mock(bytes) => Ok(bytes.clone()),
             SinkKind::Stdout => Err(FlowTrap::ExpectedMockSink),
         }
@@ -208,10 +219,22 @@ mod tests {
     use crate::vm::host_io::{LiveHostIo, SandboxHostIo};
 
     #[test]
+    fn swept_ids_never_grant_new_authority() {
+        let mut flows = FlowTable::default();
+        let old = flows.create_fs(false).unwrap();
+        flows.sweep_unreachable(&BTreeSet::new());
+        let new = flows.create_fs(false).unwrap();
+        assert!(flows.is_fs_denied(old));
+        assert!(!flows.is_fs_denied(new));
+        flows.next_id = u32::MAX;
+        assert_eq!(flows.create_mock_sink(), Err(FlowTrap::IdExhausted));
+    }
+
+    #[test]
     fn mock_io_and_close() {
         let mut flows = FlowTable::default();
-        let src = flows.create_mock_source(b"abc".to_vec());
-        let sink = flows.create_mock_sink();
+        let src = flows.create_mock_source(b"abc".to_vec()).unwrap();
+        let sink = flows.create_mock_sink().unwrap();
         let mut stdout = String::new();
         assert_eq!(
             flows.read(src, 0, &SandboxHostIo),
@@ -243,9 +266,9 @@ mod tests {
     #[test]
     fn environment_capabilities() {
         let mut flows = FlowTable::default();
-        let stdin = flows.create_live_stdin(true);
-        let live_stdin = flows.create_live_stdin(false);
-        let stdout = flows.create_live_stdout(true);
+        let stdin = flows.create_live_stdin(true).unwrap();
+        let live_stdin = flows.create_live_stdin(false).unwrap();
+        let stdout = flows.create_live_stdout(true).unwrap();
         let mut output = String::new();
         assert_eq!(flows.read(stdin, 2, &SandboxHostIo), Ok(Ok(vec![])));
         assert_eq!(
@@ -260,8 +283,8 @@ mod tests {
         );
         assert_eq!(output, "abc");
         assert_eq!(flows.mock_contents(stdout), Err(FlowTrap::ExpectedMockSink));
-        let fs = flows.create_fs(true);
-        let net = flows.create_net(false);
+        let fs = flows.create_fs(true).unwrap();
+        let net = flows.create_net(false).unwrap();
         assert!(flows.is_fs_denied(fs));
         assert!(!flows.is_net_denied(net));
         assert!(flows.is_net_denied(NetId(99)));

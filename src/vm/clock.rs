@@ -44,31 +44,38 @@ struct Timer {
 }
 #[derive(Clone, Debug, Default)]
 pub struct ClockTable {
-    clocks: Vec<Clock>,
+    clocks: BTreeMap<ClockId, Clock>,
+    next_id: u32,
     timers: BTreeMap<TimerTicket, Timer>,
+    live_queue: BTreeSet<(Instant, TimerTicket)>,
+    virtual_by_clock: BTreeMap<ClockId, BTreeSet<(i64, TimerTicket)>>,
     next_ticket: u64,
 }
 impl ClockTable {
-    fn insert_clock(&mut self, clock: Clock) -> ClockId {
-        let id = ClockId(u32::try_from(self.clocks.len()).expect("clock IDs exhausted"));
-        self.clocks.push(clock);
-        id
+    pub(super) fn count(&self) -> usize {
+        self.clocks.len()
     }
-    pub fn create_live(&mut self) -> ClockId {
+    pub(super) fn sweep_unreachable(&mut self, mut live: BTreeSet<ClockId>) {
+        live.extend(self.timers.values().map(|timer| timer.clock));
+        self.clocks.retain(|id, _| live.contains(id));
+    }
+    fn insert_clock(&mut self, clock: Clock) -> Result<ClockId, ClockError> {
+        let id = ClockId(self.next_id);
+        self.next_id = self.next_id.checked_add(1).ok_or(ClockError::Overflow)?;
+        self.clocks.insert(id, clock);
+        Ok(id)
+    }
+    pub fn create_live(&mut self) -> Result<ClockId, ClockError> {
         self.insert_clock(Clock::Live(Instant::now()))
     }
     pub fn create_virtual(&mut self, start_ms: i64) -> Result<ClockId, ClockError> {
         if start_ms < 0 {
             return Err(ClockError::NegativeStart);
         }
-        Ok(self.insert_clock(Clock::Virtual(start_ms)))
+        self.insert_clock(Clock::Virtual(start_ms))
     }
     pub fn now_ms(&self, id: ClockId) -> Result<i64, ClockError> {
-        match self
-            .clocks
-            .get(id.0 as usize)
-            .ok_or(ClockError::InvalidClock)?
-        {
+        match self.clocks.get(&id).ok_or(ClockError::InvalidClock)? {
             Clock::Live(origin) => {
                 i64::try_from(origin.elapsed().as_millis()).map_err(|_| ClockError::Overflow)
             }
@@ -91,7 +98,7 @@ impl ClockTable {
         if delay_ms == 0 {
             return Ok(SleepOutcome::Yield);
         }
-        let live_deadline = match self.clocks[id.0 as usize] {
+        let live_deadline = match self.clocks[&id] {
             Clock::Live(origin) => Some(
                 origin
                     .checked_add(Duration::from_millis(deadline as u64))
@@ -105,6 +112,14 @@ impl ClockTable {
             .ok_or(ClockError::Overflow)?;
         let ticket = TimerTicket(self.next_ticket);
         self.next_ticket = next;
+        if let Some(at) = live_deadline {
+            self.live_queue.insert((at, ticket));
+        } else {
+            self.virtual_by_clock
+                .entry(id)
+                .or_default()
+                .insert((deadline, ticket));
+        }
         self.timers.insert(
             ticket,
             Timer {
@@ -117,64 +132,116 @@ impl ClockTable {
         Ok(SleepOutcome::Parked(ticket))
     }
     pub fn cancel_ticket(&mut self, ticket: TimerTicket) -> bool {
-        self.timers.remove(&ticket).is_some()
+        let Some(timer) = self.timers.remove(&ticket) else {
+            return false;
+        };
+        if let Some(at) = timer.live_deadline {
+            self.live_queue.remove(&(at, ticket));
+        } else {
+            let queue = self.virtual_by_clock.get_mut(&timer.clock).unwrap();
+            queue.remove(&(timer.deadline, ticket));
+            if queue.is_empty() {
+                self.virtual_by_clock.remove(&timer.clock);
+            }
+        }
+        true
     }
     pub fn has_pending_timers(&self) -> bool {
         !self.timers.is_empty()
     }
     pub fn poll_ready(&mut self) -> Vec<(TimerTicket, u32)> {
-        let now = Instant::now();
-        let ready: Vec<_> = self
-            .timers
-            .iter()
-            .filter_map(|(&ticket, timer)| {
-                let due = match self.clocks[timer.clock.0 as usize] {
-                    Clock::Live(_) => timer.live_deadline.is_some_and(|deadline| now >= deadline),
-                    Clock::Virtual(current) => current >= timer.deadline,
-                };
-                due.then_some((ticket, timer.fiber))
-            })
-            .collect();
-        for (ticket, _) in &ready {
-            self.timers.remove(ticket);
-        }
+        // Virtual time changes only in advance_idle_virtual, which drains
+        // due tickets immediately. Runnable turns need no virtual scan.
+        let mut ready = Vec::new();
+        self.drain_live(&mut ready);
+        ready.sort_unstable_by_key(|entry| entry.0);
         ready
+    }
+    fn drain_live(&mut self, ready: &mut Vec<(TimerTicket, u32)>) {
+        let now = Instant::now();
+        while let Some(&(at, ticket)) = self.live_queue.first() {
+            if at > now {
+                break;
+            }
+            self.live_queue.pop_first();
+            ready.push((ticket, self.timers.remove(&ticket).unwrap().fiber));
+        }
+    }
+    pub(super) fn virtual_delay_ms(&self) -> Option<i64> {
+        self.virtual_by_clock
+            .iter()
+            .map(|(id, queue)| {
+                let Clock::Virtual(now) = self.clocks[id] else {
+                    unreachable!()
+                };
+                queue.first().unwrap().0 - now
+            })
+            .min()
     }
     /// Advance every virtual clock with pending timers by the same minimum
     /// remaining delay, even when their absolute clock origins differ.
     pub fn advance_idle_virtual(&mut self) -> Vec<(TimerTicket, u32)> {
-        let mut active = BTreeSet::new();
-        let mut delta = None::<i64>;
-        for timer in self.timers.values() {
-            if let Clock::Virtual(now) = self.clocks[timer.clock.0 as usize] {
-                active.insert(timer.clock);
-                let remaining = timer.deadline.saturating_sub(now);
-                delta = Some(delta.map_or(remaining, |d| d.min(remaining)));
-            }
-        }
-        if let Some(delta) = delta {
-            for id in active {
-                if let Clock::Virtual(now) = &mut self.clocks[id.0 as usize] {
-                    // A clock may be nearer i64::MAX than another clock's
-                    // minimum delay. Saturation is safe: all its deadlines
-                    // are representable and therefore ready at that point.
-                    *now = now.checked_add(delta).unwrap_or(i64::MAX);
+        let Some(delta) = self.virtual_delay_ms() else {
+            return self.poll_ready();
+        };
+        let mut ready = Vec::new();
+        self.virtual_by_clock.retain(|id, queue| {
+            let Some(Clock::Virtual(now)) = self.clocks.get_mut(id) else {
+                unreachable!()
+            };
+            // The minimum delta cannot pass any clock's representable deadline.
+            *now += delta;
+            while let Some(&(at, ticket)) = queue.first() {
+                if at > *now {
+                    break;
                 }
+                queue.pop_first();
+                ready.push((ticket, self.timers.remove(&ticket).unwrap().fiber));
             }
-        }
-        self.poll_ready()
+            !queue.is_empty()
+        });
+        self.drain_live(&mut ready);
+        ready.sort_unstable_by_key(|entry| entry.0);
+        ready
     }
     pub fn next_live_deadline(&self) -> Option<Instant> {
-        self.timers
-            .values()
-            .filter_map(|timer| timer.live_deadline)
-            .min()
+        self.live_queue.first().map(|&(at, _)| at)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_timers_pin_clocks_until_cancelled_or_fired() {
+        let mut table = ClockTable::default();
+        let live = table.create_live().unwrap();
+        let mock = table.create_virtual(7).unwrap();
+        let SleepOutcome::Parked(first) = table.schedule_sleep(live, 60000, 1).unwrap() else {
+            panic!()
+        };
+        let SleepOutcome::Parked(second) = table.schedule_sleep(live, 120000, 2).unwrap() else {
+            panic!()
+        };
+        let SleepOutcome::Parked(third) = table.schedule_sleep(mock, 3, 3).unwrap() else {
+            panic!()
+        };
+        table.sweep_unreachable(BTreeSet::new());
+        assert_eq!(table.count(), 2);
+        assert!(table.poll_ready().is_empty());
+        let deadline = table.next_live_deadline().unwrap();
+        assert!(table.cancel_ticket(first));
+        assert!(table.next_live_deadline().unwrap() > deadline);
+        assert!(table.cancel_ticket(second));
+        assert_eq!(table.next_live_deadline(), None);
+        assert_eq!(table.advance_idle_virtual(), vec![(third, 3)]);
+        table.sweep_unreachable(BTreeSet::new());
+        assert_eq!(table.count(), 0);
+        assert!(table.create_live().unwrap() > mock);
+        table.next_id = u32::MAX;
+        assert_eq!(table.create_live(), Err(ClockError::Overflow));
+    }
 
     #[test]
     fn virtual_validation_and_cancellation() {

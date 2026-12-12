@@ -17,36 +17,41 @@ pub(super) struct Scope {
     cancelling: bool,
     failure: Option<Trap>,
     pub(super) value: Option<Value>,
-    pub(super) hooks: Vec<Value>,
+    pub(super) hooks: Vec<(TaskId, Value)>,
 }
 impl Scheduler {
     pub(super) fn scope(&mut self, id: ScopeId) -> &mut Scope {
         self.scopes.get_mut(&id).unwrap()
     }
-    pub(super) fn open(&mut self, caller: Option<TaskId>) -> ScopeId {
-        let id = self.next_scope;
-        self.next_scope = id.checked_add(1).expect("switch IDs exhausted");
-        self.scopes.insert(
+}
+impl Vm {
+    pub(super) fn open_scope(&mut self, caller: Option<TaskId>) -> RuntimeResult<ScopeId> {
+        let id = self.scheduler.next_scope;
+        self.scheduler.next_scope = id
+            .checked_add(1)
+            .ok_or_else(|| self.trap("switch IDs exhausted"))?;
+        self.scheduler.scopes.insert(
             id,
             Scope {
                 caller,
                 ..Default::default()
             },
         );
-        id
+        Ok(id)
     }
-}
-impl Vm {
-    fn start_task(&mut self, scope: ScopeId, role: Role, f: Value, arg: Value) -> TaskId {
-        self.scheduler.spawn(Task::new(
-            scope,
-            role,
-            Registers {
-                span: self.span,
-                start: Some((f, arg)),
-                ..Default::default()
-            },
-        ))
+    fn start_task(&mut self, id: TaskId, scope: ScopeId, role: Role, f: Value, arg: Value) {
+        self.scheduler.tasks.insert(
+            id,
+            Task::new(
+                scope,
+                role,
+                Registers {
+                    span: self.span,
+                    start: Some((f, arg)),
+                    ..Default::default()
+                },
+            ),
+        );
     }
     pub(super) fn switch_op(
         &mut self,
@@ -57,9 +62,10 @@ impl Vm {
         use PrimId::*;
         match op {
             WithSwitch => {
-                let scope = self.scheduler.open(Some(id));
+                let body = self.reserve_task()?;
+                let scope = self.open_scope(Some(id))?;
                 let handle = self.heap.alloc(Object::Switch(scope));
-                let body = self.start_task(scope, Role::Body, args[0], handle);
+                self.start_task(body, scope, Role::Body, args[0], handle);
                 self.scheduler.scope(scope).normal.insert(body);
                 Ok(Action::Park(Wait::Scope(scope)))
             }
@@ -72,17 +78,17 @@ impl Vm {
                     Some(s) if s.cancelling => return Err(self.trap("switch is cancelling")),
                     _ => {}
                 }
+                // Reserve release IDs up front so exhaustion cannot interrupt cleanup.
+                let child = self.reserve_task()?;
                 if op == SwitchOnRelease {
-                    self.scheduler.scope(scope).hooks.push(args[1]);
+                    self.scheduler.scope(scope).hooks.push((child, args[1]));
                     return Ok(Action::Return(Value::Unit));
                 }
-                let value = self
-                    .heap
-                    .alloc(Object::Fiber(self.scheduler.next_task, None));
+                let value = self.heap.alloc(Object::Fiber(child, None));
                 let Value::Heap(handle) = value else {
                     unreachable!()
                 };
-                let child = self.start_task(scope, Role::Fork(handle), args[1], Value::Unit);
+                self.start_task(child, scope, Role::Fork(handle), args[1], Value::Unit);
                 let owner = self.scheduler.scope(scope);
                 if op == FiberFork {
                     owner.normal.insert(child);
@@ -217,9 +223,9 @@ impl Vm {
         }
         let owner = self.scheduler.scope(scope);
         owner.cancelling = true;
-        if let Some(hook) = owner.hooks.pop() {
+        if let Some((release, hook)) = owner.hooks.pop() {
             // Not in either child set: cancellation cannot target a release.
-            let release = self.start_task(scope, Role::Release, hook, Value::Unit);
+            self.start_task(release, scope, Role::Release, hook, Value::Unit);
             self.scheduler.ready.push_back(release);
             return None;
         }

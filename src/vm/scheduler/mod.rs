@@ -5,7 +5,7 @@ mod channel;
 mod switch;
 
 use super::{
-    clock::{ClockId, ClockTable, TimerTicket},
+    clock::{ClockTable, TimerTicket},
     flow::FlowTable,
     heap::{GcId, Object, Value},
     prims::{self, PrimId},
@@ -67,7 +67,7 @@ enum Wait {
         select: bool,
         ticket: u64,
     },
-    Timer(TimerTicket, Option<(ClockId, i64)>, u64),
+    Timer(TimerTicket, u64),
     Host(u64),
 }
 #[derive(Clone)]
@@ -109,11 +109,6 @@ pub(super) struct Scheduler {
     last_trap: Option<Trap>,
 }
 impl Scheduler {
-    fn ticket(&mut self) -> u64 {
-        let ticket = self.next_ticket;
-        self.next_ticket = ticket.checked_add(1).expect("ticket IDs exhausted");
-        ticket
-    }
     pub(super) fn roots(&self) -> Vec<Value> {
         let mut out = Vec::new();
         for task in self.tasks.values() {
@@ -129,7 +124,7 @@ impl Scheduler {
             }
         }
         for scope in self.scopes.values() {
-            out.extend(&scope.hooks);
+            out.extend(scope.hooks.iter().map(|&(_, hook)| hook));
             out.extend(scope.value);
         }
         out
@@ -143,12 +138,6 @@ impl Scheduler {
         task.regs.stack.push(value);
         self.ready.push_back(id);
     }
-    fn spawn(&mut self, task: Task) -> TaskId {
-        let id = self.next_task;
-        self.next_task = id.checked_add(1).expect("fiber IDs exhausted");
-        self.tasks.insert(id, task);
-        id
-    }
 }
 
 enum Action {
@@ -159,6 +148,20 @@ enum Action {
 }
 
 impl Vm {
+    fn ticket(&mut self) -> RuntimeResult<u64> {
+        let ticket = self.scheduler.next_ticket;
+        self.scheduler.next_ticket = ticket
+            .checked_add(1)
+            .ok_or_else(|| self.trap("ticket IDs exhausted"))?;
+        Ok(ticket)
+    }
+    fn reserve_task(&mut self) -> RuntimeResult<TaskId> {
+        let id = self.scheduler.next_task;
+        self.scheduler.next_task = id
+            .checked_add(1)
+            .ok_or_else(|| self.trap("fiber IDs exhausted"))?;
+        Ok(id)
+    }
     /// Original diagnostic before conversion to a language FiberError.
     pub fn last_fiber_trap(&self) -> Option<&Trap> {
         self.scheduler.last_trap.as_ref()
@@ -220,10 +223,11 @@ impl Vm {
     }
     pub(super) fn schedule(&mut self) -> RuntimeResult<Value> {
         self.scheduler.last_trap = None;
-        let root = self.scheduler.open(None);
-        let body = self
-            .scheduler
-            .spawn(Task::new(root, Role::Body, Registers::default()));
+        let body = self.reserve_task()?;
+        let root = self.open_scope(None)?;
+        self.scheduler
+            .tasks
+            .insert(body, Task::new(root, Role::Body, Registers::default()));
         self.scheduler.scope(root).normal.insert(body);
         self.swap_task(body);
         self.scheduler.ready.push_back(body);

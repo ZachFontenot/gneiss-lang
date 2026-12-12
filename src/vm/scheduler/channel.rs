@@ -187,7 +187,7 @@ impl Vm {
         if try_op {
             return Ok(Action::Return(self.option(None)));
         }
-        let ticket = self.scheduler.ticket();
+        let ticket = self.ticket()?;
         for (index, &case) in cases.iter().enumerate() {
             self.channel(case.channel, |c| c.queue(case).insert((ticket, index, id)));
         }

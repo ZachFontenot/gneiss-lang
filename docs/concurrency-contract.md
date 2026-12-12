@@ -97,6 +97,13 @@ allocation across element types. Keep handles abstract and non-serializable.
   lowest ready index wins ties. If none ready, register one ticket across
   cases; a winning match removes all alternatives atomically, never pairing
   a ticket with itself.
+* GC retains capability state only for surviving handles and clocks with
+  pending timers. Dropping a mock environment frees its unreferenced endpoints;
+  a sleeping fiber still wakes even after dropping its last clock handle.
+  IDs are monotone; exhaustion traps rather than aliasing an earlier handle.
+  Timer queues are ordered by deadline per virtual clock and globally for
+  live time. Cancellation removes the queued deadline; simultaneous wakes
+  follow ticket order.
 * `with-env` passes the host's explicit capability record. Fs/Net are
   authority tokens reserved for future operations. Read at most the positive
   limit, empty Bytes only on EOF; write all bytes in order. Close either

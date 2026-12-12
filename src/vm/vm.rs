@@ -371,6 +371,7 @@ impl Vm {
             .copied()
             .chain(self.frames.iter().flat_map(Frame::roots));
         let freed = self.heap.collect(roots.chain(self.scheduler.roots()));
+        self.sweep_capabilities();
         self.gc_threshold = self.heap.live().saturating_mul(2).max(MIN_GC_OBJECTS);
         self.gc_byte_threshold = self.heap.live_bytes().saturating_mul(2).max(MIN_GC_BYTES);
         freed

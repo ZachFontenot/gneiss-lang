@@ -5,9 +5,24 @@ use gneiss::{
     resolve,
     span::Span,
     types::infer,
-    vm::{compile, heap::Value, vm::Vm},
+    vm::{
+        compile,
+        heap::Value,
+        host_io::{HostError, HostIo, SandboxHostIo},
+        vm::Vm,
+    },
 };
-use std::{collections::BTreeMap, path::PathBuf, rc::Rc};
+use std::{
+    cell::RefCell,
+    collections::BTreeMap,
+    path::PathBuf,
+    rc::Rc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc,
+    },
+    time::{Duration, Instant},
+};
 
 fn vm(source: &str) -> Vm {
     let core = infer::infer(&resolve::resolve_source(source).unwrap()).unwrap();
@@ -16,6 +31,130 @@ fn vm(source: &str) -> Vm {
 
 fn session(source: &str) -> LiveSession {
     LiveSession::from_sources(BTreeMap::from([("app".into(), source.into())])).unwrap()
+}
+
+// Keep the trace outside the transactional VM so rollback cannot hide cleanup.
+struct SleepTrace {
+    ready: mpsc::Sender<()>,
+    output: RefCell<String>,
+}
+impl HostIo for SleepTrace {
+    fn write_stdout(&self, text: &str) -> Result<(), String> {
+        self.output.borrow_mut().push_str(text);
+        if text == "ready" {
+            self.ready.send(()).unwrap();
+        }
+        Ok(())
+    }
+    fn write_stderr(&self, s: &str) -> Result<(), String> {
+        SandboxHostIo.write_stderr(s)
+    }
+    fn read_file(&self, p: &str) -> Result<String, HostError> {
+        SandboxHostIo.read_file(p)
+    }
+    fn write_file(&self, p: &str, s: &str) -> Result<(), HostError> {
+        SandboxHostIo.write_file(p, s)
+    }
+    fn read_bytes(&self, p: &str) -> Result<Vec<u8>, HostError> {
+        SandboxHostIo.read_bytes(p)
+    }
+    fn write_bytes(&self, p: &str, b: &[u8]) -> Result<(), HostError> {
+        SandboxHostIo.write_bytes(p, b)
+    }
+    fn is_file(&self, p: &str) -> Result<bool, HostError> {
+        SandboxHostIo.is_file(p)
+    }
+    fn read_line(&self) -> Result<Option<String>, String> {
+        SandboxHostIo.read_line()
+    }
+}
+
+#[test]
+fn ctrl_c_interrupts_live_clock_sleep_promptly() {
+    let mut live = session("(module app)");
+    live.eval(None, "(fn [n] (+ n 40))", Some("saved")).unwrap();
+    let (ready, rx) = mpsc::channel();
+    let host = Rc::new(SleepTrace {
+        ready,
+        output: RefCell::default(),
+    });
+    live.vm.set_host_io(host.clone());
+    let cancel = Arc::new(AtomicBool::new(false));
+    live.vm.cancel = Some(cancel.clone());
+    let interrupt = std::thread::spawn(move || {
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        let fired = Instant::now();
+        cancel.store(true, Ordering::Release);
+        fired
+    });
+    let expr = r#"(with-env (fn [env] (with-switch (fn [s]
+        (switch-on-release s (fn [_] (io-print "released")))
+        (io-print "ready")
+        (clock-sleep-ms (env-clock env) 5000)))))"#;
+    let trap = live.eval(None, expr, None).unwrap_err();
+    let elapsed = interrupt.join().unwrap().elapsed();
+    assert!(elapsed < Duration::from_millis(500), "{elapsed:?}");
+    assert_eq!(trap.message, "execution interrupted");
+    let call = "(clock-sleep-ms (env-clock env) 5000)";
+    let start = expr.find(call).unwrap();
+    assert_eq!(trap.span, Span::new(1, start, start + call.len()));
+    assert_eq!(&*host.output.borrow(), "readyreleased");
+    live.vm.cancel = None;
+    live.gc_revisions();
+    assert_eq!(
+        live.eval(None, "(saved 2)", None).unwrap().value,
+        Value::Int(42)
+    );
+}
+
+#[test]
+fn native_frame_vec_map_yield_and_gc_stress() {
+    let mut machine = vm(r#"(module app)
+      (define (churn n)
+        (if (int= n 0) ()
+          (let [_ (int->str n)] (churn (- n 1)))))
+      (define (main _)
+        (match (with-switch (fn [s]
+          (let [h (fiber-fork s (fn [_]
+                    (vec-map (fn [x] (fiber-yield ())
+                      (let [_ (int->str x)] (+ x 1)))
+                      (vec-from-fn 512 (fn [i] i)))))
+                _ (fiber-fork s (fn [_] (churn 20000)))]
+            (fiber-await h))))
+          [(Ok (Ok xs))
+            (vec-fold (fn [_ n] (io-println (int->str n))) () xs) 1]
+          [_ 0]))"#);
+    assert_eq!(machine.run(&DefId("app.main".into()), &[]).unwrap(), 1);
+    assert!(machine.heap.collections > 1);
+    assert_eq!(
+        machine.stdout,
+        (1..=512).map(|n| format!("{n}\n")).collect::<String>()
+    );
+}
+
+#[test]
+fn capability_tables_reclaim_unreachable_handles_on_gc() {
+    let mut live = session(
+        r#"(module app)
+      (define (make-env n)
+        (mock-env (mock-clock n) (mock-source (bytes-from-str "x")) (mock-sink ())))
+      (define (churn n)
+        (if (int= n 0) 0
+          (let [_ (make-env n) _ (with-env (fn [_] ()))] (churn (- n 1)))))"#,
+    );
+    live.eval(None, "(make-env 42)", Some("saved")).unwrap();
+    for _ in 0..3 {
+        live.eval(None, "(churn 300)", None).unwrap();
+        live.gc_revisions();
+        assert_eq!(live.vm.capability_count(), 5);
+    }
+    let check = r#"(match (flow-read (env-stdin saved) 1)
+      [(Ok data) (let [_ (flow-write (env-stdout saved) data)]
+        (if (bytes-eq (mock-contents (env-stdout saved)) (bytes-from-str "x"))
+          (clock-now-ms (env-clock saved)) 0))]
+      [_ 0])"#;
+    assert_eq!(live.eval(None, check, None).unwrap().value, Value::Int(42));
 }
 
 #[test]

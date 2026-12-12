@@ -248,6 +248,56 @@ fn cc_n1_to_n6_origin_spans() {
 }
 
 #[test]
+fn middle_switch_trap_isolates_outer_and_cancels_inner() {
+    assert_eq!(
+        run(r#"
+      (match (with-switch (fn [outer]
+        (let [handles (chan-make 1)
+              middle (with-switch (fn [mid]
+                (switch-on-release mid (fn [_] (io-print "A")))
+                (switch-on-release mid (fn [_] (io-print "B")))
+                (ignore (fiber-fork mid (fn [_]
+                  (with-switch (fn [inner]
+                    (switch-on-release inner (fn [_] (io-print "1")))
+                    (switch-on-release inner (fn [_] (io-print "2")))
+                    (let [[block : Chan Int] (chan-make 0)
+                          h (fiber-fork inner (fn [_] (chan-recv block)))]
+                      (ignore (chan-send handles h))
+                      (fiber-await h)))))))
+                (fiber-yield ())
+                (panic "middle")))]
+          (match (Pair middle (chan-try-recv handles))
+            [(Pair (Err (Trapped "middle")) (Some (Ok h)))
+              (match (fiber-await h)
+                [(Err Cancelled) (io-print "outer") 1] [_ 0])]
+            [_ 0]))))
+        [(Ok 1) 1] [_ 0])"#),
+        "21BAouter"
+    );
+}
+
+#[test]
+fn five_cpu_bound_fibers_share_slices_fairly() {
+    let mut vm = compile_source(
+        r#"(module cc)
+      (define (spin n) (if (int= n 0) () (spin (- n 1))))
+      (define (work label)
+        (io-print label) (spin 115) (io-print label) (spin 115) (io-print label))
+      (define (main _)
+        (match (with-switch (fn [s]
+          (let [_ (fiber-fork s (fn [_] (work "a")))
+                _ (fiber-fork s (fn [_] (work "b")))
+                _ (fiber-fork s (fn [_] (work "c")))
+                _ (fiber-fork s (fn [_] (work "d")))
+                _ (fiber-fork s (fn [_] (work "e")))] ())))
+          [(Ok ()) 1] [_ 0]))"#,
+    );
+    vm.fuel = Some(50_000);
+    assert_eq!(vm.run(&DefId("cc.main".into()), &[]).unwrap(), 1);
+    assert_eq!(vm.stdout, "abcdeabcdeabcde");
+}
+
+#[test]
 fn nested_traps_are_data_and_outer_survives() {
     assert_eq!(run(r#"
       (match (with-switch (fn [outer]
