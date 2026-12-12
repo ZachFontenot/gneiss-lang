@@ -1265,7 +1265,7 @@ pub(crate) fn compile_live_verified(
         .iter()
         .map(|(span, captures)| {
             store.alloc(CodeChunk {
-                code: std::rc::Rc::new(Code::default()),
+                code: std::sync::Arc::new(Code::default()),
                 meta: CodeMeta {
                     revision,
                     def_id: def_id.clone(),
@@ -1420,7 +1420,7 @@ mod live_capture_tests {
     #[test]
     fn retained_partial_dispatches_its_named_recursion_in_the_call_generation() {
         use crate::vm::{heap::Value, vm::Vm};
-        use std::rc::Rc;
+        use std::sync::Arc;
         let old =
             "(module pinned) (define (loop n acc) (if (int= n 0) acc (loop (- n 1) (+ acc 2))))";
         // Same curried signature, but the new first stage has observable work.
@@ -1451,10 +1451,10 @@ mod live_capture_tests {
             store.clone()
         };
         let first = publish(old, 1, &mut generation);
-        let mut vm = Vm::new_live(first.clone(), Rc::new(generation.clone()));
+        let mut vm = Vm::new_live(first.clone(), Arc::new(generation.clone()));
         vm.install_live(
             first,
-            Rc::new(generation.clone()),
+            Arc::new(generation.clone()),
             BTreeSet::from([id.clone()]),
         );
         vm.initialize_def(&id).unwrap();
@@ -1463,7 +1463,7 @@ mod live_capture_tests {
         assert_eq!(vm.call(partial, Value::Int(10)).unwrap(), Value::Int(14));
         vm.set_live_roots(vec![partial]);
         let second = publish(new, 2, &mut generation);
-        vm.install_live(second, Rc::new(generation), BTreeSet::from([id.clone()]));
+        vm.install_live(second, Arc::new(generation), BTreeSet::from([id.clone()]));
         vm.clear_global(global);
         vm.initialize_def(&id).unwrap();
         // The old body first supplies (1, 12) to the newly installed loop.
@@ -1531,7 +1531,7 @@ mod live_capture_tests {
         )
         .unwrap();
         generation.code[0] = entry.0 as usize;
-        let mut vm = crate::vm::vm::Vm::new_live(store, std::rc::Rc::new(generation));
+        let mut vm = crate::vm::vm::Vm::new_live(store, std::sync::Arc::new(generation));
         vm.initialize_def(&def.id).unwrap();
         let crate::vm::heap::Value::Heap(id) = vm.global(&def.id).unwrap() else {
             panic!("expected closure")

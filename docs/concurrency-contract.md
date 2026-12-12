@@ -133,18 +133,27 @@ allocation across element types. Keep handles abstract and non-serializable.
   wait payloads, select cases, pending host completions, globals and live
   roots before sweeping the handle-indexed slab; follow object edges to
   closure. Retain terminal entries while referenced. Done is never resumed.
-* 2c: N OS workers, local ready queues and stealing of transferable work,
-  isolated slabs. Never send a raw GcId, Rc, or suspended local stack.
-  Pin local Switch capabilities and work capturing one; remote fork/control
-  uses owner-routed IDs, never copies the local object. Route Fiber, Chan,
-  Flow and capability operations by stable owner/ID with owner-serialized
-  commits and single-winner tickets. Transfer immutable graphs with a
-  forwarding table (reserve before traversing cycles), remap every edge;
-  share only immutable `Arc<[u8]>` backing with unchanged interval, `Arc<CodeStore>`
-  snapshots and `Arc<GenTable>` metadata free of local handles. Root messages
+* 2c: N symmetric peer OS workers, local ready queues and stealing of
+  transferable work, isolated slabs. Never send a raw GcId, Rc, or suspended
+  local stack. Each worker owns the Switch, Fiber and Chan objects it creates
+  (worker 0 owns the root evaluation and HostIo). Pin local Switch capabilities
+  and work capturing one; remote fork/control uses owner-routed IDs, never
+  copies the local object. Route Fiber, Chan, Flow and capability operations by
+  stable owner/ID with owner-serialized commits and atomic single-winner ticket
+  claims (including cross-owner select). Transfer immutable graphs with a
+  forwarding table (reserve before traversing cycles), remap every edge; keep
+  `PersistentMap` on local `Rc` and copy map subtrees through the forwarding
+  table; share only immutable `Arc<[u8]>` backing with unchanged interval,
+  `Arc<CodeStore>` / `Arc<Program>` snapshots and `Arc<GenTable>` metadata free
+  of local handles. Workers materialize zero-capture top-level functions
+  directly from shared code metadata and lazily copy heap-valued module globals
+  from worker 0 on first read, caching them per generation. Root messages
   through acknowledgement and track remote handle leases. Fall back to owner
-  execution/proxy routing for nontransferable work. Keep deterministic tests
-  on one worker; no new surface API.
+  execution/proxy routing for nontransferable work. Spin up worker threads
+  lazily on the first transferable fork; CLI `run` / `run-core` default to
+  available parallelism, tests and live `repl` / `serve` default to 1 worker,
+  and `--workers <N|auto>` overrides the worker count without adding surface
+  language API.
 
 ## Acceptance matrix (implementation gates)
 

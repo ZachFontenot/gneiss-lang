@@ -72,8 +72,9 @@ const MIN_GC_BYTES: usize = 2 * 1024 * 1024;
 pub struct Vm {
     pub code_store: CodeStore,
     live_mode: bool,
+    lazy_function_materialization: bool,
     live_roots: Vec<Value>,
-    evaluation_generation: Rc<GenTable>,
+    evaluation_generation: Arc<GenTable>,
     pub heap: Heap,
     pub stack: Vec<Value>,
     pub locals: Vec<Value>,
@@ -81,8 +82,8 @@ pub struct Vm {
     pub(super) scheduler: super::scheduler::Scheduler,
     pub(super) request: Option<(PrimId, Vec<Value>)>,
     pub(super) partial_steps: u64,
-    pub generation: Rc<GenTable>,
-    program: Rc<Program>,
+    pub generation: Arc<GenTable>,
+    program: Arc<Program>,
     globals: Vec<Option<Value>>,
     functions: Vec<bool>,
     function_entries: std::collections::BTreeMap<usize, Value>,
@@ -107,13 +108,15 @@ impl Vm {
             .iter()
             .map(|id| program.functions.contains(id))
             .collect();
+        let generation = Arc::new(program.generation.clone());
         Self {
             code_store: CodeStore::default(),
             live_mode: false,
+            lazy_function_materialization: false,
             live_roots: vec![],
-            evaluation_generation: Rc::new(program.generation.clone()),
-            generation: Rc::new(program.generation.clone()),
-            program: Rc::new(program),
+            evaluation_generation: Arc::clone(&generation),
+            generation,
+            program: Arc::new(program),
             heap: Heap::default(),
             stack: vec![],
             locals: vec![],
@@ -141,7 +144,7 @@ impl Vm {
         self.host_io = host_io;
     }
     /// Empty live VM; staged publication clones this state, including the heap.
-    pub fn new_live(store: CodeStore, generation: Rc<GenTable>) -> Self {
+    pub fn new_live(store: CodeStore, generation: Arc<GenTable>) -> Self {
         let mut vm = Self::new(Program {
             code: vec![],
             generation: (*generation).clone(),
@@ -150,14 +153,78 @@ impl Vm {
         });
         vm.code_store = store;
         vm.live_mode = true;
+        vm.evaluation_generation = Arc::clone(&generation);
         vm.generation = generation;
         vm
+    }
+    /// Immutable, thread-safe snapshot of the pinned code image and generation
+    /// table for worker threads. Contains zero local `GcId` heap handles.
+    pub fn worker_metadata(&self) -> WorkerMetadata {
+        let code = if self.live_mode {
+            CodeImage::Live(self.code_store.snapshot())
+        } else {
+            CodeImage::Batch(Arc::clone(&self.program))
+        };
+        WorkerMetadata {
+            code,
+            generation: Arc::clone(&self.evaluation_generation),
+            functions: Arc::from(self.functions.as_slice()),
+        }
+    }
+    /// Construct a fresh isolated worker VM from shareable immutable metadata.
+    /// Zero-capture top-level functions materialize on demand from shared code;
+    /// heap-valued module globals remain `None` until populated lazily.
+    pub fn from_worker_metadata(metadata: WorkerMetadata) -> Self {
+        let len = metadata.generation.names.len();
+        let (code_store, live_mode, program) = match metadata.code {
+            CodeImage::Batch(program) => (CodeStore::default(), false, program),
+            CodeImage::Live(store) => (
+                (*store).clone(),
+                true,
+                Arc::new(Program {
+                    code: vec![],
+                    generation: (*metadata.generation).clone(),
+                    initializers: vec![],
+                    functions: Default::default(),
+                }),
+            ),
+        };
+        Self {
+            code_store,
+            live_mode,
+            lazy_function_materialization: true,
+            live_roots: vec![],
+            evaluation_generation: Arc::clone(&metadata.generation),
+            generation: metadata.generation,
+            program,
+            heap: Heap::default(),
+            stack: vec![],
+            locals: vec![],
+            frames: vec![],
+            scheduler: Default::default(),
+            request: None,
+            partial_steps: 0,
+            globals: vec![None; len],
+            functions: metadata.functions.to_vec(),
+            function_entries: Default::default(),
+            stdout: String::new(),
+            stderr: String::new(),
+            host_io: Rc::new(LiveHostIo),
+            fuel: None,
+            cancel: None,
+            steps: 0,
+            max_frames: 0,
+            max_stack: 0,
+            gc_threshold: MIN_GC_OBJECTS,
+            gc_byte_threshold: MIN_GC_BYTES,
+            span: Span::default(),
+        }
     }
     /// Installation is legal only at an evaluation boundary.
     pub fn install_live(
         &mut self,
         store: CodeStore,
-        generation: Rc<GenTable>,
+        generation: Arc<GenTable>,
         functions: std::collections::BTreeSet<DefId>,
     ) {
         assert!(self.frames.is_empty(), "publication during evaluation");
@@ -183,6 +250,7 @@ impl Vm {
             .retain(|code, _| retained.contains(code));
         self.code_store = store;
         self.live_mode = true;
+        self.evaluation_generation = Arc::clone(&generation);
         self.generation = generation;
     }
     pub fn set_global(&mut self, id: GlobalId, value: Value) {
@@ -235,12 +303,15 @@ impl Vm {
     pub fn set_live_roots(&mut self, roots: Vec<Value>) {
         self.live_roots = roots;
     }
-    fn frame_layout(&self, code: usize) -> (usize, bool) {
-        let chunk = if self.live_mode {
-            &*self.code_store.get(CodeId(code as u32)).code
+    fn code_chunk(&self, code: usize) -> &Code {
+        if self.live_mode {
+            &self.code_store.get(CodeId(code as u32)).code
         } else {
             &self.program.code[code]
-        };
+        }
+    }
+    fn frame_layout(&self, code: usize) -> (usize, bool) {
+        let chunk = self.code_chunk(code);
         // A retained partial can enter an old revision in a new evaluation.
         // Decide once on entry whether a named call would reach this body.
         let direct_self = chunk.loop_entry.as_ref().is_none_or(|entry| {
@@ -307,7 +378,7 @@ impl Vm {
         }
     }
     pub fn call(&mut self, func: Value, arg: Value) -> RuntimeResult<Value> {
-        self.evaluation_generation = Rc::clone(&self.generation);
+        self.evaluation_generation = Arc::clone(&self.generation);
         self.stack.clear();
         self.frames.clear();
         self.locals.clear();
@@ -328,7 +399,7 @@ impl Vm {
         }
     }
     fn eval_code(&mut self, code: usize) -> RuntimeResult<Value> {
-        self.evaluation_generation = Rc::clone(&self.generation);
+        self.evaluation_generation = Arc::clone(&self.generation);
         self.stack.clear();
         self.frames.clear();
         self.locals.clear();
@@ -392,8 +463,8 @@ impl Vm {
     }
 
     pub(super) fn run_slice(&mut self, remaining: &mut u64) -> RuntimeResult<Option<Value>> {
-        let program = Rc::clone(&self.program);
-        let mut live_code: Option<(usize, Rc<Code>)> = None;
+        let program = Arc::clone(&self.program);
+        let mut live_code: Option<(usize, Arc<Code>)> = None;
         // A poll can fall between the Closure and Return steps of an
         // elided partial application. Finish charging them before the next
         // argument, at the same application span as the curried path.
@@ -448,7 +519,7 @@ impl Vm {
                         if live_code.as_ref().is_none_or(|(id, _)| *id != code_idx) {
                             live_code = Some((
                                 code_idx,
-                                Rc::clone(&self.code_store.get(CodeId(code_idx as u32)).code),
+                                Arc::clone(&self.code_store.get(CodeId(code_idx as u32)).code),
                             ));
                         }
                         &*live_code.as_ref().unwrap().1
@@ -962,9 +1033,24 @@ impl Vm {
     ) -> RuntimeResult<()> {
         while let Value::Global(id) = func {
             func = if self.functions[id.0 as usize] {
-                self.function_entries
-                    .get(&self.evaluation_generation.code[id.0 as usize])
-                    .copied()
+                let init = self.evaluation_generation.code[id.0 as usize];
+                if let Some(&entry) = self.function_entries.get(&init) {
+                    Some(entry)
+                } else if self.lazy_function_materialization {
+                    self.code_chunk(init)
+                        .zero_capture_closure()
+                        .map(|(code, multi)| {
+                            let closure = self.heap.alloc(Object::Closure {
+                                code,
+                                multi,
+                                env: vec![],
+                            });
+                            self.function_entries.insert(init, closure);
+                            closure
+                        })
+                } else {
+                    None
+                }
             } else {
                 self.globals[id.0 as usize]
             }
@@ -1182,7 +1268,7 @@ mod tests {
                 assert!(vm.locals.is_empty());
                 vm.install_live(
                     CodeStore::default(),
-                    Rc::new(GenTable::default()),
+                    Arc::new(GenTable::default()),
                     Default::default(),
                 );
             }
@@ -1672,7 +1758,7 @@ mod tests {
         let add_id = generation.definitions[&add];
         let sub_id = generation.definitions[&sub];
         generation.code[add_id.0 as usize] = generation.code[sub_id.0 as usize];
-        vm.generation = Rc::new(generation);
+        vm.generation = Arc::new(generation);
         let updated = vm.call(named, Value::Int(10)).unwrap();
         assert_eq!(vm.call(updated, Value::Int(3)).unwrap(), Value::Int(7));
         assert_eq!(vm.call(partial, Value::Int(3)).unwrap(), Value::Int(13));

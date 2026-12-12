@@ -11,7 +11,7 @@ use crate::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
-    rc::Rc,
+    sync::Arc,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -79,7 +79,7 @@ pub struct TypeMetadata {
 #[derive(Clone, Debug)]
 pub struct Generation {
     pub id: GenId,
-    pub table: Rc<GenTable>,
+    pub table: Arc<GenTable>,
     pub modules: BTreeMap<String, LoadedModule>,
     pub types: BTreeMap<TypeId, CoreTypeDecl>,
     pub type_metadata: BTreeMap<TypeId, TypeMetadata>,

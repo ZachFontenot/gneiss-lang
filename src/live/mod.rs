@@ -40,6 +40,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     rc::Rc,
+    sync::Arc,
 };
 pub use store::*;
 
@@ -135,7 +136,7 @@ impl LiveSession {
         sources: BTreeMap<String, String>,
         frontend: Rc<dyn Frontend>,
     ) -> Result<Self> {
-        let table = Rc::new(GenTable::default());
+        let table = Arc::new(GenTable::default());
         let mut session = Self {
             active_gen: Rc::new(Generation {
                 id: GenId(0),
@@ -577,7 +578,7 @@ impl LiveSession {
             .filter(|d| matches!(d.body, CoreExpr::Lam { .. }))
             .map(|d| d.id.clone())
             .collect();
-        let table = Rc::new(table);
+        let table = Arc::new(table);
         let mut vm = self.vm.clone();
         vm.install_live(store, table.clone(), functions);
         vm.set_live_roots(self.retained_values());
@@ -734,7 +735,7 @@ impl LiveSession {
             .filter(|d| matches!(d.body, CoreExpr::Lam { .. }))
             .map(|d| d.id.clone())
             .collect();
-        let table = Rc::new(table);
+        let table = Arc::new(table);
         let mut vm = self.vm.clone();
         vm.install_live(store, table.clone(), functions);
         vm.set_live_roots(self.retained_values());

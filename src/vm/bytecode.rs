@@ -3,7 +3,7 @@ use crate::{
     span::Span,
     vm::{heap::GlobalId, prims::PrimId},
 };
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 /// A saturated primitive keeps the source location and tail-return behavior of CallPrim.
 #[derive(Clone, Copy, Debug)]
 pub struct InlineSite {
@@ -130,6 +130,25 @@ pub struct Code {
     pub instructions: Vec<Instruction>,
     pub loop_entry: Option<Box<LoopEntry>>,
 }
+impl Code {
+    /// Returns `(entry_code, multi_entry)` when this initializer chunk
+    /// unconditionally builds a zero-capture closure with no heap reads or
+    /// effects, allowing workers to materialize it directly from shared code.
+    pub fn zero_capture_closure(&self) -> Option<(usize, Option<(u16, usize)>)> {
+        match self.instructions.as_slice() {
+            [Instruction::Closure {
+                code,
+                multi,
+                captures,
+            }, Instruction::Return]
+                if captures.is_empty() =>
+            {
+                Some((*code, *multi))
+            }
+            _ => None,
+        }
+    }
+}
 /// A named loop can jump in place while this initializer supplies its global.
 #[derive(Clone, Debug)]
 pub struct LoopEntry {
@@ -173,16 +192,19 @@ pub struct CodeMeta {
 }
 #[derive(Clone, Debug)]
 pub struct CodeChunk {
-    pub code: std::rc::Rc<Code>,
+    pub code: Arc<Code>,
     pub meta: CodeMeta,
 }
 #[derive(Clone, Debug, Default)]
 pub struct CodeStore {
-    slots: Vec<Option<CodeChunk>>,
+    slots: Vec<Option<Arc<CodeChunk>>>,
     free: Vec<u32>,
+    version: u64,
 }
 impl CodeStore {
     pub fn alloc(&mut self, chunk: CodeChunk) -> CodeId {
+        self.version = self.version.wrapping_add(1);
+        let chunk = Arc::new(chunk);
         if let Some(id) = self.free.pop() {
             self.slots[id as usize] = Some(chunk);
             CodeId(id)
@@ -193,7 +215,7 @@ impl CodeStore {
         }
     }
     pub fn get_opt(&self, id: CodeId) -> Option<&CodeChunk> {
-        self.slots.get(id.0 as usize)?.as_ref()
+        self.slots.get(id.0 as usize)?.as_deref()
     }
     pub fn live_ids(&self) -> Vec<CodeId> {
         self.slots
@@ -204,25 +226,95 @@ impl CodeStore {
     }
     pub fn get(&self, id: CodeId) -> &CodeChunk {
         self.slots[id.0 as usize]
-            .as_ref()
+            .as_deref()
             .expect("live code handle")
     }
     pub fn free(&mut self, id: CodeId) -> Option<CodeChunk> {
         let chunk = self.slots.get_mut(id.0 as usize)?.take()?;
         self.free.push(id.0);
-        Some(chunk)
+        self.version = self.version.wrapping_add(1);
+        Some(Arc::unwrap_or_clone(chunk))
     }
     pub(crate) fn replace_code(&mut self, id: CodeId, code: Code) {
-        self.slots[id.0 as usize]
+        let slot = self.slots[id.0 as usize]
             .as_mut()
-            .expect("live code handle")
-            .code = std::rc::Rc::new(code);
+            .expect("live code handle");
+        Arc::make_mut(slot).code = Arc::new(code);
+        self.version = self.version.wrapping_add(1);
     }
     pub fn live(&self) -> usize {
         self.slots.len() - self.free.len()
     }
     pub fn contains(&self, id: CodeId) -> bool {
         self.slots.get(id.0 as usize).is_some_and(Option::is_some)
+    }
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+    /// Immutable snapshot shareable across worker threads without copying bytecode.
+    pub fn snapshot(&self) -> Arc<CodeStore> {
+        Arc::new(self.clone())
+    }
+}
+
+/// Shareable, immutable code image free of worker-local heap handles.
+#[derive(Clone, Debug)]
+pub enum CodeImage {
+    Batch(Arc<Program>),
+    Live(Arc<CodeStore>),
+}
+impl CodeImage {
+    pub fn code(&self, index: usize) -> Option<&Code> {
+        match self {
+            Self::Batch(program) => program.code.get(index),
+            Self::Live(store) => store.get_opt(CodeId(index as u32)).map(|c| &*c.code),
+        }
+    }
+    pub fn arc_code(&self, index: usize) -> Option<Arc<Code>> {
+        match self {
+            Self::Batch(program) => program.code.get(index).cloned().map(Arc::new),
+            Self::Live(store) => store
+                .get_opt(CodeId(index as u32))
+                .map(|c| Arc::clone(&c.code)),
+        }
+    }
+    pub fn revision(&self, index: usize) -> Option<RevisionId> {
+        match self {
+            Self::Batch(_) => None,
+            Self::Live(store) => store.get_opt(CodeId(index as u32)).map(|c| c.meta.revision),
+        }
+    }
+    pub fn is_live(&self) -> bool {
+        matches!(self, Self::Live(_))
+    }
+}
+
+/// Immutable, thread-safe execution metadata shared across M:N workers for one
+/// evaluation generation. Contains zero worker-local `GcId` handles.
+#[derive(Clone, Debug)]
+pub struct WorkerMetadata {
+    pub code: CodeImage,
+    pub generation: Arc<GenTable>,
+    pub functions: Arc<[bool]>,
+}
+impl WorkerMetadata {
+    pub fn is_live(&self) -> bool {
+        self.code.is_live()
+    }
+    pub fn global_code(&self, global: GlobalId) -> Option<usize> {
+        self.generation.code.get(global.0 as usize).copied()
+    }
+    pub fn global_name(&self, global: GlobalId) -> Option<&DefId> {
+        self.generation.names.get(global.0 as usize)
+    }
+    /// Returns `(entry_code, multi_entry)` if `global` is a top-level function
+    /// whose pinned initializer unconditionally creates a zero-capture closure.
+    pub fn zero_capture_function(&self, global: GlobalId) -> Option<(usize, Option<(u16, usize)>)> {
+        if self.functions.get(global.0 as usize) != Some(&true) {
+            return None;
+        }
+        let init = self.global_code(global)?;
+        self.code.code(init)?.zero_capture_closure()
     }
 }
 
@@ -233,7 +325,7 @@ mod live_store_tests {
     fn reclaiming_a_chunk_reuses_only_its_slot() {
         let mut store = CodeStore::default();
         let chunk = || CodeChunk {
-            code: std::rc::Rc::new(Code::default()),
+            code: Arc::new(Code::default()),
             meta: CodeMeta {
                 revision: RevisionId(7),
                 def_id: None,

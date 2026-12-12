@@ -566,7 +566,7 @@ fn cancellation_token_stops_running_tail_recursion() {
     assert!(vm.locals.is_empty());
     vm.install_live(
         Default::default(),
-        std::rc::Rc::new(Default::default()),
+        std::sync::Arc::new(Default::default()),
         Default::default(),
     );
 }
