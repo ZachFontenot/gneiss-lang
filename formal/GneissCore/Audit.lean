@@ -1,6 +1,7 @@
 import GneissCore.ModuleExamples
 import GneissCore.Concurrency
 import GneissCore.ConcurrencyExamples
+import GneissCore.Perceus
 import GneissCore.BytesView
 import GneissCore.HeapSpec
 import GneissCore.SoundnessExamples
@@ -516,3 +517,16 @@ import GneissCore.OperationalExamples
 #print axioms GneissCore.Concurrency.Examples.trap_cleanup
 #print axioms GneissCore.Concurrency.Examples.escaped_fork_rejected
 #print axioms GneissCore.Concurrency.Examples.bytes_copy
+
+-- Perceus ownership, reuse, trap landing and lifted recursive groups
+#print axioms GneissCore.Perceus.live_positive
+#print axioms GneissCore.Perceus.reuse_unique_sound
+#print axioms GneissCore.Perceus.borrowCheck_sound
+#print axioms GneissCore.Perceus.storeWF_preserved
+#print axioms GneissCore.Perceus.rc_erasure_equivalence
+#print axioms GneissCore.Perceus.eval_no_leaks
+#print axioms GneissCore.Perceus.letRec_acyclic
+#print axioms GneissCore.Perceus.letRec_preserves_semantics
+#print axioms GneissCore.Perceus.example_unique_reuse
+#print axioms GneissCore.Perceus.example_trap_no_leak
+#print axioms GneissCore.Perceus.example_shared_immortal_not_reused

@@ -12,4 +12,5 @@ import GneissCore.ModulesElaborate
 import GneissCore.ModuleExamples
 import GneissCore.Concurrency
 import GneissCore.ConcurrencyExamples
+import GneissCore.Perceus
 import GneissCore.Audit
