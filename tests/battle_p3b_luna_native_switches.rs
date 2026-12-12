@@ -148,19 +148,28 @@ fn simultaneous_sibling_traps_keep_first_and_run_trapping_hooks() {
 fn cancel_nested_scope_and_blocked_awaiter_without_cancelling_target() {
     let src = source(
         r#"(match (with-switch (fn [outer]
-          (let [victim (fiber-fork outer (fn [_]
+          (let [victim_ready (chan-make 0)
+                victim (fiber-fork outer (fn [_]
                     (with-switch (fn [inner]
                       (switch-on-release inner (fn [_] (io-print "nested-hook")))
                       (let [child (fiber-fork inner (fn [_] (ignore (chan-recv (chan-make 0))) 1))]
-                        (fiber-yield ())
+                        (ignore (chan-send victim_ready ()))
                         (fiber-await child))))))
-                target (fiber-fork outer (fn [_] (fiber-yield ()) (io-print "target-finished") 17))
-                waiter (fiber-fork outer (fn [_] (fiber-await target)))]
-            (fiber-yield ())
+                target_gate (chan-make 0)
+                target (fiber-fork outer (fn [_] (ignore (chan-recv target_gate)) (io-print "target-finished") 17))
+                waiter_ready (chan-make 0)
+                waiter (fiber-fork outer (fn [_]
+                  (ignore (chan-send waiter_ready ()))
+                  (fiber-await target)))]
+            (ignore (chan-recv victim_ready))
             (fiber-cancel victim)
+            (ignore (chan-recv waiter_ready))
+            (fiber-yield ())
             (fiber-cancel waiter)
-            (match (Pair (fiber-await victim) (Pair (fiber-await waiter) (fiber-await target)))
-              [(Pair (Err Cancelled) (Pair (Err Cancelled) (Ok 17))) 42]
+            (match (Pair (fiber-await victim) (fiber-await waiter))
+              [(Pair (Err Cancelled) (Err Cancelled))
+                (ignore (chan-send target_gate ()))
+                (match (fiber-await target) [(Ok 17) 42] [_ 0])]
               [_ 0]))))
           [(Ok 42) 42] [_ 0])"#,
     );
