@@ -140,8 +140,7 @@ fn execute() -> Result<i64, String> {
         }
     }
     match target.as_deref() {
-        None | Some("native") => (),
-        Some("js") => return Err("JS backend is not yet implemented".into()),
+        None | Some("native" | "js") => (),
         Some(value) => return Err(format!("unknown target {value:?}; expected native or js")),
     }
     let sysroot = project::discover_sysroot(sysroot_path.as_deref())?;
@@ -178,15 +177,27 @@ fn execute() -> Result<i64, String> {
     let render = |error: Diagnostic| render_diagnostic(&error, &sources);
     verify::verify(&core).map_err(render)?;
     if command == "build" {
-        use gneiss::backend::{cranelift, link, lower, perceus};
+        use gneiss::backend::{cranelift, js, link, lower, perceus};
+        let javascript = target.as_deref() == Some("js");
         let output = match output {
             Some(path) => PathBuf::from(path),
-            None => PathBuf::from(file.file_stem().ok_or("missing entry file")?),
+            None => {
+                let mut stem = file.file_stem().ok_or("missing entry file")?.to_owned();
+                if javascript {
+                    stem.push(".mjs");
+                }
+                PathBuf::from(stem)
+            }
         };
         let lir = lower::lower_program(&core).map_err(render)?;
+        let main = DefId(format!("{entry}.main"));
+        if javascript {
+            let module = js::emit(&lir, &main, &sources).map_err(render)?;
+            write_module(&output, &module).map_err(|e| format!("{}: {e}", output.display()))?;
+            return Ok(0);
+        }
         let program = perceus::perceus_pass(&lir).map_err(render)?;
-        let object = cranelift::emit(&program, &DefId(format!("{entry}.main")), &sources)
-            .map_err(|e| e.to_string())?;
+        let object = cranelift::emit(&program, &main, &sources).map_err(|e| e.to_string())?;
         link::link(&object, &output).map_err(|e| format!("{}: {e}", output.display()))?;
         return Ok(0);
     }
@@ -205,6 +216,35 @@ fn execute() -> Result<i64, String> {
     vm.run(&DefId(format!("{entry}.main")), &program_args)
         .map_err(|trap| render(Diagnostic::new(trap.span, trap.message).with_title("RUNTIME TRAP")))
 }
+fn write_module(output: &Path, module: &str) -> io::Result<()> {
+    struct Pending<'a>(Option<&'a Path>);
+    impl Drop for Pending<'_> {
+        fn drop(&mut self) {
+            if let Some(path) = &self.0 {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+    let mut nonce = 0;
+    loop {
+        let path = output.with_file_name(format!(".gneiss-{}-{nonce}.tmp", std::process::id()));
+        nonce += 1;
+        if path == output {
+            continue;
+        }
+        let mut file = match fs::File::create_new(&path) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            result => result?,
+        };
+        let mut pending = Pending(Some(&path));
+        file.write_all(module.as_bytes())?;
+        drop(file);
+        fs::rename(&path, output)?;
+        pending.0 = None;
+        return Ok(());
+    }
+}
+
 fn execute_live(mut args: impl Iterator<Item = String>, terminal: bool) -> Result<i64, String> {
     let mut workers = None;
     let mut stdio = false;

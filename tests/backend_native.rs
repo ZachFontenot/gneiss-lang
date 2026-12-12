@@ -390,7 +390,6 @@ fn nb_n6_build_errors() {
             vec!["--target", "wasm"],
             "unknown target \"wasm\"; expected native or js",
         ),
-        (vec!["--target", "js"], "JS backend is not yet implemented"),
         (
             vec!["--target", "native", "--target", "native"],
             "duplicate --target option",

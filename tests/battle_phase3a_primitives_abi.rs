@@ -246,7 +246,6 @@ fn build_errors_preserve_output() {
     assert_eq!(fs::read(&out).unwrap(), b"previous binary");
     for (args, reason) in [
         (vec!["--target", "wasm"], "unknown target"),
-        (vec!["--target", "js"], "JS backend is not yet implemented"),
         (
             vec!["--target", "native", "--target", "native"],
             "duplicate --target option",
