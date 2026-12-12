@@ -2,7 +2,7 @@
 //! ownership *before* testing for failure. Its landing pad owns exactly the
 //! surviving caller roots, including loans but never the missing result.
 //! Return and Join yield one owner. Dynamic application owns both the PAP
-//! and arguments; its adapter must pin borrowed slots through either exit.
+//! and arguments; PAP targets consume every slot, including SharedEnv.
 //! Tagged operations skip immediates and immortal cells at runtime (even
 //! `Int` may box). SharedEnv retains/releases use the untagged handle ABI.
 #![forbid(unsafe_code)]
@@ -57,7 +57,7 @@ pub struct PerceusFn {
 pub enum PerceusOp {
     /// All results are owned. Alias moves; ProjectEnv and LoadGlobal retain.
     Lir(LirOp),
-    /// Consume the immediately preceding Reset token. A null token means
+    /// Consume a Reset token in the same infallible region. A null token means
     /// allocate fresh; a non-null token supplies storage for all fields.
     Reuse {
         token: LirVar,
@@ -78,7 +78,7 @@ pub enum PerceusExpr {
         body: Box<Self>,
     },
     /// Environment handles are not tagged scalars. A local SharedEnv owns a
-    /// root; a hidden parameter borrows one. PAPs always own their captures.
+    /// root; a hidden parameter may borrow one. PAPs own their captures.
     RetainEnv {
         var: LirVar,
         count: u32,
@@ -235,6 +235,10 @@ struct Facts {
     sources: BTreeMap<LirVar, Vec<LirVar>>,
     escapes: Vars,
     calls: Vec<Call>,
+    pap_targets: BTreeSet<LirFnId>,
+    tail_apply: bool,
+    trap_count: usize,
+    fallible_joins: Vars,
     reuse: BTreeMap<LirVar, LirVar>, // allocation binder -> dead scrutinee
     take: Vars,                      // first field of an arm whose shell is reserved for reset
 }
@@ -259,7 +263,7 @@ impl Facts {
 
     // `live` includes the join continuation. Each arm offers its unclaimed
     // allocation sites to enclosing arms, innermost match first. Reserving a
-    // site adds a use of the shell only at pack time, never an early token.
+    // site allows reset anywhere in the pack's infallible prefix.
     fn scan(
         &mut self,
         e: &LirExpr,
@@ -279,6 +283,10 @@ impl Facts {
                         live.insert(*v);
                     }
                     _ => {
+                        self.trap_count += usize::from(fallible(op).is_some());
+                        if let LirOp::MakePap { func, .. } = op {
+                            self.pap_targets.insert(*func);
+                        }
                         if let LirOp::CallDirect { func, args, .. } = op {
                             self.calls.push(Call {
                                 func: *func,
@@ -305,7 +313,11 @@ impl Facts {
                 self.types.insert(*var, *ty);
                 self.scan(body, dest, live, sites, modes);
                 live.remove(var);
+                let before = self.trap_count;
                 self.scan(value, Some(*var), live, sites, modes);
+                if self.trap_count != before {
+                    self.fallible_joins.insert(*var);
+                }
             }
             Return(v) => {
                 live.insert(*v);
@@ -315,7 +327,10 @@ impl Facts {
                     self.escapes.insert(*v);
                 }
             }
-            TailApply { func, args, .. } => self.uses(apply(*func, args), live),
+            TailApply { func, args, .. } => {
+                self.tail_apply = true;
+                self.uses(apply(*func, args), live);
+            }
             TailCallDirect { func, args, .. } => {
                 live.extend(args);
                 self.calls.push(Call {
@@ -391,6 +406,10 @@ fn infer(p: &LirProgram) -> (Vec<Facts>, Modes) {
         .iter()
         .map(|f| vec![Borrowed; f.params.len()])
         .collect();
+    // Model possible dynamic back edges through one dispatch vertex, so a
+    // direct loan on a mixed tail cycle cannot introduce a cleanup frame.
+    let dispatch = p.functions.len();
+    let mut targets = BTreeSet::new();
     let mut graph = vec![];
     let facts: Vec<_> = p
         .functions
@@ -399,11 +418,23 @@ fn infer(p: &LirProgram) -> (Vec<Facts>, Modes) {
             let mut info = Facts::default();
             info.types.extend(f.params.iter().map(|p| (p.var, p.ty)));
             info.scan(&f.body, None, &mut Vars::new(), &mut Sites::new(), &modes);
-            graph.push(info.calls.iter().map(|call| call.func.0 as usize).collect());
+            targets.extend(info.pap_targets.iter().map(|id| id.0 as usize));
+            graph.push(
+                info.calls
+                    .iter()
+                    .map(|call| call.func.0 as usize)
+                    .chain(info.tail_apply.then_some(dispatch))
+                    .collect(),
+            );
             info
         })
         .collect();
-    for group in crate::resolve::scc(&graph) {
+    for &target in &targets {
+        modes[target].fill(Owned);
+    }
+    graph.push(targets.into_iter().collect());
+    for mut group in crate::resolve::scc(&graph) {
+        group.retain(|&i| i != dispatch);
         let members: BTreeSet<_> = group.iter().copied().collect();
         loop {
             let mut changed = false;
@@ -426,7 +457,6 @@ fn infer(p: &LirProgram) -> (Vec<Facts>, Modes) {
                             && members.contains(&target)
                             && modes[target][slot] == Borrowed
                             && tracked(info.types[&v])
-                            && !p.functions[target].params[slot].is_env
                             && !loans.contains(&v)
                         {
                             modes[target][slot] = Owned;
@@ -467,6 +497,7 @@ struct Insert<'a> {
     modes: &'a Modes,
     borrowed: Vars,
     next: u32,
+    resets: Vec<(LirVar, LirVar, u16)>,
 }
 
 impl Insert<'_> {
@@ -546,48 +577,59 @@ impl Insert<'_> {
             trap_drops.extend(live.iter().copied());
         }
         let body = Box::new(body);
-        let instruction = if let Some(&scrutinee) = self.facts.reuse.get(&var) {
+        let op = if let Some(&scrutinee) = self.facts.reuse.get(&var) {
             let LirOp::MakeAdt { ctor, fields } = op else {
                 unreachable!()
             };
             let token = self.fresh();
-            let op = PerceusOp::Reuse {
+            self.resets.push((token, scrutinee, fields.len() as u16));
+            PerceusOp::Reuse {
                 token,
                 ctor: *ctor,
                 fields: fields.clone(),
-            };
-            let pack = E::Let {
-                var,
-                ty,
-                op,
-                trap_drops,
-                body,
-            };
-            let fresh = live.insert(scrutinee);
-            debug_assert!(fresh && self.owner(scrutinee));
-            E::Reset {
-                token,
-                scrutinee,
-                size_class: fields.len() as u16,
-                body: Box::new(pack),
             }
         } else {
-            E::Let {
-                var,
-                ty,
-                op: PerceusOp::Lir(op.clone()),
-                trap_drops,
-                body,
-            }
+            PerceusOp::Lir(op.clone())
+        };
+        let instruction = E::Let {
+            var,
+            ty,
+            op,
+            trap_drops,
+            body,
         };
         self.transfer(uses, live, instruction)
     }
 
+    // Flush pending resets at arm entry or just after the last trap point.
+    // A join value gets a separate region, leaving any resets pending in
+    // its continuation untouched until we reach their own boundary.
     fn expr(&mut self, e: &LirExpr, live: &mut Vars, result: LirType) -> E {
+        let base = self.resets.len();
+        let mut out = self.region(e, live, result);
+        while self.resets.len() > base {
+            let (token, scrutinee, size_class) = self.resets.pop().unwrap();
+            let fresh = live.insert(scrutinee);
+            debug_assert!(fresh && self.owner(scrutinee));
+            out = E::Reset {
+                token,
+                scrutinee,
+                size_class,
+                body: Box::new(out),
+            };
+        }
+        out
+    }
+
+    fn region(&mut self, e: &LirExpr, live: &mut Vars, result: LirType) -> E {
         use LirExpr::*;
         match e {
             Let { var, ty, op, body } => {
-                let body = self.expr(body, live, result);
+                let body = if fallible(op).is_some() {
+                    self.expr(body, live, result)
+                } else {
+                    self.region(body, live, result)
+                };
                 let body = self.unbind(*var, live, body);
                 self.binding(*var, *ty, op, body, live)
             }
@@ -597,7 +639,11 @@ impl Insert<'_> {
                 value,
                 body,
             } => {
-                let body = self.expr(body, live, result);
+                let body = if self.facts.fallible_joins.contains(var) {
+                    self.expr(body, live, result)
+                } else {
+                    self.region(body, live, result)
+                };
                 let body = Box::new(self.unbind(*var, live, body));
                 let value = Box::new(self.expr(value, live, *ty));
                 E::Join {
@@ -758,6 +804,7 @@ pub fn perceus_pass(p: &LirProgram) -> Result<PerceusProgram> {
                 modes: &modes,
                 borrowed,
                 next: 0,
+                resets: Vec::new(),
             };
             let mut live = Vars::new();
             let mut body = insert.expr(&f.body, &mut live, f.result_ty);
@@ -790,6 +837,7 @@ pub fn perceus_pass(p: &LirProgram) -> Result<PerceusProgram> {
 struct Roots {
     counts: BTreeMap<LirVar, u32>,
     shells: BTreeMap<LirVar, usize>,
+    tokens: BTreeMap<LirVar, u16>,
 }
 
 #[derive(Clone, Default)]
@@ -896,6 +944,10 @@ impl Check<'_> {
                 captured_args,
             } => {
                 self.arity(*func, *total_arity as usize)?;
+                self.require(
+                    self.modes[func.0 as usize].iter().all(|m| *m == Owned),
+                    "borrowed PAP parameter",
+                )?;
                 self.require(captured_args.len() < *total_arity as usize, "invalid PAP")?;
             }
             LirOp::Prim { op, args, .. } => {
@@ -914,6 +966,9 @@ impl Check<'_> {
                 .spans
                 .get(id.0 as usize)
                 .ok_or_else(|| Diagnostic::new(self.span, "invalid operation span"))?;
+            if !f.roots.tokens.is_empty() {
+                return Err(Diagnostic::new(*site, "live reuse token at trap point"));
+            }
             if !f.roots.counts.keys().eq(drops)
                 || f.roots.counts.values().any(|&n| n != 1)
                 || drops.iter().any(|v| self.borrowed.contains(v))
@@ -971,52 +1026,36 @@ impl Check<'_> {
                     self.consume(&mut f, *scrutinee)?;
                     let unique = self.bound.insert(*token);
                     self.require(unique, "duplicate token binder")?;
-                    match body.as_ref() {
-                        E::Let {
-                            var,
-                            ty,
-                            op:
-                                PerceusOp::Reuse {
-                                    token: t,
-                                    ctor,
-                                    fields,
-                                },
-                            trap_drops,
-                            body,
+                    f.roots.tokens.insert(*token, *size_class);
+                    e = body;
+                }
+                E::DropToken { token, body } => {
+                    self.require(f.roots.tokens.remove(token).is_some(), "unpaired token use")?;
+                    e = body;
+                }
+                E::Let {
+                    var,
+                    ty,
+                    op,
+                    trap_drops,
+                    body,
+                } => {
+                    match op {
+                        PerceusOp::Lir(op) => self.operation(&mut f, op, trap_drops)?,
+                        PerceusOp::Reuse {
+                            token,
+                            ctor,
+                            fields,
                         } => {
                             self.require(
-                                t == token
-                                    && fields.len() == usize::from(*size_class)
+                                f.roots.tokens.remove(token).map(usize::from) == Some(fields.len())
                                     && trap_drops.is_empty(),
                                 "invalid reuse token or size",
                             )?;
                             self.ctor(*ctor, fields.len())?;
                             self.transfer(&mut f, owned(fields))?;
-                            self.bind(&mut f, *var, *ty)?;
-                            e = body;
-                        }
-                        E::DropToken { token: t, body } if t == token => e = body,
-                        _ => {
-                            return Err(Diagnostic::new(
-                                self.span,
-                                "token must be consumed immediately",
-                            ))
                         }
                     }
-                }
-                E::DropToken { .. }
-                | E::Let {
-                    op: PerceusOp::Reuse { .. },
-                    ..
-                } => return Err(Diagnostic::new(self.span, "unpaired token use")),
-                E::Let {
-                    var,
-                    ty,
-                    op: PerceusOp::Lir(op),
-                    trap_drops,
-                    body,
-                } => {
-                    self.operation(&mut f, op, trap_drops)?;
                     self.bind(&mut f, *var, *ty)?;
                     e = body;
                 }
@@ -1026,7 +1065,9 @@ impl Check<'_> {
                     value,
                     body,
                 } => {
-                    f.roots = self.expr(f.clone(), value, false)?;
+                    let roots = self.expr(f.clone(), value, false)?;
+                    self.require(roots.tokens == f.roots.tokens, "token escapes join")?;
+                    f.roots = roots;
                     self.require(
                         f.roots.counts.keys().all(|v| f.scope.contains_key(v)),
                         "local escapes join",
@@ -1113,6 +1154,10 @@ impl Check<'_> {
             }
         }
         self.require(
+            !tail || f.roots.tokens.is_empty(),
+            "live reuse token at function exit",
+        )?;
+        self.require(
             !tail || f.roots.counts.is_empty(),
             "live owners at function exit",
         )?;
@@ -1144,8 +1189,7 @@ pub fn verify_perceus(p: &PerceusProgram) -> Result<()> {
         let mut frame = Frame::default();
         for param in &fun.params {
             check.require(
-                param.is_env == matches!(param.ty, LirType::Env(_))
-                    && (!param.is_env || param.mode == Borrowed),
+                param.is_env == matches!(param.ty, LirType::Env(_)),
                 "invalid environment mode",
             )?;
             if param.mode == Borrowed {

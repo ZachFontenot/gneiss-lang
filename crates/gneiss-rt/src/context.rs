@@ -15,8 +15,11 @@ pub struct RtTrap {
 }
 #[derive(Default)]
 pub struct RtCtx {
-    /// Saturation site for a primitive entered via a C adapter.
+    /// Saturation site for a primitive entered via either adapter.
     pub call_span: u32,
+    /// Scratch storage only: the Tail adapter owns the staged references
+    /// and loads them all before allowing another application.
+    pub tail_args: Vec<RtVal>,
     pub spans: &'static [RtSpan],
     pub pending_trap: Option<RtTrap>,
     pub args: Vec<String>,

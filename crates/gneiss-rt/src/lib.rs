@@ -7,7 +7,8 @@
 //! exclusive for the duration of a call. Constructors consume their elements,
 //! projections borrow, reset consumes, reuse consumes a linear reset token.
 //! Apply consumes function and arguments; its C trampoline consumes the values
-//! in the borrowed argument array, even on trap. Never pass a Tail entry.
+//! in the borrowed argument array, even on trap. Tail entries are opaque
+//! to Rust; only generated Tail code can jump to them.
 //! Primitives `(ctx, operands..., span_id)` borrow except map insert/remove
 //! consume the last (map) operand. All non-projection results are owned.
 //! Integer low bits 01 carry a signed 62-bit payload; 11 reserves other
@@ -44,6 +45,7 @@ pub const TAG_VEC: u8 = 7;
 pub const TAG_INT_MAP: u8 = 8;
 pub const TAG_STR_MAP: u8 = 9;
 pub const TAG_STATIC_PAP: u8 = 10;
+pub const TAG_NATIVE_PAP: u8 = 11;
 
 #[repr(C, align(8))]
 pub struct RtInt64 {
@@ -142,8 +144,16 @@ pub struct RtStaticPap {
     pub arity: u16,
 }
 
+/// Generated static PAPs extend the C-only layout with a Tail entry.
+#[repr(C)]
+struct NativePap {
+    base: RtStaticPap,
+    tail: *const (),
+}
+
 struct Pap {
     call: Trampoline,
+    tail: *const (),
     arity: u16,
     args: Vec<RtVal>,
 }
@@ -297,10 +307,15 @@ fn take_pap(f: RtVal) -> Option<Pap> {
     unsafe {
         let p = ptr(f);
         match (*p).tag {
-            TAG_STATIC_PAP => {
+            TAG_STATIC_PAP | TAG_NATIVE_PAP => {
                 let entry = &*p.cast::<RtStaticPap>();
                 Some(Pap {
                     call: entry.call,
+                    tail: if (*p).tag == TAG_NATIVE_PAP {
+                        (*p.cast::<NativePap>()).tail
+                    } else {
+                        ptr::null()
+                    },
                     arity: entry.arity,
                     args: Vec::new(),
                 })
@@ -311,6 +326,7 @@ fn take_pap(f: RtVal) -> Option<Pap> {
                 };
                 Some(Pap {
                     call: pap.call,
+                    tail: pap.tail,
                     arity: pap.arity,
                     args: std::mem::take(&mut pap.args),
                 })
@@ -321,6 +337,7 @@ fn take_pap(f: RtVal) -> Option<Pap> {
                 };
                 Some(Pap {
                     call: pap.call,
+                    tail: pap.tail,
                     arity: pap.arity,
                     args: pap.args.iter().copied().map(dup).collect(),
                 })
@@ -332,7 +349,17 @@ fn take_pap(f: RtVal) -> Option<Pap> {
 
 // Borrow the array storage, but consume its elements. Saturated zero-capture
 // callbacks can use the caller's argument array without allocating a Vec.
-fn apply(ctx: *mut RtCtx, mut f: RtVal, mut rest: &[RtVal], span: u32) -> RtVal {
+fn apply(ctx: *mut RtCtx, f: RtVal, rest: &[RtVal], span: u32) -> RtVal {
+    dispatch(ctx, f, rest, span, None)
+}
+
+fn dispatch(
+    ctx: *mut RtCtx,
+    mut f: RtVal,
+    mut rest: &[RtVal],
+    span: u32,
+    tail: Option<&mut *const ()>,
+) -> RtVal {
     loop {
         let Some(mut pap) = take_pap(f) else {
             dec(f);
@@ -348,13 +375,25 @@ fn apply(ctx: *mut RtCtx, mut f: RtVal, mut rest: &[RtVal], span: u32) -> RtVal 
         }
         let (prefix, remaining) = rest.split_at(needed);
         rest = remaining;
+        context(ctx).call_span = span;
+        // Earlier saturations must return a function to consume the suffix.
+        // Only the final stage can discard the caller's frame.
+        if rest.is_empty() && !pap.tail.is_null() {
+            if let Some(entry) = tail {
+                let scratch = &mut context(ctx).tail_args;
+                scratch.clear();
+                scratch.extend_from_slice(&pap.args);
+                scratch.extend_from_slice(prefix);
+                *entry = pap.tail;
+                return scratch.as_ptr().expose_provenance() as RtVal;
+            }
+        }
         let args = if pap.args.is_empty() {
             prefix
         } else {
             pap.args.extend_from_slice(prefix);
             &pap.args
         };
-        context(ctx).call_span = span;
         // SAFETY: exact saturation; trampoline consumes all supplied references.
         f = unsafe { (pap.call)(ctx, args.as_ptr(), arity as u32) };
         if is_trap(f) || rest.is_empty() {
@@ -362,6 +401,67 @@ fn apply(ctx: *mut RtCtx, mut f: RtVal, mut rest: &[RtVal], span: u32) -> RtVal 
             return f;
         }
     }
+}
+
+/// # Safety
+/// As for apply, with a separate writable entry slot. A non-null entry
+/// requires an immediate Tail jump with `(ctx, returned_argv)`; otherwise
+/// the return word is the final owned value or trap sentinel.
+#[no_mangle]
+pub unsafe extern "C" fn gneiss_rt_tail_prepare(
+    ctx: *mut RtCtx,
+    f: RtVal,
+    x: *const RtVal,
+    n: u32,
+    s: u32,
+    out: *mut *const (),
+) -> RtVal {
+    let mut entry = ptr::null();
+    let result = dispatch(ctx, f, input(x, n as usize), s, Some(&mut entry));
+    // SAFETY: caller supplies a fresh, aligned stack slot.
+    unsafe { out.write(entry) };
+    result
+}
+
+#[test]
+fn tail_prepare_transfers_shared_then_unique_captures() {
+    unsafe extern "C" fn unexpected(_: *mut RtCtx, _: *const RtVal, _: u32) -> RtVal {
+        unreachable!("final saturation must not enter C")
+    }
+    // An opaque marker stands in for machine code; Rust never invokes it.
+    let marker = 0_u8;
+    let template = NativePap {
+        base: RtStaticPap {
+            hdr: RtHeader {
+                rc: 0,
+                ..header(TAG_NATIVE_PAP, 0)
+            },
+            call: unexpected,
+            arity: 2,
+        },
+        tail: ptr::from_ref(&marker).cast(),
+    };
+    let mut ctx = RtCtx::default();
+    let mut entry = template.tail;
+    let capture = encode_int(i64::MAX);
+    let f = ptr::from_ref(&template).expose_provenance() as RtVal;
+    // SAFETY: template outlives all calls. Transfer the capture into a PAP
+    // and consume both owned copies, as the generated adapter would.
+    unsafe {
+        let partial = gneiss_rt_tail_prepare(&mut ctx, f, &capture, 1, 0, &mut entry);
+        assert!(entry.is_null());
+        for (site, owner) in [dup(partial), partial].into_iter().enumerate() {
+            let arg = encode_int(i64::MIN);
+            let argv = gneiss_rt_tail_prepare(&mut ctx, owner, &arg, 1, site as u32, &mut entry);
+            assert_eq!(entry, template.tail);
+            assert_eq!(ctx.call_span, site as u32);
+            assert_eq!(argv, ctx.tail_args.as_ptr() as RtVal);
+            assert_eq!(ctx.tail_args, [capture, arg]);
+            assert_eq!(int(capture), i64::MAX);
+            ctx.tail_args.iter().copied().for_each(dec);
+        }
+    }
+    assert_eq!(gneiss_rt_live_allocs(), 0);
 }
 
 macro_rules! abi {
@@ -393,10 +493,15 @@ abi! {
         let Body::Env(xs)=body(&v) else{unreachable!()};xs[i as usize]
     }
     fn gneiss_rt_alloc_vec(x:*const RtVal,n:u32)->RtVal{alloc(Body::Vector(values(x,n)))}
+    fn gneiss_rt_capture(template:RtVal,x:*const RtVal,n:u32)->RtVal{
+        let mut pap=take_pap(template).expect("static PAP template");
+        pap.args=values(x,n);
+        alloc(Body::Pap(pap))
+    }
     fn gneiss_rt_alloc_pap(f:*const (),arity:u16,x:*const RtVal,n:u16)->RtVal{
         // SAFETY: ABI requires a C dispatch trampoline, never a Tail entry.
         let call=unsafe{std::mem::transmute::<*const (),Trampoline>(f)};
-        alloc(Body::Pap(Pap{call,arity,args:values(x,n.into())}))
+        alloc(Body::Pap(Pap{call,tail:ptr::null(),arity,args:values(x,n.into())}))
     }
     fn gneiss_rt_apply(ctx:*mut RtCtx,f:RtVal,x:*const RtVal,n:u32,s:u32)->RtVal{
         apply(ctx, f, input(x, n as usize), s)

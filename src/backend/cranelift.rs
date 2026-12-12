@@ -1,5 +1,5 @@
-//! Host AOT emission. Only C adapters are address-taken; direct calls stay
-//! entirely inside the Tail ABI. Perceus binders are already SSA names.
+//! Host AOT emission. PAPs pair a C callback with a uniform Tail entry.
+//! Perceus binders are already SSA names.
 use super::{lir::*, perceus::*};
 use crate::{
     core::ir::DefId,
@@ -57,9 +57,12 @@ struct Object {
     module: ObjectModule,
     globals: DataId,
     direct: Vec<FuncId>,
-    adapters: BTreeMap<LirFnId, FuncId>,
-    statics: BTreeMap<LirFnId, DataId>,
+    adapters: BTreeMap<LirFnId, (DataId, FuncId, FuncId)>,
     strings: BTreeMap<String, DataId>,
+}
+
+fn tail_signature() -> Signature {
+    signature(CallConv::Tail, [I64, I64], Some(I64))
 }
 
 fn signature(cc: CallConv, args: impl IntoIterator<Item = Type>, ret: Option<Type>) -> Signature {
@@ -114,7 +117,6 @@ pub fn emit(p: &PerceusProgram, entry: &DefId, sources: &[SourceFile]) -> Result
         globals,
         direct,
         adapters: BTreeMap::new(),
-        statics: BTreeMap::new(),
         strings: BTreeMap::new(),
     };
     let mut context = obj.module.make_context();
@@ -125,7 +127,7 @@ pub fn emit(p: &PerceusProgram, entry: &DefId, sources: &[SourceFile]) -> Result
         .declare_function("main", Linkage::Export, &main_sig)?;
     enum Entry {
         Body(usize),
-        Adapter(usize),
+        Adapter(usize, bool),
         Main,
     }
     let mut define = |obj: &mut Object, id: FuncId, entry: Entry| -> Result<()> {
@@ -150,7 +152,7 @@ pub fn emit(p: &PerceusProgram, entry: &DefId, sources: &[SourceFile]) -> Result
         };
         match entry {
             Entry::Main => fun.main(index, sources, params[0], params[1])?,
-            Entry::Adapter(i) => fun.adapter(i, &p.functions[i], params[1])?,
+            Entry::Adapter(i, tail) => fun.adapter(i, params[1], tail),
             Entry::Body(i) => {
                 let f = &p.functions[i];
                 fun.call_span = f.use_call_span;
@@ -177,8 +179,9 @@ pub fn emit(p: &PerceusProgram, entry: &DefId, sources: &[SourceFile]) -> Result
         let id = obj.direct[i];
         define(&mut obj, id, Entry::Body(i))?;
     }
-    for (f, id) in std::mem::take(&mut obj.adapters) {
-        define(&mut obj, id, Entry::Adapter(f.0 as usize))?;
+    for (f, (_, call, tail)) in std::mem::take(&mut obj.adapters) {
+        define(&mut obj, call, Entry::Adapter(f.0 as usize, false))?;
+        define(&mut obj, tail, Entry::Adapter(f.0 as usize, true))?;
     }
     define(&mut obj, main, Entry::Main)?;
     Ok(obj.module.finish().emit()?)
@@ -192,7 +195,7 @@ impl Object {
         &mut self,
         name: Option<&str>,
         mut bytes: Vec<u8>,
-        adapter: Option<FuncId>,
+        adapters: Option<(FuncId, FuncId)>,
     ) -> Result<DataId> {
         let id = match name {
             Some(n) => self.module.declare_data(n, Linkage::Local, false, false)?,
@@ -204,9 +207,11 @@ impl Object {
         }
         data.define(bytes.into_boxed_slice());
         data.set_align(8);
-        if let Some(id) = adapter {
+        if let Some((id, tail)) = adapters {
             let call = self.module.declare_func_in_data(id, &mut data);
             data.write_function_addr(8, call);
+            let tail = self.module.declare_func_in_data(tail, &mut data);
+            data.write_function_addr(24, tail);
         }
         self.module.define_data(id, &data)?;
         Ok(id)
@@ -292,34 +297,29 @@ impl Function<'_, '_> {
         Ok(())
     }
     fn pap(&mut self, id: LirFnId, arity: u16, captures: &[LirVar]) -> Result<Value> {
-        let adapter = if let Some(&a) = self.obj.adapters.get(&id) {
-            a
+        let data = if let Some(&(data, ..)) = self.obj.adapters.get(&id) {
+            data
         } else {
             let sig = signature(self.obj.cc(), [I64, I64, I32], Some(I64));
-            let a = self.obj.module.declare_anonymous_function(&sig)?;
-            self.obj.adapters.insert(id, a);
-            a
+            let call = self.obj.module.declare_anonymous_function(&sig)?;
+            let tail = self
+                .obj
+                .module
+                .declare_anonymous_function(&tail_signature())?;
+            // repr(C) NativePap: immortal header, C entry, arity, Tail entry.
+            let mut pap = vec![0; 32];
+            pap[7] = 11; // TAG_NATIVE_PAP
+            pap[16..18].copy_from_slice(&arity.to_ne_bytes());
+            let data = self.obj.data(None, pap, Some((call, tail)))?;
+            self.obj.adapters.insert(id, (data, call, tail));
+            data
         };
+        let template = self.addr(data);
         if captures.is_empty() {
-            let data = if let Some(&data) = self.obj.statics.get(&id) {
-                data
-            } else {
-                // repr(C) RtStaticPap: immortal header, relocated C entry, arity.
-                let mut pap = vec![0; 24];
-                pap[7] = 10; // TAG_STATIC_PAP
-                pap[16..18].copy_from_slice(&arity.to_ne_bytes());
-                let data = self.obj.data(None, pap, Some(adapter))?;
-                self.obj.statics.insert(id, data);
-                data
-            };
-            return Ok(self.addr(data));
+            return Ok(template);
         }
-        let f = self.obj.module.declare_func_in_func(adapter, self.b.func);
-        let ptr = self.b.ins().func_addr(I64, f);
-        let arity = self.b.ins().iconst(I16, i64::from(arity));
-        let buf = self.array(&self.values(captures));
-        let n = self.b.ins().iconst(I16, captures.len() as i64);
-        self.rt("alloc_pap", &[ptr, arity, buf, n])
+        let [buf, n] = self.buffer(captures);
+        self.rt("capture", &[template, buf, n])
     }
     fn literal(&mut self, lit: &LirLit) -> Result<Value> {
         let bits = match lit {
@@ -595,8 +595,24 @@ impl Function<'_, '_> {
                     break;
                 }
                 TailApply { func, args, span } => {
-                    let v = self.apply(*func, args, *span)?;
-                    self.b.ins().return_(&[v]);
+                    let [ptr, n] = self.buffer(args);
+                    let s = self.word(span.0);
+                    let slot = self.b.create_sized_stack_slot(StackSlotData::new(
+                        StackSlotKind::ExplicitSlot,
+                        8,
+                        3,
+                    ));
+                    let out = self.b.ins().stack_addr(I64, slot, 0);
+                    let result =
+                        self.rt("tail_prepare", &[self.ctx, self.vars[func], ptr, n, s, out])?;
+                    let entry = self.b.ins().stack_load(I64, I64, slot, 0);
+                    let done = self.split(entry);
+                    let sig = self.b.import_signature(tail_signature());
+                    self.b
+                        .ins()
+                        .return_call_indirect(sig, entry, &[self.ctx, result]);
+                    self.b.switch_to_block(done);
+                    self.b.ins().return_(&[result]);
                     break;
                 }
             };
@@ -607,9 +623,9 @@ impl Function<'_, '_> {
         self.runtime("inc", &[v], None)?;
         Ok(v)
     }
-    fn adapter(&mut self, i: usize, f: &PerceusFn, argv: Value) -> Result<()> {
+    fn adapter(&mut self, i: usize, argv: Value, tail: bool) {
         let mut args = vec![self.ctx];
-        for j in 0..f.params.len() {
+        for j in 0..self.program.functions[i].params.len() {
             args.push(
                 self.b
                     .ins()
@@ -617,16 +633,12 @@ impl Function<'_, '_> {
             );
         }
         let target = self.direct(i);
-        let result = self.call(target, &args);
-        // Apply transferred a reference per slot. Loans stay pinned until
-        // the direct call returns, including when it returns a sentinel.
-        for (p, &v) in f.params.iter().zip(&args[1..]) {
-            if p.mode == ParamMode::Borrowed {
-                self.dec(v)?;
-            }
+        if tail {
+            self.b.ins().return_call(target, &args);
+        } else {
+            let result = self.call(target, &args);
+            self.b.ins().return_(&[result]);
         }
-        self.b.ins().return_(&[result]);
-        Ok(())
     }
     fn main(
         &mut self,

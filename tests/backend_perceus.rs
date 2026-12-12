@@ -29,6 +29,23 @@ fn entry(p: &PerceusProgram, name: &str) -> usize {
     g.direct_fn.unwrap_or(g.init_fn).0 as usize
 }
 
+fn local_callee(p: &PerceusProgram, caller: &str) -> usize {
+    let mut expr = &p.functions[entry(p, caller)].body;
+    loop {
+        match expr {
+            E::Let {
+                op: PerceusOp::Lir(LirOp::CallDirect { func, .. }),
+                ..
+            }
+            | E::TailCallDirect { func, .. } => return func.0 as usize,
+            E::Let { body, .. } | E::Inc { body, .. } => expr = body,
+            E::Join { value, .. } => expr = value,
+            E::If { then_br, .. } => expr = then_br,
+            other => panic!("missing local call: {other:?}"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum V {
     I(i64),
@@ -236,7 +253,7 @@ impl Machine {
         self.expr(p, &f.body, &mut vars, f.use_call_span.then_some(site))
     }
     // Dynamic entry owns the PAP and new arguments. Retain captured
-    // arguments before releasing the PAP, and pin loans through either exit.
+    // arguments before releasing the PAP, then transfer every slot.
     fn apply(&mut self, p: &PerceusProgram, fun: V, args: Vec<V>, site: SpanId) -> Eval {
         let V::Ptr(i) = fun else { panic!() };
         let Tag::Pap(id) = self.cell(i).tag else {
@@ -252,16 +269,8 @@ impl Machine {
         if all.len() < params.len() {
             return Ok(self.pack(Tag::Pap(id), all, None));
         }
-        let loans: Vec<_> = params
-            .iter()
-            .zip(&all)
-            .filter_map(|(a, &v)| (a.mode == ParamMode::Borrowed).then_some(v))
-            .collect();
-        let out = self.call(p, id, all, site);
-        for v in loans {
-            self.dec(v);
-        }
-        out
+        assert!(params.iter().all(|a| a.mode == ParamMode::Owned));
+        self.call(p, id, all, site)
     }
     fn op(&mut self, p: &PerceusProgram, op: &LirOp, vars: &Slots, site: Option<SpanId>) -> Eval {
         let values = |xs: &[LirVar]| xs.iter().map(|x| vars[x]).collect::<Vec<_>>();
@@ -333,7 +342,7 @@ impl Machine {
         vars: &mut Slots,
         site: Option<SpanId>,
     ) -> Eval {
-        let mut token = None;
+        let mut tokens = BTreeMap::new();
         loop {
             self.check();
             let values = |xs: &[LirVar]| xs.iter().map(|x| vars[x]).collect::<Vec<_>>();
@@ -354,13 +363,13 @@ impl Machine {
                     size_class,
                     body,
                 } => {
-                    assert!(token.is_none());
-                    token = Some((*t, self.reset(vars[scrutinee], *size_class)));
+                    assert!(tokens
+                        .insert(*t, self.reset(vars[scrutinee], *size_class))
+                        .is_none());
                     e = body;
                 }
                 E::DropToken { token: t, body } => {
-                    let (id, ptr) = token.take().unwrap();
-                    assert_eq!(id, *t);
+                    let ptr = tokens.remove(t).unwrap();
                     if let Some(i) = ptr {
                         self.dec(V::Ptr(i));
                     }
@@ -379,12 +388,19 @@ impl Machine {
                             ctor,
                             fields,
                         } => {
-                            let (id, ptr) = token.take().unwrap();
-                            assert_eq!(id, *t);
+                            let ptr = tokens.remove(t).unwrap();
                             self.pack(Tag::Adt(*ctor), values(fields), ptr)
                         }
                         PerceusOp::Lir(op) => {
-                            assert!(token.is_none());
+                            if matches!(
+                                op,
+                                LirOp::Prim { .. }
+                                    | LirOp::Apply { .. }
+                                    | LirOp::CallDirect { .. }
+                                    | LirOp::LoadGlobal { .. }
+                            ) {
+                                assert!(tokens.is_empty());
+                            }
                             match self.op(p, op, vars, site) {
                                 Ok(v) => v,
                                 Err(trap) => {
@@ -567,16 +583,15 @@ fn mirror_transfers_unchanged_boxed_fields() {
 fn mixed_loans_survive_moves_and_join() {
     let p = compile(
         "(module rc)
-        (decl f : Int -> Int -> Int)
-        (define (f a b) (if (int= a 0) 3 b))
         (decl run : Bool -> Int)
         (define (run flag)
+          (define (f a b) (if (int= a 0) 3 b))
           (let [x 9223372036854775807]
             (let [y (if flag (f x x) 4)] (- y 1))))
         (decl answer : Int)
         (define answer (run true))",
     );
-    let modes: Vec<_> = p.functions[entry(&p, "f")]
+    let modes: Vec<_> = p.functions[local_callee(&p, "run")]
         .params
         .iter()
         .map(|a| a.mode)
@@ -586,7 +601,7 @@ fn mixed_loans_survive_moves_and_join() {
 }
 
 #[test]
-fn captured_owner_escapes_and_dynamic_apply_pins_borrowed_environment() {
+fn captured_owner_escapes_and_dynamic_apply_transfers_environment() {
     let p = compile(
         "(module rc)
         (decl capture : Int -> (Bool -> Int))
@@ -642,7 +657,7 @@ fn mutual_recursion_pins_one_shared_environment() {
 }
 
 #[test]
-fn borrowed_join_sources_are_copied_and_dynamic_paps_are_immortal() {
+fn dynamic_paps_own_join_sources_and_are_immortal() {
     let p = compile(
         "(module rc)
         (decl test : Int -> Bool -> Bool)
@@ -654,13 +669,13 @@ fn borrowed_join_sources_are_copied_and_dynamic_paps_are_immortal() {
     );
     assert_eq!(
         p.functions[entry(&p, "test")].params[0].mode,
-        ParamMode::Borrowed
+        ParamMode::Owned
     );
     assert_eq!(eval_rc(&p).0, Ok("false".into()));
 }
 
 #[test]
-fn borrowed_environment_retained_by_recursive_pap() {
+fn owned_environment_transferred_by_recursive_pap() {
     let p = compile(
         "(module rc)
         (decl run : Int -> Int)
@@ -680,13 +695,15 @@ fn global_and_vector_selectors_retain_results_across_owner_drops() {
         "(module rc)
         (decl big : Int)
         (define big 9223372036854775807)
-        (decl pick : Vec Int -> Int)
-        (define (pick xs) (vec-get 2 xs))
+        (decl run : Vec Int -> Int)
+        (define (run input)
+          (define (pick xs) (vec-get 2 xs))
+          (pick input))
         (decl answer : Int)
-        (define answer (let [x big] (pick (vec-push x [x x]))))",
+        (define answer (let [x big] (run (vec-push x [x x]))))",
     );
     assert_eq!(
-        p.functions[entry(&p, "pick")].params[0].mode,
+        p.functions[local_callee(&p, "run")].params[0].mode,
         ParamMode::Borrowed
     );
     assert_eq!(eval_rc(&p).0, Ok("9223372036854775807".into()));
@@ -748,10 +765,12 @@ fn reject(p: &PerceusProgram, msg: &str, span: Span) {
 fn verifier_rejects_missing_landing_and_borrowed_drop() {
     let mut p = compile(
         "(module rc)
-        (decl plus : Int -> Int)
-        (define (plus x) (+ x 1))",
+        (decl run : Int -> Int)
+        (define (run n)
+          (define (plus x) (+ x 1))
+          (plus n))",
     );
-    let i = entry(&p, "plus");
+    let i = local_callee(&p, "run");
     let f = &mut p.functions[i];
     let origin = p.spans[f.span.0 as usize];
     let x = f.params[0].var;
@@ -787,13 +806,14 @@ fn verifier_rejects_unpaired_and_interrupted_tokens() {
         (define (rebuild t) (match t [(Box x) (Box x)]))",
     );
     let i = entry(&p, "rebuild");
-    let origin = p.spans[p.functions[i].span.0 as usize];
+    let span = p.functions[i].span;
+    let origin = p.spans[span.0 as usize];
     let mut expr = &mut p.functions[i].body;
     while let E::Let { body, .. } = expr {
         expr = body;
     }
     let E::Case { arms, .. } = expr else { panic!() };
-    let PerceusCaseArm::Ctor { body, .. } = &mut arms[0] else {
+    let PerceusCaseArm::Ctor { body, binders, .. } = &mut arms[0] else {
         panic!()
     };
     let mut expr = body;
@@ -807,8 +827,18 @@ fn verifier_rejects_unpaired_and_interrupted_tokens() {
         panic!()
     };
     let t = *token;
-    **pack = E::Return(t);
-    reject(&p, "token must be consumed immediately", origin);
+    **pack = E::Let {
+        var: LirVar(u32::MAX),
+        ty: LirType::Int,
+        op: PerceusOp::Lir(LirOp::Prim {
+            op: PrimId::Add,
+            args: vec![binders[0].0; 2],
+            span,
+        }),
+        trap_drops: vec![binders[0].0],
+        body: pack.clone(),
+    };
+    reject(&p, "live reuse token at trap point", origin);
     p.functions[i].body = E::DropToken {
         token: t,
         body: Box::new(E::Return(t)),
