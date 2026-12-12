@@ -149,6 +149,7 @@ pub(super) fn scan_roots<'a>(
                 | Object::StrMap(_)
                 | Object::String(_)
                 | Object::Bytes { .. }
+                | Object::Remote(_)
                 | Object::Switch(_)
                 | Object::Fiber(..)
                 | Object::Chan(_)

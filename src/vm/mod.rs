@@ -11,3 +11,4 @@ pub mod scheduler;
 // Preserve the module layout specified by the Stage 0 implementation contract.
 #[allow(clippy::module_inception)]
 pub mod vm;
+pub mod workers;

@@ -3,6 +3,7 @@ use super::{
     clock::ClockId,
     flow::{FsId, NetId},
     scheduler::{Channel, Endpoint},
+    workers::{RemoteHandle, RemoteHandleKind},
 };
 use crate::{core::ir::*, vm::prims::PrimId};
 use std::{
@@ -26,6 +27,7 @@ pub enum Value {
 }
 #[derive(Clone, Debug)]
 pub enum Object {
+    Remote(RemoteHandle),
     Switch(u64),
     Fiber(u32, Option<Value>),
     Chan(Box<Channel>),
@@ -99,17 +101,13 @@ fn byte_buffer_payload(len: usize) -> usize {
 }
 
 impl Object {
-    pub(crate) fn opaque_name(&self) -> &'static str {
+    pub fn opaque_name(&self) -> &'static str {
         match self {
+            Self::Remote(handle) => handle.kind.opaque_name(),
             Self::Switch(_) => "Switch",
-            Self::Fiber(..) => "Fiber",
-            Self::Chan(_) => "Chan",
-            Self::Source(_) => "Source",
-            Self::Sink(_) => "Sink",
-            Self::Clock(..) => "Clock",
-            Self::Fs(_) => "Fs",
-            Self::Net(_) => "Net",
-            _ => unreachable!(),
+            _ => RemoteHandleKind::local(self)
+                .expect("opaque handle")
+                .opaque_name(),
         }
     }
     pub(super) fn bytes(data: impl AsRef<[u8]> + Into<Arc<[u8]>>) -> Self {
@@ -152,7 +150,12 @@ impl Object {
         let payload = match self {
             Self::Chan(c) => c.bytes(),
             Self::Source(e) | Self::Sink(e) => e.bytes(),
-            Self::Switch(_) | Self::Fiber(..) | Self::Clock(..) | Self::Fs(_) | Self::Net(_) => 0,
+            Self::Remote(_)
+            | Self::Switch(_)
+            | Self::Fiber(..)
+            | Self::Clock(..)
+            | Self::Fs(_)
+            | Self::Net(_) => 0,
             Self::String(s) => s.capacity(),
             Self::Bytes { buf, .. } => SLOT_BYTES + byte_buffer_payload(buf.len()),
             Self::Vector(v)
@@ -184,6 +187,7 @@ impl Object {
             Self::Fiber(_, result) => result.iter().for_each(mark),
             Self::Chan(channel) => channel.values().for_each(mark),
             Self::String(_)
+            | Self::Remote(_)
             | Self::Switch(_)
             | Self::Clock(..)
             | Self::Source(_)
@@ -235,6 +239,7 @@ impl Slot {
 
 #[derive(Default, Debug)]
 pub struct Heap {
+    dropped_remotes: Vec<RemoteHandle>,
     slots: Vec<Option<Slot>>,
     // Addresses are used only for identity lookup. Each backing allocation
     // is owned transitively by at least one unreclaimed object.
@@ -259,6 +264,7 @@ impl Clone for Heap {
         let live_bytes = slots.iter().flatten().map(Slot::bytes).sum();
         Self {
             slots,
+            dropped_remotes: self.dropped_remotes.clone(),
             map_nodes: self.map_nodes.clone(),
             byte_buffers: self.byte_buffers.clone(),
             free: self.free.clone(),
@@ -394,6 +400,10 @@ impl Heap {
     pub fn live(&self) -> usize {
         self.slots.len() - self.free.len() - self.map_nodes.len() - self.byte_buffers.len()
     }
+    /// One release notification per swept proxy, including across multiple collections.
+    pub fn take_dropped_remotes(&mut self) -> Vec<RemoteHandle> {
+        std::mem::take(&mut self.dropped_remotes)
+    }
     pub fn collect(&mut self, roots: impl IntoIterator<Item = Value>) -> usize {
         let mut marks = vec![false; self.slots.len()];
         let mut todo: Vec<GcId> = roots
@@ -431,7 +441,12 @@ impl Heap {
                 self.live_bytes += slot.as_ref().expect("marked live slot").bytes();
             } else {
                 match slot.take() {
-                    Some(Slot::Object(_)) => freed += 1,
+                    Some(Slot::Object(object)) => {
+                        if let Object::Remote(handle) = object {
+                            self.dropped_remotes.push(handle);
+                        }
+                        freed += 1;
+                    }
                     Some(Slot::ByteBuffer { address, .. }) => {
                         self.byte_buffers.remove(&address);
                     }

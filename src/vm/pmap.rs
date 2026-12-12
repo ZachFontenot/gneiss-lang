@@ -4,6 +4,7 @@ use std::{borrow::Borrow, cmp::Ordering, rc::Rc};
 /// A borrowed physical node for GC tracing. Its identity is valid while a map
 /// snapshot owns the node. Child references allow traversal to skip shared trees.
 pub(super) struct MapNode<'a, K, V> {
+    pub(super) key: &'a K,
     pub(super) id: usize,
     pub(super) left: &'a PersistentMap<K, V>,
     pub(super) right: &'a PersistentMap<K, V>,
@@ -63,6 +64,7 @@ impl<K, V> PersistentMap<K, V> {
     {
         let node = self.0.as_ref()?;
         Some(MapNode {
+            key: &node.key,
             id: Rc::as_ptr(node) as usize,
             left: &node.left,
             right: &node.right,
@@ -80,7 +82,7 @@ impl<K, V> PersistentMap<K, V> {
     fn height(&self) -> usize {
         self.0.as_ref().map_or(0, |n| n.height)
     }
-    fn node(key: K, value: V, left: Self, right: Self) -> Self {
+    pub(super) fn node(key: K, value: V, left: Self, right: Self) -> Self {
         let height = 1 + left.height().max(right.height());
         let len = 1 + left.len() + right.len();
         Self(Some(Rc::new(Node {
