@@ -3,6 +3,12 @@
 Living specifications are grouped below. Historical contracts record the scope
 and acceptance evidence of a milestone; consult the living specifications first.
 
+## Contributor & Agent Guides
+
+- [Architecture decisions and ownership boundaries](architecture-decisions.md)
+- [Code design, VM cost model, and test standards](code-design.md)
+- [Multi-agent and swarm workflow (coordinator playbook)](workflow.md)
+
 ## Language & Core
 
 - [Language design and bootstrap](language-and-bootstrap.md)
