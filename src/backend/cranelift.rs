@@ -1,0 +1,707 @@
+//! Host AOT emission. Only C adapters are address-taken; direct calls stay
+//! entirely inside the Tail ABI. Perceus binders are already SSA names.
+use super::{lir::*, perceus::*};
+use crate::{
+    core::ir::DefId,
+    resolve::SourceFile,
+    vm::prims::{self, PrimId},
+};
+use cranelift_codegen::{
+    ir::{
+        condcodes::IntCC, types::*, AbiParam, Block, FuncRef, InstBuilder, MemFlagsData, Signature,
+        StackSlotData, StackSlotKind, TrapCode, Type, Value,
+    },
+    isa::CallConv,
+    settings::{self, Configurable},
+};
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+use cranelift_module::{DataDescription, DataId, FuncId, Linkage, Module};
+use cranelift_object::{ObjectBuilder, ObjectModule};
+use std::collections::BTreeMap;
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+fn symbol(op: PrimId) -> Result<String> {
+    if prims::is_concurrency(op.name()) {
+        return Err(format!("native backend does not support {}", op.name()).into());
+    }
+    use PrimId::*;
+    Ok(match op {
+        Add => "add",
+        Sub => "sub",
+        Mul => "mul",
+        Div => "div",
+        IntEq => "int_eq",
+        IntLt => "int_lt",
+        IntLe => "int_le",
+        IntGe => "int_ge",
+        IntGt => "int_gt",
+        CharLt => "char_lt",
+        CharEq => "char_eq",
+        StrEq => "str_eq",
+        StrLt => "str_lt",
+        BoolEq => "bool_eq",
+        BytesEq => "bytes_eq",
+        _ => {
+            return Ok(op
+                .name()
+                .trim_end_matches('?')
+                .replace("->", "_to_")
+                .replace('-', "_"))
+        }
+    }
+    .into())
+}
+
+struct Object {
+    module: ObjectModule,
+    globals: DataId,
+    direct: Vec<FuncId>,
+    adapters: BTreeMap<LirFnId, FuncId>,
+    statics: BTreeMap<LirFnId, DataId>,
+    strings: BTreeMap<String, DataId>,
+}
+
+fn signature(cc: CallConv, args: impl IntoIterator<Item = Type>, ret: Option<Type>) -> Signature {
+    let mut sig = Signature::new(cc);
+    let param = |ty| {
+        if ty == I16 {
+            AbiParam::new(ty).uext()
+        } else {
+            AbiParam::new(ty)
+        }
+    };
+    sig.params.extend(args.into_iter().map(param));
+    sig.returns.extend(ret.map(param));
+    sig
+}
+
+pub fn emit(p: &PerceusProgram, entry: &DefId, sources: &[SourceFile]) -> Result<Vec<u8>> {
+    verify_perceus(p)?;
+    let index = p
+        .globals
+        .iter()
+        .position(|g| &g.id == entry)
+        .ok_or_else(|| format!("unknown global {}", entry.0))?;
+    let mut flags = settings::builder();
+    flags.set("is_pic", "true")?;
+    flags.set("use_colocated_libcalls", "false")?;
+    flags.set("preserve_frame_pointers", "true")?;
+    let isa = cranelift_native::builder()?.finish(settings::Flags::new(flags))?;
+    if isa.pointer_type() != I64 {
+        return Err("native backend requires a 64-bit host".into());
+    }
+    let macho = isa.triple().binary_format == target_lexicon::BinaryFormat::Macho;
+    let mut builder = ObjectBuilder::new(isa, "gneiss", cranelift_module::default_libcall_names())?;
+    builder.unwind_info(!macho).per_function_section(true);
+    let mut module = ObjectModule::new(builder);
+    let globals = module.declare_data("GLOBALS", Linkage::Local, true, false)?;
+    let mut data = DataDescription::new();
+    data.set_align(8);
+    data.define_zeroinit(p.globals.len() * 8);
+    module.define_data(globals, &data)?;
+    let mut direct = vec![];
+    for f in &p.functions {
+        let sig = signature(
+            CallConv::Tail,
+            std::iter::repeat_n(I64, 1 + f.params.len()),
+            Some(I64),
+        );
+        direct.push(module.declare_anonymous_function(&sig)?);
+    }
+    let mut obj = Object {
+        module,
+        globals,
+        direct,
+        adapters: BTreeMap::new(),
+        statics: BTreeMap::new(),
+        strings: BTreeMap::new(),
+    };
+    let mut context = obj.module.make_context();
+    let mut frontend = FunctionBuilderContext::new();
+    let main_sig = signature(obj.cc(), [I32, I64], Some(I32));
+    let main = obj
+        .module
+        .declare_function("main", Linkage::Export, &main_sig)?;
+    enum Entry {
+        Body(usize),
+        Adapter(usize),
+        Main,
+    }
+    let mut define = |obj: &mut Object, id: FuncId, entry: Entry| -> Result<()> {
+        context.func.signature = obj
+            .module
+            .declarations()
+            .get_function_decl(id)
+            .signature
+            .clone();
+        let mut b = FunctionBuilder::new(&mut context.func, &mut frontend);
+        let start = b.create_block();
+        b.append_block_params_for_function_params(start);
+        b.switch_to_block(start);
+        let params = b.block_params(start).to_vec();
+        let mut fun = Function {
+            obj,
+            b,
+            ctx: params[0],
+            vars: BTreeMap::new(),
+            program: p,
+            call_span: false,
+        };
+        match entry {
+            Entry::Main => fun.main(index, sources, params[0], params[1])?,
+            Entry::Adapter(i) => fun.adapter(i, &p.functions[i], params[1])?,
+            Entry::Body(i) => {
+                let f = &p.functions[i];
+                fun.call_span = f.use_call_span;
+                fun.vars.extend(
+                    f.params
+                        .iter()
+                        .map(|p| p.var)
+                        .zip(params[1..].iter().copied()),
+                );
+                fun.expr(&f.body, None)?;
+            }
+        }
+        fun.b.seal_all_blocks();
+        fun.b.finalize(fun.obj.module.target_config());
+        #[cfg(any(debug_assertions, test))]
+        cranelift_codegen::verify_function(&context.func, obj.module.isa())
+            .map_err(|e| format!("invalid native function: {e}"))?;
+        obj.module.define_function(id, &mut context)?;
+        obj.module.clear_context(&mut context);
+        Ok(())
+    };
+    // Discover address-taken entries while lowering the bodies.
+    for i in 0..p.functions.len() {
+        let id = obj.direct[i];
+        define(&mut obj, id, Entry::Body(i))?;
+    }
+    for (f, id) in std::mem::take(&mut obj.adapters) {
+        define(&mut obj, id, Entry::Adapter(f.0 as usize))?;
+    }
+    define(&mut obj, main, Entry::Main)?;
+    Ok(obj.module.finish().emit()?)
+}
+
+impl Object {
+    fn cc(&self) -> CallConv {
+        self.module.isa().default_call_conv()
+    }
+    fn data(
+        &mut self,
+        name: Option<&str>,
+        mut bytes: Vec<u8>,
+        adapter: Option<FuncId>,
+    ) -> Result<DataId> {
+        let id = match name {
+            Some(n) => self.module.declare_data(n, Linkage::Local, false, false)?,
+            None => self.module.declare_anonymous_data(false, false)?,
+        };
+        let mut data = DataDescription::new();
+        if bytes.is_empty() {
+            bytes.push(0);
+        }
+        data.define(bytes.into_boxed_slice());
+        data.set_align(8);
+        if let Some(id) = adapter {
+            let call = self.module.declare_func_in_data(id, &mut data);
+            data.write_function_addr(8, call);
+        }
+        self.module.define_data(id, &data)?;
+        Ok(id)
+    }
+}
+
+struct Function<'a, 'b> {
+    obj: &'a mut Object,
+    b: FunctionBuilder<'b>,
+    ctx: Value,
+    vars: BTreeMap<LirVar, Value>,
+    program: &'a PerceusProgram,
+    call_span: bool,
+}
+
+impl Function<'_, '_> {
+    fn addr(&mut self, id: DataId) -> Value {
+        let gv = self.obj.module.declare_data_in_func(id, self.b.func);
+        self.b.ins().symbol_value(I64, gv)
+    }
+    fn string(&mut self, s: &str) -> Result<[Value; 2]> {
+        let id = if let Some(&id) = self.obj.strings.get(s) {
+            id
+        } else {
+            let id = self.obj.data(None, s.as_bytes().to_vec(), None)?;
+            self.obj.strings.insert(s.into(), id);
+            id
+        };
+        Ok([self.addr(id), self.b.ins().iconst(I64, s.len() as i64)])
+    }
+    fn word(&mut self, n: u32) -> Value {
+        self.b.ins().iconst(I32, i64::from(n))
+    }
+    fn array(&mut self, values: &[Value]) -> Value {
+        if values.is_empty() {
+            return self.b.ins().iconst(I64, 0);
+        }
+        let slot = self.b.create_sized_stack_slot(StackSlotData::new(
+            StackSlotKind::ExplicitSlot,
+            values.len() as u32 * 8,
+            3,
+        ));
+        for (i, &v) in values.iter().enumerate() {
+            self.b.ins().stack_store(I64, v, slot, i as i32 * 8);
+        }
+        self.b.ins().stack_addr(I64, slot, 0)
+    }
+    fn values(&self, args: &[LirVar]) -> Vec<Value> {
+        args.iter().map(|v| self.vars[v]).collect()
+    }
+    fn buffer(&mut self, args: &[LirVar]) -> [Value; 2] {
+        [self.array(&self.values(args)), self.word(args.len() as u32)]
+    }
+    fn direct(&mut self, i: usize) -> FuncRef {
+        self.obj
+            .module
+            .declare_func_in_func(self.obj.direct[i], self.b.func)
+    }
+    fn call(&mut self, f: FuncRef, args: &[Value]) -> Value {
+        let inst = self.b.ins().call(f, args);
+        self.b.inst_results(inst)[0]
+    }
+    fn runtime(&mut self, name: &str, args: &[Value], ret: Option<Type>) -> Result<Option<Value>> {
+        let sig = signature(
+            self.obj.cc(),
+            args.iter().map(|&v| self.b.func.dfg.value_type(v)),
+            ret,
+        );
+        let id = self.obj.module.declare_function(
+            &format!("gneiss_rt_{name}"),
+            Linkage::Import,
+            &sig,
+        )?;
+        let f = self.obj.module.declare_func_in_func(id, self.b.func);
+        let inst = self.b.ins().call(f, args);
+        Ok(self.b.inst_results(inst).first().copied())
+    }
+    fn rt(&mut self, name: &str, args: &[Value]) -> Result<Value> {
+        Ok(self.runtime(name, args, Some(I64))?.unwrap())
+    }
+    fn dec(&mut self, v: Value) -> Result<()> {
+        self.runtime("dec", &[v], None)?;
+        Ok(())
+    }
+    fn pap(&mut self, id: LirFnId, arity: u16, captures: &[LirVar]) -> Result<Value> {
+        let adapter = if let Some(&a) = self.obj.adapters.get(&id) {
+            a
+        } else {
+            let sig = signature(self.obj.cc(), [I64, I64, I32], Some(I64));
+            let a = self.obj.module.declare_anonymous_function(&sig)?;
+            self.obj.adapters.insert(id, a);
+            a
+        };
+        if captures.is_empty() {
+            let data = if let Some(&data) = self.obj.statics.get(&id) {
+                data
+            } else {
+                // repr(C) RtStaticPap: immortal header, relocated C entry, arity.
+                let mut pap = vec![0; 24];
+                pap[7] = 10; // TAG_STATIC_PAP
+                pap[16..18].copy_from_slice(&arity.to_ne_bytes());
+                let data = self.obj.data(None, pap, Some(adapter))?;
+                self.obj.statics.insert(id, data);
+                data
+            };
+            return Ok(self.addr(data));
+        }
+        let f = self.obj.module.declare_func_in_func(adapter, self.b.func);
+        let ptr = self.b.ins().func_addr(I64, f);
+        let arity = self.b.ins().iconst(I16, i64::from(arity));
+        let buf = self.array(&self.values(captures));
+        let n = self.b.ins().iconst(I16, captures.len() as i64);
+        self.rt("alloc_pap", &[ptr, arity, buf, n])
+    }
+    fn literal(&mut self, lit: &LirLit) -> Result<Value> {
+        let bits = match lit {
+            LirLit::Int(x) if (-(1 << 61)..1 << 61).contains(x) => x << 2 | 1,
+            LirLit::Int(x) => {
+                let raw = self.b.ins().iconst(I64, *x);
+                return self.rt("encode_int", &[raw]);
+            }
+            LirLit::Char(c) => 7 | ((*c as i64) << 4),
+            LirLit::Bool(b) => 3 | ((*b as i64) << 4),
+            LirLit::Unit => 11,
+            LirLit::String(s) => {
+                let args = self.string(s)?;
+                return self.rt("alloc_string", &args);
+            }
+        };
+        Ok(self.b.ins().iconst(I64, bits))
+    }
+    fn apply(&mut self, f: LirVar, args: &[LirVar], span: SpanId) -> Result<Value> {
+        let [ptr, n] = self.buffer(args);
+        let s = self.word(span.0);
+        self.rt("apply", &[self.ctx, self.vars[&f], ptr, n, s])
+    }
+    fn direct_args(&self, args: &[LirVar]) -> Vec<Value> {
+        std::iter::once(self.ctx)
+            .chain(args.iter().map(|v| self.vars[v]))
+            .collect()
+    }
+    fn op(&mut self, op: &PerceusOp) -> Result<Value> {
+        let op = match op {
+            PerceusOp::Reuse {
+                token,
+                ctor,
+                fields,
+            } => {
+                let [ptr, n] = self.buffer(fields);
+                let tag = self.b.ins().iconst(I16, i64::from(ctor.tag));
+                return self.rt("reuse_adt", &[self.vars[token], tag, ptr, n]);
+            }
+            PerceusOp::Lir(op) => op,
+        };
+        use LirOp::*;
+        match op {
+            Lit(l) => self.literal(l),
+            Alias(v) => Ok(self.vars[v]),
+            MakeAdt { ctor, fields } => {
+                if fields.is_empty() {
+                    return Ok(self.b.ins().iconst(I64, 15 | (i64::from(ctor.tag) << 4)));
+                }
+                let [ptr, n] = self.buffer(fields);
+                let tag = self.b.ins().iconst(I16, i64::from(ctor.tag));
+                self.rt("alloc_adt", &[tag, ptr, n])
+            }
+            MakeVec { elems } => {
+                let buf = self.buffer(elems);
+                self.rt("alloc_vec", &buf)
+            }
+            MakeSharedEnv { captures } => {
+                let buf = self.buffer(captures);
+                self.rt("alloc_env", &buf)
+            }
+            ProjectEnv { env, index } => {
+                let i = self.word(*index);
+                let v = self.rt("env_field", &[self.vars[env], i])?;
+                self.retain(v)
+            }
+            MakePap {
+                func,
+                total_arity,
+                captured_args,
+            } => self.pap(*func, *total_arity, captured_args),
+            LoadGlobal { global, span } => {
+                let table = self.addr(self.obj.globals);
+                let v = self
+                    .b
+                    .ins()
+                    .load(I64, MemFlagsData::new(), table, global.0 as i32 * 8);
+                let [name, len] = self.string(&self.program.globals[global.0 as usize].id.0)?;
+                let s = self.word(span.0);
+                self.rt("load_global", &[self.ctx, v, name, len, s])
+            }
+            CallDirect { func, args, .. } => {
+                let target = self.direct(func.0 as usize);
+                Ok(self.call(target, &self.direct_args(args)))
+            }
+            Apply { func, args, span } => self.apply(*func, args, *span),
+            Prim { op, args, span } => {
+                let mut inputs = self.direct_args(args);
+                inputs.push(if self.call_span {
+                    self.runtime("call_span", &[self.ctx], Some(I32))?.unwrap()
+                } else {
+                    self.word(span.0)
+                });
+                self.rt(&symbol(*op)?, &inputs)
+            }
+        }
+    }
+    fn split(&mut self, test: Value) -> Block {
+        let yes = self.b.create_block();
+        let no = self.b.create_block();
+        self.b.ins().brif(test, yes, &[], no, &[]);
+        self.b.switch_to_block(yes);
+        no
+    }
+    fn check(&mut self, v: Value, drops: &[LirVar]) -> Result<()> {
+        let failed = self.b.ins().icmp_imm_s(IntCC::Equal, v, 0);
+        let next = self.split(failed);
+        self.b.set_cold_block(self.b.current_block().unwrap());
+        for var in drops {
+            self.dec(self.vars[var])?;
+        }
+        self.b.ins().return_(&[v]);
+        self.b.switch_to_block(next);
+        Ok(())
+    }
+    fn matches(&mut self, v: Value, lit: &LirLit) -> Result<Value> {
+        match lit {
+            LirLit::Int(n) => {
+                let raw = self.rt("decode_int", &[v])?;
+                Ok(self.b.ins().icmp_imm_s(IntCC::Equal, raw, *n))
+            }
+            LirLit::String(_) => {
+                let s = self.literal(lit)?;
+                let zero = self.word(0);
+                let eq = self.rt("str_eq", &[self.ctx, v, s, zero])?;
+                self.dec(s)?;
+                Ok(self.b.ins().icmp_imm_s(IntCC::Equal, eq, 19))
+            }
+            _ => {
+                let expected = self.literal(lit)?;
+                Ok(self.b.ins().icmp(IntCC::Equal, v, expected))
+            }
+        }
+    }
+    fn case(
+        &mut self,
+        v: Value,
+        arms: &[PerceusCaseArm],
+        default: Option<&PerceusExpr>,
+        join: Option<Block>,
+    ) -> Result<()> {
+        let mut tag = None;
+        for arm in arms {
+            let (body, next) = match arm {
+                PerceusCaseArm::Lit { lit, body } => {
+                    let test = self.matches(v, lit)?;
+                    (body, self.split(test))
+                }
+                PerceusCaseArm::Ctor {
+                    ctor,
+                    binders,
+                    body,
+                    ..
+                } => {
+                    if tag.is_none() {
+                        tag = self.runtime("adt_tag", &[v], Some(I16))?;
+                    }
+                    let test =
+                        self.b
+                            .ins()
+                            .icmp_imm_s(IntCC::Equal, tag.unwrap(), i64::from(ctor.tag));
+                    let next = self.split(test);
+                    // The RT exposes borrowed fields. Even when take_fields
+                    // permits a move, retaining until Reset/Dec consumes the
+                    // shell is valid and keeps the payload layout opaque.
+                    for (i, (var, _)) in binders.iter().enumerate() {
+                        let index = self.word(i as u32);
+                        let field = self.rt("adt_field", &[v, index])?;
+                        self.retain(field)?;
+                        self.vars.insert(*var, field);
+                    }
+                    (body, next)
+                }
+            };
+            self.expr(body, join)?;
+            self.b.switch_to_block(next);
+        }
+        if let Some(body) = default {
+            self.expr(body, join)?;
+        } else {
+            // Verified exhaustive case.
+            self.b.ins().trap(TrapCode::unwrap_user(1));
+        }
+        Ok(())
+    }
+    fn expr(&mut self, mut e: &PerceusExpr, join: Option<Block>) -> Result<()> {
+        use PerceusExpr::*;
+        loop {
+            e = match e {
+                Inc { var, count, body } | RetainEnv { var, count, body } => {
+                    let n = self.word(*count);
+                    self.runtime("inc_n", &[self.vars[var], n], None)?;
+                    body
+                }
+                Dec { var, body } | ReleaseEnv { var, body } | DropToken { token: var, body } => {
+                    // Environments and non-null reset tokens are ordinary RC handles.
+                    self.dec(self.vars[var])?;
+                    body
+                }
+                Reset {
+                    token,
+                    scrutinee,
+                    body,
+                    ..
+                } => {
+                    let ptr = self.rt("reset", &[self.vars[scrutinee]])?;
+                    self.vars.insert(*token, ptr);
+                    body
+                }
+                Let {
+                    var,
+                    op,
+                    body,
+                    trap_drops,
+                    ..
+                } => {
+                    let result = self.op(op)?;
+                    if matches!(
+                        op,
+                        PerceusOp::Lir(
+                            LirOp::Prim { .. }
+                                | LirOp::Apply { .. }
+                                | LirOp::CallDirect { .. }
+                                | LirOp::LoadGlobal { .. }
+                        )
+                    ) {
+                        self.check(result, trap_drops)?;
+                    }
+                    self.vars.insert(*var, result);
+                    body
+                }
+                Join {
+                    var, value, body, ..
+                } => {
+                    let cont = self.b.create_block();
+                    let param = self.b.append_block_param(cont, I64);
+                    self.expr(value, Some(cont))?;
+                    self.b.switch_to_block(cont);
+                    self.vars.insert(*var, param);
+                    body
+                }
+                If {
+                    cond,
+                    then_br,
+                    else_br,
+                    ..
+                } => {
+                    let test = self.b.ins().icmp_imm_s(IntCC::Equal, self.vars[cond], 19);
+                    let other = self.split(test);
+                    self.expr(then_br, join)?;
+                    self.b.switch_to_block(other);
+                    else_br
+                }
+                Case {
+                    scrutinee,
+                    arms,
+                    default,
+                    ..
+                } => return self.case(self.vars[scrutinee], arms, default.as_deref(), join),
+                Return(v) => {
+                    let v = self.vars[v];
+                    if let Some(block) = join {
+                        self.b.ins().jump(block, &[v.into()]);
+                    } else {
+                        self.b.ins().return_(&[v]);
+                    }
+                    break;
+                }
+                TailCallDirect { func, args, .. } => {
+                    let f = self.direct(func.0 as usize);
+                    let args = self.direct_args(args);
+                    self.b.ins().return_call(f, &args);
+                    break;
+                }
+                TailApply { func, args, span } => {
+                    let v = self.apply(*func, args, *span)?;
+                    self.b.ins().return_(&[v]);
+                    break;
+                }
+            };
+        }
+        Ok(())
+    }
+    fn retain(&mut self, v: Value) -> Result<Value> {
+        self.runtime("inc", &[v], None)?;
+        Ok(v)
+    }
+    fn adapter(&mut self, i: usize, f: &PerceusFn, argv: Value) -> Result<()> {
+        let mut args = vec![self.ctx];
+        for j in 0..f.params.len() {
+            args.push(
+                self.b
+                    .ins()
+                    .load(I64, MemFlagsData::new(), argv, j as i32 * 8),
+            );
+        }
+        let target = self.direct(i);
+        let result = self.call(target, &args);
+        // Apply transferred a reference per slot. Loans stay pinned until
+        // the direct call returns, including when it returns a sentinel.
+        for (p, &v) in f.params.iter().zip(&args[1..]) {
+            if p.mode == ParamMode::Borrowed {
+                self.dec(v)?;
+            }
+        }
+        self.b.ins().return_(&[result]);
+        Ok(())
+    }
+    fn main(
+        &mut self,
+        index: usize,
+        sources: &[SourceFile],
+        argc: Value,
+        argv: Value,
+    ) -> Result<()> {
+        let p = self.program;
+        let spans = p
+            .spans
+            .iter()
+            .flat_map(|s| [s.file_id, s.start, s.end])
+            .flat_map(u32::to_ne_bytes)
+            .collect();
+        let table = self.obj.data(Some("SPAN_TABLE"), spans, None)?;
+        let ptr = self.addr(table);
+        let count = self.word(p.spans.len() as u32);
+        self.ctx = self.rt("start", &[argc, argv, ptr, count])?;
+        let mut files = vec![];
+        let mut offsets = vec![];
+        for src in sources {
+            let path = src.path.to_string_lossy();
+            offsets.push((files.len(), path.len(), src.text.len()));
+            files.extend(path.as_bytes());
+            files.extend(src.text.as_bytes());
+        }
+        let table = self.obj.data(Some("FILE_TABLE"), files, None)?;
+        let base = self.addr(table);
+        for (off, pn, tn) in offsets {
+            let path = self.b.ins().iadd_imm_s(base, off as i64);
+            let text = self.b.ins().iadd_imm_s(path, pn as i64);
+            let pn = self.b.ins().iconst(I64, pn as i64);
+            let tn = self.b.ins().iconst(I64, tn as i64);
+            self.runtime("add_source", &[self.ctx, path, pn, text, tn], None)?;
+        }
+        let globals = self.addr(self.obj.globals);
+        let exit = self.b.create_block();
+        let result = self.b.append_block_param(exit, I64);
+        let pass1 = p.globals.iter().enumerate().filter(|(_, g)| g.is_function);
+        let pass2 = p
+            .init_order
+            .iter()
+            .map(|id| id.0 as usize)
+            .map(|i| (i, &p.globals[i]))
+            .filter(|(_, g)| !g.is_function);
+        for (i, g) in pass1.chain(pass2) {
+            let f = self.direct(g.init_fn.0 as usize);
+            let v = self.call(f, &[self.ctx]);
+            if !g.is_function {
+                let next = self.b.create_block();
+                self.b.ins().brif(v, next, &[], exit, &[v.into()]);
+                self.b.switch_to_block(next);
+            }
+            self.b
+                .ins()
+                .store(MemFlagsData::new(), v, globals, i as i32 * 8);
+        }
+        let entry = self
+            .b
+            .ins()
+            .load(I64, MemFlagsData::new(), globals, index as i32 * 8);
+        self.retain(entry)?;
+        let args = self.rt("args", &[self.ctx])?;
+        let buf = self.array(&[args]);
+        let n = self.word(1);
+        let span = self.word(p.functions[p.globals[index].init_fn.0 as usize].span.0);
+        let v = self.rt("apply", &[self.ctx, entry, buf, n, span])?;
+        self.b.ins().jump(exit, &[v.into()]);
+        self.b.switch_to_block(exit);
+        let n = self.word(p.globals.len() as u32);
+        let code = self
+            .runtime("finish", &[self.ctx, globals, n, result], Some(I32))?
+            .unwrap();
+        self.b.ins().return_(&[code]);
+        Ok(())
+    }
+}

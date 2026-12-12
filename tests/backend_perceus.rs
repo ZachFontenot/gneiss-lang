@@ -301,8 +301,7 @@ impl Machine {
                             for &v in &fields {
                                 self.inc(v);
                             }
-                            self.dec(xs[1]);
-                            fields.push(*x);
+                            fields.push(self.inc(*x));
                             return Ok(self.pack(Tag::Vec, fields, None));
                         }
                         _ => {}

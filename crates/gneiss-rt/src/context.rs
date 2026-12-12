@@ -15,6 +15,8 @@ pub struct RtTrap {
 }
 #[derive(Default)]
 pub struct RtCtx {
+    /// Saturation site for a primitive entered via a C adapter.
+    pub call_span: u32,
     pub spans: &'static [RtSpan],
     pub pending_trap: Option<RtTrap>,
     pub args: Vec<String>,
@@ -22,6 +24,91 @@ pub struct RtCtx {
     pub stderr: Option<String>,
     /// Indexed by file_id, in source table order (path, original source).
     pub sources: Vec<(String, String)>,
+}
+
+/// # Safety
+/// Exclusive live context at a primitive adapter entry.
+#[no_mangle]
+pub unsafe extern "C" fn gneiss_rt_call_span(ctx: *mut RtCtx) -> u32 {
+    context(ctx).call_span
+}
+
+/// # Safety
+/// C main supplies argc readable, nul-terminated argv entries and a static span table.
+#[no_mangle]
+pub unsafe extern "C" fn gneiss_rt_start(
+    argc: i32,
+    argv: *const *const std::ffi::c_char,
+    spans: *const RtSpan,
+    n: u32,
+) -> *mut RtCtx {
+    let args = input(argv, argc as usize)
+        .iter()
+        .skip(1)
+        .map(|&p| {
+            // SAFETY: argv entries are valid C strings for the duration of main.
+            unsafe { std::ffi::CStr::from_ptr(p) }
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    Box::into_raw(Box::new(RtCtx {
+        spans: input(spans, n as usize),
+        args,
+        ..Default::default()
+    }))
+}
+
+/// # Safety
+/// Exclusive context, borrowed global slot (zero until initialized), UTF-8 name.
+#[no_mangle]
+pub unsafe extern "C" fn gneiss_rt_load_global(
+    ctx: *mut RtCtx,
+    v: RtVal,
+    name: *const u8,
+    len: usize,
+    s: u32,
+) -> RtVal {
+    if v == 0 {
+        trap(
+            ctx,
+            format!(
+                "uninitialized global {}",
+                String::from_utf8_lossy(input(name, len))
+            ),
+            s,
+        )
+    } else {
+        dup(v)
+    }
+}
+
+/// # Safety
+/// Consumes the context from start, every global slot and the Int result or sentinel.
+#[no_mangle]
+pub unsafe extern "C" fn gneiss_rt_finish(
+    ctx: *mut RtCtx,
+    globals: *const RtVal,
+    n: u32,
+    result: RtVal,
+) -> i32 {
+    input(globals, n as usize).iter().copied().for_each(dec);
+    let span = context(ctx).pending_trap.as_ref().map(|t| t.span);
+    // SAFETY: main transfers its final result and unique context here.
+    let code = unsafe { gneiss_rt_exit_code(ctx, result) };
+    // SAFETY: no callback or subsequent access can occur after main returns.
+    unsafe { gneiss_rt_free_ctx(ctx) };
+    if std::env::var("GNEISS_RT_STATS").as_deref() == Ok("1") {
+        if let Some(s) = span {
+            eprintln!("trap_span={}:{}..{}", s.file_id, s.start, s.end);
+        }
+        eprintln!(
+            "reuse_hits={} live_allocs={}",
+            gneiss_rt_reuse_hits(),
+            gneiss_rt_live_allocs()
+        );
+    }
+    code
 }
 impl RtCtx {
     pub(crate) fn write(&mut self, err: bool, text: &str) -> std::io::Result<()> {

@@ -159,18 +159,13 @@ pub enum PerceusCaseArm {
     },
 }
 
-/// Sequential primitive ABI. Inspectors (including get, comparisons, arithmetic
-/// and IO) borrow and retain any escaping result themselves. Builders consume
-/// buffers, stored values and callbacks, even on failure. Indices, lengths and
-/// removal keys are loans. Future concurrency operations conservatively consume.
+/// Sequential primitives borrow and retain escaping results themselves.
+/// Only map updates consume their destination, enabling unique-root edits.
 pub fn prim_arg_modes(op: PrimId) -> &'static [ParamMode] {
     use PrimId::*;
     match op {
-        BytesSlice | VecSlice | StrSliceBytes => &[Borrowed, Borrowed, Owned],
-        IntMapRemove | StrMapRemove | VecFromFn => &[Borrowed, Owned],
-        StrConcat | VecPush | VecConcat | VecConcatAll | VecMap | VecFilter | VecFilterMap
-        | VecAny | VecAll | VecFind | VecFold | IntMapInsert | StrMapInsert | BytesConcat
-        | BytesConcatMany | BytesCompact => &[Owned; 3][..op.arity()],
+        IntMapInsert | StrMapInsert => &[Borrowed, Borrowed, Owned],
+        IntMapRemove | StrMapRemove => &[Borrowed, Owned],
         _ if crate::vm::prims::is_concurrency(op.name()) => &[Owned; 3][..op.arity()],
         _ => &[Borrowed; 3][..op.arity()],
     }

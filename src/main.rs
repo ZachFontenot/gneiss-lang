@@ -56,7 +56,7 @@ fn parse_workers(
 fn execute() -> Result<i64, String> {
     let mut args = env::args().skip(1);
     let command = args.next().ok_or(
-        "usage: source commands accept --sysroot <dir> and --no-stdlib; gneiss fmt [--sysroot <dir>] [<file> | --check <file>... | --write <file>...]; gneiss check [--root <dir> | -I <dir>]... <file> | gneiss run [--root <dir> | -I <dir>]... <file> [-- args...] | gneiss emit-core [--root <dir> | -I <dir>]... <file> | gneiss verify-core <core-file> | gneiss run-core [--entry <def-id>] <core-file> [--entry <def-id>] [-- args...] | gneiss repl [--connect <loopback-addr:port> | startup options] [<entry.gneiss>] | gneiss serve (--stdio | --listen <addr>) [--root <dir> | -I <dir>]... [--manifest <dir>] [<entry.gneiss>]",
+        "usage: source commands accept --sysroot <dir> and --no-stdlib; gneiss fmt [--sysroot <dir>] [<file> | --check <file>... | --write <file>...]; gneiss check [--root <dir> | -I <dir>]... <file> | gneiss run [--root <dir> | -I <dir>]... <file> [-- args...] | gneiss build [--target native|js] [-o <output>] [--root <dir> | -I <dir>]... [--no-cache] [--frontend seed|self-hosted] <file> | gneiss emit-core [--root <dir> | -I <dir>]... <file> | gneiss verify-core <core-file> | gneiss run-core [--entry <def-id>] <core-file> [--entry <def-id>] [-- args...] | gneiss repl [--connect <loopback-addr:port> | startup options] [<entry.gneiss>] | gneiss serve (--stdio | --listen <addr>) [--root <dir> | -I <dir>]... [--manifest <dir>] [<entry.gneiss>]",
     )?;
     if command == "fmt" {
         return execute_fmt(args);
@@ -81,7 +81,7 @@ fn execute() -> Result<i64, String> {
     if command == "verify-core" || command == "run-core" {
         return execute_core(&command, args);
     }
-    if command != "check" && command != "run" && command != "emit-core" {
+    if !matches!(command.as_str(), "check" | "run" | "emit-core" | "build") {
         return Err(format!(
             "unknown command {command:?}; expected check, run, emit-core, verify-core, run-core, serve, repl, or fmt (--sysroot <dir>)"
         ));
@@ -93,9 +93,26 @@ fn execute() -> Result<i64, String> {
     let mut no_cache = false;
     let mut file = None;
     let mut program_args = Vec::new();
+    let mut target = None;
+    let mut output = None;
     let mut workers = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--target" | "-o" if command == "build" => {
+                let slot = if arg == "-o" {
+                    &mut output
+                } else {
+                    &mut target
+                };
+                if slot.is_some() {
+                    return Err(format!("duplicate {arg} option"));
+                }
+                *slot = Some(
+                    args.next()
+                        .filter(|v| !v.starts_with('-') && !v.is_empty())
+                        .ok_or_else(|| format!("missing value for {arg}"))?,
+                );
+            }
             "--workers" if command == "run" => parse_workers(&mut args, &mut workers)?,
             "--root" | "-I" | "--sysroot" => {
                 let value = args
@@ -121,6 +138,11 @@ fn execute() -> Result<i64, String> {
             _ if file.is_none() => file = Some(PathBuf::from(arg)),
             _ => return Err("program arguments must follow -- with the run command".into()),
         }
+    }
+    match target.as_deref() {
+        None | Some("native") => (),
+        Some("js") => return Err("JS backend is not yet implemented".into()),
+        Some(value) => return Err(format!("unknown target {value:?}; expected native or js")),
     }
     let sysroot = project::discover_sysroot(sysroot_path.as_deref())?;
     let frontend = select_frontend(frontend_choice, &sysroot)?;
@@ -155,6 +177,19 @@ fn execute() -> Result<i64, String> {
     };
     let render = |error: Diagnostic| render_diagnostic(&error, &sources);
     verify::verify(&core).map_err(render)?;
+    if command == "build" {
+        use gneiss::backend::{cranelift, link, lower, perceus};
+        let output = match output {
+            Some(path) => PathBuf::from(path),
+            None => PathBuf::from(file.file_stem().ok_or("missing entry file")?),
+        };
+        let lir = lower::lower_program(&core).map_err(render)?;
+        let program = perceus::perceus_pass(&lir).map_err(render)?;
+        let object = cranelift::emit(&program, &DefId(format!("{entry}.main")), &sources)
+            .map_err(|e| e.to_string())?;
+        link::link(&object, &output).map_err(|e| format!("{}: {e}", output.display()))?;
+        return Ok(0);
+    }
     if command == "emit-core" {
         print!("{}", sexp::format_core(&core));
         return Ok(0);

@@ -354,6 +354,7 @@ fn apply(ctx: *mut RtCtx, mut f: RtVal, mut rest: &[RtVal], span: u32) -> RtVal 
             pap.args.extend_from_slice(prefix);
             &pap.args
         };
+        context(ctx).call_span = span;
         // SAFETY: exact saturation; trampoline consumes all supplied references.
         f = unsafe { (pap.call)(ctx, args.as_ptr(), arity as u32) };
         if is_trap(f) || rest.is_empty() {
