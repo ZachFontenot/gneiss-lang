@@ -412,6 +412,11 @@ impl Function<'_, '_> {
             }
             Apply { func, args, span } => self.apply(*func, args, *span),
             Prim { op, args, span } => {
+                // Saturated VM primitives execute operand loads and an opcode.
+                // Concurrent opcodes are already charged at dispatch.
+                if !crate::vm::prims::is_concurrency(op.name()) {
+                    self.charge(args.len() as i64 + 1);
+                }
                 let mut inputs = self.direct_args(args);
                 inputs.push(if self.call_span {
                     self.runtime("call_span", &[self.ctx], Some(I32))?.unwrap()
@@ -440,13 +445,17 @@ impl Function<'_, '_> {
         self.b.switch_to_block(next);
         Ok(())
     }
-    // RtCtx's first word belongs exclusively to this fiber. On either
-    // side of a tail transfer the only remaining owners are argument slots.
-    fn poll(&mut self, span: SpanId, drops: &[LirVar]) -> Result<()> {
+    // Accumulate straight-line work in the fiber-local countdown. Only
+    // suspend at a poll, where cancellation has an exact drop list.
+    fn charge(&mut self, steps: i64) -> Value {
         let flags = MemFlagsData::new();
         let left = self.b.ins().load(I64, flags, self.ctx, 0);
-        let left = self.b.ins().iadd_imm_s(left, -1);
+        let left = self.b.ins().iadd_imm_s(left, -steps);
         self.b.ins().store(flags, left, self.ctx, 0);
+        left
+    }
+    fn poll(&mut self, span: SpanId, drops: &[LirVar]) -> Result<()> {
+        let left = self.charge(1);
         let due = self
             .b
             .ins()
@@ -497,7 +506,7 @@ impl Function<'_, '_> {
                     ctor,
                     binders,
                     body,
-                    ..
+                    take_fields,
                 } => {
                     if tag.is_none() {
                         tag = self.runtime("adt_tag", &[v], Some(I16))?;
@@ -507,13 +516,14 @@ impl Function<'_, '_> {
                             .ins()
                             .icmp_imm_s(IntCC::Equal, tag.unwrap(), i64::from(ctor.tag));
                     let next = self.split(test);
-                    // The RT exposes borrowed fields. Even when take_fields
-                    // permits a move, retaining until Reset/Dec consumes the
-                    // shell is valid and keeps the payload layout opaque.
                     for (i, (var, _)) in binders.iter().enumerate() {
                         let index = self.word(i as u32);
-                        let field = self.rt("adt_field", &[v, index])?;
-                        self.retain(field)?;
+                        let field = if *take_fields {
+                            self.rt("adt_take_field", &[v, index])?
+                        } else {
+                            let field = self.rt("adt_field", &[v, index])?;
+                            self.retain(field)?
+                        };
                         self.vars.insert(*var, field);
                     }
                     (body, next)
@@ -592,6 +602,7 @@ impl Function<'_, '_> {
                     else_br,
                     ..
                 } => {
+                    self.charge(1);
                     let test = self.b.ins().icmp_imm_s(IntCC::Equal, self.vars[cond], 19);
                     let other = self.split(test);
                     self.expr(then_br, join)?;

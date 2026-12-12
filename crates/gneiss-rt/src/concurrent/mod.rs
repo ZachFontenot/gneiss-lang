@@ -18,6 +18,9 @@ use channel::Channel;
 use switch::{Role, Scope};
 
 const SLICE: u64 = 1024;
+// Root and spawned calls can recurse equally deeply. DefaultStack reserves
+// virtual address space; only pages touched by the fiber become resident.
+const STACK_BYTES: usize = 16 << 20;
 type Id = u64;
 type Entry = unsafe extern "C" fn(*mut RtCtx) -> RtVal;
 type Reply = Result<Owned, &'static str>;
@@ -87,7 +90,7 @@ fn request(ctx: *mut RtCtx, op: Op, span: u32) -> RtVal {
 macro_rules! operations {
     ($($op:ident $name:ident($($arg:ident),+);)*) => {
         #[derive(Clone, Copy)]
-        enum Op { Poll, $($op($(operations!(@type $arg)),+)),* }
+        enum Op { Poll(u64), $($op($(operations!(@type $arg)),+)),* }
         $(
             /// # Safety
             /// Consumes all typed operands on the active fiber.
@@ -135,8 +138,11 @@ operations! {
 #[no_mangle]
 pub unsafe extern "C" fn gneiss_rt_safepoint(ctx: *mut RtCtx, span: u32) -> RtVal {
     let c = context(ctx);
-    c.slice_remaining = c.fiber.as_ref().unwrap().quantum;
-    request(ctx, Op::Poll, span)
+    let quantum = c.fiber.as_ref().unwrap().quantum;
+    // Generated code may have crossed zero between safe points.
+    let steps = quantum.wrapping_sub(c.slice_remaining);
+    c.slice_remaining = quantum;
+    request(ctx, Op::Poll(steps), span)
 }
 
 enum Start {
@@ -149,13 +155,8 @@ enum Outcome {
     Cancelled,
 }
 fn stack(start: Start, spans: &'static [RtSpan], quantum: u64) -> Stack {
-    let size = if matches!(start, Start::Root(..)) {
-        16 << 20
-    } else {
-        2 << 20
-    };
     Coroutine::with_stack(
-        DefaultStack::new(size).unwrap(),
+        DefaultStack::new(STACK_BYTES).unwrap(),
         move |port, first: Reply| {
             if matches!(first, Err("execution cancelled")) {
                 return Outcome::Cancelled;
@@ -282,11 +283,7 @@ impl State {
         if INTERRUPTED.swap(false, Relaxed) {
             self.abort("execution interrupted");
         }
-        let spent = if matches!(req.op, Poll) {
-            pool.quantum
-        } else {
-            1
-        };
+        let spent = if let Poll(steps) = req.op { steps } else { 1 };
         if self.abort.is_some() {
             self.cleanup = self.cleanup.saturating_sub(spent);
             if self.cleanup == 0 {
@@ -314,11 +311,11 @@ impl State {
             task.remaining = 0;
         }
         let action = match req.op {
-            Poll | Yield(_) if task.remaining == 0 => {
+            Poll(_) | Yield(_) if task.remaining == 0 => {
                 self.wake(key, Ok(unit()));
                 return;
             }
-            Poll | Yield(_) => Ok(Some(unit())),
+            Poll(_) | Yield(_) => Ok(Some(unit())),
             Switch(_) | Fork(..) | Daemon(..) | Hook(..) | Await(_) | Cancel(_) => {
                 self.switch(pool, key, req)
             }

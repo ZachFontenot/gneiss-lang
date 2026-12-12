@@ -5,7 +5,8 @@
 //! All handles must be live and correctly typed. Arrays
 //! are readable for the supplied count (null allowed at zero); contexts are
 //! exclusive for the duration of a call. Constructors consume their elements,
-//! projections borrow, reset consumes, reuse consumes a linear reset token.
+//! projections borrow except `adt_take_field`, which returns an owner.
+//! Reset consumes, reuse consumes a linear reset token.
 //! Apply consumes function and arguments; its C trampoline consumes the values
 //! in the borrowed argument array, even on trap. Tail entries are opaque
 //! to Rust; only generated Tail code can jump to them.
@@ -275,6 +276,75 @@ fn adt(tag: u16, xs: Vec<RtVal>) -> RtVal {
         alloc(Body::Adt(tag, xs))
     }
 }
+/// Return an owned field, leaving the shell safe to reset or drop on trap.
+///
+/// # Safety
+/// The caller owns a non-nullary ADT with no outstanding loans through
+/// this owner. Take each valid index at most once, then only reset or drop.
+#[no_mangle]
+pub unsafe extern "C" fn gneiss_rt_adt_take_field(v: RtVal, i: u32) -> RtVal {
+    if !unique(v) {
+        // SAFETY: the caller keeps the ADT live until the field is retained.
+        return dup(unsafe { gneiss_rt_adt_field(v, i) });
+    }
+    // SAFETY: the only owner has no outstanding loans. Replace the moved
+    // edge with an immediate so neither reset nor trap cleanup releases it.
+    let Body::Adt(_, xs) = (unsafe { &mut (*ptr(v).cast::<Object>()).body }) else {
+        unreachable!()
+    };
+    std::mem::replace(&mut xs[i as usize], encode_unit())
+}
+
+#[test]
+fn take_unique_field_preserves_child_uniqueness_across_shell_drop() {
+    let _guard = STATS_LOCK.lock().unwrap();
+    let child = adt(0, vec![encode_int(i64::MAX)]);
+    let parent = adt(0, vec![child]);
+    // SAFETY: sole parent owner, taking its only field before a trap drop.
+    let moved = unsafe { gneiss_rt_adt_take_field(parent, 0) };
+    assert_eq!(moved, child);
+    assert!(unique(moved));
+    dec(parent);
+    assert_eq!(gneiss_rt_live_allocs(), 2);
+    dec(moved);
+    assert_eq!(gneiss_rt_live_allocs(), 0);
+}
+
+#[test]
+fn take_shared_or_immortal_field_retains_without_mutating() {
+    let _guard = STATS_LOCK.lock().unwrap();
+    let child = encode_int(i64::MIN);
+    let shared = adt(0, vec![child]);
+    let alias = dup(shared);
+    let immortal = Object {
+        hdr: RtHeader {
+            rc: AtomicI32::new(0),
+            ..header(TAG_ADT, 1)
+        },
+        body: Body::Adt(0, vec![encode_int(i64::MAX)]),
+    };
+    let static_val = ptr::from_ref(&immortal).expose_provenance() as RtVal;
+    for (owner, original) in [(shared, alias), (static_val, static_val)] {
+        // SAFETY: both layouts have one field; the original remains live
+        // independently of the owner consumed by reset.
+        unsafe {
+            let field = gneiss_rt_adt_take_field(owner, 0);
+            assert_eq!(field, gneiss_rt_adt_field(original, 0));
+            assert!(!unique(field));
+            assert!(reset(owner).is_null());
+            dec(field);
+            assert!(unique(gneiss_rt_adt_field(original, 0)));
+        }
+    }
+    dec(alias);
+    // Release the simulated static's field at the end of its lifetime.
+    let Body::Adt(_, fields) = immortal.body else {
+        unreachable!()
+    };
+    dec(fields[0]);
+    assert_eq!(gneiss_rt_live_allocs(), 0);
+}
+
 fn reset(v: RtVal) -> *mut RtHeader {
     if is_heap(v) && unique(v) {
         // SAFETY: unique ADT, so draining its owned fields is exclusive.
