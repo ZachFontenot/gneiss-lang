@@ -8,6 +8,15 @@ pub enum HostError {
 }
 
 pub trait HostIo {
+    fn is_sandbox(&self) -> bool {
+        false
+    }
+    fn allow_live_stdin(&self) -> bool {
+        false
+    }
+    fn write_stdout_bytes(&self, _data: &[u8]) -> Result<(), String> {
+        Ok(())
+    }
     fn capture_in_vm_buffer(&self) -> bool {
         true
     }
@@ -37,6 +46,15 @@ pub struct LiveHostIo;
 pub struct SandboxHostIo;
 
 impl HostIo for StdHostIo {
+    fn allow_live_stdin(&self) -> bool {
+        true
+    }
+    fn write_stdout_bytes(&self, data: &[u8]) -> Result<(), String> {
+        let mut out = io::stdout().lock();
+        out.write_all(data)
+            .and_then(|()| out.flush())
+            .map_err(|e| e.to_string())
+    }
     fn capture_in_vm_buffer(&self) -> bool {
         !self.streaming
     }
@@ -113,6 +131,9 @@ impl HostIo for LiveHostIo {
 }
 const SANDBOX_DENIED: &str = "host I/O is disabled in sandboxed evaluation";
 impl HostIo for SandboxHostIo {
+    fn is_sandbox(&self) -> bool {
+        true
+    }
     fn read_file(&self, _: &str) -> Result<String, HostError> {
         Err(HostError::Trap(SANDBOX_DENIED.into()))
     }

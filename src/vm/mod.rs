@@ -1,5 +1,7 @@
 pub mod bytecode;
+pub mod clock;
 pub mod compile;
+pub mod flow;
 pub mod heap;
 pub mod host_io;
 pub mod pmap;
