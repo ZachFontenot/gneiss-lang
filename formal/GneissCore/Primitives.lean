@@ -192,6 +192,33 @@ def evalPurePrim (op : String) (args : List RuntimeValue) : Option PrimOutcome :
   | "str-map-entries", [.strMap entries] =>
     some (.val (.vec (entries.map (fun (key, value) => .adt ⟨PAIR, 0⟩ [.lit (.string key), value]))))
   | "panic", [.lit (.string message)] => some (.trap (.panic message))
+  | "with-switch", _
+  | "switch-on-release", _
+  | "fiber-fork", _
+  | "fiber-fork-daemon", _
+  | "fiber-await", _
+  | "fiber-cancel", _
+  | "fiber-yield", _
+  | "chan-make", _
+  | "chan-send", _
+  | "chan-recv", _
+  | "chan-try-send", _
+  | "chan-try-recv", _
+  | "chan-close", _
+  | "select", _
+  | "flow-read", _
+  | "flow-write", _
+  | "flow-close", _
+  | "flow-close-source", _
+  | "clock-now-ms", _
+  | "clock-sleep-ms", _
+  | "with-env", _
+  | "mock-clock", _
+  | "mock-source", _
+  | "mock-sink", _
+  | "mock-contents", _
+  | "mock-env", _ =>
+    some (.trap (.panic "concurrency runtime not implemented yet"))
   | _, _ => none
 
 /-- Host operations still require the ABI's argument shapes before the host can

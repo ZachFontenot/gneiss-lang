@@ -241,6 +241,12 @@ Every module starts with the Stage 0 prelude automatically in scope (value bindi
 (define-type (Pair a b) (Pair a b))
 ```
 
+The [Phase 2 ABI](concurrency-contract.md#language-and-abi) extends this prelude
+with reserved opaque type heads, five protected nominal layouts (IDs 4–8 in
+declaration order), and 26 primitive schemes. `Env` helpers use the ordinary
+`env-<field>` and `env-with-<field>` conventions. In the ABI-only slice,
+saturating any of these primitives traps with `concurrency runtime not implemented yet`.
+
 All arithmetic, bitwise, and equality primitives are **monomorphic**. Overflow on `Int` (including `i64::MIN / -1`), division/modulo by zero, negative or `>= 64` bit shift counts, out-of-bounds indexing or slicing, non-UTF-8 byte slice boundaries, and `panic` abort the current evaluation with a structured runtime trap (never UB).
 
 - **Signed division & modulo:** `/` and `mod` truncate toward zero (matching Rust `/` and `%`).

@@ -661,6 +661,19 @@ const PRIMS_CORPUS: &str = r#"(module test)
     ["io-read-line" [(c.DepType p.option-type-id)]]
     ["io-read-file" [(c.DepType p.result-type-id)]]
     ["io-write-file" [(c.DepType p.result-type-id)]]
+    ["with-switch" [(c.DepType p.result-type-id) (c.DepType p.fiber-error-type-id)]]
+    ["fiber-await" [(c.DepType p.result-type-id) (c.DepType p.fiber-error-type-id)]]
+    ["chan-send" [(c.DepType p.result-type-id) (c.DepType p.chan-error-type-id)]]
+    ["chan-recv" [(c.DepType p.result-type-id) (c.DepType p.chan-error-type-id)]]
+    ["chan-try-send" [(c.DepType p.option-type-id) (c.DepType p.result-type-id) (c.DepType p.chan-error-type-id)]]
+    ["chan-try-recv" [(c.DepType p.option-type-id) (c.DepType p.result-type-id) (c.DepType p.chan-error-type-id)]]
+    ["select" [(c.DepType p.select-case-type-id) (c.DepType p.select-result-type-id)]]
+    ["flow-read" [(c.DepType p.result-type-id)]]
+    ["flow-write" [(c.DepType p.result-type-id)]]
+    ["flow-close" [(c.DepType p.result-type-id)]]
+    ["flow-close-source" [(c.DepType p.result-type-id)]]
+    ["with-env" [(c.DepType p.env-type-id)]]
+    ["mock-env" [(c.DepType p.env-type-id)]]
     ["int-map-entries" [(c.DepType p.pair-type-id)]]
     ["str-map-entries" [(c.DepType p.pair-type-id)]]
     [_ []]))
@@ -1028,6 +1041,8 @@ fn core_service_decoders_validate_schemas_and_bound_deep_type_frames() {
             "TypeId must be a 16-character lowercase hex string",
         ),
         ("parse", "(vec)", "(vec)", "invalid Core type"),
+        ("parse", "(fiber)", "(fiber)", "invalid Core type"),
+        ("parse", "(chan (var 0) (var 1))", "(chan (var 0) (var 1))", "invalid Core type"),
         ("parse", "(var -1)", "-1", "expected nonnegative integer"),
         (
             "parse",

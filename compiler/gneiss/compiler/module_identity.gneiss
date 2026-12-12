@@ -222,6 +222,14 @@
                 (loop
                   (list.Cons (TypeNode element) (list.Cons (TypeText "]") rest))
                   (str.builder-push "b3:Vec1[" out))]
+              [(core.TyFiber element)
+                (loop
+                  (list.Cons (TypeNode element) (list.Cons (TypeText "]") rest))
+                  (str.builder-push "b5:Fiber1[" out))]
+              [(core.TyChan element)
+                (loop
+                  (list.Cons (TypeNode element) (list.Cons (TypeText "]") rest))
+                  (str.builder-push "b4:Chan1[" out))]
               [(core.TyIntMap element)
                 (loop
                   (list.Cons (TypeNode element) (list.Cons (TypeText "]") rest))
@@ -302,6 +310,8 @@
           [(core.TyFun arg result)
             (loop (list.Cons arg (list.Cons result rest)) found)]
           [(core.TyVec element) (loop (list.Cons element rest) found)]
+          [(core.TyFiber element) (loop (list.Cons element rest) found)]
+          [(core.TyChan element) (loop (list.Cons element rest) found)]
           [(core.TyIntMap element) (loop (list.Cons element rest) found)]
           [(core.TyStrMap element) (loop (list.Cons element rest) found)]
           [(core.TyAdt name args)

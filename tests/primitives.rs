@@ -13,6 +13,21 @@ fn execute(expr: &str) -> (i64, String) {
     (n, vm.stdout)
 }
 #[test]
+fn concurrency_stub_traps_at_the_saturated_call() {
+    let call = "(fiber-yield ())";
+    let source = format!("(module primitives) (define (main args) {call} 0)");
+    let core = infer::infer(&resolve::resolve_source(&source).unwrap()).unwrap();
+    let mut vm = Vm::new(compile::compile(&core).unwrap());
+    let trap = vm.run(&DefId("primitives.main".into()), &[]).unwrap_err();
+    assert_eq!(trap.message, "concurrency runtime not implemented yet");
+    let start = source.find(call).unwrap();
+    assert_eq!(
+        trap.span,
+        gneiss::span::Span::new(0, start, start + call.len())
+    );
+}
+
+#[test]
 fn checked_integer_and_boolean_operations() {
     for (expr,n) in [("(+ 20 22)",42),("(- 20 22)",-2),("(* 7 6)",42),("(/ -7 3)",-2),("(mod -7 3)",-1),("(neg 42)",-42),("(if (and (int<= 1 1) (and (int>= 2 1) (and (int> 3 2) (and (int< 1 2) (bool= (not false) true))))) 42 0)",42),("(match (str->int (int->str -42)) [None 0] [(Some n) n])",-42)] {assert_eq!(execute(expr).0,n,"{expr}")}
 }

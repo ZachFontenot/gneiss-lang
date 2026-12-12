@@ -12,7 +12,7 @@ private theorem arm_body_size (a : CoreCaseArm) : sizeOf (armBody a) < sizeOf a 
 def CoreType.UsesType (id : TypeId) : CoreType → Prop
   | .prim _ | .var _ => False
   | .fun a b => a.UsesType id ∨ b.UsesType id
-  | .vec a | .intMap a | .strMap a => a.UsesType id
+  | .vec a | .intMap a | .fiber a | .chan a | .strMap a => a.UsesType id
   | .adt nominal args => id = nominal ∨ ∃ a : {a // a ∈ args}, a.val.UsesType id
 
 termination_by a => sizeOf a
@@ -101,6 +101,8 @@ theorem checkTy_footprint_transport (T₁ T₂ : TypeEnv) (vs : List Nat) (a : C
         checkTy_footprint_transport T₁ T₂ vs b (fun id h => same id (.inr h))]
   case vec a => simpa only [checkTy] using checkTy_footprint_transport T₁ T₂ vs a same
   case intMap a => simpa only [checkTy] using checkTy_footprint_transport T₁ T₂ vs a same
+  case fiber a => simpa only [checkTy] using checkTy_footprint_transport T₁ T₂ vs a same
+  case chan a => simpa only [checkTy] using checkTy_footprint_transport T₁ T₂ vs a same
   case strMap a => simpa only [checkTy] using checkTy_footprint_transport T₁ T₂ vs a same
   case adt id args =>
     simp only [checkTy]
@@ -201,7 +203,7 @@ theorem substTy_usesType (σ : Nat → CoreType) (a : CoreType) (id : TypeId)
   | intMap a =>
     simpa only [CoreType.UsesType] using substTy_usesType σ a id
       (by simpa only [substTy, CoreType.UsesType] using h)
-  | strMap a =>
+  | fiber a | chan a | strMap a =>
     simpa only [CoreType.UsesType] using substTy_usesType σ a id
       (by simpa only [substTy, CoreType.UsesType] using h)
   | adt nominal args =>
@@ -307,7 +309,7 @@ theorem exhaustive_footprint_transport {T₁ T₂ : TypeEnv}
   | «fun» _ _ => rfl
   | vec _ => rfl
   | intMap _ => rfl
-  | strMap _ => rfl
+  | fiber _ | chan _ | strMap _ => rfl
   | adt id args =>
     dsimp only
     rw [same id (by simp [CoreType.UsesType])]
@@ -321,7 +323,7 @@ theorem semArmLocals_footprint_transport {T₁ T₂ : TypeEnv} (vs : List Nat)
   | lit l body => rfl
   | ctor ctorId binders body =>
     cases a with
-    | prim _ | var _ | «fun» _ _ | vec _ | intMap _ | strMap _ => rfl
+    | prim _ | var _ | «fun» _ _ | vec _ | intMap _ | fiber _ | chan _ | strMap _ => rfl
     | adt id args =>
       simp only [semArmLocals]
       rw [same id (by simp [CoreType.UsesType])]

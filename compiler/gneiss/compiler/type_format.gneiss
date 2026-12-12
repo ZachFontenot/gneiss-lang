@@ -66,6 +66,8 @@
                 (str-map-insert name (str-map-insert id true previous) names)))]
           [(core.TyFun a b) (collect (list.Cons a (list.Cons b rest)) names)]
           [(core.TyVec ty) (collect (list.Cons ty rest) names)]
+          [(core.TyFiber ty) (collect (list.Cons ty rest) names)]
+          [(core.TyChan ty) (collect (list.Cons ty rest) names)]
           [(core.TyIntMap ty) (collect (list.Cons ty rest) names)]
           [(core.TyStrMap ty) (collect (list.Cons ty rest) names)]
           [_ (collect rest names)])]))
@@ -196,6 +198,16 @@
                   names
                   count
                   (str.builder-push "[" output))]
+              [(core.TyFiber child)
+                (compound
+                  1
+                  "Fiber "
+                  (fn [next] (list.Cons (Describe child 2) next)))]
+              [(core.TyChan child)
+                (compound
+                  1
+                  "Chan "
+                  (fn [next] (list.Cons (Describe child 2) next)))]
               [(core.TyIntMap child)
                 (compound
                   1

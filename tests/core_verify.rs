@@ -34,7 +34,11 @@ fn program(body: CoreExpr, ty: CoreType) -> CoreProgram {
                 pending.push(a);
                 pending.push(b);
             }
-            CoreType::Vec(t) | CoreType::IntMap(t) | CoreType::StrMap(t) => pending.push(t),
+            CoreType::Vec(t)
+            | CoreType::IntMap(t)
+            | CoreType::Fiber(t)
+            | CoreType::Chan(t)
+            | CoreType::StrMap(t) => pending.push(t),
             _ => {}
         }
     }
@@ -49,6 +53,9 @@ fn program(body: CoreExpr, ty: CoreType) -> CoreProgram {
         }],
     }
 }
+fn value_def(p: &mut CoreProgram) -> &mut CoreDef {
+    p.defs.iter_mut().find(|d| d.id.0 == "test.value").unwrap()
+}
 fn reject(p: CoreProgram, reason: &str) {
     let err = verify(&p).expect_err("malformed Core must be rejected");
     assert_eq!(err.span, span());
@@ -57,6 +64,105 @@ fn reject(p: CoreProgram, reason: &str) {
         "expected {reason:?}, got {err}"
     );
 }
+#[test]
+fn handle_heads_have_exactly_one_argument() {
+    use gneiss::core::sexp;
+    let mut core = program(lit(1), int());
+    core.types.clear();
+    let text = sexp::format_core(&core);
+    for head in ["fiber", "chan"] {
+        let missing = format!("({head})");
+        let extra = format!("({head} (prim \"Int\") (prim \"Clock\"))");
+        for (form, offending, reason) in [
+            (&missing, missing.as_str(), "missing field"),
+            (&extra, "(prim \"Clock\")", "unexpected field"),
+        ] {
+            let input = text.replace("(prim \"Int\")", form);
+            let err = sexp::parse_core(7, &input).unwrap_err();
+            let start = input.find(offending).unwrap();
+            assert_eq!(err.span, Span::new(7, start, start + offending.len()));
+            assert!(
+                err.message.contains(&format!("{reason} in {head}")),
+                "{err}"
+            );
+        }
+    }
+}
+
+#[test]
+fn concurrency_layouts_and_primitive_dependencies_are_exact() {
+    for (name, id) in [
+        ("fiber-await", prims::FIBER_ERROR),
+        ("chan-send", prims::CHAN_ERROR),
+        ("select", prims::SELECT_CASE),
+        ("select", prims::SELECT_RESULT),
+        ("with-env", prims::ENV),
+    ] {
+        let op = PrimOp(name.into());
+        let scheme = prims::signature(&op).unwrap();
+        let mut p = program(
+            CoreExpr::Prim {
+                op,
+                ty_args: scheme.vars.iter().copied().map(CoreType::Var).collect(),
+                span: span(),
+            },
+            scheme.body,
+        );
+        value_def(&mut p).scheme.vars = scheme.vars;
+        verify(&p).unwrap();
+        let mut forged = p.clone();
+        let decl = forged.types.iter_mut().find(|decl| decl.id == id).unwrap();
+        decl.span = span();
+        decl.ctors
+            .iter_mut()
+            .find(|c| c.id.tag == 0)
+            .unwrap()
+            .fields
+            .push(int());
+        reject(forged, "invalid canonical prelude type layout");
+        value_def(&mut p).deps.retain(|dep| dep != &DepRef::Type { id });
+        reject(p, "undeclared Core type dependency");
+        let mut extra = program(lit(1), int());
+        value_def(&mut extra).deps.push(DepRef::Type { id });
+        reject(extra, "unused Core type dependency");
+    }
+}
+
+#[test]
+fn handle_substitution_is_invariant_and_channel_allocation_is_expansive() {
+    for (name, input) in [
+        ("fiber-cancel", CoreType::Fiber(Box::new(int()))),
+        ("chan-close", CoreType::Chan(Box::new(int()))),
+    ] {
+        reject(
+            program(
+                CoreExpr::Prim {
+                    op: PrimOp(name.into()),
+                    ty_args: vec![CoreType::Prim(PrimType::String)],
+                    span: span(),
+                },
+                CoreType::fun(input, CoreType::Prim(PrimType::Unit)),
+            ),
+            "Core type mismatch",
+        );
+    }
+    let var = TyVarId(23);
+    let mut p = program(
+        CoreExpr::App {
+            func: Box::new(CoreExpr::Prim {
+                op: PrimOp("chan-make".into()),
+                ty_args: vec![CoreType::Var(var)],
+                span: span(),
+            }),
+            arg: Box::new(lit(0)),
+            span: span(),
+        },
+        CoreType::Chan(Box::new(CoreType::Var(var))),
+    );
+    value_def(&mut p).scheme.vars.push(var);
+    reject(p, "polymorphic binding requires a non-expansive value");
+}
+
 #[test]
 fn accepts_explicit_polymorphic_let() {
     let a = CoreType::Var(TyVarId(30));
@@ -742,7 +848,10 @@ fn rejects_polymorphic_expansive_let_and_def_and_accepts_non_expansive_values() 
         expected_scheme: id_scheme.clone(),
     });
     bad_let.defs.push(id_def.clone());
-    reject(bad_let, "polymorphic binding requires a non-expansive value");
+    reject(
+        bad_let,
+        "polymorphic binding requires a non-expansive value",
+    );
 
     // Hostile polymorphic top-level CoreDef with expansive RHS.
     let bad_def = CoreProgram {
@@ -764,7 +873,10 @@ fn rejects_polymorphic_expansive_let_and_def_and_accepts_non_expansive_values() 
             },
         ],
     };
-    reject(bad_def, "polymorphic binding requires a non-expansive value");
+    reject(
+        bad_def,
+        "polymorphic binding requires a non-expansive value",
+    );
 
     // Positive: constructor application of non-expansive values stays polymorphic.
     let some_ctor = CtorId {
@@ -828,7 +940,11 @@ fn verify_def_enforces_same_trust_boundary_as_full_verify() {
         span: dup_span,
     };
     let err = gneiss::core::verify::verify_def(&base, &dup).unwrap_err();
-    assert!(err.message.contains("duplicate Core DefId"), "{}", err.message);
+    assert!(
+        err.message.contains("duplicate Core DefId"),
+        "{}",
+        err.message
+    );
     assert_eq!(err.span, dup_span);
 
     // Self-referential non-Lam rejected.
@@ -849,7 +965,8 @@ fn verify_def_enforces_same_trust_boundary_as_full_verify() {
     };
     let err = gneiss::core::verify::verify_def(&base, &cyc).unwrap_err();
     assert!(
-        err.message.contains("cyclic Core top-level definition must be a Lam"),
+        err.message
+            .contains("cyclic Core top-level definition must be a Lam"),
         "{}",
         err.message
     );
@@ -1017,7 +1134,8 @@ fn verify_delta_rejects_alpha_rename_referenced_by_unchanged_base_def() {
     // Full verification of base ∪ delta rejects for the same underlying reason.
     let full = verify(&merged(&base, &[delta])).unwrap_err();
     assert!(
-        full.message.contains("mismatched or duplicate global dependency"),
+        full.message
+            .contains("mismatched or duplicate global dependency"),
         "{}",
         full.message
     );
@@ -1109,10 +1227,7 @@ fn verify_delta_accepts_mutually_recursive_scc_replacement() {
     };
     let base = CoreProgram {
         types: prims::prelude_types(),
-        defs: vec![
-            mutual(&f, &g, 0, span()),
-            mutual(&g, &f, 1, span()),
-        ],
+        defs: vec![mutual(&f, &g, 0, span()), mutual(&g, &f, 1, span())],
     };
     verify(&base).unwrap();
 

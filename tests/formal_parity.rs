@@ -210,9 +210,11 @@ fn every_primitive_signature() {
                     pending.push(arg);
                     pending.push(result);
                 }
-                CoreType::Vec(inner) | CoreType::IntMap(inner) | CoreType::StrMap(inner) => {
-                    pending.push(inner)
-                }
+                CoreType::Vec(inner)
+                | CoreType::IntMap(inner)
+                | CoreType::Fiber(inner)
+                | CoreType::Chan(inner)
+                | CoreType::StrMap(inner) => pending.push(inner),
                 CoreType::Var(_) | CoreType::Prim(_) => {}
             }
         }
@@ -233,6 +235,55 @@ fn every_primitive_signature() {
     assert_eq!(decoded, core, "primitive ABI canonical round trip");
     verify(&decoded).unwrap();
     lean_accepts(&binary, "every primitive signature", &text, true);
+    assert_eq!(
+        prims::NAMES
+            .iter()
+            .filter(|n| prims::is_concurrency(n))
+            .count(),
+        26
+    );
+    for (name, replacement) in [
+        (
+            "fiber-cancel",
+            CoreType::Chan(Box::new(CoreType::Var(TyVarId(0)))),
+        ),
+        (
+            "chan-close",
+            CoreType::Chan(Box::new(CoreType::Prim(PrimType::Switch))),
+        ),
+    ] {
+        let mut bad = core.clone();
+        let def = bad
+            .defs
+            .iter_mut()
+            .find(|d| d.id.0 == format!("formal.{name}"))
+            .unwrap();
+        def.scheme.body = CoreType::fun(replacement, CoreType::Prim(PrimType::Unit));
+        reject(&binary, name, bad, "Core type mismatch");
+    }
+    for id in [
+        prims::FIBER_ERROR,
+        prims::CHAN_ERROR,
+        prims::SELECT_CASE,
+        prims::SELECT_RESULT,
+        prims::ENV,
+    ] {
+        let mut bad = core.clone();
+        let ty = bad.types.iter_mut().find(|ty| ty.id == id).unwrap();
+        ty.span = span();
+        ty.ctors
+            .iter_mut()
+            .find(|c| c.id.tag == 0)
+            .unwrap()
+            .name
+            .push('!');
+        reject(
+            &binary,
+            "forged prelude constructor",
+            bad,
+            "invalid canonical prelude type layout",
+        );
+    }
 }
 
 #[test]

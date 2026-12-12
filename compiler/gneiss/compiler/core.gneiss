@@ -43,6 +43,12 @@
   PrimUnit
   PrimChar
   PrimString
+  PrimSwitch
+  PrimSource
+  PrimSink
+  PrimClock
+  PrimFs
+  PrimNet
   PrimBytes)
 (decl prim-type-name : PrimType -> String)
 (define (prim-type-name p)
@@ -52,6 +58,12 @@
     [PrimUnit "Unit"]
     [PrimChar "Char"]
     [PrimString "String"]
+    [PrimSwitch "Switch"]
+    [PrimSource "Source"]
+    [PrimSink "Sink"]
+    [PrimClock "Clock"]
+    [PrimFs "Fs"]
+    [PrimNet "Net"]
     [PrimBytes "Bytes"]))
 (decl prim-type-from-name : String -> Option PrimType)
 (define (prim-type-from-name name)
@@ -61,12 +73,20 @@
     ["Unit" (Some PrimUnit)]
     ["Char" (Some PrimChar)]
     ["String" (Some PrimString)]
+    ["Switch" (Some PrimSwitch)]
+    ["Source" (Some PrimSource)]
+    ["Sink" (Some PrimSink)]
+    ["Clock" (Some PrimClock)]
+    ["Fs" (Some PrimFs)]
+    ["Net" (Some PrimNet)]
     ["Bytes" (Some PrimBytes)]
     [_ None]))
 (define-type CoreType
   (TyVar Int)
   (TyPrim PrimType)
   (TyVec CoreType)
+  (TyFiber CoreType)
+  (TyChan CoreType)
   (TyIntMap CoreType)
   (TyStrMap CoreType)
   (TyAdt String [CoreType])
@@ -139,6 +159,8 @@
 (define (type-children ty)
   (match ty
     [(TyVec a) [a]]
+    [(TyFiber a) [a]]
+    [(TyChan a) [a]]
     [(TyIntMap a) [a]]
     [(TyStrMap a) [a]]
     [(TyAdt _ args) args]
@@ -153,6 +175,8 @@
 (define (rebuild-type ty children)
   (match ty
     [(TyVec _) (TyVec (vec-get 0 children))]
+    [(TyFiber _) (TyFiber (vec-get 0 children))]
+    [(TyChan _) (TyChan (vec-get 0 children))]
     [(TyIntMap _) (TyIntMap (vec-get 0 children))]
     [(TyStrMap _) (TyStrMap (vec-get 0 children))]
     [(TyAdt id _) (TyAdt id children)]

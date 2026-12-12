@@ -259,6 +259,13 @@ impl Vm {
             }
             IntMapLen => V::Int(self.int_map_ref(&a[0])?.len() as i64),
             StrMapLen => V::Int(self.str_map_ref(&a[0])?.len() as i64),
+            WithSwitch | SwitchOnRelease | FiberFork | FiberForkDaemon | FiberAwait
+            | FiberCancel | FiberYield | ChanMake | ChanSend | ChanRecv | ChanTrySend
+            | ChanTryRecv | ChanClose | Select | FlowRead | FlowWrite | FlowClose
+            | FlowCloseSource | ClockNowMs | ClockSleepMs | WithEnv | MockClock | MockSource
+            | MockSink | MockContents | MockEnv => {
+                return Err(self.trap("concurrency runtime not implemented yet"))
+            }
             Neg => V::Int(
                 self.int_value(&a[0])?
                     .checked_neg()

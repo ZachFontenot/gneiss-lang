@@ -21,6 +21,8 @@
     [(core.TyFun a b)
       (core.TyFun (relocate-type first offset a) (relocate-type first offset b))]
     [(core.TyVec a) (core.TyVec (relocate-type first offset a))]
+    [(core.TyFiber a) (core.TyFiber (relocate-type first offset a))]
+    [(core.TyChan a) (core.TyChan (relocate-type first offset a))]
     [(core.TyIntMap a) (core.TyIntMap (relocate-type first offset a))]
     [(core.TyStrMap a) (core.TyStrMap (relocate-type first offset a))]
     [(core.TyAdt id args)
@@ -378,6 +380,8 @@
               (str-map-insert id true found))]
           [(core.TyFun a b) (loop (list.Cons a (list.Cons b rest)) found)]
           [(core.TyVec a) (loop (list.Cons a rest) found)]
+          [(core.TyFiber a) (loop (list.Cons a rest) found)]
+          [(core.TyChan a) (loop (list.Cons a rest) found)]
           [(core.TyIntMap a) (loop (list.Cons a rest) found)]
           [(core.TyStrMap a) (loop (list.Cons a rest) found)]
           [_ (loop rest found)])]))

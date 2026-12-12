@@ -78,6 +78,8 @@ fn ty(t: &CoreType) -> String {
         CoreType::Vec(a) => format!("(c.TyVec {})", ty(a)),
         CoreType::IntMap(a) => format!("(c.TyIntMap {})", ty(a)),
         CoreType::StrMap(a) => format!("(c.TyStrMap {})", ty(a)),
+        CoreType::Fiber(a) => format!("(c.TyFiber {})", ty(a)),
+        CoreType::Chan(a) => format!("(c.TyChan {})", ty(a)),
     }
 }
 fn lit(l: &Literal) -> String {

@@ -32,6 +32,8 @@ pub fn substitute(ty: &CoreType, subst: &BTreeMap<TyVarId, CoreType>) -> CoreTyp
         Var(v) => subst.get(v).cloned().unwrap_or_else(|| ty.clone()),
         Prim(_) => ty.clone(),
         Vec(t) => Vec(Box::new(substitute(t, subst))),
+        Fiber(t) => Fiber(Box::new(substitute(t, subst))),
+        Chan(t) => Chan(Box::new(substitute(t, subst))),
         IntMap(t) => IntMap(Box::new(substitute(t, subst))),
         StrMap(t) => StrMap(Box::new(substitute(t, subst))),
         Fun(a, b) => CoreType::fun(substitute(a, subst), substitute(b, subst)),
@@ -66,7 +68,11 @@ fn check_substitution_depth_at(
                     pending.push((replacement, depth, false));
                 }
             }
-            CoreType::Vec(t) | CoreType::IntMap(t) | CoreType::StrMap(t) => {
+            CoreType::Vec(t)
+            | CoreType::IntMap(t)
+            | CoreType::Fiber(t)
+            | CoreType::Chan(t)
+            | CoreType::StrMap(t) => {
                 pending.push((t, depth + 1, replace));
             }
             CoreType::Fun(a, b) => {
@@ -279,7 +285,7 @@ impl Checker<'_> {
         match ty {
             Var(v) if !vars.contains(v) => error(span, format!("unbound Core type variable {v:?}")),
             Var(_) | Prim(_) => Ok(()),
-            Vec(t) | IntMap(t) | StrMap(t) => self.ty(t, vars, span),
+            Vec(t) | IntMap(t) | Fiber(t) | Chan(t) | StrMap(t) => self.ty(t, vars, span),
             Fun(a, b) => {
                 self.ty(a, vars, span)?;
                 self.ty(b, vars, span)
@@ -619,8 +625,7 @@ impl Checker<'_> {
                     }
                     CoreType::Prim(PrimType::Unit) => lits.contains(&Literal::Unit),
                     CoreType::Prim(PrimType::Int | PrimType::Char | PrimType::String) => false,
-                    // Bytes has no literals or constructors. Even a default-only
-                    // Case on Bytes is outside the Lean verifier's case domains.
+                    // Opaque types have no literal or constructor case domain.
                     _ => return error(*span, "Core Case requires an ADT or literal domain"),
                 };
                 if !exhaustive && default.is_none() {
@@ -731,6 +736,8 @@ fn alpha_normalize_scheme(scheme: &TypeScheme) -> Option<TypeScheme> {
         match ty {
             CoreType::Var(id) => CoreType::Var(*names.get(id).unwrap_or(id)),
             CoreType::Vec(t) => CoreType::Vec(Box::new(walk(t, names))),
+            CoreType::Fiber(t) => CoreType::Fiber(Box::new(walk(t, names))),
+            CoreType::Chan(t) => CoreType::Chan(Box::new(walk(t, names))),
             CoreType::IntMap(t) => CoreType::IntMap(Box::new(walk(t, names))),
             CoreType::StrMap(t) => CoreType::StrMap(Box::new(walk(t, names))),
             CoreType::Adt(id, args) => {

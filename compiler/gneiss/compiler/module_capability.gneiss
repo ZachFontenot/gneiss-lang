@@ -33,6 +33,8 @@
           [(core.TyFun argument result)
             (loop (list.Cons argument (list.Cons result rest)))]
           [(core.TyVec element) (loop (list.Cons element rest))]
+          [(core.TyFiber element) (loop (list.Cons element rest))]
+          [(core.TyChan element) (loop (list.Cons element rest))]
           [(core.TyIntMap element) (loop (list.Cons element rest))]
           [(core.TyStrMap element) (loop (list.Cons element rest))]
           [_ (loop rest)])]))
@@ -89,6 +91,10 @@
         (erase-type-preserving representations preserved result))]
     [(core.TyVec element)
       (core.TyVec (erase-type-preserving representations preserved element))]
+    [(core.TyFiber element)
+      (core.TyFiber (erase-type-preserving representations preserved element))]
+    [(core.TyChan element)
+      (core.TyChan (erase-type-preserving representations preserved element))]
     [(core.TyIntMap element)
       (core.TyIntMap (erase-type-preserving representations preserved element))]
     [(core.TyStrMap element)
@@ -149,6 +155,8 @@
           [(core.TyFun argument result)
             (loop (list.Cons argument (list.Cons result rest)) seen output)]
           [(core.TyVec element) (loop (list.Cons element rest) seen output)]
+          [(core.TyFiber element) (loop (list.Cons element rest) seen output)]
+          [(core.TyChan element) (loop (list.Cons element rest) seen output)]
           [(core.TyIntMap element) (loop (list.Cons element rest) seen output)]
           [(core.TyStrMap element) (loop (list.Cons element rest) seen output)]
           [_ (loop rest seen output)])]))
@@ -197,6 +205,8 @@
           [(core.TyFun argument result)
             (loop (list.Cons argument (list.Cons result rest)) found)]
           [(core.TyVec element) (loop (list.Cons element rest) found)]
+          [(core.TyFiber element) (loop (list.Cons element rest) found)]
+          [(core.TyChan element) (loop (list.Cons element rest) found)]
           [(core.TyIntMap element) (loop (list.Cons element rest) found)]
           [(core.TyStrMap element) (loop (list.Cons element rest) found)]
           [_ (loop rest found)])]))

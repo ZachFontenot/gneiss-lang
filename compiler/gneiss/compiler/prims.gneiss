@@ -6,6 +6,12 @@
   option-type-id
   result-type-id
   pair-type-id
+  fiber-error-type-id
+  chan-error-type-id
+  select-case-type-id
+  select-result-type-id
+  env-type-id
+  env-fields
   prelude-types
   prim-names
   prim-signature)
@@ -15,6 +21,17 @@
 (define result-type-id "0000000000000002")
 (decl pair-type-id : String)
 (define pair-type-id "0000000000000003")
+(define fiber-error-type-id "0000000000000004")
+(define chan-error-type-id "0000000000000005")
+(define select-case-type-id "0000000000000006")
+(define select-result-type-id "0000000000000007")
+(define env-type-id "0000000000000008")
+(define env-fields
+  [(core.TyPrim core.PrimClock)
+    (core.TyPrim core.PrimFs)
+    (core.TyPrim core.PrimNet)
+    (core.TyPrim core.PrimSource)
+    (core.TyPrim core.PrimSink)])
 (decl prelude-types : [core.CoreTypeDecl])
 (define prelude-types
   [(core.CoreTypeDecl
@@ -42,6 +59,60 @@
          (core.CtorId pair-type-id 0)
          "Pair"
          [(core.TyVar 0) (core.TyVar 1)])]
+      core.empty-span)
+    (core.CoreTypeDecl
+      fiber-error-type-id
+      "FiberError"
+      []
+      [(core.CoreCtorDecl
+         (core.CtorId fiber-error-type-id 0)
+         "Trapped"
+         [(core.TyPrim core.PrimString)])
+        (core.CoreCtorDecl (core.CtorId fiber-error-type-id 1) "Cancelled" [])]
+      core.empty-span)
+    (core.CoreTypeDecl
+      chan-error-type-id
+      "ChanError"
+      []
+      [(core.CoreCtorDecl (core.CtorId chan-error-type-id 0) "ChanClosed" [])]
+      core.empty-span)
+    (core.CoreTypeDecl
+      select-case-type-id
+      "SelectCase"
+      [0]
+      [(core.CoreCtorDecl
+         (core.CtorId select-case-type-id 0)
+         "Send"
+         [(core.TyChan (core.TyVar 0)) (core.TyVar 0)])
+        (core.CoreCtorDecl
+          (core.CtorId select-case-type-id 1)
+          "Recv"
+          [(core.TyChan (core.TyVar 0))])]
+      core.empty-span)
+    (core.CoreTypeDecl
+      select-result-type-id
+      "SelectResult"
+      [0]
+      [(core.CoreCtorDecl
+         (core.CtorId select-result-type-id 0)
+         "Sent"
+         [(core.TyPrim core.PrimInt)
+           (core.TyAdt
+             result-type-id
+             [(core.TyAdt chan-error-type-id []) (core.TyPrim core.PrimUnit)])])
+        (core.CoreCtorDecl
+          (core.CtorId select-result-type-id 1)
+          "Received"
+          [(core.TyPrim core.PrimInt)
+            (core.TyAdt
+              result-type-id
+              [(core.TyAdt chan-error-type-id []) (core.TyVar 0)])])]
+      core.empty-span)
+    (core.CoreTypeDecl
+      env-type-id
+      "Env"
+      []
+      [(core.CoreCtorDecl (core.CtorId env-type-id 0) "Env" env-fields)]
       core.empty-span)])
 (decl prim-names : [String])
 (define prim-names
@@ -128,7 +199,33 @@
     "bytes-compact"
     "str-index-of-byte"
     "io-read-bytes"
-    "io-write-bytes"])
+    "io-write-bytes"
+    "with-switch"
+    "switch-on-release"
+    "fiber-fork"
+    "fiber-fork-daemon"
+    "fiber-await"
+    "fiber-cancel"
+    "fiber-yield"
+    "chan-make"
+    "chan-send"
+    "chan-recv"
+    "chan-try-send"
+    "chan-try-recv"
+    "chan-close"
+    "select"
+    "flow-read"
+    "flow-write"
+    "flow-close"
+    "flow-close-source"
+    "clock-now-ms"
+    "clock-sleep-ms"
+    "with-env"
+    "mock-clock"
+    "mock-source"
+    "mock-sink"
+    "mock-contents"
+    "mock-env"])
 
 ; The vector lists argument types followed by the result, just as the seed table.
 (define (signature vars types)
@@ -147,6 +244,18 @@
         u (core.TyPrim core.PrimUnit)
         a (core.TyVar 0)
         z (core.TyVar 1)
+        switch (core.TyPrim core.PrimSwitch)
+        clock (core.TyPrim core.PrimClock)
+        source (core.TyPrim core.PrimSource)
+        sink (core.TyPrim core.PrimSink)
+        fiber-result (fn [t]
+                       (core.TyAdt
+                         result-type-id
+                         [(core.TyAdt fiber-error-type-id []) t]))
+        chan-result (fn [t]
+                      (core.TyAdt
+                        result-type-id
+                        [(core.TyAdt chan-error-type-id []) t]))
         v (core.TyVec a)
         opt (fn [t] (core.TyAdt option-type-id [t]))
         res (fn [t] (core.TyAdt result-type-id [s t]))]
@@ -198,6 +307,40 @@
       ["str-index-of-byte" (signature [] [i i s (opt i)])]
       ["io-read-bytes" (signature [] [s (res bytes)])]
       ["io-write-bytes" (signature [] [s bytes (res u)])]
+      ["with-switch" (signature [0] [(core.TyFun switch a) (fiber-result a)])]
+      ["switch-on-release" (signature [] [switch (core.TyFun u u) u])]
+      ["fiber-fork" (signature [0] [switch (core.TyFun u a) (core.TyFiber a)])]
+      ["fiber-fork-daemon"
+        (signature [0] [switch (core.TyFun u a) (core.TyFiber a)])]
+      ["fiber-await" (signature [0] [(core.TyFiber a) (fiber-result a)])]
+      ["fiber-cancel" (signature [0] [(core.TyFiber a) u])]
+      ["fiber-yield" (signature [] [u u])]
+      ["chan-make" (signature [0] [i (core.TyChan a)])]
+      ["chan-send" (signature [0] [(core.TyChan a) a (chan-result u)])]
+      ["chan-recv" (signature [0] [(core.TyChan a) (chan-result a)])]
+      ["chan-try-send"
+        (signature [0] [(core.TyChan a) a (opt (chan-result u))])]
+      ["chan-try-recv" (signature [0] [(core.TyChan a) (opt (chan-result a))])]
+      ["chan-close" (signature [0] [(core.TyChan a) u])]
+      ["select"
+        (signature
+          [0]
+          [(core.TyVec (core.TyAdt select-case-type-id [a]))
+            (core.TyAdt select-result-type-id [a])])]
+      ["flow-read" (signature [] [source i (res bytes)])]
+      ["flow-write" (signature [] [sink bytes (res u)])]
+      ["flow-close" (signature [] [sink (res u)])]
+      ["flow-close-source" (signature [] [source (res u)])]
+      ["clock-now-ms" (signature [] [clock i])]
+      ["clock-sleep-ms" (signature [] [clock i u])]
+      ["with-env"
+        (signature [0] [(core.TyFun (core.TyAdt env-type-id []) a) a])]
+      ["mock-clock" (signature [] [i clock])]
+      ["mock-source" (signature [] [bytes source])]
+      ["mock-sink" (signature [] [u sink])]
+      ["mock-contents" (signature [] [sink bytes])]
+      ["mock-env"
+        (signature [] [clock source sink (core.TyAdt env-type-id [])])]
       ["str-byte-at" (signature [] [i s i])]
       ["str-slice-bytes" (signature [] [i i s s])]
       ["str->chars" (signature [] [s (core.TyVec c)])]

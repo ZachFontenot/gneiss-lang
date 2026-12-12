@@ -51,6 +51,8 @@
   (define (go t) (normalize head variable t))
   (match ty
     [(core.TyAdt id args) (core.TyAdt (head id) (vec-map go args))]
+    [(core.TyFiber t) (core.TyFiber (go t))]
+    [(core.TyChan t) (core.TyChan (go t))]
     [(core.TyVec t) (core.TyVec (go t))]
     [(core.TyVar id) (variable id)]
     [_ ty]))

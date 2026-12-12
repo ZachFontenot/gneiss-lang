@@ -60,6 +60,10 @@
                 backward)]
             [(Pair (core.TyVec a) (core.TyVec b))
               (loop (list.Cons (Pair a b) rest) forward backward)]
+            [(Pair (core.TyFiber a) (core.TyFiber b))
+              (loop (list.Cons (Pair a b) rest) forward backward)]
+            [(Pair (core.TyChan a) (core.TyChan b))
+              (loop (list.Cons (Pair a b) rest) forward backward)]
             [(Pair (core.TyIntMap a) (core.TyIntMap b))
               (loop (list.Cons (Pair a b) rest) forward backward)]
             [(Pair (core.TyStrMap a) (core.TyStrMap b))

@@ -5,21 +5,37 @@ pub struct PrimOp(pub String);
 pub const OPTION: TypeId = TypeId(1);
 pub const RESULT: TypeId = TypeId(2);
 pub const PAIR: TypeId = TypeId(3);
+pub const FIBER_ERROR: TypeId = TypeId(4);
+pub const CHAN_ERROR: TypeId = TypeId(5);
+pub const SELECT_CASE: TypeId = TypeId(6);
+pub const SELECT_RESULT: TypeId = TypeId(7);
+pub const ENV: TypeId = TypeId(8);
+pub(crate) const ENV_FIELDS: [(&str, PrimType); 5] = [
+    ("clock", PrimType::Clock),
+    ("fs", PrimType::Fs),
+    ("net", PrimType::Net),
+    ("stdin", PrimType::Source),
+    ("stdout", PrimType::Sink),
+];
 // Keep primitive identity, spelling and arity in one declarative table.
 macro_rules! primitives {
-    ($( $id:ident => ($name:literal, $arity:literal) ),* $(,)?) => {
-        pub const NAMES: &[&str] = &[$($name),*];
+    ($( $id:ident => ($name:literal, $arity:literal), )*
+     @concurrency $( $cid:ident => ($cname:literal, $carity:literal), )*) => {
+        pub const NAMES: &[&str] = &[$($name,)* $($cname,)*];
+        pub fn is_concurrency(name: &str) -> bool {
+            matches!(name, $($cname)|*)
+        }
         #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-        pub enum PrimId { $($id),* }
+        pub enum PrimId { $($id,)* $($cid,)* }
         impl PrimId {
             pub fn from_op(op: &PrimOp) -> Option<Self> {
-                match op.0.as_str() { $($name => Some(Self::$id),)* _ => None }
+                match op.0.as_str() { $($name => Some(Self::$id),)* $($cname => Some(Self::$cid),)* _ => None }
             }
             pub const fn arity(self) -> usize {
-                match self { $(Self::$id => $arity),* }
+                match self { $(Self::$id => $arity,)* $(Self::$cid => $carity,)* }
             }
             pub const fn name(self) -> &'static str {
-                match self { $(Self::$id => $name),* }
+                match self { $(Self::$id => $name,)* $(Self::$cid => $cname,)* }
             }
         }
     };
@@ -109,6 +125,33 @@ primitives! {
     StrIndexOfByte => ("str-index-of-byte", 3),
     IoReadBytes => ("io-read-bytes", 1),
     IoWriteBytes => ("io-write-bytes", 2),
+    @concurrency
+    WithSwitch => ("with-switch", 1),
+    SwitchOnRelease => ("switch-on-release", 2),
+    FiberFork => ("fiber-fork", 2),
+    FiberForkDaemon => ("fiber-fork-daemon", 2),
+    FiberAwait => ("fiber-await", 1),
+    FiberCancel => ("fiber-cancel", 1),
+    FiberYield => ("fiber-yield", 1),
+    ChanMake => ("chan-make", 1),
+    ChanSend => ("chan-send", 2),
+    ChanRecv => ("chan-recv", 1),
+    ChanTrySend => ("chan-try-send", 2),
+    ChanTryRecv => ("chan-try-recv", 1),
+    ChanClose => ("chan-close", 1),
+    Select => ("select", 1),
+    FlowRead => ("flow-read", 2),
+    FlowWrite => ("flow-write", 2),
+    FlowClose => ("flow-close", 1),
+    FlowCloseSource => ("flow-close-source", 1),
+    ClockNowMs => ("clock-now-ms", 1),
+    ClockSleepMs => ("clock-sleep-ms", 2),
+    WithEnv => ("with-env", 1),
+    MockClock => ("mock-clock", 1),
+    MockSource => ("mock-source", 1),
+    MockSink => ("mock-sink", 1),
+    MockContents => ("mock-contents", 1),
+    MockEnv => ("mock-env", 3),
 }
 pub fn signature(op: &PrimOp) -> Option<TypeScheme> {
     use CoreType as T;
@@ -124,6 +167,8 @@ pub fn signature(op: &PrimOp) -> Option<TypeScheme> {
     let v = T::vec(a.clone());
     let opt = |t| T::Adt(OPTION, vec![t]);
     let res = |t| T::Adt(RESULT, vec![s.clone(), t]);
+    let fiber_result = |t| T::Adt(RESULT, vec![T::Adt(FIBER_ERROR, vec![]), t]);
+    let chan_result = |t| T::Adt(RESULT, vec![T::Adt(CHAN_ERROR, vec![]), t]);
     let mut n = 0;
     let ts = match op.0.as_str() {
         "+" | "-" | "*" | "/" | "mod" | "bit-and" | "bit-or" | "bit-xor" | "bit-shl"
@@ -155,6 +200,84 @@ pub fn signature(op: &PrimOp) -> Option<TypeScheme> {
         "str-index-of-byte" => vec![i.clone(), i.clone(), s, opt(i)],
         "io-read-bytes" => vec![s.clone(), res(bytes)],
         "io-write-bytes" => vec![s.clone(), bytes, res(u)],
+        "with-switch" => {
+            n = 1;
+            vec![T::fun(T::Prim(Switch), a.clone()), fiber_result(a)]
+        }
+        "switch-on-release" => vec![T::Prim(Switch), T::fun(u.clone(), u.clone()), u],
+        "fiber-fork" | "fiber-fork-daemon" => {
+            n = 1;
+            vec![T::Prim(Switch), T::fun(u, a.clone()), T::Fiber(Box::new(a))]
+        }
+        "fiber-await" => {
+            n = 1;
+            vec![T::Fiber(Box::new(a.clone())), fiber_result(a)]
+        }
+        "fiber-cancel" => {
+            n = 1;
+            vec![T::Fiber(Box::new(a)), u]
+        }
+        "fiber-yield" => vec![u.clone(), u],
+        "chan-make" => {
+            n = 1;
+            vec![i, T::Chan(Box::new(a))]
+        }
+        "chan-send" | "chan-try-send" => {
+            n = 1;
+            let result = chan_result(u);
+            vec![
+                T::Chan(Box::new(a.clone())),
+                a,
+                if op.0 == "chan-send" {
+                    result
+                } else {
+                    opt(result)
+                },
+            ]
+        }
+        "chan-recv" | "chan-try-recv" => {
+            n = 1;
+            let result = chan_result(a.clone());
+            vec![
+                T::Chan(Box::new(a)),
+                if op.0 == "chan-recv" {
+                    result
+                } else {
+                    opt(result)
+                },
+            ]
+        }
+        "chan-close" => {
+            n = 1;
+            vec![T::Chan(Box::new(a)), u]
+        }
+        "select" => {
+            n = 1;
+            vec![
+                T::vec(T::Adt(SELECT_CASE, vec![a.clone()])),
+                T::Adt(SELECT_RESULT, vec![a]),
+            ]
+        }
+        "flow-read" => vec![T::Prim(Source), i, res(bytes)],
+        "flow-write" => vec![T::Prim(Sink), bytes, res(u)],
+        "flow-close" => vec![T::Prim(Sink), res(u)],
+        "flow-close-source" => vec![T::Prim(Source), res(u)],
+        "clock-now-ms" => vec![T::Prim(Clock), i],
+        "clock-sleep-ms" => vec![T::Prim(Clock), i, u],
+        "with-env" => {
+            n = 1;
+            vec![T::fun(T::Adt(ENV, vec![]), a.clone()), a]
+        }
+        "mock-clock" => vec![i, T::Prim(Clock)],
+        "mock-source" => vec![bytes, T::Prim(Source)],
+        "mock-sink" => vec![u, T::Prim(Sink)],
+        "mock-contents" => vec![T::Prim(Sink), bytes],
+        "mock-env" => vec![
+            T::Prim(Clock),
+            T::Prim(Source),
+            T::Prim(Sink),
+            T::Adt(ENV, vec![]),
+        ],
         "str-byte-at" => vec![i.clone(), s, i],
         "str-slice-bytes" => vec![i.clone(), i, s.clone(), s],
         "str->chars" => vec![s, T::vec(c)],
@@ -258,6 +381,7 @@ pub fn signature(op: &PrimOp) -> Option<TypeScheme> {
     })
 }
 pub fn prelude_types() -> Vec<CoreTypeDecl> {
+    use CoreType as T;
     let a = CoreType::Var(TyVarId(0));
     let b = CoreType::Var(TyVarId(1));
     [
@@ -278,6 +402,66 @@ pub fn prelude_types() -> Vec<CoreTypeDecl> {
             "Pair",
             vec![TyVarId(0), TyVarId(1)],
             vec![("Pair", vec![a, b])],
+        ),
+        (
+            FIBER_ERROR,
+            "FiberError",
+            vec![],
+            vec![
+                ("Trapped", vec![T::Prim(PrimType::String)]),
+                ("Cancelled", vec![]),
+            ],
+        ),
+        (
+            CHAN_ERROR,
+            "ChanError",
+            vec![],
+            vec![("ChanClosed", vec![])],
+        ),
+        (
+            SELECT_CASE,
+            "SelectCase",
+            vec![TyVarId(0)],
+            vec![
+                (
+                    "Send",
+                    vec![T::Chan(Box::new(T::Var(TyVarId(0)))), T::Var(TyVarId(0))],
+                ),
+                ("Recv", vec![T::Chan(Box::new(T::Var(TyVarId(0))))]),
+            ],
+        ),
+        (
+            SELECT_RESULT,
+            "SelectResult",
+            vec![TyVarId(0)],
+            vec![
+                (
+                    "Sent",
+                    vec![
+                        T::Prim(PrimType::Int),
+                        T::Adt(
+                            RESULT,
+                            vec![T::Adt(CHAN_ERROR, vec![]), T::Prim(PrimType::Unit)],
+                        ),
+                    ],
+                ),
+                (
+                    "Received",
+                    vec![
+                        T::Prim(PrimType::Int),
+                        T::Adt(RESULT, vec![T::Adt(CHAN_ERROR, vec![]), T::Var(TyVarId(0))]),
+                    ],
+                ),
+            ],
+        ),
+        (
+            ENV,
+            "Env",
+            vec![],
+            vec![(
+                "Env",
+                ENV_FIELDS.map(|(_, ty)| T::Prim(ty)).into(),
+            )],
         ),
     ]
     .into_iter()

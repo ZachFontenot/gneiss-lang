@@ -37,13 +37,14 @@
   (TargetGlobal String)
   (TargetView String [Int])
   (TargetCtor core.CtorId)
+  (TargetEnvField Int Bool)
   (TargetPrim String))
 (define-record Binding
   [target : Target]
   [scheme : core.TypeScheme]
   [declaration : Option span.Span])
 ; Closed globals never participate in environment free-variable scans.
-(define-record Env
+(define-record InferEnv
   [globals : StrMap Binding]
   [locals : StrMap Binding])
 (define-record Boundary
@@ -99,12 +100,12 @@
                        (fn [output entry]
                          (let [(Pair name binding) entry]
                            (if (and
-                                 (not (has name (env-locals env)))
+                                 (not (has name (infer-env-locals env)))
                                  (include? binding))
                              (vec.builder-push name output)
                              output)))
                        vec.builder-empty
-                       (str-map-entries (env-globals env)))]
+                       (str-map-entries (infer-env-globals env)))]
     (vec.builder-finish
       (vec-fold
         (fn [output entry]
@@ -113,7 +114,7 @@
               (vec.builder-push name output)
               output)))
         global-names
-        (str-map-entries (env-locals env))))))
+        (str-map-entries (infer-env-locals env))))))
 (define (type-candidates state)
   (vec.builder-finish
     (vec-fold
@@ -146,21 +147,26 @@
     (fn [_] (panic (str-concat "missing inference key " name)))
     (str-map-get name table)))
 (define (lookup name env)
-  (match (str-map-get name (env-locals env))
+  (match (str-map-get name (infer-env-locals env))
     [(Some b) (Some b)]
-    [None (str-map-get name (env-globals env))]))
+    [None (str-map-get name (infer-env-globals env))]))
 (define (insert name binding env)
   (match (binding-target binding)
     [(TargetLocal _)
-      (env-with-locals (str-map-insert name binding (env-locals env)) env)]
+      (infer-env-with-locals
+        (str-map-insert name binding (infer-env-locals env))
+        env)]
     [(TargetGlobal id)
-      (env-with-globals
+      (infer-env-with-globals
         (str-map-insert
           (str-concat "$scope:" id)
           binding
-          (str-map-insert name binding (env-globals env)))
+          (str-map-insert name binding (infer-env-globals env)))
         env)]
-    [_ (env-with-globals (str-map-insert name binding (env-globals env)) env)]))
+    [_
+      (infer-env-with-globals
+        (str-map-insert name binding (infer-env-globals env))
+        env)]))
 (define (fresh state)
   (let [(Pair id store) (uf.fresh (state-store state))]
     (pure (core.TyVar id) (state-with-store store state))))
@@ -184,6 +190,12 @@
     [(Pair core.PrimUnit core.PrimUnit) true]
     [(Pair core.PrimChar core.PrimChar) true]
     [(Pair core.PrimString core.PrimString) true]
+    [(Pair core.PrimSwitch core.PrimSwitch) true]
+    [(Pair core.PrimSource core.PrimSource) true]
+    [(Pair core.PrimSink core.PrimSink) true]
+    [(Pair core.PrimClock core.PrimClock) true]
+    [(Pair core.PrimFs core.PrimFs) true]
+    [(Pair core.PrimNet core.PrimNet) true]
     [(Pair core.PrimBytes core.PrimBytes) true]
     [_ false]))
 ; Scan each supplied type once; quantified and free variables both reserve IDs.
@@ -200,6 +212,8 @@
             [(core.TyFun arg result)
               (loop (list.Cons arg (list.Cons result rest)) largest)]
             [(core.TyVec element) (loop (list.Cons element rest) largest)]
+            [(core.TyFiber element) (loop (list.Cons element rest) largest)]
+            [(core.TyChan element) (loop (list.Cons element rest) largest)]
             [(core.TyIntMap element) (loop (list.Cons element rest) largest)]
             [(core.TyStrMap element) (loop (list.Cons element rest) largest)]
             [(core.TyAdt _ args)
@@ -329,6 +343,10 @@
         (loop (list.Cons (Pair a c) (list.Cons (Pair b d) rest)) state)]
       [(Pair (core.TyVec a) (core.TyVec b))
         (loop (list.Cons (Pair a b) rest) state)]
+      [(Pair (core.TyFiber a) (core.TyFiber b))
+        (loop (list.Cons (Pair a b) rest) state)]
+      [(Pair (core.TyChan a) (core.TyChan b))
+        (loop (list.Cons (Pair a b) rest) state)]
       [(Pair (core.TyIntMap a) (core.TyIntMap b))
         (loop (list.Cons (Pair a b) rest) state)]
       [(Pair (core.TyStrMap a) (core.TyStrMap b))
@@ -381,24 +399,84 @@
               (core.type-scheme-vars scheme))
             (core.type-scheme-body scheme))
           args)))))
+(define env-type (core.TyAdt prims.env-type-id []))
+(define env-ctor (core.CtorId prims.env-type-id 0))
+(define env-bindings
+  (vec.fold-indexed
+    (fn [bindings index name]
+      (let [ty (vec-get index prims.env-fields)]
+        (str-map-insert
+          (str-concat "env-" name)
+          (Binding
+            (TargetEnvField index false)
+            (core.TypeScheme [] (core.TyFun env-type ty))
+            None)
+          (str-map-insert
+            (str-concat "env-with-" name)
+            (Binding
+              (TargetEnvField index true)
+              (core.TypeScheme
+                []
+                (core.TyFun ty (core.TyFun env-type env-type)))
+              None)
+            bindings))))
+    str-map-empty
+    ["clock" "fs" "net" "stdin" "stdout"]))
+; Like user records, a helper is an ordinary function with one exhaustive case.
+(define (env-field index update sp state)
+  (let [record (state-next-local state)
+        start (+ record 1)
+        replacement (+ start (vec-len prims.env-fields))
+        ty (vec-get index prims.env-fields)
+        binders (vec-from-fn
+                  (vec-len prims.env-fields)
+                  (fn [i] (Pair (+ start i) (vec-get i prims.env-fields))))
+        body (if update
+               (vec.fold-indexed
+                 (fn [function i binder]
+                   (let [(Pair id _) binder]
+                     (core.App
+                       function
+                       (core.Local (if (int= i index) replacement id) [] sp)
+                       sp)))
+                 (core.Ctor env-ctor [] sp)
+                 binders)
+               (core.Local (+ start index) [] sp))
+        helper (core.Lam
+                 record
+                 env-type
+                 (core.Case
+                   (core.Local record [] sp)
+                   env-type
+                   (if update env-type ty)
+                   [(core.ArmCtor env-ctor binders body)]
+                   None
+                   sp)
+                 sp)]
+    (pure
+      (if update
+        (core.Lam replacement ty helper sp)
+        helper)
+      (state-with-next-local (if update (+ replacement 1) replacement) state))))
 (define (reference binding sp)
   (then
     (instantiate (binding-scheme binding))
     (fn [instantiated]
       (let [(Pair ty args) instantiated]
-        (pure
-          (Pair
-            (match (binding-target binding)
-              [(TargetLocal id) (core.Local id args sp)]
-              [(TargetGlobal id) (core.Global id args sp)]
-              [(TargetView id indices)
+        (then
+          (match (binding-target binding)
+            [(TargetEnvField index update) (env-field index update sp)]
+            [(TargetLocal id) (pure (core.Local id args sp))]
+            [(TargetGlobal id) (pure (core.Global id args sp))]
+            [(TargetView id indices)
+              (pure
                 (core.Global
                   id
                   (vec-map (fn [index] (vec-get index args)) indices)
-                  sp)]
-              [(TargetCtor id) (core.Ctor id args sp)]
-              [(TargetPrim op) (core.Prim op args sp)])
-            ty))))))
+                  sp))]
+            [(TargetCtor id) (pure (core.Ctor id args sp))]
+            [(TargetPrim op) (pure (core.Prim op args sp))])
+          (fn [value] (pure (Pair value ty))))))))
 (define (union-ints into from)
   (vec-fold
     (fn [out entry]
@@ -433,7 +511,7 @@
                   (core.free-ty-vars ty int-map-empty)
                   (core.type-scheme-vars scheme)))
               state)]))))
-  (loop (str-map-entries (env-locals env)) 0 int-map-empty state))
+  (loop (str-map-entries (infer-env-locals env)) 0 int-map-empty state))
 (define (scope-free scope initial)
   (then
     (each
@@ -537,12 +615,18 @@
           [None
             (if (or
                   (str= name "Vec")
-                  (or (str= name "IntMap") (str= name "StrMap")))
+                  (or
+                    (str= name "IntMap")
+                    (or
+                      (str= name "StrMap")
+                      (or (str= name "Fiber") (str= name "Chan")))))
               (if (int= (vec-len args) 1)
                 (pure
                   (Pair
                     (match name
                       ["Vec" (core.TyVec (vec-get 0 args))]
+                      ["Fiber" (core.TyFiber (vec-get 0 args))]
+                      ["Chan" (core.TyChan (vec-get 0 args))]
                       ["IntMap" (core.TyIntMap (vec-get 0 args))]
                       [_ (core.TyStrMap (vec-get 0 args))])
                     scope)
@@ -845,7 +929,7 @@
   (match (str-map-get id (boundary-generated b))
     [(Some binding) (Some binding)]
     [None
-      (match (str-map-get id (env-globals env))
+      (match (str-map-get id (infer-env-globals env))
         [(Some binding) (Some binding)]
         [None
           (match (str-map-get id (boundary-known b))
@@ -873,7 +957,7 @@
                   shared)))]))))
   (vec-fold
     step
-    (Pair (env-globals env) (Pair vec.builder-empty (boundary-shared b)))
+    (Pair (infer-env-globals env) (Pair vec.builder-empty (boundary-shared b)))
     defs))
 
 ; Global groups use a separate UF. Eval-local groups share the expression's
@@ -926,7 +1010,7 @@
                                   state)))]
                   (match (definitions
                            pending
-                           (Env globals str-map-empty)
+                           (InferEnv globals str-map-empty)
                            str-map-empty
                            (match (boundary-eval-groups b)
                              [None (Some (elab.scope-owner (boundary-scope b)))]
@@ -948,8 +1032,8 @@
                             (get
                               id
                               (match (boundary-eval-groups b)
-                                [None (env-globals generated)]
-                                [(Some _) (env-locals generated)]))
+                                [None (infer-env-globals generated)]
+                                [(Some _) (infer-env-locals generated)]))
                             table)))
                       (let [b (boundary-with-generated
                                 (vec-fold
@@ -2388,7 +2472,7 @@
           declarations
           representations
           target-capabilities)
-  (Env
+  (InferEnv
     (vec-fold
       (fn [bindings entry]
         (let [(Pair name value) entry]
@@ -2449,7 +2533,7 @@
                     (prims.prim-signature op))
                   None)
                 bindings)])))
-      str-map-empty
+      env-bindings
       (str-map-entries (resolve.resolved-module-values source)))
     str-map-empty))
 (decl
@@ -2466,7 +2550,7 @@
   [scope : elab.Scope]
   [types : StrMap core.CoreTypeDecl]
   [type-names : StrMap resolve.TypeEntry]
-  [env : Env]
+  [env : InferEnv]
   [globals : StrMap core.TypeScheme]
   [next-ty : Int])
 (decl
@@ -2526,25 +2610,25 @@
   (let [owner (prepared-infer-owner prepared)
         types (prepared-infer-types prepared)
         base-env (prepared-infer-env prepared)
-        (Pair env-globals known) (vec-fold
-                                   (fn [acc entry]
-                                     (let [(Pair env-globals known) acc
-                                           (Pair name scheme) entry
-                                           id (str-concat "$root." name)]
-                                       (Pair
-                                         (str-map-insert
-                                           name
-                                           (Binding
-                                             (TargetGlobal id)
-                                             scheme
-                                             None)
-                                           env-globals)
-                                         (str-map-insert id scheme known))))
-                                   (Pair
-                                     (env-globals base-env)
-                                     (prepared-infer-globals prepared))
-                                   (str-map-entries roots))
-        env (Env env-globals str-map-empty)
+        (Pair infer-env-globals known) (vec-fold
+                                         (fn [acc entry]
+                                           (let [(Pair infer-env-globals known) acc
+                                                 (Pair name scheme) entry
+                                                 id (str-concat "$root." name)]
+                                             (Pair
+                                               (str-map-insert
+                                                 name
+                                                 (Binding
+                                                   (TargetGlobal id)
+                                                   scheme
+                                                   None)
+                                                 infer-env-globals)
+                                               (str-map-insert id scheme known))))
+                                         (Pair
+                                           (infer-env-globals base-env)
+                                           (prepared-infer-globals prepared))
+                                         (str-map-entries roots))
+        env (InferEnv infer-env-globals str-map-empty)
         base-next (prepared-infer-next-ty prepared)
         next-ty (if (int= (str-map-len roots) 0)
                   base-next
@@ -3115,7 +3199,7 @@
 ; while they are inferred, so no typed subtree needs a second renaming pass.
 ; Membership checks plus the persistent map's size enforce exact binder sets.
 (define-record CanonicalBinders
-  [env : Env]
+  [env : InferEnv]
   [names : StrMap Bool]
   [span : span.Span])
 (define (pattern-local name ty canonical)

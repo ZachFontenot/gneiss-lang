@@ -35,7 +35,7 @@ theorem checkTy_subst (σ : Nat → CoreType) (src dst : List Nat)
       exact checkTy_subst σ src dst hσ b (by simpa [ha] using ht)
   | vec a => simpa [checkTy, substTy] using checkTy_subst σ src dst hσ a (by simpa [checkTy] using ht)
   | intMap a => simpa [checkTy, substTy] using checkTy_subst σ src dst hσ a (by simpa [checkTy] using ht)
-  | strMap a => simpa [checkTy, substTy] using checkTy_subst σ src dst hσ a (by simpa [checkTy] using ht)
+  | fiber a | chan a | strMap a => simpa [checkTy, substTy] using checkTy_subst σ src dst hσ a (by simpa [checkTy] using ht)
   | adt id args =>
     simp only [checkTy, substTy, bind, Except.bind] at ht ⊢
     cases hd : (typeDecl T id).toExcept "unknown Core TypeId" with
@@ -75,7 +75,7 @@ theorem checkTy_closed (ty : CoreType) (ht : checkTy T vs ty = .ok ()) :
   | intMap a =>
     simp only [TyClosedIn] at *
     exact checkTy_closed a (by simpa [checkTy] using ht)
-  | strMap a =>
+  | fiber a | chan a | strMap a =>
     simp only [TyClosedIn] at *
     exact checkTy_closed a (by simpa [checkTy] using ht)
   | adt id args =>
@@ -108,7 +108,7 @@ theorem substTy_congr (σ ρ : Nat → CoreType) (vs : List Nat) (ty : CoreType)
   | intMap a =>
     simp only [TyClosedIn] at *
     simp only [substTy]; rw [substTy_congr σ ρ vs a closed agree]
-  | strMap a =>
+  | fiber a | chan a | strMap a =>
     simp only [TyClosedIn] at *
     simp only [substTy]; rw [substTy_congr σ ρ vs a closed agree]
   | adt id args =>
@@ -126,7 +126,7 @@ theorem substTy_comp (σ ρ : Nat → CoreType) (ty : CoreType) :
   | «fun» a b => simp [substTy, substTy_comp σ ρ a, substTy_comp σ ρ b]
   | vec a => simp [substTy, substTy_comp σ ρ a]
   | intMap a => simp [substTy, substTy_comp σ ρ a]
-  | strMap a => simp [substTy, substTy_comp σ ρ a]
+  | fiber a | chan a | strMap a => simp [substTy, substTy_comp σ ρ a]
   | adt id args =>
     simp only [substTy, List.map_map, CoreType.adt.injEq, true_and]
     exact List.map_congr_left (fun arg _ => substTy_comp σ ρ arg)
@@ -500,7 +500,7 @@ theorem exhaustive_subst {default : Option CoreExpr} (σ : Nat → CoreType)
   cases a with
   | prim p => simpa only [exhaustive, substTy, Option.isSome_map] using h
   | adt id args => simpa only [exhaustive, substTy, Option.isSome_map] using h
-  | var v | «fun» input output | vec elem | intMap elem | strMap elem =>
+  | var v | «fun» input output | vec elem | intMap elem | fiber elem | chan elem | strMap elem =>
     simp only [exhaustive, bind, Except.bind] at h
     split at h <;> contradiction
 

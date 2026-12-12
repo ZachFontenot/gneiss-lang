@@ -92,16 +92,10 @@ pub(super) fn location(l: &SourceLocation) -> String {
 fn core_type(t: &CoreType) -> String {
     match t {
         CoreType::Var(v) => field("var", v.0),
-        CoreType::Prim(p) => match p {
-            PrimType::Int => "Int",
-            PrimType::Bool => "Bool",
-            PrimType::Unit => "Unit",
-            PrimType::Char => "Char",
-            PrimType::String => "String",
-            PrimType::Bytes => "Bytes",
-        }
-        .into(),
+        CoreType::Prim(p) => p.name().into(),
         CoreType::Vec(t) => field("vec", core_type(t)),
+        CoreType::Fiber(t) => field("fiber", core_type(t)),
+        CoreType::Chan(t) => field("chan", core_type(t)),
         CoreType::IntMap(t) => field("int-map", core_type(t)),
         CoreType::StrMap(t) => field("str-map", core_type(t)),
         CoreType::Fun(a, b) => format!("(fun {} {})", core_type(a), core_type(b)),

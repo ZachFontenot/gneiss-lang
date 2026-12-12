@@ -76,6 +76,8 @@ fn ty(t: &CoreType) -> Doc {
         CoreType::Var(v) => list("var", vec![a(v.0)]),
         CoreType::Prim(p) => list("prim", vec![string(p.name())]),
         CoreType::Vec(t) => list("vec", vec![ty(t)]),
+        CoreType::Fiber(t) => list("fiber", vec![ty(t)]),
+        CoreType::Chan(t) => list("chan", vec![ty(t)]),
         CoreType::IntMap(t) => list("int-map", vec![ty(t)]),
         CoreType::StrMap(t) => list("str-map", vec![ty(t)]),
         CoreType::Adt(id, ts) => list("adt", vec![tid(*id), vector(ts, ty)]),
@@ -447,6 +449,8 @@ fn parse_ty_at(s: &Sexp, depth: usize) -> Result<CoreType> {
             )
         }
         "vec" => CoreType::Vec(Box::new(parse_ty_at(f.next()?, depth + 1)?)),
+        "fiber" => CoreType::Fiber(Box::new(parse_ty_at(f.next()?, depth + 1)?)),
+        "chan" => CoreType::Chan(Box::new(parse_ty_at(f.next()?, depth + 1)?)),
         "int-map" => CoreType::IntMap(Box::new(parse_ty_at(f.next()?, depth + 1)?)),
         "str-map" => CoreType::StrMap(Box::new(parse_ty_at(f.next()?, depth + 1)?)),
         "adt" => CoreType::Adt(

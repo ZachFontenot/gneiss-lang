@@ -23,8 +23,10 @@ pub struct TyVarId(pub u32);
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CoreType {
     Var(TyVarId),
-    Prim(PrimType), // Int, Bool, Unit, Char, String
+    Prim(PrimType),
     Vec(Box<CoreType>),
+    Fiber(Box<CoreType>),
+    Chan(Box<CoreType>),
     IntMap(Box<CoreType>),
     StrMap(Box<CoreType>),
     Adt(TypeId, Vec<CoreType>),        // Fully applied type constructor
@@ -186,6 +188,12 @@ pub enum PrimType {
     Unit,
     Char,
     String,
+    Switch,
+    Source,
+    Sink,
+    Clock,
+    Fs,
+    Net,
     Bytes,
 }
 impl PrimType {
@@ -196,6 +204,12 @@ impl PrimType {
             Self::Unit => "Unit",
             Self::Char => "Char",
             Self::String => "String",
+            Self::Switch => "Switch",
+            Self::Source => "Source",
+            Self::Sink => "Sink",
+            Self::Clock => "Clock",
+            Self::Fs => "Fs",
+            Self::Net => "Net",
             Self::Bytes => "Bytes",
         }
     }
@@ -207,6 +221,12 @@ impl PrimType {
             "Unit" => Self::Unit,
             "Char" => Self::Char,
             "String" => Self::String,
+            "Switch" => Self::Switch,
+            "Source" => Self::Source,
+            "Sink" => Self::Sink,
+            "Clock" => Self::Clock,
+            "Fs" => Self::Fs,
+            "Net" => Self::Net,
             "Bytes" => Self::Bytes,
             _ => return None,
         })

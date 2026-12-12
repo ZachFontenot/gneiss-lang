@@ -115,6 +115,8 @@ pub fn canonical_scheme(scheme: &TypeScheme) -> TypeScheme {
                 CoreType::Var(*names.entry(*id).or_insert(next))
             }
             CoreType::Vec(t) => CoreType::Vec(Box::new(walk(t, bound, names))),
+            CoreType::Fiber(t) => CoreType::Fiber(Box::new(walk(t, bound, names))),
+            CoreType::Chan(t) => CoreType::Chan(Box::new(walk(t, bound, names))),
             CoreType::IntMap(t) => CoreType::IntMap(Box::new(walk(t, bound, names))),
             CoreType::StrMap(t) => CoreType::StrMap(Box::new(walk(t, bound, names))),
             CoreType::Adt(id, ts) => {
@@ -151,7 +153,11 @@ fn canonical_def(def: &CoreDef) -> CoreDef {
     fn ty(t: &mut CoreType, names: &mut BTreeMap<TyVarId, TyVarId>) {
         match t {
             CoreType::Var(id) => var(id, names),
-            CoreType::Vec(t) | CoreType::IntMap(t) | CoreType::StrMap(t) => ty(t, names),
+            CoreType::Vec(t)
+            | CoreType::IntMap(t)
+            | CoreType::Fiber(t)
+            | CoreType::Chan(t)
+            | CoreType::StrMap(t) => ty(t, names),
             CoreType::Adt(_, ts) => ts.iter_mut().for_each(|t| ty(t, names)),
             CoreType::Fun(a, b) => {
                 ty(a, names);
@@ -463,7 +469,11 @@ pub fn check_purity(program: &CoreProgram) -> Result<()> {
         let mut pending = vec![outer_body];
         while let Some(expr) = pending.pop() {
             match expr {
-                CoreExpr::Prim { op, span, .. } if op.0.starts_with("io-") || op.0 == "panic" => {
+                CoreExpr::Prim { op, span, .. }
+                    if op.0.starts_with("io-")
+                        || op.0 == "panic"
+                        || crate::vm::prims::is_concurrency(&op.0) =>
+                {
                     effects
                         .entry(def.id.clone())
                         .or_insert((*span, op.0.clone()));

@@ -70,6 +70,8 @@
     [(core.TyVar id) (tag "var" [(number id)])]
     [(core.TyPrim p) (tag "prim" [(string (core.prim-type-name p))])]
     [(core.TyVec item) (tag "vec" [(TypeDoc item)])]
+    [(core.TyFiber item) (tag "fiber" [(TypeDoc item)])]
+    [(core.TyChan item) (tag "chan" [(TypeDoc item)])]
     [(core.TyIntMap item) (tag "int-map" [(TypeDoc item)])]
     [(core.TyStrMap item) (tag "str-map" [(TypeDoc item)])]
     [(core.TyAdt id args) (tag "adt" [(string id) (types args)])]
@@ -296,6 +298,8 @@
             (let [(Pair children values) (pop-types count values list.Nil)
                   ty (match name
                        ["vec" (core.TyVec (vec-get 0 children))]
+                       ["fiber" (core.TyFiber (vec-get 0 children))]
+                       ["chan" (core.TyChan (vec-get 0 children))]
                        ["int-map" (core.TyIntMap (vec-get 0 children))]
                        ["str-map" (core.TyStrMap (vec-get 0 children))]
                        ["fun"
@@ -349,6 +353,8 @@
                                     ["fun" 2]
                                     ["vec" 1]
                                     ["int-map" 1]
+                                    ["fiber" 1]
+                                    ["chan" 1]
                                     ["str-map" 1]
                                     [_ -1])]
                         (if (and (int>= count 0) (int= n (+ count 1)))

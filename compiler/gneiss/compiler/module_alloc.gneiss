@@ -1,5 +1,7 @@
 (module gneiss.compiler.module_alloc)
 (import gneiss.compiler.ast as ast)
+(import gneiss.compiler.prims as prims)
+(import gneiss.compiler.core as core)
 (import gneiss.compiler.scc as graph)
 (import gneiss.list as list)
 (import gneiss.compiler.module_identity as identity)
@@ -83,16 +85,18 @@
 ; still occupy the same checked finite allocation domain as hashed identities.
 (define prelude-registry
   (identity.Registry
-    (str-map-insert
-      "0000000000000001"
-      (identity.Origin "gneiss.prelude.Option" (span.Span 0 0 0))
-      (str-map-insert
-        "0000000000000002"
-        (identity.Origin "gneiss.prelude.Result" (span.Span 0 0 0))
+    (vec-fold
+      (fn [registry declaration]
         (str-map-insert
-          "0000000000000003"
-          (identity.Origin "gneiss.prelude.Pair" (span.Span 0 0 0))
-          str-map-empty)))))
+          (core.core-type-decl-id declaration)
+          (identity.Origin
+            (str-concat
+              "gneiss.prelude."
+              (core.core-type-decl-name declaration))
+            (span.Span 0 0 0))
+          registry))
+      str-map-empty
+      prims.prelude-types)))
 
 ; Field references are collected once in syntax order, retaining the token that
 ; closes a mixed declaration-group cycle for a deterministic diagnostic.

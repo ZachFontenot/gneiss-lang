@@ -1130,6 +1130,14 @@
     ["Bytes" true]
     ["Vec" true]
     ["IntMap" true]
+    ["Fiber" true]
+    ["Chan" true]
+    ["Switch" true]
+    ["Source" true]
+    ["Sink" true]
+    ["Clock" true]
+    ["Fs" true]
+    ["Net" true]
     ["StrMap" true]
     [_ false]))
 (define (type-name s continuation)

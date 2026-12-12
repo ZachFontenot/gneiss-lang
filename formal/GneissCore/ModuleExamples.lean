@@ -98,6 +98,7 @@ theorem retained_map_typed (answer : Int) :
 
 theorem map_types_well_formed : WellFormedTypes mapTypes := by
   simp [WellFormedTypes, mapTypes, preludeTypes, OPTION, RESULT, PAIR,
+    FIBER_ERROR, CHAN_ERROR, SELECT_CASE, SELECT_RESULT, ENV,
     typeDecl, checkTy]
 
 theorem comparator_body_typed (T : TypeEnv) (G : GlobalEnv) (answer : Int) :

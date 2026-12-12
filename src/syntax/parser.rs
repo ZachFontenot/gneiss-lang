@@ -227,7 +227,22 @@ fn type_atom(s: &Sexp) -> Result<Type> {
 pub(crate) fn builtin_type_name(name: &str) -> bool {
     matches!(
         name,
-        "Int" | "Bool" | "Unit" | "Char" | "String" | "Vec" | "IntMap" | "StrMap"
+        "Int"
+            | "Bool"
+            | "Unit"
+            | "Char"
+            | "String"
+            | "Vec"
+            | "IntMap"
+            | "Switch"
+            | "Source"
+            | "Sink"
+            | "Clock"
+            | "Fs"
+            | "Net"
+            | "Fiber"
+            | "Chan"
+            | "StrMap"
     )
 }
 fn type_decl(s: &Sexp) -> Result<TypeDecl> {

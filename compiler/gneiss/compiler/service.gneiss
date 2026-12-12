@@ -2383,6 +2383,12 @@
     [(core.TyVec item)
       (let [(Pair inner mapping) (canonical-type-key item bound mapping)]
         (Pair (str-concat "V(" (str-concat inner ")")) mapping))]
+    [(core.TyFiber item)
+      (let [(Pair inner mapping) (canonical-type-key item bound mapping)]
+        (Pair (str-concat "H(" (str-concat inner ")")) mapping))]
+    [(core.TyChan item)
+      (let [(Pair inner mapping) (canonical-type-key item bound mapping)]
+        (Pair (str-concat "Q(" (str-concat inner ")")) mapping))]
     [(core.TyIntMap item)
       (let [(Pair inner mapping) (canonical-type-key item bound mapping)]
         (Pair (str-concat "I(" (str-concat inner ")")) mapping))]

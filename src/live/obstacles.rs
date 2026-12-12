@@ -23,9 +23,11 @@ fn removed_types(ty: &CoreType, types: &BTreeSet<TypeId>, out: &mut BTreeSet<Typ
                 removed_types(arg, types, out);
             }
         }
-        CoreType::Vec(t) | CoreType::IntMap(t) | CoreType::StrMap(t) => {
-            removed_types(t, types, out)
-        }
+        CoreType::Vec(t)
+        | CoreType::IntMap(t)
+        | CoreType::Fiber(t)
+        | CoreType::Chan(t)
+        | CoreType::StrMap(t) => removed_types(t, types, out),
         CoreType::Fun(a, b) => {
             removed_types(a, types, out);
             removed_types(b, types, out);

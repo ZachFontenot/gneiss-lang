@@ -9,7 +9,23 @@
 ; names use a tighter cutoff to avoid unrelated single-letter symbol hints.
 (define suggestion-initial [3 3 0 1 2])
 (define builtin-type-names
-  ["Bool" "Bytes" "Int" "String" "Char" "Unit" "IntMap" "StrMap" "Vec"])
+  ["Bool"
+    "Bytes"
+    "Int"
+    "String"
+    "Char"
+    "Unit"
+    "IntMap"
+    "Switch"
+    "Source"
+    "Sink"
+    "Clock"
+    "Fs"
+    "Net"
+    "Fiber"
+    "Chan"
+    "StrMap"
+    "Vec"])
 (define (min-int a b)
   (if (int< a b) a b))
 (define (bounded-distance name candidate start)

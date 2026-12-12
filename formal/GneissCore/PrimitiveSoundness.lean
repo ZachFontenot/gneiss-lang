@@ -1485,7 +1485,7 @@ private theorem primitive_ready {T : TypeEnv} {G : GlobalEnv} {vs : List Nat}
     obtain ⟨path, rfl⟩ := HasTypeVal_string_canonical hx
     obtain ⟨bytes, rfl⟩ := HasTypeVal_bytes_canonical hy
     exact Or.inr ⟨rfl, _, .primitiveTrap (.hostTrap (message := "") .writeBytes)⟩
-  · cases signature
+  all_goals first | exact Or.inl ⟨_, rfl, trivial⟩ | cases signature
 
 private theorem mono_call_result {T : TypeEnv} {G : GlobalEnv} {vs : List Nat}
     {op : String} {values : List RuntimeValue} {result output : CoreType} {inputs : List CoreType}

@@ -26,6 +26,7 @@ enum Target {
     Global(DefId),
     Ctor(CtorId),
     Prim(prims::PrimOp),
+    EnvField(usize, bool),
 }
 enum Expectation<'a> {
     General,
@@ -146,6 +147,8 @@ impl Infer {
                 .unwrap_or_else(|| t.clone()),
             CoreType::Fun(a, b) => CoreType::fun(self.zonk(a), self.zonk(b)),
             CoreType::Vec(a) => CoreType::vec(self.zonk(a)),
+            CoreType::Fiber(a) => CoreType::Fiber(Box::new(self.zonk(a))),
+            CoreType::Chan(a) => CoreType::Chan(Box::new(self.zonk(a))),
             CoreType::IntMap(a) => CoreType::IntMap(Box::new(self.zonk(a))),
             CoreType::StrMap(a) => CoreType::StrMap(Box::new(self.zonk(a))),
             CoreType::Adt(id, args) => {
@@ -229,6 +232,8 @@ impl Infer {
                 self.solve(b, d)
             }
             (CoreType::Vec(a), CoreType::Vec(b))
+            | (CoreType::Fiber(a), CoreType::Fiber(b))
+            | (CoreType::Chan(a), CoreType::Chan(b))
             | (CoreType::IntMap(a), CoreType::IntMap(b))
             | (CoreType::StrMap(a), CoreType::StrMap(b)) => self.solve(a, b),
             (CoreType::Adt(id, args), CoreType::Adt(j, bs))
@@ -280,9 +285,67 @@ impl Infer {
         }
         fv.difference(&ef).copied().collect()
     }
+    // Expand prelude record helpers at the reference, without injecting
+    // synthetic globals into every module and live delta.
+    fn env_field(&mut self, index: usize, update: bool, span: Span) -> CoreExpr {
+        let fields = prims::ENV_FIELDS.map(|(_, ty)| CoreType::Prim(ty));
+        let env = CoreType::Adt(prims::ENV, vec![]);
+        let ctor = CtorId {
+            ty: prims::ENV,
+            tag: 0,
+        };
+        let local = |id| CoreExpr::Local {
+            id,
+            ty_args: vec![],
+            span,
+        };
+        let record = self.local();
+        let binders: Vec<_> = fields.iter().map(|ty| (self.local(), ty.clone())).collect();
+        let wrap = |body, result_ty| CoreExpr::Lam {
+            param: record,
+            param_ty: env.clone(),
+            span,
+            body: Box::new(CoreExpr::Case {
+                scrutinee: Box::new(local(record)),
+                scrutinee_ty: env.clone(),
+                result_ty,
+                arms: vec![CoreCaseArm::Ctor {
+                    ctor,
+                    binders: binders.clone(),
+                    body,
+                }],
+                default: None,
+                span,
+            }),
+        };
+        if !update {
+            return wrap(local(binders[index].0), fields[index].clone());
+        }
+        let param = self.local();
+        let init = CoreExpr::Ctor {
+            id: ctor,
+            ty_args: vec![],
+            span,
+        };
+        let body = binders
+            .iter()
+            .enumerate()
+            .fold(init, |func, (i, (id, _))| CoreExpr::App {
+                func: Box::new(func),
+                arg: Box::new(local(if i == index { param } else { *id })),
+                span,
+            });
+        CoreExpr::Lam {
+            param,
+            param_ty: fields[index].clone(),
+            body: Box::new(wrap(body, env.clone())),
+            span,
+        }
+    }
     fn reference(&mut self, b: &Binding, span: Span) -> (CoreExpr, CoreType) {
         let (t, ty_args) = self.instantiate(&b.scheme);
         let e = match &b.target {
+            Target::EnvField(index, update) => self.env_field(*index, *update, span),
             Target::Local(id) => CoreExpr::Local {
                 id: *id,
                 ty_args,
@@ -359,7 +422,10 @@ impl Infer {
                     }
                     return Ok(CoreType::Prim(p));
                 }
-                if matches!(name.as_str(), "Vec" | "IntMap" | "StrMap") {
+                if matches!(
+                    name.as_str(),
+                    "Vec" | "IntMap" | "Fiber" | "Chan" | "StrMap"
+                ) {
                     if args.len() != 1 {
                         return Err(Diagnostic::new(
                             ty.span,
@@ -369,6 +435,8 @@ impl Infer {
                     let a = Box::new(args[0].clone());
                     return Ok(match name.as_str() {
                         "Vec" => CoreType::Vec(a),
+                        "Fiber" => CoreType::Fiber(a),
+                        "Chan" => CoreType::Chan(a),
                         "IntMap" => CoreType::IntMap(a),
                         _ => CoreType::StrMap(a),
                     });
@@ -1428,6 +1496,27 @@ pub fn infer_with_globals(
     for module in &program.modules {
         inference.names = module.types.clone();
         let mut env = Env::new();
+        let record = CoreType::Adt(prims::ENV, vec![]);
+        for (index, (name, field)) in prims::ENV_FIELDS.into_iter().enumerate() {
+            let ty = CoreType::Prim(field);
+            for (update, prefix, body) in [
+                (false, "env-", CoreType::fun(record.clone(), ty.clone())),
+                (
+                    true,
+                    "env-with-",
+                    CoreType::fun(ty, CoreType::fun(record.clone(), record.clone())),
+                ),
+            ] {
+                env.insert(
+                    format!("{prefix}{name}"),
+                    Binding {
+                        declaration: None,
+                        target: Target::EnvField(index, update),
+                        scheme: TypeScheme::mono(body),
+                    },
+                );
+            }
+        }
         for (name, value) in &module.values {
             let (target, scheme) = match value {
                 ValueRef::Prim(op) => (Target::Prim(op.clone()), prims::signature(op).unwrap()),
@@ -1643,7 +1732,11 @@ fn type_references(t: &CoreType, out: &mut BTreeSet<TypeId>) {
             type_references(a, out);
             type_references(b, out);
         }
-        CoreType::Vec(t) | CoreType::IntMap(t) | CoreType::StrMap(t) => type_references(t, out),
+        CoreType::Vec(t)
+        | CoreType::IntMap(t)
+        | CoreType::Fiber(t)
+        | CoreType::Chan(t)
+        | CoreType::StrMap(t) => type_references(t, out),
         _ => {}
     }
 }

@@ -205,7 +205,11 @@ fn contains_type(ty: &CoreType, target: TypeId) -> bool {
     match ty {
         CoreType::Adt(id, args) => *id == target || args.iter().any(|ty| contains_type(ty, target)),
         CoreType::Fun(a, b) => contains_type(a, target) || contains_type(b, target),
-        CoreType::Vec(t) | CoreType::IntMap(t) | CoreType::StrMap(t) => contains_type(t, target),
+        CoreType::Vec(t)
+        | CoreType::Fiber(t)
+        | CoreType::Chan(t)
+        | CoreType::IntMap(t)
+        | CoreType::StrMap(t) => contains_type(t, target),
         CoreType::Var(_) | CoreType::Prim(_) => false,
     }
 }

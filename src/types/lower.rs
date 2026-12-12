@@ -7,6 +7,8 @@ pub fn substitute(t: &CoreType, s: &BTreeMap<TyVarId, CoreType>) -> CoreType {
         Var(v) => s.get(v).cloned().unwrap_or_else(|| t.clone()),
         Prim(_) => t.clone(),
         Vec(a) => Vec(Box::new(substitute(a, s))),
+        Fiber(a) => Fiber(Box::new(substitute(a, s))),
+        Chan(a) => Chan(Box::new(substitute(a, s))),
         IntMap(a) => IntMap(Box::new(substitute(a, s))),
         StrMap(a) => StrMap(Box::new(substitute(a, s))),
         Adt(id, args) => Adt(*id, args.iter().map(|a| substitute(a, s)).collect()),
@@ -20,7 +22,7 @@ pub fn free(t: &CoreType, out: &mut BTreeSet<TyVarId>) {
             out.insert(*v);
         }
         Prim(_) => {}
-        Vec(a) | IntMap(a) | StrMap(a) => free(a, out),
+        Vec(a) | IntMap(a) | Fiber(a) | Chan(a) | StrMap(a) => free(a, out),
         Adt(_, args) => {
             for a in args {
                 free(a, out)

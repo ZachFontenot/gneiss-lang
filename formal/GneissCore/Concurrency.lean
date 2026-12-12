@@ -516,7 +516,7 @@ def copyRegion (src dst : Heap) : Heap :=
 
 theorem relocated_slot (src dst : Heap) (i : Nat) (h : i < src.nodes.length) :
     (copyRegion src dst).nodes[dst.nodes.length + i]? = some (relocate dst src.nodes[i]) := by
-  simp [copyRegion, List.getElem?_append_right, h]
+  simp [copyRegion, h]
 
 inductive Input where
   | pureRegion (h : Heap)

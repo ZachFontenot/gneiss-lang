@@ -65,7 +65,11 @@ impl<'a> TypePrinter<'a> {
                     pending.extend(args);
                 }
                 CoreType::Fun(a, b) => pending.extend([a.as_ref(), b.as_ref()]),
-                CoreType::Vec(t) | CoreType::IntMap(t) | CoreType::StrMap(t) => pending.push(t),
+                CoreType::Vec(t)
+                | CoreType::IntMap(t)
+                | CoreType::Fiber(t)
+                | CoreType::Chan(t)
+                | CoreType::StrMap(t) => pending.push(t),
                 CoreType::Var(_) | CoreType::Prim(_) => {}
             }
         }
@@ -84,7 +88,7 @@ impl<'a> TypePrinter<'a> {
     fn write(&mut self, ty: &CoreType, outer: u8, output: &mut String) {
         let precedence = match ty {
             CoreType::Fun(..) => 0,
-            CoreType::IntMap(_) | CoreType::StrMap(_) => 1,
+            CoreType::IntMap(_) | CoreType::Fiber(_) | CoreType::Chan(_) | CoreType::StrMap(_) => 1,
             CoreType::Adt(_, args) if !args.is_empty() => 1,
             _ => 2,
         };
@@ -108,8 +112,12 @@ impl<'a> TypePrinter<'a> {
                 self.write(t, 0, output);
                 output.push(']');
             }
-            CoreType::IntMap(t) | CoreType::StrMap(t) => {
-                output.push_str(if matches!(ty, CoreType::IntMap(_)) {
+            CoreType::IntMap(t) | CoreType::Fiber(t) | CoreType::Chan(t) | CoreType::StrMap(t) => {
+                output.push_str(if matches!(ty, CoreType::Fiber(_)) {
+                    "Fiber "
+                } else if matches!(ty, CoreType::Chan(_)) {
+                    "Chan "
+                } else if matches!(ty, CoreType::IntMap(_)) {
                     "IntMap "
                 } else {
                     "StrMap "

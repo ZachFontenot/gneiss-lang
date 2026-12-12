@@ -24,7 +24,7 @@ def require (condition : Bool) (message : String) : Except String Unit :=
 def typeDepth : CoreType → Nat
   | .prim _ | .var _ => 1
   | .fun a b => 1 + max (typeDepth a) (typeDepth b)
-  | .vec a | .intMap a | .strMap a => 1 + typeDepth a
+  | .vec a | .intMap a | .fiber a | .chan a | .strMap a => 1 + typeDepth a
   | .adt _ args => 1 + args.foldl (fun n a => max n (typeDepth a)) 0
 termination_by t => sizeOf t
 
@@ -32,7 +32,7 @@ def checkTy (types : TypeEnv) (vars : List Nat) : CoreType → Except String Uni
   | .var n => require (vars.contains n) "unbound Core type variable"
   | .prim _ => .ok ()
   | .fun a b => do checkTy types vars a; checkTy types vars b
-  | .vec a | .intMap a | .strMap a => checkTy types vars a
+  | .vec a | .intMap a | .fiber a | .chan a | .strMap a => checkTy types vars a
   | .adt id args => do
     let decl ← (typeDecl types id).toExcept "unknown Core TypeId"
     require (args.length == decl.params.length) "Core type constructor arity mismatch"

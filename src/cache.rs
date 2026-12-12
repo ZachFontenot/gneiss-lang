@@ -16,8 +16,8 @@ use std::{
 pub const CACHE_SCHEMA_VERSION: u64 = 1;
 // Canonical core-program interchange currently uses (version 1).
 pub const CORE_IR_VERSION: u64 = 1;
-// Static module elaboration and applicative instance ownership semantics.
-pub const MODULE_LANGUAGE_VERSION: u64 = 3;
+// Includes the implicit prelude and primitive ABI.
+pub const MODULE_LANGUAGE_VERSION: u64 = 4;
 
 pub fn cache_dir(disabled: bool) -> Option<PathBuf> {
     let nonempty = |name| env::var_os(name).filter(|value| !value.is_empty());

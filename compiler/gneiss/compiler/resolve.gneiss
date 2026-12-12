@@ -215,11 +215,17 @@
         [None
           (if (or
                 (str= name "Vec")
-                (or (str= name "IntMap") (str= name "StrMap")))
+                (or
+                  (str= name "IntMap")
+                  (or
+                    (str= name "StrMap")
+                    (or (str= name "Fiber") (str= name "Chan")))))
             (if (int= (vec-len args) 1)
               (Ok
                 (match name
                   ["Vec" (core.TyVec (vec-get 0 args))]
+                  ["Fiber" (core.TyFiber (vec-get 0 args))]
+                  ["Chan" (core.TyChan (vec-get 0 args))]
                   ["IntMap" (core.TyIntMap (vec-get 0 args))]
                   [_ (core.TyStrMap (vec-get 0 args))]))
               (fail sp "collection type expects one argument"))
@@ -360,7 +366,33 @@
     (Pair "io-eprintln" "io-eprintln")
     (Pair "io-read-line" "io-read-line")
     (Pair "io-read-bytes" "io-read-bytes")
-    (Pair "io-write-bytes" "io-write-bytes")])
+    (Pair "io-write-bytes" "io-write-bytes")
+    (Pair "with-switch" "with-switch")
+    (Pair "switch-on-release" "switch-on-release")
+    (Pair "fiber-fork" "fiber-fork")
+    (Pair "fiber-fork-daemon" "fiber-fork-daemon")
+    (Pair "fiber-await" "fiber-await")
+    (Pair "fiber-cancel" "fiber-cancel")
+    (Pair "fiber-yield" "fiber-yield")
+    (Pair "chan-make" "chan-make")
+    (Pair "chan-send" "chan-send")
+    (Pair "chan-recv" "chan-recv")
+    (Pair "chan-try-send" "chan-try-send")
+    (Pair "chan-try-recv" "chan-try-recv")
+    (Pair "chan-close" "chan-close")
+    (Pair "select" "select")
+    (Pair "flow-read" "flow-read")
+    (Pair "flow-write" "flow-write")
+    (Pair "flow-close" "flow-close")
+    (Pair "flow-close-source" "flow-close-source")
+    (Pair "clock-now-ms" "clock-now-ms")
+    (Pair "clock-sleep-ms" "clock-sleep-ms")
+    (Pair "with-env" "with-env")
+    (Pair "mock-clock" "mock-clock")
+    (Pair "mock-source" "mock-source")
+    (Pair "mock-sink" "mock-sink")
+    (Pair "mock-contents" "mock-contents")
+    (Pair "mock-env" "mock-env")])
 (define user-prelude-values
   (vec-fold
     (fn [values entry]
@@ -1436,6 +1468,8 @@
     [(core.TyPrim primitive)
       (iface-push-s (core.prim-type-name primitive) (str.builder-push "p" out))]
     [(core.TyVec item) (iface-push-type item (str.builder-push "V" out))]
+    [(core.TyFiber item) (iface-push-type item (str.builder-push "H" out))]
+    [(core.TyChan item) (iface-push-type item (str.builder-push "Q" out))]
     [(core.TyIntMap item) (iface-push-type item (str.builder-push "I" out))]
     [(core.TyStrMap item) (iface-push-type item (str.builder-push "M" out))]
     [(core.TyFun argument result)
@@ -1470,6 +1504,10 @@
         mapping)]
     [(core.TyVec item)
       (iface-canonical-type item bound mapping (str.builder-push "V" out))]
+    [(core.TyFiber item)
+      (iface-canonical-type item bound mapping (str.builder-push "H" out))]
+    [(core.TyChan item)
+      (iface-canonical-type item bound mapping (str.builder-push "Q" out))]
     [(core.TyIntMap item)
       (iface-canonical-type item bound mapping (str.builder-push "I" out))]
     [(core.TyStrMap item)

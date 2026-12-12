@@ -741,7 +741,11 @@ impl LiveSession {
             match t {
                 CoreType::Adt(t, args) => *t == id || args.iter().any(|t| has_type(t, id)),
                 CoreType::Fun(a, b) => has_type(a, id) || has_type(b, id),
-                CoreType::Vec(t) | CoreType::IntMap(t) | CoreType::StrMap(t) => has_type(t, id),
+                CoreType::Vec(t)
+                | CoreType::IntMap(t)
+                | CoreType::Fiber(t)
+                | CoreType::Chan(t)
+                | CoreType::StrMap(t) => has_type(t, id),
                 _ => false,
             }
         }

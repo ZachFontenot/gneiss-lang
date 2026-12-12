@@ -58,6 +58,8 @@
 (define (children ty)
   (match ty
     [(core.TyVec element) [element]]
+    [(core.TyFiber value) [value]]
+    [(core.TyChan value) [value]]
     [(core.TyIntMap value) [value]]
     [(core.TyStrMap value) [value]]
     [(core.TyFun argument result) [argument result]]
@@ -79,6 +81,8 @@
 (define (rebuild ty results)
   (match ty
     [(core.TyVec _) (core.TyVec (vec-get 0 results))]
+    [(core.TyFiber _) (core.TyFiber (vec-get 0 results))]
+    [(core.TyChan _) (core.TyChan (vec-get 0 results))]
     [(core.TyIntMap _) (core.TyIntMap (vec-get 0 results))]
     [(core.TyStrMap _) (core.TyStrMap (vec-get 0 results))]
     [(core.TyFun _ _) (core.TyFun (vec-get 0 results) (vec-get 1 results))]

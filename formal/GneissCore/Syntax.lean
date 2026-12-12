@@ -11,9 +11,15 @@ def MAX_CORE_DEPTH : Nat := 1024
 def OPTION : TypeId := 1
 def RESULT : TypeId := 2
 def PAIR : TypeId := 3
+def FIBER_ERROR : TypeId := 4
+def CHAN_ERROR : TypeId := 5
+def SELECT_CASE : TypeId := 6
+def SELECT_RESULT : TypeId := 7
+def ENV : TypeId := 8
 
 inductive PrimType where
   | int | bool | unit | char | string | bytes
+  | switch | source | sink | clock | fs | net
   deriving DecidableEq, BEq, Repr, Inhabited
 
 inductive CoreType where
@@ -22,6 +28,8 @@ inductive CoreType where
   | «fun» (input output : CoreType)
   | vec (element : CoreType)
   | intMap (element : CoreType)
+  | fiber (element : CoreType)
+  | chan (element : CoreType)
   | strMap (element : CoreType)
   | adt (id : TypeId) (args : List CoreType)
   deriving Repr, Inhabited
@@ -40,6 +48,12 @@ private def coreTypeDecEq : (a b : CoreType) → Decidable (a = b)
   | .intMap a, .intMap b => by
     letI := coreTypeDecEq a b
     exact decidable_of_iff (a = b) (by simp)
+  | .fiber a, .fiber b => by
+    letI := coreTypeDecEq a b
+    exact decidable_of_iff (a = b) (by simp)
+  | .chan a, .chan b => by
+    letI := coreTypeDecEq a b
+    exact decidable_of_iff (a = b) (by simp)
   | .strMap a, .strMap b => by
     letI := coreTypeDecEq a b
     exact decidable_of_iff (a = b) (by simp)
@@ -51,43 +65,73 @@ private def coreTypeDecEq : (a b : CoreType) → Decidable (a = b)
   | .prim _, .vec _
   | .prim _, .intMap _
   | .prim _, .strMap _
+  | .prim _, .fiber _
+  | .prim _, .chan _
   | .prim _, .adt _ _
   | .var _, .prim _
   | .var _, .fun _ _
   | .var _, .vec _
   | .var _, .intMap _
   | .var _, .strMap _
+  | .var _, .fiber _
+  | .var _, .chan _
   | .var _, .adt _ _
   | .fun _ _, .prim _
   | .fun _ _, .var _
   | .fun _ _, .vec _
   | .fun _ _, .intMap _
   | .fun _ _, .strMap _
+  | .fun _ _, .fiber _
+  | .fun _ _, .chan _
   | .fun _ _, .adt _ _
   | .vec _, .prim _
   | .vec _, .var _
   | .vec _, .fun _ _
   | .vec _, .intMap _
   | .vec _, .strMap _
+  | .vec _, .fiber _
+  | .vec _, .chan _
   | .vec _, .adt _ _
   | .intMap _, .prim _
   | .intMap _, .var _
   | .intMap _, .fun _ _
   | .intMap _, .vec _
   | .intMap _, .strMap _
+  | .intMap _, .fiber _
+  | .intMap _, .chan _
   | .intMap _, .adt _ _
   | .strMap _, .prim _
   | .strMap _, .var _
   | .strMap _, .fun _ _
   | .strMap _, .vec _
   | .strMap _, .intMap _
+  | .strMap _, .fiber _
+  | .strMap _, .chan _
   | .strMap _, .adt _ _
+  | .fiber _, .prim _
+  | .fiber _, .var _
+  | .fiber _, .fun _ _
+  | .fiber _, .vec _
+  | .fiber _, .intMap _
+  | .fiber _, .strMap _
+  | .fiber _, .chan _
+  | .fiber _, .adt _ _
+  | .chan _, .prim _
+  | .chan _, .var _
+  | .chan _, .fun _ _
+  | .chan _, .vec _
+  | .chan _, .intMap _
+  | .chan _, .strMap _
+  | .chan _, .fiber _
+  | .chan _, .adt _ _
   | .adt _ _, .prim _
   | .adt _ _, .var _
   | .adt _ _, .fun _ _
   | .adt _ _, .vec _
   | .adt _ _, .intMap _
-  | .adt _ _, .strMap _ => isFalse (by intro h; cases h)
+  | .adt _ _, .strMap _
+  | .adt _ _, .fiber _
+  | .adt _ _, .chan _ => isFalse (by intro h; cases h)
 termination_by a b => sizeOf a + sizeOf b
 private def coreTypesDecEq : (a b : List CoreType) → Decidable (a = b)
   | [], [] => isTrue rfl
@@ -242,6 +286,8 @@ def substTy (σ : Nat → CoreType) : CoreType → CoreType
   | .fun a b => .fun (substTy σ a) (substTy σ b)
   | .vec a => .vec (substTy σ a)
   | .intMap a => .intMap (substTy σ a)
+  | .fiber a => .fiber (substTy σ a)
+  | .chan a => .chan (substTy σ a)
   | .strMap a => .strMap (substTy σ a)
   | .adt id args => .adt id (args.map (substTy σ))
 
@@ -255,7 +301,7 @@ def TyClosedIn (vs : List Nat) : CoreType → Prop
   | .prim _ => True
   | .var v => v ∈ vs
   | .fun a b => TyClosedIn vs a ∧ TyClosedIn vs b
-  | .vec a | .intMap a | .strMap a => TyClosedIn vs a
+  | .vec a | .intMap a | .fiber a | .chan a | .strMap a => TyClosedIn vs a
   | .adt _ args => ∀ t ∈ args, TyClosedIn vs t
 
 @[simp] theorem substTy_var (σ : Nat → CoreType) (v : Nat) :
@@ -271,7 +317,7 @@ def TyClosedIn (vs : List Nat) : CoreType → Prop
   | «fun» a b => simp [substTy, substTy_id a, substTy_id b]
   | vec a => simp [substTy, substTy_id a]
   | intMap a => simp [substTy, substTy_id a]
-  | strMap a => simp [substTy, substTy_id a]
+  | fiber a | chan a | strMap a => simp [substTy, substTy_id a]
   | adt id args =>
     simp only [substTy, CoreType.adt.injEq, true_and]
     have h : args.map (substTy CoreType.var) = args.map (fun a => a) :=
@@ -297,7 +343,7 @@ theorem substTy_closed (σ : Nat → CoreType) (src dst : List Nat)
   | intMap a =>
     simp only [substTy, TyClosedIn]
     exact substTy_closed σ src dst hσ a (by simpa [TyClosedIn] using ht)
-  | strMap a =>
+  | fiber a | chan a | strMap a =>
     simp only [substTy, TyClosedIn]
     exact substTy_closed σ src dst hσ a (by simpa [TyClosedIn] using ht)
   | adt id args =>
@@ -396,6 +442,32 @@ def primSignature (op : String) : Option TypeScheme :=
   | "str-index-of-byte" => signature 0 [i, i, s] (opt i)
   | "io-read-bytes" => signature 0 [s] (res bytes)
   | "io-write-bytes" => signature 0 [s, bytes] (res u)
+  | "with-switch" => signature 1 [(.fun (.prim .switch) (.var 0))] (.adt RESULT [(.adt FIBER_ERROR []), (.var 0)])
+  | "switch-on-release" => signature 0 [(.prim .switch), (.fun (.prim .unit) (.prim .unit))] (.prim .unit)
+  | "fiber-fork" => signature 1 [(.prim .switch), (.fun (.prim .unit) (.var 0))] (.fiber (.var 0))
+  | "fiber-fork-daemon" => signature 1 [(.prim .switch), (.fun (.prim .unit) (.var 0))] (.fiber (.var 0))
+  | "fiber-await" => signature 1 [(.fiber (.var 0))] (.adt RESULT [(.adt FIBER_ERROR []), (.var 0)])
+  | "fiber-cancel" => signature 1 [(.fiber (.var 0))] (.prim .unit)
+  | "fiber-yield" => signature 0 [(.prim .unit)] (.prim .unit)
+  | "chan-make" => signature 1 [(.prim .int)] (.chan (.var 0))
+  | "chan-send" => signature 1 [(.chan (.var 0)), (.var 0)] (.adt RESULT [(.adt CHAN_ERROR []), (.prim .unit)])
+  | "chan-recv" => signature 1 [(.chan (.var 0))] (.adt RESULT [(.adt CHAN_ERROR []), (.var 0)])
+  | "chan-try-send" => signature 1 [(.chan (.var 0)), (.var 0)] (.adt OPTION [(.adt RESULT [(.adt CHAN_ERROR []), (.prim .unit)])])
+  | "chan-try-recv" => signature 1 [(.chan (.var 0))] (.adt OPTION [(.adt RESULT [(.adt CHAN_ERROR []), (.var 0)])])
+  | "chan-close" => signature 1 [(.chan (.var 0))] (.prim .unit)
+  | "select" => signature 1 [(.vec (.adt SELECT_CASE [(.var 0)]))] (.adt SELECT_RESULT [(.var 0)])
+  | "flow-read" => signature 0 [(.prim .source), (.prim .int)] (.adt RESULT [(.prim .string), (.prim .bytes)])
+  | "flow-write" => signature 0 [(.prim .sink), (.prim .bytes)] (.adt RESULT [(.prim .string), (.prim .unit)])
+  | "flow-close" => signature 0 [(.prim .sink)] (.adt RESULT [(.prim .string), (.prim .unit)])
+  | "flow-close-source" => signature 0 [(.prim .source)] (.adt RESULT [(.prim .string), (.prim .unit)])
+  | "clock-now-ms" => signature 0 [(.prim .clock)] (.prim .int)
+  | "clock-sleep-ms" => signature 0 [(.prim .clock), (.prim .int)] (.prim .unit)
+  | "with-env" => signature 1 [(.fun (.adt ENV []) (.var 0))] (.var 0)
+  | "mock-clock" => signature 0 [(.prim .int)] (.prim .clock)
+  | "mock-source" => signature 0 [(.prim .bytes)] (.prim .source)
+  | "mock-sink" => signature 0 [(.prim .unit)] (.prim .sink)
+  | "mock-contents" => signature 0 [(.prim .sink)] (.prim .bytes)
+  | "mock-env" => signature 0 [(.prim .clock), (.prim .source), (.prim .sink)] (.adt ENV [])
   | _ => none
 
 def preludeTypes : List CoreTypeDecl :=
@@ -403,6 +475,11 @@ def preludeTypes : List CoreTypeDecl :=
      [⟨⟨OPTION, 0⟩, "None", []⟩, ⟨⟨OPTION, 1⟩, "Some", [.var 0]⟩]⟩,
    ⟨RESULT, "Result", [0, 1],
      [⟨⟨RESULT, 0⟩, "Err", [.var 0]⟩, ⟨⟨RESULT, 1⟩, "Ok", [.var 1]⟩]⟩,
-   ⟨PAIR, "Pair", [0, 1], [⟨⟨PAIR, 0⟩, "Pair", [.var 0, .var 1]⟩]⟩]
+   ⟨PAIR, "Pair", [0, 1], [⟨⟨PAIR, 0⟩, "Pair", [.var 0, .var 1]⟩]⟩,
+   ⟨FIBER_ERROR, "FiberError", [], [⟨⟨FIBER_ERROR, 0⟩, "Trapped", [(.prim .string)]⟩, ⟨⟨FIBER_ERROR, 1⟩, "Cancelled", []⟩]⟩,
+   ⟨CHAN_ERROR, "ChanError", [], [⟨⟨CHAN_ERROR, 0⟩, "ChanClosed", []⟩]⟩,
+   ⟨SELECT_CASE, "SelectCase", [0], [⟨⟨SELECT_CASE, 0⟩, "Send", [(.chan (.var 0)), (.var 0)]⟩, ⟨⟨SELECT_CASE, 1⟩, "Recv", [(.chan (.var 0))]⟩]⟩,
+   ⟨SELECT_RESULT, "SelectResult", [0], [⟨⟨SELECT_RESULT, 0⟩, "Sent", [(.prim .int), (.adt RESULT [(.adt CHAN_ERROR []), (.prim .unit)])]⟩, ⟨⟨SELECT_RESULT, 1⟩, "Received", [(.prim .int), (.adt RESULT [(.adt CHAN_ERROR []), (.var 0)])]⟩]⟩,
+   ⟨ENV, "Env", [], [⟨⟨ENV, 0⟩, "Env", [(.prim .clock), (.prim .fs), (.prim .net), (.prim .source), (.prim .sink)]⟩]⟩]
 
 end GneissCore

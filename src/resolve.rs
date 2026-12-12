@@ -543,8 +543,9 @@ fn type_name_span(decl: &TypeDecl, sources: &[SourceFile]) -> Span {
     }
 }
 
-pub(crate) const BUILTIN_TYPE_NAMES: [&str; 9] = [
-    "Int", "Bool", "Unit", "Char", "String", "Bytes", "Vec", "IntMap", "StrMap",
+pub(crate) const BUILTIN_TYPE_NAMES: [&str; 17] = [
+    "Int", "Bool", "Unit", "Char", "String", "Bytes", "Vec", "IntMap", "Switch", "Source", "Sink",
+    "Clock", "Fs", "Net", "Fiber", "Chan", "StrMap",
 ];
 
 pub(crate) fn unknown_name<'a>(
@@ -686,7 +687,7 @@ pub fn resolve_type(
         }
         return Ok(CoreType::Adt(id, args));
     }
-    if ["Vec", "IntMap", "StrMap"].contains(&n.as_str()) {
+    if ["Vec", "IntMap", "Fiber", "Chan", "StrMap"].contains(&n.as_str()) {
         if args.len() != 1 {
             return Err(Diagnostic::new(
                 t.span,
@@ -696,6 +697,8 @@ pub fn resolve_type(
         let a = Box::new(args[0].clone());
         return Ok(match n.as_str() {
             "Vec" => CoreType::Vec(a),
+            "Fiber" => CoreType::Fiber(a),
+            "Chan" => CoreType::Chan(a),
             "IntMap" => CoreType::IntMap(a),
             _ => CoreType::StrMap(a),
         });
@@ -1021,7 +1024,7 @@ mod tests {
         .unwrap();
         let m = &p.modules[0];
         assert!(m.values.contains_key("a-with-b"));
-        assert_eq!(p.types.len(), 5);
+        assert_eq!(p.types.len(), prims::prelude_types().len() + 2);
         let a = m.types["A"].0;
         let b = m.types["B"].0;
         let a_decl = p.types.iter().find(|t| t.id == a).unwrap();

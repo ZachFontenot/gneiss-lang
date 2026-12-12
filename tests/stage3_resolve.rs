@@ -279,6 +279,12 @@ impl Canon for PrimType {
                 Self::Char => "PrimChar",
                 Self::String => "PrimString",
                 Self::Bytes => "PrimBytes",
+                Self::Switch => "PrimSwitch",
+                Self::Source => "PrimSource",
+                Self::Sink => "PrimSink",
+                Self::Clock => "PrimClock",
+                Self::Fs => "PrimFs",
+                Self::Net => "PrimNet",
             },
             vec![],
         )
@@ -292,6 +298,8 @@ impl Canon for CoreType {
             Self::Vec(t) => c("TyVec", vec![t.canon()]),
             Self::IntMap(t) => c("TyIntMap", vec![t.canon()]),
             Self::StrMap(t) => c("TyStrMap", vec![t.canon()]),
+            Self::Fiber(t) => c("TyFiber", vec![t.canon()]),
+            Self::Chan(t) => c("TyChan", vec![t.canon()]),
             Self::Adt(id, args) => c("TyAdt", vec![id.canon(), args.canon()]),
             Self::Fun(a, b) => c("TyFun", vec![a.canon(), b.canon()]),
         }

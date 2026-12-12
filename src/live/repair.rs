@@ -241,6 +241,17 @@ fn nonportable(ty: &CoreType, types: Option<&BTreeMap<TypeId, CoreTypeDecl>>) ->
         CoreType::Adt(id, _) if types.is_some_and(|types| !types.contains_key(id)) => Some(
             format!("nominal type {:016x} is absent from the candidate", id.0),
         ),
+        CoreType::Fiber(_)
+        | CoreType::Chan(_)
+        | CoreType::Prim(
+            PrimType::Switch
+            | PrimType::Clock
+            | PrimType::Fs
+            | PrimType::Net
+            | PrimType::Source
+            | PrimType::Sink,
+        )
+        | CoreType::Adt(crate::vm::prims::ENV, _) => Some("contains a runtime handle".into()),
         CoreType::Adt(_, args) => args.iter().find_map(|arg| nonportable(arg, types)),
         CoreType::Vec(t) | CoreType::IntMap(t) | CoreType::StrMap(t) => nonportable(t, types),
         CoreType::Prim(_) | CoreType::Var(_) => None,

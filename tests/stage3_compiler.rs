@@ -170,6 +170,8 @@ fn canonical(scheme: &TypeScheme) -> TypeScheme {
             }
             CoreType::Prim(p) => CoreType::Prim(*p),
             CoreType::Vec(t) => CoreType::Vec(Box::new(ty(t, vars))),
+            CoreType::Fiber(t) => CoreType::Fiber(Box::new(ty(t, vars))),
+            CoreType::Chan(t) => CoreType::Chan(Box::new(ty(t, vars))),
             CoreType::IntMap(t) => CoreType::IntMap(Box::new(ty(t, vars))),
             CoreType::StrMap(t) => CoreType::StrMap(Box::new(ty(t, vars))),
             CoreType::Adt(id, ts) => CoreType::Adt(*id, ts.iter().map(|t| ty(t, vars)).collect()),
@@ -413,6 +415,27 @@ fn s3_p4_stdlib_formatter_executes() {
     );
 }
 #[test]
+fn concurrency_abi_matches_seed() {
+    let temp = Temp::new();
+    let path = temp.write(
+        "abi.gneiss",
+        r#"(module abi)
+        (define-type (Handles a) (Handles (Chan a) (Fiber a)))
+        (define (start [s : Switch]) (fiber-fork s (fn [_] 42)))
+        (define (wait [h : Fiber Int]) (fiber-await h))
+        (define (choose [c : Chan Int]) (select [(Send c 1) (Recv c)]))
+        (decl forward : Chan a -> a -> Result ChanError Unit)
+        (define (forward c x) (chan-send c x))
+        (define (copy [e : Env])
+          (Env (env-clock e) (env-fs e) (env-net e) (env-stdin e) (env-stdout e)))
+        (define (replace e) (env-with-clock (mock-clock 0) e))
+        (define (now _) (with-env (fn [e] (clock-now-ms (env-clock e)))))
+        (define (run _) (with-switch start))"#,
+    );
+    differential(&path, &[], None);
+}
+
+#[test]
 fn s3_p4_polymorphism_scoped_annotations_and_dependencies() {
     let _timing = Timing::new("s3_p4_polymorphism_scoped_annotations_and_dependencies");
     let temp = Temp::new();
@@ -484,6 +507,14 @@ fn s3_n3_n4_diagnostic_reasons_and_exact_spans() {
         ),
         (
             "(define (id x) x) (define bad (id []))",
+            "polymorphic binding requires a non-expansive value",
+        ),
+        (
+            r#"(define ch (chan-make 0)) (define first (chan-send ch 1)) (define second (chan-send ch "x"))"#,
+            "expected `Int`, got `String`",
+        ),
+        (
+            "(decl ch : Chan a) (define ch (chan-make 0))",
             "polymorphic binding requires a non-expansive value",
         ),
         (

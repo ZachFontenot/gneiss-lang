@@ -170,6 +170,14 @@
                 (loop
                   (list.Cons (TypeNode element) (list.Cons (TypeText "]") rest))
                   (str.builder-push "[" out))]
+              [(core.TyFiber element)
+                (loop
+                  (list.Cons (TypeNode element) (list.Cons (TypeText "]") rest))
+                  (str.builder-push "Fiber[" out))]
+              [(core.TyChan element)
+                (loop
+                  (list.Cons (TypeNode element) (list.Cons (TypeText "]") rest))
+                  (str.builder-push "Chan[" out))]
               [(core.TyIntMap element)
                 (loop
                   (list.Cons (TypeNode element) (list.Cons (TypeText "]") rest))
@@ -254,6 +262,10 @@
                 false)]
             [(Pair (core.TyVec a) (core.TyVec b))
               (loop (list.Cons (Pair a b) rest))]
+            [(Pair (core.TyFiber a) (core.TyFiber b))
+              (loop (list.Cons (Pair a b) rest))]
+            [(Pair (core.TyChan a) (core.TyChan b))
+              (loop (list.Cons (Pair a b) rest))]
             [(Pair (core.TyIntMap a) (core.TyIntMap b))
               (loop (list.Cons (Pair a b) rest))]
             [(Pair (core.TyStrMap a) (core.TyStrMap b))
@@ -280,6 +292,8 @@
   (match ty
     [(core.TyPrim primitive) (Some (Pair (core.prim-type-name primitive) 0))]
     [(core.TyVec _) (Some (Pair "Vec" 1))]
+    [(core.TyFiber _) (Some (Pair "Fiber" 1))]
+    [(core.TyChan _) (Some (Pair "Chan" 1))]
     [(core.TyIntMap _) (Some (Pair "IntMap" 1))]
     [(core.TyStrMap _) (Some (Pair "StrMap" 1))]
     [(core.TyAdt name arguments) (Some (Pair name (vec-len arguments)))]
@@ -287,6 +301,8 @@
 (define (type-head-arguments ty)
   (match ty
     [(core.TyVec element) [element]]
+    [(core.TyFiber element) [element]]
+    [(core.TyChan element) [element]]
     [(core.TyIntMap element) [element]]
     [(core.TyStrMap element) [element]]
     [(core.TyAdt _ arguments) arguments]
