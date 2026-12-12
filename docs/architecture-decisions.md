@@ -29,6 +29,12 @@ This document captures Gneiss's settled architectural boundaries, where subsyste
   - **Sharing:** Share immutable `Arc<CodeStore>` / `Arc<Program>` and `Arc<GenTable>` snapshots free of local `GcId` handles, plus `Arc<[u8]>` backing for sliced `Bytes`. Workers materialize zero-capture top-level functions directly from shared code and lazily copy heap-valued module globals from worker 0 on first read. `PersistentMap` stays on local `Rc` and copies through the forwarding table.
   - **Topology:** Symmetric peer workers owning the switches, fibers, and channels they create (worker 0 owns root eval and `HostIo`), with owner-routed remote handles, local `Switch` pinning, and atomic single-winner claims for cross-owner `select`.
 
+### Native AOT & JS Backends (`src/backend/`, `crates/gneiss-rt/`)
+- **Normative contract:** [native-backend-contract.md](native-backend-contract.md).
+- **Shared LIR boundary:** Verified `CoreProgram` lowers once to a backend-neutral, alpha-renamed, uncurried ANF `LIR` with cycle-free `LetRec` (`SharedEnv`) closure conversion.
+- **Native AOT (Phase 3a/3b):** Pure Perceus RC + in-place `Reset`/`Reuse` pass on `LIR` (backed by `formal/GneissCore/Perceus.lean`), Cranelift AOT (`cranelift-object` with `CallConv::Tail` / `return_call`, `TRAP_SENTINEL = 0`, and Perceus `trap_landing` drops), and a dedicated `crates/gneiss-rt/` staticlib workspace member isolating the thin C-ABI runtime + Phase 3b `corosensei` stackful coroutines. The main `gneiss` crate keeps `#![forbid(unsafe_code)]`.
+- **JS Backend (Phase 3b parallel track):** ES2022 module emitter tapping pre-Perceus `LIR` directly (host GC, checked 64-bit `Int` parity).
+
 ### Pure Resolver vs. Launcher Discovery (`src/project.rs`)
 - Manifest parsing, dependency root discovery, and three-tier sysroot resolution live strictly in `src/project.rs` and `src/main.rs`. Core resolver and compiler APIs remain pure over explicit source maps and search roots.
 
@@ -39,15 +45,17 @@ This document captures Gneiss's settled architectural boundaries, where subsyste
 | `docs/` | Living specifications ([docs/README.md](README.md)), architecture/code guides, and historical archive |
 | `src/core/` | Core IR (`ir.rs`), S-expr interchange (`sexp.rs`), and syntax-directed verifier (`verify.rs`) |
 | `src/vm/` | Bytecode (`bytecode.rs`), compiler (`compile.rs`), GC heap (`heap.rs`), `PersistentMap` (`pmap.rs`), primitives (`prims.rs`, `runtime_prims.rs`), VM loop (`vm.rs`), capabilities (`host_io.rs`, `flow.rs`, `clock.rs`), M:1 scheduler (`scheduler/`), and M:N workers (`workers/`) |
+| `src/backend/` | Shared `LIR` lowering/verification, Perceus RC/reuse pass, Cranelift AOT emitter/linker, and JS ES-module emitter (all 100% safe Rust) |
+| `crates/gneiss-rt/` | Native AOT C-ABI staticlib runtime (`RtHeader` RC/reuse allocator, sequential primitives, Phase 3b `corosensei` M:N fibers; Miri/ASan/TSan verified) |
 | `src/live/` | Transactional live session, `CodeStore` revision GC, closure inspection, repair protocol, SCC deltas, cached pure tests, wire protocol, and server |
 | `src/syntax/`, `src/resolve.rs`, `src/types/` | Frozen Stage 0 bootstrap/recovery seed (no new language features) |
-| `src/project.rs`, `src/main.rs`, `src/repl.rs` | Project/sysroot discovery, CLI (`check`, `run`, `emit-core`, `verify-core`, `run-core`, `fmt`, `repl`, `serve`), and interactive REPL client |
+| `src/project.rs`, `src/main.rs`, `src/repl.rs` | Project/sysroot discovery, CLI (`check`, `run`, `build`, `emit-core`, `verify-core`, `run-core`, `fmt`, `repl`, `serve`), and interactive REPL client |
 | `compiler/gneiss/compiler/` | Self-hosted Gneiss compiler (reader, parser, static ML modules, derivers/elaborators, resolver, HM inference, Core lowering, warm service) |
 | `stdlib/gneiss/` | Standard library modules (`vec`, `str`, `bytes`, `map`, `set`, `parse`, `macros`, etc.) |
 | `tools/gneiss/` | Self-hosted tooling (deterministic formatter `fmt.gneiss`) |
 | `formal/GneissCore/` | Lean 4 formalizations and audited theorems |
 | `emacs/` | Emacs major mode (`gneiss-mode.el`), live REPL/repair client (`gneiss-repl.el`), and ERT tests |
-| `tests/` | End-to-end conformance, trust-boundary verifier, live/repair, concurrency, formal parity, bootstrap, and adversarial `battle_*.rs` suites |
+| `tests/` | End-to-end conformance, trust-boundary verifier, live/repair, concurrency, native/JS differential, formal parity, bootstrap, and adversarial `battle_*.rs` suites |
 
 ## 3. Explicit Non-Goals / Deferred Features
 
@@ -55,5 +63,4 @@ Do not add any of the following without a ratified spec update first:
 - General mutable references or mutable arrays/fields
 - Type classes (use static ML modules + Phase 1b derivers/elaborators)
 - Structural/row-polymorphic records, built-in n-ary tuples, pattern guards, or-patterns, or pattern synonyms
-- First-class continuations, `try`/`catch` over VM traps, or `unsafe` Rust
-- Standalone native-code compilation
+- First-class continuations, `try`/`catch` over VM traps, or `unsafe` Rust inside the main `gneiss` crate (`unsafe` is strictly isolated to audited, Miri-verified runtime internals in `crates/gneiss-rt/`)
