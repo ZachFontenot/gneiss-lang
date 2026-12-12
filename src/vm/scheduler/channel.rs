@@ -9,6 +9,7 @@ pub(super) struct Case {
 type Registration = (u64, usize, TaskId);
 #[derive(Clone, Default, Debug)]
 pub struct Channel {
+    alias: Option<Value>,
     capacity: usize,
     closed: bool,
     buffer: VecDeque<Value>,
@@ -16,8 +17,29 @@ pub struct Channel {
     receives: BTreeSet<Registration>,
 }
 impl Channel {
+    pub(in crate::vm) fn alias(id: GcId) -> Box<Self> {
+        Box::new(Self {
+            alias: Some(Value::Heap(id)),
+            ..Self::default()
+        })
+    }
+    pub(super) fn state(&self) -> (usize, bool, Vec<Value>) {
+        (
+            self.capacity,
+            self.closed,
+            self.buffer.iter().copied().collect(),
+        )
+    }
+    pub(super) fn restore(capacity: usize, closed: bool, values: Vec<Value>) -> Box<Self> {
+        Box::new(Self {
+            capacity,
+            closed,
+            buffer: values.into(),
+            ..Self::default()
+        })
+    }
     pub(crate) fn values(&self) -> impl Iterator<Item = &Value> {
-        self.buffer.iter()
+        self.buffer.iter().chain(self.alias.iter())
     }
     pub(crate) fn bytes(&self) -> usize {
         size_of::<Self>()
@@ -64,7 +86,11 @@ impl Vm {
     }
     fn channel_id(&self, v: Value) -> RuntimeResult<GcId> {
         match self.object(v)? {
-            (id, Object::Chan(_)) => Ok(id),
+            (id, Object::Chan(c)) => match c.alias {
+                Some(Value::Heap(first)) => Ok(first),
+                _ => Ok(id),
+            },
+            (id, Object::Remote(_)) => Ok(id),
             _ => Err(self.trap("expected Chan")),
         }
     }
@@ -92,16 +118,95 @@ impl Vm {
             });
         }
     }
+    fn claim_peer(&mut self, reg: Registration) -> bool {
+        let task = &self.scheduler.tasks[&reg.2];
+        if task
+            .guest
+            .as_ref()
+            .is_some_and(|(_, _, flag)| flag.load(Ordering::Acquire))
+        {
+            self.cancel_tasks(vec![reg.2]);
+            return false;
+        }
+        let Some(proxy) = &task.proxy else {
+            return true;
+        };
+        if !proxy.revoked() && proxy.claim.win() {
+            return true;
+        }
+        self.revoke_proxies();
+        false
+    }
     fn win(&mut self, (ticket, index, id): Registration, value: Option<Value>) -> Option<Value> {
         let Some(Wait::Channel { cases, select, .. }) = self.scheduler.task(id).wait.take() else {
             unreachable!()
         };
         let case = cases[index];
         self.unlink_cases(id, ticket, &cases);
-        let result = self.channel_result(value, select.then_some((index, case)));
-        self.scheduler.task(id).regs.stack.push(result);
-        self.scheduler.ready.push_back(id);
+        let selected = self.scheduler.tasks[&id]
+            .proxy
+            .as_ref()
+            .and_then(|p| p.index)
+            .or(select.then_some(index));
+        let result = self.channel_result(value, selected.map(|i| (i, case)));
+        let task = self.scheduler.task(id);
+        task.regs.stack.push(result);
+        if task.proxy.is_some() {
+            self.scheduler.replies.push_back(id)
+        } else {
+            self.scheduler.ready.push_back(id)
+        }
         case.send
+    }
+    pub(super) fn register_arm(&mut self, id: TaskId, args: &[Value]) -> RuntimeResult<Action> {
+        let case = Case {
+            channel: self.channel_id(args[0])?,
+            send: args.get(1).copied(),
+        };
+        let ticket = self.ticket()?;
+        self.channel(case.channel, |c| c.queue(case).insert((ticket, 0, id)));
+        Ok(Action::Park(Wait::Channel {
+            cases: vec![case],
+            select: true,
+            ticket,
+        }))
+    }
+    fn distributed_select(&mut self, id: TaskId, cases: &[Case]) -> RuntimeResult<Action> {
+        let mut ticket = self.route_ticket(id)?;
+        let mut owners = BTreeSet::new();
+        // The transaction gate excludes producers throughout both passes.
+        // Registration does not re-probe, even for opposite arms on one Chan.
+        for install in [false, true] {
+            for (index, case) in cases.iter().enumerate() {
+                let channel = Value::Heap(case.channel);
+                let owner = self.owner(channel);
+                let args = [channel, case.send.unwrap_or(Value::Unit)];
+                let op = if case.send.is_some() {
+                    PrimId::ChanTrySend
+                } else {
+                    PrimId::ChanTryRecv
+                };
+                ticket.index = install.then_some(index);
+                let reply = match self.route(owner, ticket.clone(), op, &args[..op.arity()]) {
+                    Ok(reply) => reply,
+                    Err(e) => {
+                        self.revoke(ticket, owners);
+                        return Err(e);
+                    }
+                };
+                if install {
+                    owners.insert(owner);
+                } else if let Some(result) = self.option_value(reply.unwrap())? {
+                    let tag = u16::from(case.send.is_none());
+                    return Ok(Action::Return(self.adt(
+                        prims::SELECT_RESULT,
+                        tag,
+                        vec![Value::Int(index as i64), result],
+                    )));
+                }
+            }
+        }
+        Ok(Action::Park(Wait::Routed(ticket, owners)))
     }
     pub(super) fn channel_op(
         &mut self,
@@ -131,7 +236,9 @@ impl Vm {
                     .min()
                     .copied()
             }) {
-                self.win(reg, None);
+                if self.claim_peer(reg) {
+                    self.win(reg, None);
+                }
             }
             return Ok(Action::Return(Value::Unit));
         }
@@ -164,7 +271,27 @@ impl Vm {
                 send: args.get(1).copied(),
             }]
         };
+        if select
+            && cases
+                .iter()
+                .any(|c| self.owner(Value::Heap(c.channel)) != self.worker.id)
+        {
+            return self.distributed_select(id, &cases);
+        }
         for (index, &case) in cases.iter().enumerate() {
+            while let Some(peer) = self.channel(case.channel, |c| {
+                if case.send.is_none() {
+                    c.sends.first().copied()
+                } else if !c.closed {
+                    c.receives.first().copied()
+                } else {
+                    None
+                }
+            }) {
+                if self.claim_peer(peer) {
+                    break;
+                }
+            }
             let Some((mut value, peer)) = self.channel(case.channel, |c| c.commit(case)) else {
                 continue;
             };

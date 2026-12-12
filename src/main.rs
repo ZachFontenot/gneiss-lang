@@ -14,7 +14,11 @@ use gneiss::{
     span,
     span::Span,
     types::infer,
-    vm::{compile, host_io::StdHostIo, vm::Vm},
+    vm::{
+        compile,
+        host_io::StdHostIo,
+        vm::{Vm, WorkerConfig},
+    },
 };
 use sexp_scan::{self as scanner, Delimiter, SexpKind};
 use std::{
@@ -25,6 +29,30 @@ use std::{
     process::ExitCode,
     rc::Rc,
 };
+fn parse_workers(
+    args: &mut impl Iterator<Item = String>,
+    workers: &mut Option<WorkerConfig>,
+) -> Result<(), String> {
+    if workers.is_some() {
+        return Err("duplicate --workers option".into());
+    }
+    let value = args
+        .next()
+        .filter(|s| !s.starts_with("--"))
+        .ok_or("missing value for --workers")?;
+    *workers = Some(if value == "auto" {
+        WorkerConfig::Auto
+    } else {
+        WorkerConfig::Count(
+            value
+                .parse::<u32>()
+                .ok()
+                .filter(|&n| n > 0)
+                .ok_or("--workers requires a positive integer or auto")? as usize,
+        )
+    });
+    Ok(())
+}
 fn execute() -> Result<i64, String> {
     let mut args = env::args().skip(1);
     let command = args.next().ok_or(
@@ -65,8 +93,10 @@ fn execute() -> Result<i64, String> {
     let mut no_cache = false;
     let mut file = None;
     let mut program_args = Vec::new();
+    let mut workers = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--workers" if command == "run" => parse_workers(&mut args, &mut workers)?,
             "--root" | "-I" | "--sysroot" => {
                 let value = args
                     .next()
@@ -135,11 +165,13 @@ fn execute() -> Result<i64, String> {
         return Ok(0);
     }
     let mut vm = Vm::new(program);
+    vm.set_worker_config(workers.unwrap_or(WorkerConfig::Auto));
     vm.set_host_io(Rc::new(StdHostIo::streaming()));
     vm.run(&DefId(format!("{entry}.main")), &program_args)
         .map_err(|trap| render(Diagnostic::new(trap.span, trap.message).with_title("RUNTIME TRAP")))
 }
 fn execute_live(mut args: impl Iterator<Item = String>, terminal: bool) -> Result<i64, String> {
+    let mut workers = None;
     let mut stdio = false;
     let mut listen = None;
     let mut roots = Vec::new();
@@ -151,6 +183,7 @@ fn execute_live(mut args: impl Iterator<Item = String>, terminal: bool) -> Resul
     let mut entry = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--workers" => parse_workers(&mut args, &mut workers)?,
             "--stdio" => {
                 if stdio {
                     return Err("duplicate --stdio option".into());
@@ -274,6 +307,9 @@ fn execute_live(mut args: impl Iterator<Item = String>, terminal: bool) -> Resul
             session
         }
     };
+    session
+        .vm
+        .set_worker_config(workers.unwrap_or(WorkerConfig::Single));
     if let Some(value) = env::var_os("GNEISS_EVAL_FUEL") {
         let text = value.to_str().ok_or_else(|| {
             "GNEISS_EVAL_FUEL requires an unsigned integer or \"unlimited\"".to_string()
@@ -483,11 +519,13 @@ fn execute_fmt(mut args: impl Iterator<Item = String>) -> Result<i64, String> {
         .map_err(|trap| render(Diagnostic::new(trap.span, trap.message).with_title("RUNTIME TRAP")))
 }
 fn execute_core(command: &str, mut args: impl Iterator<Item = String>) -> Result<i64, String> {
+    let mut workers = None;
     let mut file = None;
     let mut entry = None;
     let mut program_args = Vec::new();
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--workers" if command == "run-core" => parse_workers(&mut args, &mut workers)?,
             "--entry" if command == "run-core" => {
                 let value = args
                     .next()
@@ -532,6 +570,7 @@ fn execute_core(command: &str, mut args: impl Iterator<Item = String>) -> Result
     };
     let program = compile::compile(&core).map_err(|error| error.to_string())?;
     let mut vm = Vm::new(program);
+    vm.set_worker_config(workers.unwrap_or(WorkerConfig::Auto));
     vm.set_host_io(Rc::new(StdHostIo::streaming()));
     vm.run(&entry, &program_args)
         .map_err(|error| error.to_string())

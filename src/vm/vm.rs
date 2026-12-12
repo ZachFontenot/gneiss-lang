@@ -1,4 +1,6 @@
 use super::host_io::{HostIo, LiveHostIo};
+use super::workers::pool::Worker;
+pub use super::workers::WorkerConfig;
 use super::{bytecode::*, heap::*, pmap::PersistentMap, prims::PrimId};
 use crate::{core::ir::*, span::Span};
 use std::rc::Rc;
@@ -70,6 +72,7 @@ const MIN_GC_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct Vm {
+    pub(super) worker: Worker,
     pub code_store: CodeStore,
     live_mode: bool,
     lazy_function_materialization: bool,
@@ -84,7 +87,7 @@ pub struct Vm {
     pub(super) partial_steps: u64,
     pub generation: Arc<GenTable>,
     program: Arc<Program>,
-    globals: Vec<Option<Value>>,
+    pub(super) globals: Vec<Option<Value>>,
     functions: Vec<bool>,
     function_entries: std::collections::BTreeMap<usize, Value>,
     pub stdout: String,
@@ -100,6 +103,15 @@ pub struct Vm {
     pub(crate) span: Span,
 }
 impl Vm {
+    pub fn set_worker_config(&mut self, config: WorkerConfig) {
+        self.worker.config = config;
+    }
+    pub fn set_force_remote(&mut self, enabled: bool) {
+        self.worker.force_remote = enabled;
+    }
+    pub fn workers_spawned(&self) -> usize {
+        self.worker.spawned
+    }
     pub fn new(program: Program) -> Self {
         let globals = vec![None; program.generation.names.len()];
         let functions = program
@@ -110,6 +122,7 @@ impl Vm {
             .collect();
         let generation = Arc::new(program.generation.clone());
         Self {
+            worker: Worker::default(),
             code_store: CodeStore::default(),
             live_mode: false,
             lazy_function_materialization: false,
@@ -190,6 +203,7 @@ impl Vm {
             ),
         };
         Self {
+            worker: Worker::default(),
             code_store,
             live_mode,
             lazy_function_materialization: true,
@@ -441,7 +455,12 @@ impl Vm {
             .chain(self.live_roots.iter())
             .copied()
             .chain(self.frames.iter().flat_map(Frame::roots));
-        let freed = self.heap.collect(roots.chain(self.scheduler.roots()));
+        let freed = self.heap.collect(
+            roots
+                .chain(self.scheduler.roots())
+                .chain(self.worker.leases.roots()),
+        );
+        self.flush_remotes();
         self.sweep_capabilities();
         self.gc_threshold = self.heap.live().saturating_mul(2).max(MIN_GC_OBJECTS);
         self.gc_byte_threshold = self.heap.live_bytes().saturating_mul(2).max(MIN_GC_BYTES);
@@ -643,6 +662,9 @@ impl Vm {
                 I::SelfGlobal(_, span) if direct_self => self.span = *span,
                 I::Global(id, span) | I::SelfGlobal(id, span) => {
                     self.span = *span;
+                    if self.worker.is_peer() && self.global_value(*id).is_none() {
+                        self.globals[id.0 as usize] = Some(self.fetch_global(*id)?);
+                    }
                     let name = &self.evaluation_generation.names[id.0 as usize];
                     let v = self
                         .global_value(*id)
@@ -1115,6 +1137,10 @@ impl Vm {
         base: usize,
     ) -> RuntimeResult<Option<Value>> {
         use PrimId::*;
+        if self.worker.is_peer() && super::workers::router::host_op(op) {
+            self.request = Some((op, args.to_vec()));
+            return Ok(None);
+        }
         let (func, items, len, acc) = match op {
             VecMap | VecFilter | VecFilterMap | VecAny | VecAll | VecFind => (
                 args[0],

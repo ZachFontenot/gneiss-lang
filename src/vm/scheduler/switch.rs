@@ -39,7 +39,14 @@ impl Vm {
         );
         Ok(id)
     }
-    fn start_task(&mut self, id: TaskId, scope: ScopeId, role: Role, f: Value, arg: Value) {
+    pub(super) fn start_task(
+        &mut self,
+        id: TaskId,
+        scope: ScopeId,
+        role: Role,
+        f: Value,
+        arg: Value,
+    ) {
         self.scheduler.tasks.insert(
             id,
             Task::new(
@@ -84,6 +91,24 @@ impl Vm {
                     self.scheduler.scope(scope).hooks.push((child, args[1]));
                     return Ok(Action::Return(Value::Unit));
                 }
+                let thunk = if self.worker.enabled() {
+                    match crate::vm::workers::export_value(
+                        &self.heap,
+                        self.worker.id,
+                        &mut self.worker.leases,
+                        args[1],
+                    ) {
+                        Err(TransferError::LocalSwitchCaptured) => None,
+                        Err(e) => return Err(self.trap(format!("cannot export fork: {e:?}"))),
+                        Ok(graph) => {
+                            self.start_pool()?;
+                            self.retain_forwarded(&graph);
+                            Some(graph)
+                        }
+                    }
+                } else {
+                    None
+                };
                 let value = self.heap.alloc(Object::Fiber(child, None));
                 let Value::Heap(handle) = value else {
                     unreachable!()
@@ -95,7 +120,21 @@ impl Vm {
                 } else {
                     owner.daemons.insert(child);
                 }
-                self.scheduler.ready.push_back(child);
+                if let Some(thunk) = thunk {
+                    let cancelled = Arc::new(AtomicBool::new(false));
+                    let task = self.scheduler.task(child);
+                    task.regs.start = None;
+                    task.wait = Some(Wait::Away(cancelled.clone()));
+                    self.worker.pool.as_ref().unwrap().enqueue(Job {
+                        owner: self.worker.id,
+                        task: child,
+                        thunk,
+                        span: self.span,
+                        cancelled,
+                    });
+                } else {
+                    self.scheduler.ready.push_back(child);
+                }
                 Ok(Action::Return(value))
             }
             FiberAwait | FiberCancel => {
@@ -135,7 +174,7 @@ impl Vm {
     // Revoke the entire subtree before another bytecode instruction can run.
     // Ready fibers already have a queue slot. Callers waiting for a nested
     // drain keep their edge until the last masked release has returned.
-    fn cancel_tasks(&mut self, mut pending: Vec<TaskId>) {
+    pub(super) fn cancel_tasks(&mut self, mut pending: Vec<TaskId>) {
         while let Some(id) = pending.pop() {
             let task = self.scheduler.task(id);
             if task.cancelled {
@@ -143,6 +182,13 @@ impl Vm {
             }
             task.cancelled = true;
             match task.wait.take() {
+                Some(Wait::Away(flag)) => {
+                    flag.store(true, Ordering::Release);
+                    task.wait = Some(Wait::Away(flag));
+                    self.worker.pool.as_ref().unwrap().scan();
+                    continue;
+                }
+                Some(Wait::Routed(ticket, owners)) => self.revoke(ticket, owners),
                 None => continue,
                 Some(Wait::Scope(scope)) => {
                     task.wait = Some(Wait::Scope(scope));
@@ -158,7 +204,11 @@ impl Vm {
                 }
                 Some(Wait::Host(_)) => self.scheduler.host.cancel(id),
             }
-            self.scheduler.ready.push_back(id);
+            if self.scheduler.tasks[&id].proxy.is_some() {
+                self.scheduler.tasks.remove(&id);
+            } else {
+                self.scheduler.ready.push_back(id);
+            }
         }
     }
     pub(super) fn abort_blocked_cleanup(&mut self) {
@@ -166,7 +216,9 @@ impl Vm {
             .scheduler
             .tasks
             .iter()
-            .filter_map(|(&id, t)| (!matches!(t.wait, Some(Wait::Scope(_)))).then_some(id))
+            .filter_map(|(&id, t)| {
+                (t.proxy.is_none() && !matches!(t.wait, Some(Wait::Scope(_)))).then_some(id)
+            })
             .collect();
         self.cancel_tasks(ids);
     }
@@ -188,6 +240,16 @@ impl Vm {
         result: RuntimeResult<Option<Value>>,
     ) -> Option<RuntimeResult<Value>> {
         let task = self.scheduler.tasks.remove(&id).unwrap();
+        if let Some((owner, target, _)) = task.guest {
+            let result = result.and_then(|v| v.map(|x| self.pack(&[x])).transpose());
+            let trap = self.scheduler.last_trap.take();
+            self.worker
+                .pool
+                .as_ref()
+                .unwrap()
+                .event(owner, Event::Done(target, result, trap));
+            return None;
+        }
         let scope = task.scope;
         let owner = self.scheduler.scope(scope);
         owner.normal.remove(&id);

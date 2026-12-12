@@ -3,6 +3,7 @@ use crate::vm::{
     clock::SleepOutcome,
     flow::{SinkId, SourceId},
     host_io::StdHostIo,
+    workers::router::Snapshot,
 };
 use std::{
     rc::Rc,
@@ -116,6 +117,118 @@ impl HostRequests {
 }
 
 impl Vm {
+    pub(in crate::vm) fn snapshot_handle(&mut self, id: GcId) -> RuntimeResult<Snapshot> {
+        let flows = &mut self.scheduler.authorities;
+        Ok(match self.heap.get(id) {
+            Object::Chan(c) => {
+                let (capacity, closed, values) = c.state();
+                Snapshot::Channel(capacity, closed, self.pack(&values)?)
+            }
+            Object::Fiber(_, Some(result)) => {
+                let result = *result;
+                Snapshot::Fiber(self.pack(&[result])?)
+            }
+            Object::Clock(clock, true) => Snapshot::Clock(
+                self.scheduler
+                    .clocks
+                    .now_ms(*clock)
+                    .map_err(|e| self.trap(e.to_string()))?,
+            ),
+            Object::Source(e) if !e.live => {
+                let data = flows
+                    .read(SourceId(e.id), i64::MAX, &*self.host_io)
+                    .map_err(|e| self.trap(e.to_string()))?
+                    .unwrap_or_default();
+                Snapshot::Source(data, e.closed)
+            }
+            Object::Sink(e) if !e.live => Snapshot::Sink(
+                flows
+                    .mock_contents(SinkId(e.id))
+                    .map_err(|e| self.trap(e.to_string()))?,
+                e.closed,
+            ),
+            // Only mock environments are created away from worker zero.
+            Object::Fs(_) => Snapshot::Fs,
+            Object::Net(_) => Snapshot::Net,
+            _ => return Err(self.trap("cannot drain active worker handle")),
+        })
+    }
+    pub(in crate::vm) fn restore_handle(&mut self, state: Snapshot) -> RuntimeResult<Object> {
+        let flows = &mut self.scheduler.authorities;
+        let span = self.span;
+        let error = |e: crate::vm::flow::FlowTrap| Trap {
+            span,
+            message: e.to_string(),
+        };
+        Ok(match state {
+            Snapshot::Channel(capacity, closed, graph) => {
+                Object::Chan(Channel::restore(capacity, closed, self.unpack(graph)?))
+            }
+            Snapshot::Fiber(graph) => {
+                Object::Fiber(self.reserve_task()?, Some(self.unpack(graph)?[0]))
+            }
+            Snapshot::Clock(now) => Object::Clock(
+                self.scheduler
+                    .clocks
+                    .create_virtual(now)
+                    .map_err(|e| self.trap(e.to_string()))?,
+                true,
+            ),
+            Snapshot::Source(data, closed) => {
+                let size = data.len();
+                let id = flows.create_mock_source(data).map_err(error)?;
+                if closed {
+                    let _ = flows.close_source(id).map_err(error)?;
+                }
+                Object::Source(Endpoint::new(id.0, false, size))
+            }
+            Snapshot::Sink(data, closed) => {
+                let id = flows.create_mock_sink().map_err(error)?;
+                flows
+                    .write(id, &data, &*self.host_io, &mut self.stdout)
+                    .map_err(error)?
+                    .map_err(|message| Trap { span, message })?;
+                if closed {
+                    let _ = flows.close_sink(id).map_err(error)?;
+                }
+                Object::Sink(Endpoint::new(id.0, false, data.len()))
+            }
+            Snapshot::Fs => Object::Fs(flows.create_fs(true).map_err(error)?),
+            Snapshot::Net => Object::Net(flows.create_net(true).map_err(error)?),
+        })
+    }
+    pub(super) fn idle_state(&self) -> crate::vm::workers::pool::Idle {
+        crate::vm::workers::pool::Idle {
+            delay: self.scheduler.clocks.virtual_delay_ms(),
+            live: self.scheduler.clocks.next_live_deadline().is_some(),
+            host: !self.scheduler.host.pending.is_empty(),
+        }
+    }
+    pub(super) fn advance_timers(&mut self, delta: i64) {
+        // ClockTable advances by its nearest local deadline. Bound that step
+        // by the earlier peer deadline using a private, one-shot clock. MAX
+        // is never a task ID (reserve_task checks the successor).
+        let bound = self
+            .scheduler
+            .clocks
+            .virtual_delay_ms()
+            .is_some_and(|d| d > delta);
+        if bound {
+            let clocks = &mut self.scheduler.clocks;
+            let marker = clocks.create_virtual(0).expect("idle clock");
+            clocks
+                .schedule_sleep(marker, delta, TaskId::MAX)
+                .expect("idle deadline");
+        }
+        for (_, id) in self.scheduler.clocks.advance_idle_virtual() {
+            if id != TaskId::MAX {
+                self.scheduler.wake(id, Value::Unit);
+            }
+        }
+        if bound {
+            self.sweep_capabilities();
+        }
+    }
     /// Number of clock, endpoint and authority entries held by this VM.
     pub fn capability_count(&self) -> usize {
         self.scheduler.clocks.count() + self.scheduler.authorities.count()
