@@ -44,7 +44,7 @@ fn text(v: &RtVal) -> &str {
 fn vector(xs: Vec<RtVal>) -> RtVal {
     alloc(Body::Vector(xs))
 }
-fn items(v: &RtVal) -> &[RtVal] {
+pub(super) fn items(v: &RtVal) -> &[RtVal] {
     let Body::Vector(xs) = body(v) else {
         unreachable!()
     };
@@ -53,10 +53,10 @@ fn items(v: &RtVal) -> &[RtVal] {
 fn character(v: RtVal) -> char {
     char::from_u32((v >> 4) as u32).unwrap()
 }
-fn option(v: Option<RtVal>) -> RtVal {
+pub(super) fn option(v: Option<RtVal>) -> RtVal {
     v.map_or(encode_nullary(0), |x| adt(1, vec![x]))
 }
-fn result(v: Result<RtVal, String>) -> RtVal {
+pub(super) fn result(v: Result<RtVal, String>) -> RtVal {
     match v {
         Ok(x) => adt(1, vec![x]),
         Err(e) => adt(0, vec![encode_string(e)]),
@@ -103,7 +103,7 @@ fn view(v: &RtVal) -> &BytesView {
     };
     b
 }
-fn bytes(v: &RtVal) -> &[u8] {
+pub(super) fn bytes(v: &RtVal) -> &[u8] {
     let b = view(v);
     &b.buf[b.range.clone()]
 }

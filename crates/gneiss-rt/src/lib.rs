@@ -1,8 +1,8 @@
-//! Sequential native runtime ABI. Odd values are immediates; nonzero even
+//! Native runtime ABI. Odd values are immediates; nonzero even
 //! values point to eight-byte-aligned objects. Zero RC denotes immortality.
 //!
 //! # ABI safety and ownership
-//! All handles must be live, correctly typed and local to this thread. Arrays
+//! All handles must be live and correctly typed. Arrays
 //! are readable for the supplied count (null allowed at zero); contexts are
 //! exclusive for the duration of a call. Constructors consume their elements,
 //! projections borrow, reset consumes, reuse consumes a linear reset token.
@@ -10,12 +10,21 @@
 //! in the borrowed argument array, even on trap. Tail entries are opaque
 //! to Rust; only generated Tail code can jump to them.
 //! Primitives `(ctx, operands..., span_id)` borrow except map insert/remove
-//! consume the last (map) operand. All non-projection results are owned.
+//! consume the last (map) operand and concurrent primitives consume all.
+//! All non-projection results are owned.
 //! Integer low bits 01 carry a signed 62-bit payload; 11 reserves other
 //! scalars (a full 63-bit payload would exhaust all odd patterns).
 #![deny(unsafe_op_in_unsafe_fn)]
 
-use std::{cell::Cell, ptr};
+use std::{
+    ptr,
+    sync::atomic::{
+        fence, AtomicI32, AtomicI64, AtomicU64,
+        Ordering::{Acquire, Relaxed, Release},
+    },
+};
+mod concurrent;
+pub use concurrent::*;
 mod context;
 mod map;
 mod prim;
@@ -27,7 +36,7 @@ pub const TRAP_SENTINEL: RtVal = 0;
 
 #[repr(C)]
 pub struct RtHeader {
-    pub rc: i32,
+    pub rc: AtomicI32,
     pub size_class: u16,
     pub obj_fields: u8,
     pub tag: u8,
@@ -72,37 +81,37 @@ pub const fn encode_nullary(tag: u16) -> RtVal {
     15 | ((tag as u64) << 4)
 }
 
-thread_local! {
-    static LIVE:Cell<i64>=const {Cell::new(0)};
-    static HITS:Cell<u64>=const {Cell::new(0)};
-}
+static LIVE: AtomicI64 = AtomicI64::new(0);
+static HITS: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+static STATS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 fn hit() {
-    HITS.set(HITS.get() + 1)
+    HITS.fetch_add(1, Relaxed);
 }
 #[no_mangle]
 pub extern "C" fn gneiss_rt_live_allocs() -> i64 {
-    LIVE.get()
+    LIVE.load(Relaxed)
 }
 #[no_mangle]
 pub extern "C" fn gneiss_rt_reuse_hits() -> u64 {
-    HITS.get()
+    HITS.load(Relaxed)
 }
 #[no_mangle]
 pub extern "C" fn gneiss_rt_reset_stats() {
-    HITS.set(0)
+    HITS.store(0, Relaxed)
 }
 
 fn header(tag: u8, n: usize) -> RtHeader {
     // Wide collections use their exact buffer length when tracing.
     RtHeader {
-        rc: 1,
+        rc: AtomicI32::new(1),
         size_class: u16::try_from(n).unwrap_or(u16::MAX),
         obj_fields: u8::try_from(n).unwrap_or(u8::MAX),
         tag,
     }
 }
 fn allocate<T>(object: T) -> RtVal {
-    LIVE.set(LIVE.get() + 1);
+    LIVE.fetch_add(1, Relaxed);
     Box::into_raw(Box::new(object)).expose_provenance() as u64
 }
 fn ptr(v: RtVal) -> *mut RtHeader {
@@ -170,6 +179,7 @@ enum Body {
     Bytes(BytesView),
     Vector(Vec<RtVal>),
     Map(map::Tree),
+    Handle(concurrent::Handle),
 }
 fn alloc(body: Body) -> RtVal {
     let (tag, n) = match &body {
@@ -180,6 +190,7 @@ fn alloc(body: Body) -> RtVal {
         Body::Bytes(_) => (TAG_BYTES, 0),
         Body::Vector(xs) => (TAG_VEC, xs.len()),
         Body::Map(m) => (m.tag(), 0),
+        Body::Handle(_) => (12, 0),
     };
     allocate(Object {
         hdr: header(tag, n),
@@ -194,17 +205,22 @@ fn body(v: &RtVal) -> &Body {
 }
 fn unique(v: RtVal) -> bool {
     // SAFETY: only called on a live heap object.
-    unsafe { (*ptr(v)).rc == 1 }
+    unsafe { (*ptr(v)).rc.load(Acquire) == 1 }
 }
 fn inc(v: RtVal, n: u32) {
     if !is_heap(v) {
         return;
     }
-    // SAFETY: live sequential header; immortal storage is read-only.
+    // SAFETY: a live owner protects the header; immortal storage is read-only.
     unsafe {
-        let rc = (*ptr(v)).rc;
-        if rc != 0 {
-            (*ptr(v)).rc = rc.checked_add_unsigned(n).expect("RC overflow")
+        let rc = &(*ptr(v)).rc;
+        if rc.load(Relaxed) != 0 {
+            assert!(
+                rc.fetch_add(n as i32, Relaxed)
+                    .checked_add_unsigned(n)
+                    .is_some(),
+                "RC overflow"
+            );
         }
     }
 }
@@ -224,27 +240,25 @@ fn dec(v: RtVal) {
             // reference uniquely recovers the original allocation by tag.
             unsafe {
                 let p = ptr(v);
-                match (*p).rc {
-                    0 => (),
-                    1 => {
-                        LIVE.set(LIVE.get() - 1);
-                        if (*p).tag == TAG_INT64 {
-                            drop(Box::from_raw(p.cast::<RtInt64>()))
-                        } else {
-                            let Object { body, .. } = *Box::from_raw(p.cast::<Object>());
-                            match body {
-                                Body::Adt(_, xs)
-                                | Body::Env(xs)
-                                | Body::Vector(xs)
-                                | Body::Pap(Pap { args: xs, .. }) => {
-                                    work.extend(xs.into_iter().filter(|&v| is_heap(v)))
-                                }
-                                Body::Map(m) => m.release(&mut work),
-                                Body::Bytes(_) | Body::String(_) => (),
+                let rc = &(*p).rc;
+                if rc.load(Relaxed) != 0 && rc.fetch_sub(1, Release) == 1 {
+                    fence(Acquire);
+                    LIVE.fetch_sub(1, Relaxed);
+                    if (*p).tag == TAG_INT64 {
+                        drop(Box::from_raw(p.cast::<RtInt64>()))
+                    } else {
+                        let Object { body, .. } = *Box::from_raw(p.cast::<Object>());
+                        match body {
+                            Body::Adt(_, xs)
+                            | Body::Env(xs)
+                            | Body::Vector(xs)
+                            | Body::Pap(Pap { args: xs, .. }) => {
+                                work.extend(xs.into_iter().filter(|&v| is_heap(v)))
                             }
+                            Body::Map(m) => m.release(&mut work),
+                            Body::Bytes(_) | Body::String(_) | Body::Handle(_) => (),
                         }
                     }
-                    rc => (*p).rc = rc - 1,
                 }
             }
         }
@@ -425,6 +439,7 @@ pub unsafe extern "C" fn gneiss_rt_tail_prepare(
 
 #[test]
 fn tail_prepare_transfers_shared_then_unique_captures() {
+    let _guard = STATS_LOCK.lock().unwrap();
     unsafe extern "C" fn unexpected(_: *mut RtCtx, _: *const RtVal, _: u32) -> RtVal {
         unreachable!("final saturation must not enter C")
     }
@@ -433,7 +448,7 @@ fn tail_prepare_transfers_shared_then_unique_captures() {
     let template = NativePap {
         base: RtStaticPap {
             hdr: RtHeader {
-                rc: 0,
+                rc: AtomicI32::new(0),
                 ..header(TAG_NATIVE_PAP, 0)
             },
             call: unexpected,

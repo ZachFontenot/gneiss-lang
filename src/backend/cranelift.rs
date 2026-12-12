@@ -1,11 +1,7 @@
 //! Host AOT emission. PAPs pair a C callback with a uniform Tail entry.
 //! Perceus binders are already SSA names.
 use super::{lir::*, perceus::*};
-use crate::{
-    core::ir::DefId,
-    resolve::SourceFile,
-    vm::prims::{self, PrimId},
-};
+use crate::{core::ir::DefId, resolve::SourceFile, vm::prims::PrimId};
 use cranelift_codegen::{
     ir::{
         condcodes::IntCC, types::*, AbiParam, Block, FuncRef, InstBuilder, MemFlagsData, Signature,
@@ -21,12 +17,9 @@ use std::collections::BTreeMap;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-fn symbol(op: PrimId) -> Result<String> {
-    if prims::is_concurrency(op.name()) {
-        return Err(format!("native backend does not support {}", op.name()).into());
-    }
+fn symbol(op: PrimId) -> String {
     use PrimId::*;
-    Ok(match op {
+    match op {
         Add => "add",
         Sub => "sub",
         Mul => "mul",
@@ -43,14 +36,14 @@ fn symbol(op: PrimId) -> Result<String> {
         BoolEq => "bool_eq",
         BytesEq => "bytes_eq",
         _ => {
-            return Ok(op
+            return op
                 .name()
                 .trim_end_matches('?')
                 .replace("->", "_to_")
-                .replace('-', "_"))
+                .replace('-', "_")
         }
     }
-    .into())
+    .into()
 }
 
 struct Object {
@@ -122,6 +115,8 @@ pub fn emit(p: &PerceusProgram, entry: &DefId, sources: &[SourceFile]) -> Result
     let mut context = obj.module.make_context();
     let mut frontend = FunctionBuilderContext::new();
     let main_sig = signature(obj.cc(), [I32, I64], Some(I32));
+    let run_sig = signature(obj.cc(), [I64], Some(I64));
+    let run = obj.module.declare_anonymous_function(&run_sig)?;
     let main = obj
         .module
         .declare_function("main", Linkage::Export, &main_sig)?;
@@ -129,6 +124,7 @@ pub fn emit(p: &PerceusProgram, entry: &DefId, sources: &[SourceFile]) -> Result
         Body(usize),
         Adapter(usize, bool),
         Main,
+        Run,
     }
     let mut define = |obj: &mut Object, id: FuncId, entry: Entry| -> Result<()> {
         context.func.signature = obj
@@ -151,7 +147,8 @@ pub fn emit(p: &PerceusProgram, entry: &DefId, sources: &[SourceFile]) -> Result
             call_span: false,
         };
         match entry {
-            Entry::Main => fun.main(index, sources, params[0], params[1])?,
+            Entry::Main => fun.main(run, sources, params[0], params[1])?,
+            Entry::Run => fun.run(index)?,
             Entry::Adapter(i, tail) => fun.adapter(i, params[1], tail),
             Entry::Body(i) => {
                 let f = &p.functions[i];
@@ -162,6 +159,13 @@ pub fn emit(p: &PerceusProgram, entry: &DefId, sources: &[SourceFile]) -> Result
                         .map(|p| p.var)
                         .zip(params[1..].iter().copied()),
                 );
+                let drops = f
+                    .params
+                    .iter()
+                    .filter(|p| p.mode == ParamMode::Owned)
+                    .map(|p| p.var)
+                    .collect::<Vec<_>>();
+                fun.poll(f.span, &drops)?;
                 fun.expr(&f.body, None)?;
             }
         }
@@ -183,6 +187,7 @@ pub fn emit(p: &PerceusProgram, entry: &DefId, sources: &[SourceFile]) -> Result
         define(&mut obj, call, Entry::Adapter(f.0 as usize, false))?;
         define(&mut obj, tail, Entry::Adapter(f.0 as usize, true))?;
     }
+    define(&mut obj, run, Entry::Run)?;
     define(&mut obj, main, Entry::Main)?;
     Ok(obj.module.finish().emit()?)
 }
@@ -413,7 +418,7 @@ impl Function<'_, '_> {
                 } else {
                     self.word(span.0)
                 });
-                self.rt(&symbol(*op)?, &inputs)
+                self.rt(&symbol(*op), &inputs)
             }
         }
     }
@@ -432,6 +437,26 @@ impl Function<'_, '_> {
             self.dec(self.vars[var])?;
         }
         self.b.ins().return_(&[v]);
+        self.b.switch_to_block(next);
+        Ok(())
+    }
+    // RtCtx's first word belongs exclusively to this fiber. On either
+    // side of a tail transfer the only remaining owners are argument slots.
+    fn poll(&mut self, span: SpanId, drops: &[LirVar]) -> Result<()> {
+        let flags = MemFlagsData::new();
+        let left = self.b.ins().load(I64, flags, self.ctx, 0);
+        let left = self.b.ins().iadd_imm_s(left, -1);
+        self.b.ins().store(flags, left, self.ctx, 0);
+        let due = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::SignedLessThanOrEqual, left, 0);
+        let next = self.split(due);
+        self.b.set_cold_block(self.b.current_block().unwrap());
+        let site = self.word(span.0);
+        let result = self.rt("safepoint", &[self.ctx, site])?;
+        self.check(result, drops)?;
+        self.b.ins().jump(next, &[]);
         self.b.switch_to_block(next);
         Ok(())
     }
@@ -588,13 +613,23 @@ impl Function<'_, '_> {
                     }
                     break;
                 }
-                TailCallDirect { func, args, .. } => {
+                TailCallDirect { func, args, span } => {
+                    let drops = self.program.functions[func.0 as usize]
+                        .params
+                        .iter()
+                        .zip(args)
+                        .filter_map(|(p, &arg)| (p.mode == ParamMode::Owned).then_some(arg))
+                        .collect::<Vec<_>>();
+                    self.poll(*span, &drops)?;
                     let f = self.direct(func.0 as usize);
                     let args = self.direct_args(args);
                     self.b.ins().return_call(f, &args);
                     break;
                 }
                 TailApply { func, args, span } => {
+                    let mut drops = vec![*func];
+                    drops.extend(args);
+                    self.poll(*span, &drops)?;
                     let [ptr, n] = self.buffer(args);
                     let s = self.word(span.0);
                     let slot = self.b.create_sized_stack_slot(StackSlotData::new(
@@ -642,7 +677,7 @@ impl Function<'_, '_> {
     }
     fn main(
         &mut self,
-        index: usize,
+        run: FuncId,
         sources: &[SourceFile],
         argc: Value,
         argv: Value,
@@ -676,6 +711,19 @@ impl Function<'_, '_> {
             self.runtime("add_source", &[self.ctx, path, pn, text, tn], None)?;
         }
         let globals = self.addr(self.obj.globals);
+        let entry = self.obj.module.declare_func_in_func(run, self.b.func);
+        let callback = self.b.ins().func_addr(I64, entry);
+        let result = self.rt("run", &[self.ctx, callback])?;
+        let n = self.word(p.globals.len() as u32);
+        let code = self
+            .runtime("finish", &[self.ctx, globals, n, result], Some(I32))?
+            .unwrap();
+        self.b.ins().return_(&[code]);
+        Ok(())
+    }
+    fn run(&mut self, index: usize) -> Result<()> {
+        let p = self.program;
+        let globals = self.addr(self.obj.globals);
         let exit = self.b.create_block();
         let result = self.b.append_block_param(exit, I64);
         let pass1 = p.globals.iter().enumerate().filter(|(_, g)| g.is_function);
@@ -688,11 +736,9 @@ impl Function<'_, '_> {
         for (i, g) in pass1.chain(pass2) {
             let f = self.direct(g.init_fn.0 as usize);
             let v = self.call(f, &[self.ctx]);
-            if !g.is_function {
-                let next = self.b.create_block();
-                self.b.ins().brif(v, next, &[], exit, &[v.into()]);
-                self.b.switch_to_block(next);
-            }
+            let next = self.b.create_block();
+            self.b.ins().brif(v, next, &[], exit, &[v.into()]);
+            self.b.switch_to_block(next);
             self.b
                 .ins()
                 .store(MemFlagsData::new(), v, globals, i as i32 * 8);
@@ -709,11 +755,7 @@ impl Function<'_, '_> {
         let v = self.rt("apply", &[self.ctx, entry, buf, n, span])?;
         self.b.ins().jump(exit, &[v.into()]);
         self.b.switch_to_block(exit);
-        let n = self.word(p.globals.len() as u32);
-        let code = self
-            .runtime("finish", &[self.ctx, globals, n, result], Some(I32))?
-            .unwrap();
-        self.b.ins().return_(&[code]);
+        self.b.ins().return_(&[result]);
         Ok(())
     }
 }

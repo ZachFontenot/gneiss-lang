@@ -8,13 +8,18 @@ pub struct RtSpan {
     pub start: u32,
     pub end: u32,
 }
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RtTrap {
     pub message: String,
     pub span: RtSpan,
 }
+#[repr(C)]
 #[derive(Default)]
 pub struct RtCtx {
+    /// Offset zero: generated entry and tail-call countdown.
+    pub slice_remaining: u64,
+    pub cancelled: bool,
+    pub fiber: Option<FiberPort>,
     /// Saturation site for a primitive entered via either adapter.
     pub call_span: u32,
     /// Scratch storage only: the Tail adapter owns the staged references

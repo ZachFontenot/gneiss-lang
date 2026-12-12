@@ -1,0 +1,456 @@
+//! Native concurrency acceptance. Use the VM as an independent oracle for
+//! deterministic observations; force parked registrations via virtual idle.
+use gneiss::{
+    core::ir::DefId,
+    resolve,
+    types::infer,
+    vm::{compile, vm::Vm},
+};
+use std::{
+    fs,
+    path::PathBuf,
+    process::{Command, Output, Stdio},
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
+struct Binary(PathBuf);
+impl Drop for Binary {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+fn source(body: &str) -> String {
+    format!(
+        r#"(module cc)
+    (decl ignore : a -> Unit) (define (ignore _) ())
+    (decl main : [String] -> Int) (define (main args) {body})"#
+    )
+}
+impl Binary {
+    fn build(src: &str) -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = Self(std::env::temp_dir().join(format!(
+            "native-cc-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        )));
+        fs::create_dir(&dir.0).unwrap();
+        let file = dir.0.join("cc.gneiss");
+        fs::write(&file, src).unwrap();
+        let build = Command::new(env!("CARGO_BIN_EXE_gneiss"))
+            .args(["build", "--frontend", "seed", "--no-stdlib", "-o"])
+            .arg(dir.0.join("program"))
+            .arg(file)
+            .output()
+            .unwrap();
+        assert!(
+            build.status.success(),
+            "{}\n{src}",
+            String::from_utf8_lossy(&build.stderr)
+        );
+        dir
+    }
+    fn command(&self, n: usize) -> Command {
+        let mut c = Command::new(self.0.join("program"));
+        c.env("GNEISS_WORKERS", n.to_string())
+            .env("GNEISS_RT_STATS", "1")
+            .env_remove("GNEISS_FUEL");
+        c
+    }
+}
+fn stats(o: &Output, code: i32) -> &str {
+    let err = std::str::from_utf8(&o.stderr).unwrap();
+    assert_eq!(o.status.code(), Some(code), "{err}");
+    assert!(err.ends_with(" live_allocs=0\n"), "{err}");
+    err
+}
+fn vm(src: &str) -> Vm {
+    let core = infer::infer(&resolve::resolve_source(src).unwrap()).unwrap();
+    Vm::new(compile::compile(&core).unwrap())
+}
+fn compare(body: &str, stdout: &str) {
+    let src = source(body);
+    let mut oracle = vm(&src);
+    let code = oracle.run(&DefId("cc.main".into()), &[]).unwrap();
+    assert_eq!(code, 42, "{:?}", oracle.last_fiber_trap());
+    assert_eq!(oracle.stdout, stdout);
+    let bin = Binary::build(&src);
+    for n in [1, 4] {
+        let o = bin.command(n).output().unwrap();
+        stats(&o, code as i32);
+        assert_eq!(o.stdout, oracle.stdout.as_bytes());
+    }
+}
+
+#[test]
+fn p1_repeatable_await() {
+    compare(
+        r#"(match (with-switch (fn [s]
+      (let [h (fiber-fork s (fn [_] (io-print "x") 42))]
+        (match (fiber-await h) [(Ok 42) (fiber-await h)] [_ (panic "first")]))))
+      [(Ok (Ok 42)) 42] [_ 0])"#,
+        "x",
+    );
+}
+#[test]
+fn p2_fifo_backpressure() {
+    compare(
+        r#"(match (with-switch (fn [s]
+      (let [c (chan-make 1)
+            _ (fiber-fork s (fn [_] (ignore (chan-send c 1)) (ignore (chan-send c 2)) (io-print "sent")))]
+        (clock-sleep-ms (mock-clock 0) 1) (io-print "recv")
+        (Pair (chan-recv c) (chan-recv c)))))
+      [(Ok (Pair (Ok 1) (Ok 2))) 42] [_ 0])"#,
+        "recvsent",
+    );
+}
+#[test]
+fn p3_rendezvous() {
+    compare(
+        r#"(match (with-switch (fn [s]
+      (let [c (chan-make 0) first (chan-try-send c 7) h (fiber-fork s (fn [_] (chan-recv c)))]
+        (clock-sleep-ms (mock-clock 0) 1)
+        (Pair first (Pair (chan-try-send c 7) (fiber-await h))))))
+      [(Ok (Pair None (Pair (Some (Ok ())) (Ok (Ok 7))))) 42] [_ 0])"#,
+        "",
+    );
+}
+#[test]
+fn p4_close_drains_then_eof() {
+    compare(
+        r#"(let [c (chan-make 1)]
+      (ignore (chan-send c 9)) (chan-close c) (chan-close c)
+      (match (Pair (chan-try-recv c) (Pair (chan-try-recv c) (chan-send c 10)))
+        [(Pair (Some (Ok 9)) (Pair (Some (Err ChanClosed)) (Err ChanClosed))) 42] [_ 0]))"#,
+        "",
+    );
+}
+#[test]
+fn p5_select_atomic_winner() {
+    compare(
+        r#"(match (with-switch (fn [s]
+      (let [a (chan-make 1) b (chan-make 1) c (chan-make 0)
+            _ (chan-send a 1) _ (chan-send b 2)
+            first (select [(Recv a) (Recv b)]) second (chan-recv b)
+            h (fiber-fork s (fn [_] (select [(Recv c) (Recv b) (Send c 4)])))]
+        (clock-sleep-ms (mock-clock 0) 1)
+        (ignore (chan-send b 3))
+        (Pair (Pair first second) (Pair (fiber-await h)
+            (Pair (chan-try-send c 5) (chan-try-recv c)))))))
+      [(Ok (Pair (Pair (Received 0 (Ok 1)) (Ok 2))
+                 (Pair (Ok (Received 1 (Ok 3))) (Pair None None)))) 42] [_ 0])"#,
+        "",
+    );
+}
+#[test]
+fn select_close_and_cancel_revoke_all_arms() {
+    compare(
+        r#"(match (with-switch (fn [s]
+      (let [a (chan-make 0) b (chan-make 0)
+            h (fiber-fork s (fn [_] (select [(Send a 1) (Recv a) (Recv b)])))
+            k (fiber-fork s (fn [_] (select [(Recv b) (Recv b)])))]
+        (clock-sleep-ms (mock-clock 0) 1)
+        (fiber-cancel k) (chan-close a)
+        (Pair (fiber-await h) (Pair (fiber-await k) (chan-try-send b 3))))))
+      [(Ok (Pair (Ok (Sent 0 (Err ChanClosed))) (Pair (Err Cancelled) None))) 42] [_ 0])"#,
+        "",
+    );
+}
+#[test]
+fn p6_drains_daemons_and_hooks() {
+    compare(
+        r#"(match (with-switch (fn [s]
+      (switch-on-release s (fn [_] (io-print "A")))
+      (switch-on-release s (fn [_] (io-print "B")))
+      (ignore (fiber-fork s (fn [_] (fiber-yield ()) (io-print "N"))))
+      (let [[c : Chan Int] (chan-make 0)]
+        (fiber-fork-daemon s (fn [_] (chan-recv c))))))
+      [(Ok h) (io-print "!") (match (fiber-await h) [(Err Cancelled) 42] [_ 0])]
+      [_ 0])"#,
+        "NBA!",
+    );
+}
+#[test]
+fn p7_child_trap_and_cleanup_failure() {
+    compare(
+        r#"(let [handles (chan-make 2)
+          result (with-switch (fn [s]
+            (switch-on-release s (fn [_] (io-print "A")))
+            (switch-on-release s (fn [_] (panic "later")))
+            (let [[c : Chan Int] (chan-make 0) gate (chan-make 0)
+                  sibling (fiber-fork s (fn [_] (ignore (chan-recv c)) 1))
+                  child (fiber-fork s (fn [_] (ignore (chan-recv gate)) (panic "boom")))]
+              (ignore (chan-send handles sibling)) (ignore (chan-send handles child))
+              (clock-sleep-ms (mock-clock 0) 1)
+              (ignore (chan-send gate ())) (chan-recv c))))]
+      (match (Pair result (Pair (chan-recv handles) (chan-recv handles)))
+        [(Pair (Err (Trapped "boom")) (Pair (Ok sibling) (Ok child)))
+          (fiber-cancel child)
+          (match (Pair (fiber-await sibling) (fiber-await child))
+            [(Pair (Err Cancelled) (Err (Trapped "boom"))) 42] [_ 0])]
+        [_ 0]))"#,
+        "A",
+    );
+}
+#[test]
+fn p8_cancel_nested_waiters() {
+    compare(
+        r#"(match (with-switch (fn [s]
+      (let [a (chan-make 0) b (chan-make 0)
+            h (fiber-fork s (fn [_] (with-switch (fn [outer]
+              (switch-on-release outer (fn [_] (io-print "outer")))
+              (with-switch (fn [inner]
+                (switch-on-release inner (fn [_] (io-print "inner")))
+                (let [sender (fiber-fork inner (fn [_] (chan-send a "held")))
+                      _ (fiber-fork inner (fn [_] (chan-recv b)))
+                      _ (fiber-fork inner (fn [_] (fiber-await sender)))]
+                  (fiber-await sender))))))))]
+        (clock-sleep-ms (mock-clock 0) 1) (fiber-cancel h)
+        (Pair (fiber-await h) (Pair (chan-try-recv a) (chan-try-send b 7))))))
+      [(Ok (Pair (Err Cancelled) (Pair None None))) 42] [_ 0])"#,
+        "innerouter",
+    );
+}
+#[test]
+#[cfg(unix)]
+fn p8_sigint_drains_parked_root() {
+    use std::io::Read;
+    let src = source(
+        r#"(with-env (fn [env]
+      (ignore (with-switch (fn [outer]
+        (switch-on-release outer (fn [_] (io-print "outer")))
+        (with-switch (fn [inner]
+          (switch-on-release inner (fn [_] (io-print "inner")))
+          (let [a (chan-make 0) [b : Chan Int] (chan-make 0)
+                sender (fiber-fork inner (fn [_] (chan-send a "retained")))
+                _ (fiber-fork inner (fn [_] (chan-recv b)))
+                _ (fiber-fork inner (fn [_] (fiber-await sender)))]
+            (clock-sleep-ms (mock-clock 0) 1)
+            (io-print "ready") (clock-sleep-ms (env-clock env) 30000)))))))
+      0))"#,
+    );
+    let call = "(clock-sleep-ms (env-clock env) 30000)";
+    let start = src.find(call).unwrap();
+    let bin = Binary::build(&src);
+    for n in [1, 4] {
+        let mut child = bin
+            .command(n)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut ready = [0; 5];
+        child
+            .stdout
+            .as_mut()
+            .unwrap()
+            .read_exact(&mut ready)
+            .unwrap();
+        assert_eq!(&ready, b"ready");
+        assert!(Command::new("kill")
+            .arg("-INT")
+            .arg(child.id().to_string())
+            .status()
+            .unwrap()
+            .success());
+        let o = child.wait_with_output().unwrap();
+        let err = stats(&o, 1);
+        assert!(err.contains("execution interrupted"), "{err}");
+        assert!(
+            err.contains(&format!("trap_span=0:{start}..{}\n", start + call.len())),
+            "{err}"
+        );
+        assert_eq!(o.stdout, b"innerouter");
+    }
+}
+#[test]
+fn p9_cpu_rotation_and_fuel() {
+    let src = source(
+        r#"(define (spin n) (if (int= n 0) () (spin (- n 1))))
+      (define (work label) (io-print label) (spin 2000) (io-print label))
+      (let [_ (with-switch (fn [s]
+        (switch-on-release s (fn [_] (io-print "!")))
+        (ignore (fiber-fork s (fn [_] (work "a") (fiber-yield ()) (io-print "c"))))
+        (fiber-fork s (fn [_] (work "b")))))] 42)"#,
+    );
+    let bin = Binary::build(&src);
+    for n in [1, 4] {
+        let mut o = bin.command(n).output().unwrap();
+        stats(&o, 42);
+        if n == 1 {
+            assert_eq!(o.stdout, b"ababc!");
+        }
+        assert_eq!(o.stdout.last(), Some(&b'!'));
+        o.stdout.sort();
+        assert_eq!(o.stdout, b"!aabbc");
+        let failed = bin.command(n).env("GNEISS_FUEL", "1500").output().unwrap();
+        let err = stats(&failed, 1);
+        assert!(err.contains("execution fuel exhausted"), "{err}");
+        let call = "(spin (- n 1))";
+        let start = src.find(call).unwrap();
+        let origin = format!("trap_span=0:{start}..{}\n", start + call.len());
+        let definition = "(define (spin n) (if (int= n 0) () (spin (- n 1))))";
+        let def = src.find(definition).unwrap();
+        assert!(
+            err.contains(&origin)
+                || err.contains(&format!("trap_span=0:{def}..{}\n", def + definition.len())),
+            "{err}"
+        );
+        assert!(failed.stdout.ends_with(b"!"));
+    }
+}
+#[test]
+fn p10_mock_time_and_flows() {
+    compare(
+        r#"(let [clk (mock-clock 0) start (clock-now-ms clk)
+          src (mock-source (bytes-from-str "abc")) out (mock-sink ())
+          mock (mock-env clk src out)
+          result (with-switch (fn [s]
+            (fiber-fork s (fn [_]
+              (clock-sleep-ms (env-clock mock) 5)
+              (match (flow-read (env-stdin mock) 2)
+                [(Ok b) (flow-write (env-stdout mock) b)]
+                [_ (panic "read")])))))
+          next (flow-read src 2) last (flow-read src 2)
+          _ (flow-close out) _ (flow-close out) _ (flow-close-source src)]
+      (match (Pair result (Pair next last))
+        [(Pair (Ok h) (Pair (Ok c) (Ok end)))
+          (match (Pair (fiber-await h) (Pair (flow-read src 1) (flow-write out c)))
+            [(Pair (Ok (Ok ())) (Pair (Err "flow closed") (Err "flow closed")))
+              (if (and (int= start 0) (and (int= (clock-now-ms clk) 5)
+                (and (bytes-eq (mock-contents out) (bytes-from-str "ab"))
+                  (and (bytes-eq c (bytes-from-str "c")) (int= 0 (bytes-len end)))))) 42 0)]
+            [_ 0])]
+        [_ 0]))"#,
+        "",
+    );
+}
+#[test]
+fn virtual_clocks_share_minimum_delay_and_cancel_deadlines() {
+    compare(
+        r#"(let [slow (mock-clock 10)]
+      (match (with-switch (fn [s]
+        (let [long (fiber-fork s (fn [_] (clock-sleep-ms slow 999) (panic "late")))
+              h (fiber-fork s (fn [_]
+                (clock-sleep-ms (mock-clock 0) 3)
+                (let [now (clock-now-ms slow)] (fiber-cancel long) now)))]
+          (clock-sleep-ms slow 9)
+          (Pair (fiber-await h) (clock-now-ms slow)))))
+        [(Ok (Pair (Ok 13) 19)) 42] [_ 0]))"#,
+        "",
+    );
+}
+#[test]
+fn p11_retained_callback_roots() {
+    compare(
+        r#"(let [c (chan-make 0) queue (chan-make 1)
+      result (with-switch (fn [s]
+        (let [label (str-concat "hook" "!") _ (switch-on-release s (fn [_] (io-print label)))
+              _ (chan-send queue (fn [n] (+ n 10)))
+              h (fiber-fork s (fn [_] (fn [n] (+ n 20))))
+              _ (fiber-fork s (fn [_] (chan-send c (fn [n] (+ n 12)))))]
+          (clock-sleep-ms (mock-clock 0) 1)
+          (ignore (vec-from-fn 5000 (fn [i] (int->str i))))
+          (match (Pair (chan-recv c) (chan-recv queue))
+            [(Pair (Ok f) (Ok g)) (Pair h (f (g 0)))]
+            [_ (panic "channels")]))))]
+      (match result [(Ok (Pair h n)) (match (fiber-await h) [(Ok f) (f n)] [_ 0])] [_ 0]))"#,
+        "hook!",
+    );
+}
+#[test]
+fn p12_shared_graph_fanout() {
+    let text = "abc".repeat(100);
+    let src = source(&format!(
+        r#"(let [b (bytes-slice 1 301 (bytes-from-str "x{text}y"))
+          c (chan-make 0) part (Pair b c) graph (Pair part part)]
+      (match (with-switch (fn [s]
+        (let [jobs (vec-from-fn 64 (fn [i] (fiber-fork s (fn [_]
+            (match graph [(Pair (Pair x reply) (Pair y _))
+              (if (and (bytes-eq x y) (bytes-eq x (bytes-from-str "{text}")))
+                (chan-send reply i) (panic "slice"))])))))
+              replies (vec-map (fn [_] (match (chan-recv c) [(Ok i) i] [_ (panic "recv")])) jobs)]
+          (int-map-len (vec-fold (fn [m i] (int-map-insert i i m)) int-map-empty replies)))))
+        [(Ok 64) 42] [_ 0]))"#
+    ));
+    assert_eq!(vm(&src).run(&DefId("cc.main".into()), &[]).unwrap(), 42);
+    let bin = Binary::build(&src);
+    for n in [1, 4] {
+        let o = bin.command(n).output().unwrap();
+        let err = stats(&o, 42);
+        if n == 4 {
+            assert!(err.contains("active_workers=4"), "{err}");
+        }
+    }
+}
+
+#[test]
+fn n1_to_n10_exact_origins() {
+    for (call, reason, setup) in [
+        ("(fiber-fork s f)", "switch is closed", "closed"),
+        ("(fiber-fork-daemon s f)", "switch is closed", "closed"),
+        ("(fiber-fork s f)", "switch is cancelling", "hook"),
+        ("(switch-on-release s h)", "switch is cancelling", "hook"),
+        ("(chan-make -1)", "negative channel capacity", "Chan Int"),
+        ("(select [])", "empty select", "SelectResult Int"),
+        ("(flow-read src 0)", "nonpositive read limit", "cap"),
+        ("(clock-sleep-ms clk -1)", "negative sleep duration", "cap"),
+        ("(mock-clock -1)", "negative clock start", "cap"),
+        ("(mock-contents out)", "expected mock sink", "cap"),
+    ] {
+        let body=match setup {
+            "hook"=>format!("(let [_ (with-switch (fn [s] (switch-on-release s (fn [_] (let [_ {call}] ())))))] 0)"),
+            "closed"=>format!("(match (with-switch (fn [s] s)) [(Ok s) (let [_ {call}] 0)] [_ 1])"),
+            "cap"=>format!("(let [_ {call}] 0)"),
+            ty=>format!("(let [[x : {ty}] {call}] 0)"),
+        };
+        let src = source(&format!(
+            r#"(define (f _) 1) (define (h _) ())
+          (with-env (fn [env]
+            (let [src (mock-source (bytes-from-str "é")) clk (mock-clock 0)
+                  out (env-stdout env) _ (with-switch (fn [outer]
+                  (fiber-fork outer (fn [_] {body}))))] 0)))"#
+        ));
+        let start = src.find(call).unwrap();
+        let end = start + call.len();
+        let mut oracle = vm(&src);
+        assert_eq!(oracle.run(&DefId("cc.main".into()), &[]).unwrap(), 0);
+        let trap = oracle.last_fiber_trap().unwrap();
+        assert_eq!(trap.message, reason);
+        assert_eq!(trap.span, gneiss::span::Span::new(0, start, end));
+        let bin = Binary::build(&src);
+        for n in [1, 4] {
+            let o = bin.command(n).output().unwrap();
+            let err = stats(&o, 0);
+            assert!(
+                err.lines()
+                    .any(|l| l == format!("fiber_trap={reason} trap_span=0:{start}..{end}")),
+                "{err}"
+            );
+        }
+    }
+}
+
+#[test]
+fn live_flow_round_trip() {
+    use std::io::Write;
+    let bin = Binary::build(&source(
+        r#"(with-env (fn [env]
+      (match (flow-read (env-stdin env) 8)
+        [(Ok data) (match (flow-write (env-stdout env) data) [(Ok ()) 42] [_ 0])]
+        [_ 0])))"#,
+    ));
+    for n in [1, 4] {
+        let mut child = bin
+            .command(n)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(b"hello").unwrap();
+        let o = child.wait_with_output().unwrap();
+        stats(&o, 42);
+        assert_eq!(o.stdout, b"hello");
+    }
+}

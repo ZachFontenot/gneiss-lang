@@ -36,6 +36,7 @@ fn trapped(c: &mut RtCtx, v: RtVal, s: usize, msg: &str) {
 }
 #[test]
 fn inventory_matches_every_sequential_vm_id_and_arity() {
+    let _guard = STATS_LOCK.lock().unwrap();
     let table = include_str!("../../../src/vm/prims.rs")
         .split_once("primitives! {")
         .unwrap()
@@ -64,6 +65,7 @@ fn inventory_matches_every_sequential_vm_id_and_arity() {
 
 #[test]
 fn encoding_arithmetic_shifts_and_comparisons() {
+    let _guard = STATS_LOCK.lock().unwrap();
     let c = &mut ctx();
     // SAFETY: primitives borrow live scalar operands, owned boxes released below.
     unsafe {
@@ -148,6 +150,7 @@ fn encoding_arithmetic_shifts_and_comparisons() {
 
 #[test]
 fn reset_reuse_projection_immortal_and_deep_drop() {
+    let _guard = STATS_LOCK.lock().unwrap();
     // SAFETY: raw header writes are exclusive; retained fields get a separate
     // reference before reset, each token and owned handle is consumed once.
     unsafe {
@@ -157,12 +160,12 @@ fn reset_reuse_projection_immortal_and_deep_drop() {
         let p = ptr::with_exposed_provenance_mut::<RtHeader>(list as usize);
         assert_eq!(list & 7, 0);
         assert_eq!((*p).obj_fields, 2);
-        (*p).rc = 0;
+        (*p).rc.store(0, std::sync::atomic::Ordering::Relaxed);
         gneiss_rt_inc(list);
         dec(list);
         assert!(gneiss_rt_reset(list).is_null());
-        assert_eq!((*p).rc, 0);
-        (*p).rc = 1;
+        assert_eq!((*p).rc.load(std::sync::atomic::Ordering::Relaxed), 0);
+        (*p).rc.store(1, std::sync::atomic::Ordering::Relaxed);
         gneiss_rt_inc_n(list, 2);
         assert!(gneiss_rt_reset(list).is_null());
         dec(list);
@@ -219,9 +222,10 @@ fn pap(call: Trampoline, n: u16) -> RtVal {
 }
 #[test]
 fn saturation_moves_or_duplicates_and_drops_unused_arguments() {
+    let _guard = STATS_LOCK.lock().unwrap();
     static ENTRY: RtStaticPap = RtStaticPap {
         hdr: RtHeader {
-            rc: 0,
+            rc: std::sync::atomic::AtomicI32::new(0),
             size_class: 0,
             obj_fields: 0,
             tag: TAG_STATIC_PAP,
@@ -268,6 +272,7 @@ fn saturation_moves_or_duplicates_and_drops_unused_arguments() {
 
 #[test]
 fn utf8_char_string_and_numeric_round_trips() {
+    let _guard = STATS_LOCK.lock().unwrap();
     let c = &mut ctx();
     // SAFETY: projections stay within the lifetime of their owning wrappers.
     unsafe {
@@ -314,6 +319,7 @@ fn utf8_char_string_and_numeric_round_trips() {
 
 #[test]
 fn byte_views_search_bounds_and_results() {
+    let _guard = STATS_LOCK.lock().unwrap();
     let c = &mut ctx();
     // SAFETY: all views retain their backing buffers and compact returns owned.
     unsafe {
@@ -408,6 +414,7 @@ unsafe extern "C" fn stop_at_two(c: *mut RtCtx, p: *const RtVal, n: u32) -> RtVa
 }
 #[test]
 fn callbacks_sequences_and_trap_cleanup() {
+    let _guard = STATS_LOCK.lock().unwrap();
     let c = &mut ctx();
     // SAFETY: each callback receives its declared arity; borrowed vectors
     // and functions remain owned until the final release loop.
@@ -466,6 +473,7 @@ fn callbacks_sequences_and_trap_cleanup() {
 
 #[test]
 fn branching_avl_snapshots_sorted_entries_and_unique_edits() {
+    let _guard = STATS_LOCK.lock().unwrap();
     let c = &mut ctx();
     // SAFETY: map updates consume only the root; snapshot references retained
     // before branching. Pair projections are borrowed from live entries.
@@ -530,6 +538,7 @@ fn branching_avl_snapshots_sorted_entries_and_unique_edits() {
 
 #[test]
 fn captured_stdio_args_exit_and_trap_rendering() {
+    let _guard = STATS_LOCK.lock().unwrap();
     let c = &mut ctx();
     c.args.push("one".into());
     c.sources.push(("input.gneiss".into(), "é abc".into()));
@@ -575,6 +584,7 @@ fn captured_stdio_args_exit_and_trap_rendering() {
 #[cfg(not(miri))]
 #[test]
 fn legacy_files() {
+    let _guard = STATS_LOCK.lock().unwrap();
     use std::{
         fs,
         path::PathBuf,
@@ -629,6 +639,7 @@ fn legacy_files() {
 #[cfg(not(miri))]
 #[test]
 fn read_line_strips_crlf_and_reports_eof() {
+    let _guard = STATS_LOCK.lock().unwrap();
     use std::{
         io::Write,
         process::{Command, Stdio},
@@ -669,3 +680,5 @@ fn read_line_strips_crlf_and_reports_eof() {
     }
     clean()
 }
+
+static STATS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

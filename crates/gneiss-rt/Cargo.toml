@@ -5,3 +5,10 @@ edition = "2021"
 
 [lib]
 crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+corosensei = "0.3.4"
+libc = "0.2.191"
+
+[target.'cfg(sanitize = "address")'.dependencies]
+corosensei = { version = "0.3.4", features = ["sanitizer"] }

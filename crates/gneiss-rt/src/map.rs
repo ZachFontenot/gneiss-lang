@@ -1,7 +1,7 @@
 //! Each physical AVL node owns one value reference. Path copying duplicates
 //! just that reference and the two subtree roots. Rotations move links.
 use super::*;
-use std::{cmp::Ordering, rc::Rc};
+use std::{cmp::Ordering, sync::Arc};
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Key<S = String> {
@@ -24,7 +24,7 @@ impl Key<&str> {
         }
     }
 }
-type Link = Option<Rc<Node>>;
+type Link = Option<Arc<Node>>;
 struct Node {
     key: Key,
     value: RtVal,
@@ -51,10 +51,18 @@ fn len(link: &Link) -> usize {
 }
 fn edit(link: &mut Link) -> &mut Node {
     let node = link.as_mut().unwrap();
-    if Rc::strong_count(node) == 1 {
-        hit()
+    if Arc::get_mut(node).is_some() {
+        hit();
+    } else {
+        // Another worker can release its copy while we clone. Always
+        // participate in into_inner so exactly one owner drains the value.
+        let copy = Arc::new((**node).clone());
+        if let Some(old) = Arc::into_inner(std::mem::replace(node, copy)) {
+            dec(old.value);
+            // Both children are still held by the unpublished copy.
+        }
     }
-    Rc::make_mut(node)
+    Arc::get_mut(node).unwrap()
 }
 impl Node {
     fn refresh(&mut self) {
@@ -76,7 +84,7 @@ fn rotate(root: &mut Link, side: usize) {
     *root = pivot;
 }
 fn balance(root: &mut Link) {
-    let node = Rc::get_mut(root.as_mut().unwrap()).unwrap();
+    let node = Arc::get_mut(root.as_mut().unwrap()).unwrap();
     node.refresh();
     let side = node.heavy();
     if height(&node.children[side]) > height(&node.children[1 - side]) + 1 {
@@ -94,7 +102,7 @@ fn remove_min(root: &mut Link) -> (Key, RtVal) {
         balance(root);
         pair
     } else {
-        let mut node = Rc::into_inner(root.take().unwrap()).unwrap();
+        let mut node = Arc::into_inner(root.take().unwrap()).unwrap();
         *root = node.children[1].take();
         (node.key, node.value)
     }
@@ -102,7 +110,7 @@ fn remove_min(root: &mut Link) -> (Key, RtVal) {
 fn update(root: &mut Link, key: Key<&str>, value: Option<RtVal>) {
     if root.is_none() {
         *root = value.map(|value| {
-            Rc::new(Node {
+            Arc::new(Node {
                 key: key.owned(),
                 value,
                 children: [None, None],
@@ -177,7 +185,7 @@ impl Tree {
         // Only AVL depth recurses. Arbitrarily nested map *values* go
         // through the same iterative release queue as ADTs and vectors.
         fn drain(link: Link, work: &mut Vec<RtVal>) {
-            if let Some(n) = link.and_then(Rc::into_inner) {
+            if let Some(n) = link.and_then(Arc::into_inner) {
                 work.push(n.value);
                 for child in n.children {
                     drain(child, work)
@@ -204,7 +212,7 @@ pub(super) fn change(v: RtVal, key: Key<&str>, value: Option<RtVal>) -> RtVal {
         dec(v);
         alloc(Body::Map(copy))
     };
-    // SAFETY: dest is a unique map wrapper; child nodes use Rc::make_mut.
+    // SAFETY: dest is a unique map wrapper; child nodes use copy-on-write.
     let Body::Map(m) = (unsafe { &mut (*ptr(dest).cast::<Object>()).body }) else {
         unreachable!()
     };
@@ -228,6 +236,7 @@ mod tests {
 
     #[test]
     fn rotations_preserve_avl_metadata_across_shared_deletions() {
+        let _guard = STATS_LOCK.lock().unwrap();
         let mut m = Tree::empty(TAG_INT_MAP);
         for n in 0..128 {
             m = change(m, Key::Int(n), Some(encode_int(n)));
