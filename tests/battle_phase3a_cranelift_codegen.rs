@@ -184,6 +184,38 @@ fn digits(params: &str) -> String {
 }
 
 #[test]
+fn self_tail_loop_preserves_both_fuel_trap_sites() {
+    let source = r#"(module test)
+(decl spin : Int -> String -> String)
+(define (spin n payload)
+  (if (int= n 0) payload (spin (- n 1) payload)))
+(decl main : [String] -> Int)
+(define (main args) (str-byte-len (spin 4 "owned")))
+"#;
+    let dir = Scratch::new();
+    let program = Program::seed(&dir.write("test.gneiss", source));
+    let exe = program.build(&dir);
+    let definition = "(define (spin n payload)\n  (if (int= n 0) payload (spin (- n 1) payload)))";
+    for (fuel, site) in [(12, "(spin (- n 1) payload)"), (13, definition)] {
+        let output = Command::new(&exe)
+            .env("GNEISS_FUEL", fuel.to_string())
+            .env("GNEISS_RT_STATS", "1")
+            .output()
+            .unwrap();
+        let stderr = std::str::from_utf8(&output.stderr).unwrap();
+        let start = source.find(site).unwrap();
+        let end = start + site.len();
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        assert!(stderr.contains("execution fuel exhausted"), "{stderr}");
+        assert!(
+            stderr.contains(&format!("trap_span=0:{start}..{end}\n")),
+            "{stderr}"
+        );
+        assert!(stderr.ends_with("live_allocs=0\n"), "{stderr}");
+    }
+}
+
+#[test]
 fn mixed_arity_direct_tail_stack_arguments() {
     let wide = "n a b c d e f g h i j k";
     run(

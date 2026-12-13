@@ -17,6 +17,46 @@ use std::collections::BTreeMap;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+fn has_self_tail_call(mut expr: &PerceusExpr, id: LirFnId) -> bool {
+    use PerceusExpr::*;
+    loop {
+        expr = match expr {
+            Inc { body, .. }
+            | Dec { body, .. }
+            | RetainEnv { body, .. }
+            | ReleaseEnv { body, .. }
+            | Reset { body, .. }
+            | DropToken { body, .. }
+            | Let { body, .. } => body,
+            Join { value, body, .. } => {
+                if has_self_tail_call(value, id) {
+                    return true;
+                }
+                body
+            }
+            If {
+                then_br, else_br, ..
+            } => {
+                if has_self_tail_call(then_br, id) {
+                    return true;
+                }
+                else_br
+            }
+            Case { arms, default, .. } => {
+                return arms.iter().any(|arm| {
+                    let (PerceusCaseArm::Lit { body, .. } | PerceusCaseArm::Ctor { body, .. }) =
+                        arm;
+                    has_self_tail_call(body, id)
+                }) || default
+                    .as_deref()
+                    .is_some_and(|body| has_self_tail_call(body, id));
+            }
+            TailCallDirect { func, .. } => return *func == id,
+            Return(_) | TailApply { .. } => return false,
+        };
+    }
+}
+
 fn symbol(op: PrimId) -> String {
     use PrimId::*;
     match op {
@@ -147,6 +187,7 @@ pub fn emit(p: &PerceusProgram, entry: &DefId, sources: &[SourceFile]) -> Result
             program: p,
             call_span: false,
             pending_charge: 0,
+            self_loop: None,
         };
         match entry {
             Entry::Main => fun.main(run, sources, params[0], params[1])?,
@@ -168,6 +209,22 @@ pub fn emit(p: &PerceusProgram, entry: &DefId, sources: &[SourceFile]) -> Result
                     .map(|p| p.var)
                     .collect::<Vec<_>>();
                 fun.poll(f.span, &drops)?;
+                let id = LirFnId(i as u32);
+                if has_self_tail_call(&f.body, id) {
+                    let header = fun.b.create_block();
+                    let initial_args = params[1..]
+                        .iter()
+                        .copied()
+                        .map(Into::into)
+                        .collect::<Vec<_>>();
+                    for param in &f.params {
+                        let value = fun.b.append_block_param(header, I64);
+                        fun.vars.insert(param.var, value);
+                    }
+                    fun.b.ins().jump(header, &initial_args);
+                    fun.b.switch_to_block(header);
+                    fun.self_loop = Some((id, header));
+                }
                 fun.expr(&f.body, None)?;
             }
         }
@@ -233,6 +290,7 @@ struct Function<'a, 'b> {
     program: &'a PerceusProgram,
     call_span: bool,
     pending_charge: i64,
+    self_loop: Option<(LirFnId, Block)>,
 }
 
 impl Function<'_, '_> {
@@ -308,7 +366,6 @@ impl Function<'_, '_> {
         let nonzero = self.b.ins().icmp_imm_s(IntCC::NotEqual, v, 0);
         let heap = self.b.ins().band(even, nonzero);
         let next = self.split(heap);
-        self.b.set_cold_block(self.b.current_block().unwrap());
         // RC helpers cannot observe or change the fiber countdown.
         self.runtime(name, args, None)?;
         self.b.ins().jump(next, &[]);
@@ -583,8 +640,11 @@ impl Function<'_, '_> {
         let flags = MemFlagsData::new();
         let left = self.b.ins().load(I64, flags, self.ctx, 0);
         let left = self.b.ins().iadd_imm_s(left, -steps);
-        self.b.ins().store(flags, left, self.ctx, 0);
+        self.store_countdown(left);
         left
+    }
+    fn store_countdown(&mut self, left: Value) {
+        self.b.ins().store(MemFlagsData::new(), left, self.ctx, 0);
     }
     fn poll(&mut self, span: SpanId, drops: &[LirVar]) -> Result<()> {
         let steps = std::mem::take(&mut self.pending_charge);
@@ -595,11 +655,57 @@ impl Function<'_, '_> {
             .icmp_imm_s(IntCC::SignedLessThanOrEqual, left, 0);
         let next = self.split(due);
         self.b.set_cold_block(self.b.current_block().unwrap());
-        let site = self.word(span.0);
-        let result = self.rt("safepoint", &[self.ctx, site])?;
-        self.check(result, drops)?;
+        self.poll_slow(span, drops)?;
         self.b.ins().jump(next, &[]);
         self.b.switch_to_block(next);
+        Ok(())
+    }
+    fn poll_slow(&mut self, span: SpanId, drops: &[LirVar]) -> Result<()> {
+        let site = self.word(span.0);
+        let result = self.rt("safepoint", &[self.ctx, site])?;
+        self.check(result, drops)
+    }
+    fn loop_back(
+        &mut self,
+        header: Block,
+        args: &[LirVar],
+        tail_span: SpanId,
+        entry_span: SpanId,
+        drops: &[LirVar],
+    ) -> Result<()> {
+        let args = self
+            .values(args)
+            .into_iter()
+            .map(Into::into)
+            .collect::<Vec<_>>();
+        // Fuse the tail-site and next entry debits. If due, replay the two
+        // poll points in order: each has its own span and a poll may refill.
+        let steps = std::mem::take(&mut self.pending_charge);
+        let left = self.debit(steps + 2);
+        let due = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::SignedLessThanOrEqual, left, 0);
+        let slow = self.b.create_block();
+        self.b.set_cold_block(slow);
+        self.b.ins().brif(due, slow, &[], header, &args);
+        self.b.switch_to_block(slow);
+        let tail_due = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, left, 0);
+        let entry_due = self.split(tail_due);
+        self.b.set_cold_block(self.b.current_block().unwrap());
+        self.b.set_cold_block(entry_due);
+        let tail_left = self.b.ins().iadd_imm_s(left, 1);
+        self.store_countdown(tail_left);
+        self.poll_slow(tail_span, drops)?;
+        let left = self.debit(1);
+        let due = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::SignedLessThanOrEqual, left, 0);
+        self.b.ins().brif(due, entry_due, &[], header, &args);
+        self.b.switch_to_block(entry_due);
+        self.poll_slow(entry_span, drops)?;
+        self.b.ins().jump(header, &args);
         Ok(())
     }
     fn matches(&mut self, v: Value, lit: &LirLit) -> Result<Value> {
@@ -764,12 +870,19 @@ impl Function<'_, '_> {
                     break;
                 }
                 TailCallDirect { func, args, span } => {
-                    let drops = self.program.functions[func.0 as usize]
+                    let target = &self.program.functions[func.0 as usize];
+                    let drops = target
                         .params
                         .iter()
                         .zip(args)
                         .filter_map(|(p, &arg)| (p.mode == ParamMode::Owned).then_some(arg))
                         .collect::<Vec<_>>();
+                    if let Some((id, header)) = self.self_loop {
+                        if id == *func {
+                            self.loop_back(header, args, *span, target.span, &drops)?;
+                            break;
+                        }
+                    }
                     self.poll(*span, &drops)?;
                     let f = self.direct(func.0 as usize);
                     let args = self.direct_args(args);
