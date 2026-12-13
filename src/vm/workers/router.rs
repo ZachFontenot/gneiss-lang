@@ -48,6 +48,7 @@ impl Ticket {
 pub(in crate::vm) enum Event {
     Done(u32, RuntimeResult<Option<TransferGraph>>, Option<Trap>),
     Wake(Ticket, RuntimeResult<TransferGraph>),
+    HostReady,
     Abort(Trap),
     Scan,
     Advance(i64),

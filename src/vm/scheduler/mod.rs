@@ -466,6 +466,8 @@ impl Vm {
     fn handle_event(&mut self, event: Event, abort: &mut Option<Trap>, last_span: Span) {
         match event {
             Event::Advance(delta) => self.advance_timers(delta),
+            // The next scheduler turn polls replies in ticket order.
+            Event::HostReady => {}
             Event::Scan => {
                 let ids = self
                     .scheduler

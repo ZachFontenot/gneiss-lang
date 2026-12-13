@@ -3,12 +3,12 @@ use crate::vm::{
     clock::SleepOutcome,
     flow::{SinkId, SourceId},
     host_io::StdHostIo,
-    workers::router::Snapshot,
+    workers::{pool::Pool, router::Snapshot},
 };
 use gneiss_host::{Job as HostJob, Reply as HostReply};
 use std::{
     rc::Rc,
-    sync::{atomic::AtomicBool, mpsc, Arc},
+    sync::{atomic::AtomicBool, mpsc, Arc, Condvar, Mutex, OnceLock, Weak},
     time::Duration,
 };
 
@@ -37,6 +37,45 @@ impl Endpoint {
 // Process streams can block. The two independent FIFO adapters receive only
 // owned host bytes, never VM handles or stacks. Cancellation drops the reply.
 type Reply = Result<HostReply, String>;
+
+// Overlapping requests share a private park token. A late completion must
+// never leave an unpark permit on the embedding application's thread.
+#[derive(Default)]
+struct HostWake {
+    ready: Mutex<bool>,
+    wake: Condvar,
+    pool: OnceLock<(Weak<Pool>, WorkerId)>,
+}
+impl HostWake {
+    fn wait(&self, timeout: Duration) {
+        let ready = self.ready.lock().unwrap();
+        let (mut ready, _) = self
+            .wake
+            .wait_timeout_while(ready, timeout, |r| !*r)
+            .unwrap();
+        *ready = false;
+    }
+}
+struct Completion {
+    tx: mpsc::Sender<Reply>,
+    wake: Arc<HostWake>,
+}
+impl Completion {
+    fn send(self, reply: Reply) {
+        let Ok(()) = self.tx.send(reply) else {
+            return;
+        };
+        if let Some((pool, owner)) = self.wake.pool.get() {
+            if let Some(pool) = pool.upgrade() {
+                pool.event(*owner, Event::HostReady);
+            }
+        } else {
+            *self.wake.ready.lock().unwrap() = true;
+            self.wake.wake.notify_one();
+        }
+    }
+}
+
 enum StreamOp {
     Read(i64),
     Write(Vec<u8>),
@@ -44,7 +83,7 @@ enum StreamOp {
 struct Job {
     op: StreamOp,
     cancelled: Arc<AtomicBool>,
-    reply: mpsc::Sender<Reply>,
+    reply: Completion,
 }
 fn adapter() -> mpsc::Sender<Job> {
     let (tx, rx) = mpsc::channel::<Job>();
@@ -71,7 +110,7 @@ fn adapter() -> mpsc::Sender<Job> {
                     .unwrap()
                     .map(|_| HostReply::Unit),
             };
-            let _ = job.reply.send(result);
+            job.reply.send(result);
         }
     });
     tx
@@ -79,6 +118,7 @@ fn adapter() -> mpsc::Sender<Job> {
 #[derive(Clone)]
 struct Pending {
     id: TaskId,
+    wake: Arc<HostWake>,
     cancelled: Arc<AtomicBool>,
     reply: Rc<mpsc::Receiver<Reply>>,
     capture: Option<Vec<u8>>,
@@ -99,20 +139,22 @@ impl HostRequests {
             false
         });
     }
-    fn register(
-        &mut self,
-        id: TaskId,
-        capture: Option<Vec<u8>>,
-    ) -> (Arc<AtomicBool>, mpsc::Sender<Reply>) {
+    fn register(&mut self, id: TaskId, capture: Option<Vec<u8>>) -> (Arc<AtomicBool>, Completion) {
         let (tx, rx) = mpsc::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
+        let wake = self
+            .pending
+            .front()
+            .map(|p| p.wake.clone())
+            .unwrap_or_default();
         self.pending.push_back(Pending {
             id,
+            wake: wake.clone(),
             cancelled: cancelled.clone(),
             reply: Rc::new(rx),
             capture,
         });
-        (cancelled, tx)
+        (cancelled, Completion { tx, wake })
     }
     fn submit(&mut self, id: TaskId, op: StreamOp, capture: bool) {
         let capture = match &op {
@@ -136,9 +178,7 @@ impl Vm {
     fn park_job(&mut self, id: TaskId, job: HostJob) -> RuntimeResult<Action> {
         let ticket = self.ticket()?;
         let (cancel, tx) = self.scheduler.host.register(id, None);
-        if let Err(error) = job.submit(cancel, move |reply| {
-            let _ = tx.send(reply);
-        }) {
+        if let Err(error) = job.submit(cancel, move |reply| tx.send(reply)) {
             self.scheduler.host.cancel(id);
             return Ok(Action::Return(self.result(Err(error))));
         }
@@ -294,6 +334,13 @@ impl Vm {
             }
         }
         let pending = &mut self.scheduler.host.pending;
+        // A fork can start the pool with I/O already in flight. Install the
+        // route before checking replies so a racing send cannot be missed.
+        if let (Some(p), Some(pool)) = (pending.front(), &self.worker.pool) {
+            p.wake
+                .pool
+                .get_or_init(|| (Arc::downgrade(pool), self.worker.id));
+        }
         pending.retain(|p| {
             let result = match p.reply.try_recv() {
                 Ok(reply) => reply,
@@ -335,7 +382,12 @@ impl Vm {
             return false;
         }
         let bound = Duration::from_millis(2);
-        std::thread::park_timeout(live.unwrap_or(bound).min(bound));
+        let timeout = live.unwrap_or(bound).min(bound);
+        if let Some(p) = self.scheduler.host.pending.front() {
+            p.wake.wait(timeout);
+        } else {
+            std::thread::park_timeout(timeout);
+        }
         true
     }
     fn env(
