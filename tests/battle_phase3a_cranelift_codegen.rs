@@ -367,6 +367,47 @@ fn literal_case_covers_boxed_immediate_and_utf8_values() {
 }
 
 #[test]
+fn checked_arithmetic_at_the_immediate_boundary() {
+    let dir = Scratch::new();
+    let program = Program::seed(&dir.write(
+        "test.gneiss",
+        r#"(module test)
+(decl product : Int -> Int -> Int)
+(define (product a b) (* a b))
+(decl main : [String] -> Int)
+(define (main args)
+  (let [lo -2305843009213693952 hi 2305843009213693951]
+    (match (vec-get 0 args)
+      ["overflow" (+ (product lo -4) (vec-len args))]
+      [_ (vec-fold (fn [_ n] (io-println (int->str n))) ()
+           [(+ hi 0) (+ hi 1) (- lo 0) (- lo 1)
+            (product lo 1) (product hi 2) (product lo 4)
+            (+ (product lo 4) 1)])
+         0])))"#,
+    ));
+    let exe = program.build(&dir);
+    program.compare(
+        &exe,
+        &["values"],
+        "2305843009213693951\n2305843009213693952\n\
+         -2305843009213693952\n-2305843009213693953\n\
+         -2305843009213693952\n4611686018427387902\n\
+         -9223372036854775808\n-9223372036854775807\n",
+        Expected::Return(0),
+    );
+    program.compare(
+        &exe,
+        &["overflow"],
+        "",
+        Expected::Trap {
+            file: "test.gneiss",
+            site: "(* a b)",
+            reason: "Int overflow",
+        },
+    );
+}
+
+#[test]
 fn exhaustive_case_mixes_nullary_and_heap_tags() {
     run(
         r#"(module test)

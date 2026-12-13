@@ -80,6 +80,7 @@ pub fn emit(p: &PerceusProgram, entry: &DefId, sources: &[SourceFile]) -> Result
         .position(|g| &g.id == entry)
         .ok_or_else(|| format!("unknown global {}", entry.0))?;
     let mut flags = settings::builder();
+    flags.set("opt_level", "speed")?;
     flags.set("is_pic", "true")?;
     flags.set("use_colocated_libcalls", "false")?;
     flags.set("preserve_frame_pointers", "true")?;
@@ -145,6 +146,7 @@ pub fn emit(p: &PerceusProgram, entry: &DefId, sources: &[SourceFile]) -> Result
             vars: BTreeMap::new(),
             program: p,
             call_span: false,
+            pending_charge: 0,
         };
         match entry {
             Entry::Main => fun.main(run, sources, params[0], params[1])?,
@@ -230,6 +232,7 @@ struct Function<'a, 'b> {
     vars: BTreeMap<LirVar, Value>,
     program: &'a PerceusProgram,
     call_span: bool,
+    pending_charge: i64,
 }
 
 impl Function<'_, '_> {
@@ -276,6 +279,7 @@ impl Function<'_, '_> {
             .declare_func_in_func(self.obj.direct[i], self.b.func)
     }
     fn call(&mut self, f: FuncRef, args: &[Value]) -> Value {
+        self.flush_charge();
         let inst = self.b.ins().call(f, args);
         self.b.inst_results(inst)[0]
     }
@@ -295,11 +299,24 @@ impl Function<'_, '_> {
         Ok(self.b.inst_results(inst).first().copied())
     }
     fn rt(&mut self, name: &str, args: &[Value]) -> Result<Value> {
+        self.flush_charge();
         Ok(self.runtime(name, args, Some(I64))?.unwrap())
     }
-    fn dec(&mut self, v: Value) -> Result<()> {
-        self.runtime("dec", &[v], None)?;
+    fn heap_rc(&mut self, name: &str, v: Value, args: &[Value]) -> Result<()> {
+        let low_bit = self.b.ins().band_imm_u(v, 1);
+        let even = self.b.ins().icmp_imm_s(IntCC::Equal, low_bit, 0);
+        let nonzero = self.b.ins().icmp_imm_s(IntCC::NotEqual, v, 0);
+        let heap = self.b.ins().band(even, nonzero);
+        let next = self.split(heap);
+        self.b.set_cold_block(self.b.current_block().unwrap());
+        // RC helpers cannot observe or change the fiber countdown.
+        self.runtime(name, args, None)?;
+        self.b.ins().jump(next, &[]);
+        self.b.switch_to_block(next);
         Ok(())
+    }
+    fn dec(&mut self, v: Value) -> Result<()> {
+        self.heap_rc("dec", v, &[v])
     }
     fn pap(&mut self, id: LirFnId, arity: u16, captures: &[LirVar]) -> Result<Value> {
         let data = if let Some(&(data, ..)) = self.obj.adapters.get(&id) {
@@ -353,7 +370,7 @@ impl Function<'_, '_> {
             .chain(args.iter().map(|v| self.vars[v]))
             .collect()
     }
-    fn op(&mut self, op: &PerceusOp) -> Result<Value> {
+    fn op(&mut self, op: &PerceusOp, trap_drops: &[LirVar]) -> Result<Value> {
         let op = match op {
             PerceusOp::Reuse {
                 token,
@@ -411,21 +428,124 @@ impl Function<'_, '_> {
                 Ok(self.call(target, &self.direct_args(args)))
             }
             Apply { func, args, span } => self.apply(*func, args, *span),
-            Prim { op, args, span } => {
-                // Saturated VM primitives execute operand loads and an opcode.
-                // Concurrent opcodes are already charged at dispatch.
-                if !crate::vm::prims::is_concurrency(op.name()) {
-                    self.charge(args.len() as i64 + 1);
-                }
-                let mut inputs = self.direct_args(args);
-                inputs.push(if self.call_span {
-                    self.runtime("call_span", &[self.ctx], Some(I32))?.unwrap()
+            Prim { op, args, span } => self.prim(*op, args, *span, trap_drops),
+        }
+    }
+    fn prim(
+        &mut self,
+        op: PrimId,
+        args: &[LirVar],
+        span: SpanId,
+        trap_drops: &[LirVar],
+    ) -> Result<Value> {
+        use PrimId::*;
+        // Saturated VM primitives execute operand loads and an opcode.
+        // Concurrent opcodes are already charged at dispatch.
+        if !crate::vm::prims::is_concurrency(op.name()) {
+            self.charge(args.len() as i64 + 1);
+        }
+        match op {
+            BoolEq | CharEq | CharLt => {
+                let cc = if op == CharLt {
+                    IntCC::UnsignedLessThan
                 } else {
-                    self.word(span.0)
-                });
-                self.rt(&symbol(*op), &inputs)
+                    IntCC::Equal
+                };
+                Ok(self.tagged_cmp(cc, self.vars[&args[0]], self.vars[&args[1]]))
+            }
+            Not => Ok(self.b.ins().bxor_imm_u(self.vars[&args[0]], 16)),
+            Add | Sub | Mul | IntEq | IntLt | IntLe | IntGt | IntGe | BitAnd | BitOr | BitXor
+            | BitNot => self.int_prim(op, args, span, trap_drops),
+            _ => {
+                self.flush_charge();
+                let result = self.prim_call(op, args, span)?;
+                self.check(result, trap_drops)?;
+                Ok(result)
             }
         }
+    }
+    fn prim_call(&mut self, op: PrimId, args: &[LirVar], span: SpanId) -> Result<Value> {
+        let mut inputs = self.direct_args(args);
+        inputs.push(if self.call_span {
+            self.runtime("call_span", &[self.ctx], Some(I32))?.unwrap()
+        } else {
+            self.word(span.0)
+        });
+        Ok(self.runtime(&symbol(op), &inputs, Some(I64))?.unwrap())
+    }
+    fn tagged_cmp(&mut self, cc: IntCC, a: Value, b: Value) -> Value {
+        let cmp = self.b.ins().icmp(cc, a, b);
+        let yes = self.b.ins().iconst(I64, 19);
+        let no = self.b.ins().iconst(I64, 3);
+        self.b.ins().select(cmp, yes, no)
+    }
+    fn int_prim(
+        &mut self,
+        op: PrimId,
+        args: &[LirVar],
+        span: SpanId,
+        trap_drops: &[LirVar],
+    ) -> Result<Value> {
+        use PrimId::*;
+        let a = self.vars[&args[0]];
+        let b = args.get(1).map_or(a, |v| self.vars[v]);
+        // Only odd, statically typed Ints have the signed 62-bit layout.
+        let both = self.b.ins().band(a, b);
+        let immediate = self.b.ins().band_imm_u(both, 1);
+        let slow = self.split(immediate);
+        self.b.set_cold_block(slow);
+        let merge = self.b.create_block();
+        let result = self.b.append_block_param(merge, I64);
+        let fast = match op {
+            Add | Sub | Mul => {
+                // Overflow in the scaled domain means the result needs boxing
+                // or exceeds i64. Let the runtime distinguish those cases.
+                let scaled_b = self.b.ins().band_imm_s(b, -4);
+                let (value, overflow) = match op {
+                    Add => self.b.ins().sadd_overflow(a, scaled_b),
+                    Sub => self.b.ins().ssub_overflow(a, scaled_b),
+                    _ => {
+                        let raw_a = self.b.ins().sshr_imm_u(a, 2);
+                        self.b.ins().smul_overflow(raw_a, scaled_b)
+                    }
+                };
+                let tagged = if op == Mul {
+                    self.b.ins().bor_imm_u(value, 1)
+                } else {
+                    value
+                };
+                self.b
+                    .ins()
+                    .brif(overflow, slow, &[], merge, &[tagged.into()]);
+                None
+            }
+            IntEq => Some(self.tagged_cmp(IntCC::Equal, a, b)),
+            IntLt => Some(self.tagged_cmp(IntCC::SignedLessThan, a, b)),
+            IntLe => Some(self.tagged_cmp(IntCC::SignedLessThanOrEqual, a, b)),
+            IntGt => Some(self.tagged_cmp(IntCC::SignedGreaterThan, a, b)),
+            IntGe => Some(self.tagged_cmp(IntCC::SignedGreaterThanOrEqual, a, b)),
+            BitAnd => Some(both),
+            BitOr => Some(self.b.ins().bor(a, b)),
+            BitXor => {
+                let payload_b = self.b.ins().band_imm_s(b, -4);
+                Some(self.b.ins().bxor(a, payload_b))
+            }
+            BitNot => Some(self.b.ins().bxor_imm_s(a, -4)),
+            _ => unreachable!(),
+        };
+        if let Some(fast) = fast {
+            self.b.ins().jump(merge, &[fast.into()]);
+        }
+        self.b.switch_to_block(slow);
+        // These helpers never poll or inspect the countdown. Successful paths
+        // rejoin with the same pending charge; a trap commits it before cleanup.
+        let fallback = self.prim_call(op, args, span)?;
+        if matches!(op, Add | Sub | Mul) {
+            self.check(fallback, trap_drops)?;
+        }
+        self.b.ins().jump(merge, &[fallback.into()]);
+        self.b.switch_to_block(merge);
+        Ok(result)
     }
     fn split(&mut self, test: Value) -> Block {
         let yes = self.b.create_block();
@@ -438,6 +558,9 @@ impl Function<'_, '_> {
         let failed = self.b.ins().icmp_imm_s(IntCC::Equal, v, 0);
         let next = self.split(failed);
         self.b.set_cold_block(self.b.current_block().unwrap());
+        if self.pending_charge != 0 {
+            self.debit(self.pending_charge);
+        }
         for var in drops {
             self.dec(self.vars[var])?;
         }
@@ -447,7 +570,16 @@ impl Function<'_, '_> {
     }
     // Accumulate straight-line work in the fiber-local countdown. Only
     // suspend at a poll, where cancellation has an exact drop list.
-    fn charge(&mut self, steps: i64) -> Value {
+    fn charge(&mut self, steps: i64) {
+        self.pending_charge += steps;
+    }
+    fn flush_charge(&mut self) {
+        let steps = std::mem::take(&mut self.pending_charge);
+        if steps != 0 {
+            self.debit(steps);
+        }
+    }
+    fn debit(&mut self, steps: i64) -> Value {
         let flags = MemFlagsData::new();
         let left = self.b.ins().load(I64, flags, self.ctx, 0);
         let left = self.b.ins().iadd_imm_s(left, -steps);
@@ -455,7 +587,8 @@ impl Function<'_, '_> {
         left
     }
     fn poll(&mut self, span: SpanId, drops: &[LirVar]) -> Result<()> {
-        let left = self.charge(1);
+        let steps = std::mem::take(&mut self.pending_charge);
+        let left = self.debit(steps + 1);
         let due = self
             .b
             .ins()
@@ -545,8 +678,9 @@ impl Function<'_, '_> {
         loop {
             e = match e {
                 Inc { var, count, body } | RetainEnv { var, count, body } => {
+                    let v = self.vars[var];
                     let n = self.word(*count);
-                    self.runtime("inc_n", &[self.vars[var], n], None)?;
+                    self.heap_rc("inc_n", v, &[v, n])?;
                     body
                 }
                 Dec { var, body } | ReleaseEnv { var, body } | DropToken { token: var, body } => {
@@ -571,12 +705,11 @@ impl Function<'_, '_> {
                     trap_drops,
                     ..
                 } => {
-                    let result = self.op(op)?;
+                    let result = self.op(op, trap_drops)?;
                     if matches!(
                         op,
                         PerceusOp::Lir(
-                            LirOp::Prim { .. }
-                                | LirOp::Apply { .. }
+                            LirOp::Apply { .. }
                                 | LirOp::CallDirect { .. }
                                 | LirOp::LoadGlobal { .. }
                         )
@@ -589,6 +722,7 @@ impl Function<'_, '_> {
                 Join {
                     var, value, body, ..
                 } => {
+                    self.flush_charge();
                     let cont = self.b.create_block();
                     let param = self.b.append_block_param(cont, I64);
                     self.expr(value, Some(cont))?;
@@ -603,6 +737,7 @@ impl Function<'_, '_> {
                     ..
                 } => {
                     self.charge(1);
+                    self.flush_charge();
                     let test = self.b.ins().icmp_imm_s(IntCC::Equal, self.vars[cond], 19);
                     let other = self.split(test);
                     self.expr(then_br, join)?;
@@ -614,8 +749,12 @@ impl Function<'_, '_> {
                     arms,
                     default,
                     ..
-                } => return self.case(self.vars[scrutinee], arms, default.as_deref(), join),
+                } => {
+                    self.flush_charge();
+                    return self.case(self.vars[scrutinee], arms, default.as_deref(), join);
+                }
                 Return(v) => {
+                    self.flush_charge();
                     let v = self.vars[v];
                     if let Some(block) = join {
                         self.b.ins().jump(block, &[v.into()]);
@@ -666,7 +805,7 @@ impl Function<'_, '_> {
         Ok(())
     }
     fn retain(&mut self, v: Value) -> Result<Value> {
-        self.runtime("inc", &[v], None)?;
+        self.heap_rc("inc", v, &[v])?;
         Ok(v)
     }
     fn adapter(&mut self, i: usize, argv: Value, tail: bool) {
