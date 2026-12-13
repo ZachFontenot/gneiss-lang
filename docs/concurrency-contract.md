@@ -54,6 +54,14 @@ mock-source       : Bytes -> Source
 mock-sink         : Unit -> Sink
 mock-contents     : Sink -> Bytes
 mock-env          : Clock -> Source -> Sink -> Env
+fs-subdir         : Fs -> String -> Result String Fs
+fs-read           : Fs -> String -> Int -> Result String Bytes
+fs-write          : Fs -> String -> Bytes -> Result String Unit
+net-connect       : Net -> String -> Int -> Result String (Pair Source Sink)
+net-listen        : Net -> String -> Result String Net
+net-local-addr    : Net -> Result String String
+net-accept        : Net -> Int -> Result String (Pair Source Sink)
+net-close         : Net -> Result String Unit
 ```
 
 Core adds only primitive type heads (canonical `(prim "Switch")` etc. for
@@ -104,8 +112,8 @@ allocation across element types. Keep handles abstract and non-serializable.
   Timer queues are ordered by deadline per virtual clock and globally for
   live time. Cancellation removes the queued deadline; simultaneous wakes
   follow ticket order.
-* `with-env` passes the host's explicit capability record. Fs/Net are
-  authority tokens reserved for future operations. Read at most the positive
+* `with-env` passes the host's explicit capability record. See
+  [host authorities](#host-authorities) for Fs and Net. Read at most the positive
   limit, empty Bytes only on EOF; write all bytes in order. Close either
   endpoint idempotently using its typed close operation. Closed access returns
   Err "flow closed"; other host failures return Err with host message.
@@ -267,3 +275,34 @@ workers use those interfaces, with wiring changes returned to their owner.
 All slices retain `#![forbid(unsafe_code)]`, the existing sequential suite
 and the independent verification boundary. No implementation slice starts
 as part of 2a.
+
+## Host authorities
+
+* CAP-1: Only a process host opting in to host authorities supplies live
+  `Fs` and `Net`. Mock, sandbox, noninteractive live evaluation and default
+  custom VM hosts deny them. Return `Err "filesystem denied"` or
+  `Err "network denied"` before examining paths or addresses. No fallback
+  to ambient seed I/O. These grants do not restrict legacy primitives.
+* CAP-2: `Fs` is a directory capability, initially rooted at the process
+  working directory. `fs-subdir` opens an existing directory relative to
+  that handle. Absolute paths, parent traversal, and symlink escapes are
+  forbidden. Use directory-relative operations, never a check followed by
+  an ambient path open. `fs-read` reads through EOF with the `flow.read-all`
+  byte limit/errors. `fs-write` creates or truncates a file, writing all
+  bytes. It does not create directories or promise atomic replacement.
+* CAP-3: `Net` is either a network grant or a restricted listener. Only a
+  grant may connect or listen. Addresses are numeric `IP:port` or
+  `[IPv6]:port`, with port zero allowed for bind. `net-local-addr` reports
+  the listener's bound address. Only listeners support address lookup,
+  accept, and idempotent close. Wrong mode returns `Err "expected listener"`
+  or `Err "network denied"`; closed listener access returns `Err "listener closed"`.
+  Connect and accept take a positive timeout in milliseconds (`Err "invalid timeout"`
+  otherwise; `Err "timed out"` on expiry). Invalid addresses give
+  `Err "invalid socket address"`. No implicit DNS or TLS.
+* CAP-4: A connection returns a byte `Source` and `Sink`. Closing one
+  shuts down just that direction. Preserve the usual flow EOF, error and
+  close rules. Blocking work parks the requesting fiber without holding
+  scheduler locks. Cancellation discards late results, releases resources
+  and does not undo committed I/O. Handles follow owner routing and GC;
+  transfer never upgrades denied authority. VM and native agree; JS reports
+  unsupported operations as for other concurrency primitives.

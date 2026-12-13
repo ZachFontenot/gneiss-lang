@@ -47,8 +47,8 @@ Acquire `Env` at the application boundary with `with-env`. Pass only the
 `Source` or `Sink` a function needs. The module borrows endpoints: it never
 opens, closes, or retries them, and never looks up a default environment.
 The caller owns their lifetime. These are conventions for library code;
-the language still exposes ambient seed I/O. `Fs` and `Net` remain reserved
-as specified by the [concurrency contract](concurrency-contract.md).
+the language still exposes ambient seed I/O. `Fs` and `Net` are described
+by the [concurrency contract](concurrency-contract.md#host-authorities).
 
 | Export | Contract |
 | --- | --- |
@@ -68,6 +68,18 @@ Acceptance: FLOW-1 binary streaming with mocks and CLI pipes, FLOW-2 exact
 frames and limit boundaries including zero, FLOW-3 UTF-8 split across reads
 and malformed input, FLOW-4 closed handles and callback failure with no
 subsequent read, FLOW-5 a self-hosted cookbook example using explicit handles.
+
+### Capability time: `gneiss.clock`
+
+`after-ms : Int -> Clock -> Result String Int` computes an absolute deadline
+on the given monotonic clock. Negative delays return `Err "negative delay"`;
+overflow returns `Err "Int overflow"`. `remaining-ms : Int -> Clock -> Int`
+returns zero at or past a deadline (including `i64::MIN`), and
+`sleep-until : Int -> Clock -> Unit` sleeps for the remaining interval,
+returning immediately if due. `measure : Clock -> (Unit -> a) -> Pair a Int`
+calls its thunk once, returning its result and elapsed milliseconds.
+CLK-1: test deadlines, nesting, exact elapsed time and boundaries on mock clocks.
+Absolute times are meaningful only on the same clock; this is not wall time.
 
 ## 2. Core Foundations (`stdlib-core` slice)
 

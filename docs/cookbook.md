@@ -8,6 +8,7 @@ cargo run -- run examples/cookbook/prelude_pipelines.gneiss
 cargo run -- run examples/cookbook/text_and_bytes.gneiss
 cargo run -- run examples/cookbook/containers.gneiss
 cargo run -- run examples/cookbook/parsing.gneiss
+cargo run -- run examples/cookbook/flows.gneiss
 ```
 
 These commands use the self-hosted frontend, including imported parser macros.
@@ -332,3 +333,46 @@ Repetition must make progress to collect additional values.
 `parse-error-message`. Columns count scalars; LF and CRLF start a new line.
 Locations are computed on failure. Nested labels render outermost first, for
 example ` (in request > count)`.
+
+## 5. Passing input and output as capabilities
+
+[Run the flow recipe](../examples/cookbook/flows.gneiss). It reads a mock
+input and writes `hello λ` to the real standard output. To use a real pipe
+instead, save this program as `relay.gneiss`:
+
+```gneiss
+(module relay)
+(import gneiss.flow as flow)
+
+(decl main : [String] -> Int)
+(define (main args)
+  (with-env
+    (fn [env]
+      (match (flow.copy (env-stdout env) (env-stdin env))
+        [(Ok ()) 0]
+        [(Err _) 1]))))
+```
+
+```sh
+printf 'hello λ\n' | cargo run --quiet -- run relay.gneiss
+```
+
+`with-env` belongs at the edge of the program. Pass a `Source` to a parser
+or a `Sink` to a reporter. For instance, `(flow.write-line (env-stdout env))`
+is a function that accepts a string. A caller can pass that function to a
+reporter without giving it the ability to close the sink. For a test, use
+`(mock-sink ())` and inspect its bytes with `mock-contents`.
+
+Choose the read operation by how the sender marks the end:
+
+- **Known frame size:** `(flow.read-exact 4 input)` consumes only the four
+  header bytes. A short frame returns `Err "unexpected EOF"`.
+- **Finite text:** `(flow.read-text 65536 input)` accepts at most 64 KiB.
+  At the limit it waits for EOF or one extra byte, consuming that byte on
+  overflow. Use `read-all` for binary input with the same limit semantics.
+- **Streaming:** `copy` and `fold-chunks` work incrementally. A chunk can end
+  inside a UTF-8 scalar or line. `copy` passes bytes through unchanged.
+
+The caller owns closing. Errors stop the operation but cannot undo bytes
+already read or written. These stream capabilities run on the VM and native
+backend; the JavaScript backend does not yet support them.
