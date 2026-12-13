@@ -1,5 +1,5 @@
 use super::*;
-use gneiss_host::{Fs, Job as HostJob, Net, Reply as HostReply, Stream};
+use gneiss_host::{Fs, Job as HostJob, Net, ReadBuffer, ReadStep, Reply as HostReply, Stream};
 use std::io::{self, Read, Write};
 use std::sync::OnceLock;
 
@@ -24,6 +24,7 @@ impl Clock {
 }
 #[derive(Default)]
 struct Flow {
+    reader: Option<ReadBuffer>,
     data: Option<Vec<u8>>,
     stream: Option<Stream>,
     offset: usize,
@@ -65,11 +66,37 @@ impl Work {
 }
 // Claim the wait before allocating native values. A detached host call
 // never owns a stack, native handle or strong pool reference.
-fn complete(pool: std::sync::Weak<Pool>, key: Id, finish: impl FnOnce(&mut State) -> Reply) {
+fn complete(
+    pool: std::sync::Weak<Pool>,
+    key: Id,
+    cancelled: &AtomicBool,
+    reply: Result<HostReply, String>,
+    cwd: bool,
+) {
     let Some(pool) = pool.upgrade() else { return };
     let mut s = pool.state.lock().unwrap();
-    if s.caps.io.remove(&key).is_some() {
-        let reply = finish(&mut s);
+    // A closed/cancelled wait may already have been replaced on this task.
+    if !cancelled.load(Acquire) && s.caps.io.remove(&key).is_some() {
+        let reply = if let Some(source) = s.caps.readers.remove(&key) {
+            let buffer = s.caps.reader(source);
+            let step = match reply {
+                Ok(HostReply::Bytes(bytes)) => buffer.refill(bytes),
+                Err(error) => {
+                    buffer.cancel();
+                    ReadStep::Done(Err(error))
+                }
+                _ => unreachable!(),
+            };
+            let Some(value) = s.drive_read(&pool, key, source, step) else {
+                return;
+            };
+            Ok(value)
+        } else {
+            match reply {
+                Ok(HostReply::Fs(fs)) if cwd => s.live_env(fs),
+                other => s.host_reply(other),
+            }
+        };
         s.wake(key, reply);
         s.notify_poller();
     }
@@ -83,11 +110,9 @@ fn adapter() -> mpsc::Sender<Job> {
             if job.cancelled.load(Acquire) {
                 continue;
             }
+            let cwd = matches!(job.work, Work::Cwd(_));
             let reply = job.work.run().map_err(|e| e.to_string());
-            complete(job.pool, job.key, |s| match reply {
-                Ok(HostReply::Fs(fs)) => s.live_env(fs),
-                other => s.host_reply(other),
-            });
+            complete(job.pool, job.key, &job.cancelled, reply, cwd);
         }
     });
     tx
@@ -103,10 +128,20 @@ pub(super) struct Capabilities {
     virtual_time: BTreeMap<Id, BTreeMap<(i64, Id), Id>>,
     flows: BTreeMap<Id, Flow>,
     io: BTreeMap<Id, Arc<AtomicBool>>,
+    readers: BTreeMap<Id, Id>,
     input: Option<mpsc::Sender<Job>>,
     output: Option<mpsc::Sender<Job>>,
 }
 impl Capabilities {
+    // The suspended operation retains its source until it resumes.
+    fn reader(&mut self, source: Id) -> &mut ReadBuffer {
+        self.flows
+            .get_mut(&source)
+            .unwrap()
+            .reader
+            .as_mut()
+            .unwrap()
+    }
     pub(super) fn remove(&mut self, key: Id) {
         self.fs.remove(&key);
         self.net.remove(&key);
@@ -118,6 +153,9 @@ impl Capabilities {
     }
     pub(super) fn cancel_io(&mut self, key: Id) {
         self.io.remove(&key).unwrap().store(true, Release);
+        if let Some(source) = self.readers.remove(&key) {
+            self.reader(source).cancel();
+        }
     }
     pub(super) fn delay(&self) -> Duration {
         self.live
@@ -198,7 +236,10 @@ impl State {
     fn live_env(&mut self, fs: Fs) -> Reply {
         let k = self.fresh()?;
         self.caps.clocks.insert(k, Clock::Live(Instant::now()));
-        let src = self.flow(Flow::default())?;
+        let src = self.flow(Flow {
+            reader: Some(ReadBuffer::default()),
+            ..Default::default()
+        })?;
         let sink = self.flow(Flow::default())?;
         self.env(self.handle(k), fs, Net::live(), src, sink)
     }
@@ -214,7 +255,10 @@ impl State {
                     stream: Some(s),
                     ..Default::default()
                 };
-                let src = self.flow(endpoint(stream.clone()))?;
+                let src = self.flow(Flow {
+                    reader: Some(ReadBuffer::default()),
+                    ..endpoint(stream.clone())
+                })?;
                 let sink = self.flow(endpoint(stream))?;
                 adt(0, vec![src.take(), sink.take()])
             }
@@ -224,8 +268,9 @@ impl State {
     fn submit(&mut self, pool: &Arc<Pool>, key: Id, job: HostJob) -> Option<Owned> {
         let pool = Arc::downgrade(pool);
         let cancelled = Arc::new(AtomicBool::new(false));
+        let token = cancelled.clone();
         let submitted = job.submit(cancelled.clone(), move |reply| {
-            complete(pool, key, |s| s.host_reply(reply));
+            complete(pool, key, &token, reply, false);
         });
         if let Err(e) = submitted {
             return Some(Owned(result(Err(e))));
@@ -325,6 +370,29 @@ impl State {
         self.caps.flows.insert(key, flow);
         Ok(self.handle(key))
     }
+    fn drive_read(
+        &mut self,
+        pool: &Arc<Pool>,
+        key: Id,
+        source: Id,
+        step: ReadStep,
+    ) -> Option<Owned> {
+        let n = match step {
+            ReadStep::Done(bytes) => return Some(Owned(result(bytes.map(encode_bytes)))),
+            ReadStep::Refill(n) => n,
+        };
+        if let Some(stream) = &self.caps.flows[&source].stream {
+            let job = HostJob::Read(stream.clone(), n as i64);
+            if let Some(error) = self.submit(pool, key, job) {
+                self.caps.reader(source).cancel();
+                return Some(error);
+            }
+        } else {
+            self.stdio(pool, key, Work::Read(n));
+        }
+        self.caps.readers.insert(key, source);
+        None
+    }
     pub(super) fn capability(
         &mut self,
         pool: &Arc<Pool>,
@@ -414,6 +482,7 @@ impl State {
                 return Ok(None);
             }
             Op::Source(b) => self.flow(Flow {
+                reader: Some(ReadBuffer::default()),
                 data: Some(bytes(&b).to_vec()),
                 ..Default::default()
             })?,
@@ -431,7 +500,17 @@ impl State {
                     .ok_or("expected mock sink")?,
             )),
             Op::CloseSource(f) | Op::CloseSink(f) => {
+                if let Some((&key, _)) = self
+                    .caps
+                    .readers
+                    .iter()
+                    .find(|(_, source)| **source == id(f))
+                {
+                    self.caps.cancel_io(key);
+                    self.wake(key, Ok(Owned(result(Err("flow closed".into())))));
+                }
                 let flow = self.caps.flows.get_mut(&id(f)).unwrap();
+                flow.reader = flow.reader.as_ref().map(|_| ReadBuffer::default());
                 flow.closed = true;
                 let closed = match flow.stream.take() {
                     Some(s) if matches!(req.op, Op::CloseSource(_)) => s.close_read(),
@@ -440,38 +519,55 @@ impl State {
                 };
                 Owned(result(closed.map(|()| encode_unit())))
             }
-            Op::Read(f, x) | Op::Write(f, x) => {
-                let read = matches!(req.op, Op::Read(..));
-                if read && int(x) <= 0 {
+            Op::Read(f, x) | Op::FlowReadUntil(f, _, x) => {
+                if !is_heap(f) {
+                    return Err("expected flow endpoint");
+                }
+                let Body::Handle(handle) = body(&f) else {
+                    return Err("expected flow endpoint");
+                };
+                let source = handle.0;
+                let flow = self
+                    .caps
+                    .flows
+                    .get_mut(&source)
+                    .ok_or("expected flow endpoint")?;
+                let reader = flow.reader.as_mut().ok_or("expected flow endpoint")?;
+                let limit = int(x);
+                if limit <= 0 {
                     return Err("nonpositive read limit");
                 }
+                let delimiter = if let Op::FlowReadUntil(_, ref delim, _) = req.op {
+                    let delimiter = bytes(delim);
+                    if delimiter.is_empty() {
+                        return Err("empty delimiter");
+                    }
+                    Some(delimiter)
+                } else {
+                    None
+                };
+                if flow.closed {
+                    Owned(result(Err("flow closed".into())))
+                } else if let Some(data) = &flow.data {
+                    let bytes = reader.finite(data, &mut flow.offset, limit, delimiter);
+                    Owned(result(bytes.map(encode_bytes)))
+                } else {
+                    let step = reader.begin(limit, delimiter);
+                    return Ok(self.drive_read(pool, key, source, step));
+                }
+            }
+            Op::Write(f, x) => {
                 let flow = self.caps.flows.get_mut(&id(f)).unwrap();
                 if flow.closed {
                     Owned(result(Err("flow closed".into())))
                 } else if let Some(data) = &mut flow.data {
-                    let value = if read {
-                        let start = flow.offset;
-                        flow.offset = start.saturating_add(int(x) as usize).min(data.len());
-                        encode_bytes(&data[start..flow.offset])
-                    } else {
-                        data.extend_from_slice(bytes(&x));
-                        encode_unit()
-                    };
-                    Owned(result(Ok(value)))
+                    data.extend_from_slice(bytes(&x));
+                    Owned(result(Ok(encode_unit())))
                 } else if let Some(stream) = &flow.stream {
-                    let job = if read {
-                        HostJob::Read(stream.clone(), int(x))
-                    } else {
-                        HostJob::Write(stream.clone(), bytes(&x).to_vec())
-                    };
+                    let job = HostJob::Write(stream.clone(), bytes(&x).to_vec());
                     return Ok(self.submit(pool, key, job));
                 } else {
-                    let work = if read {
-                        Work::Read(int(x) as usize)
-                    } else {
-                        Work::Write(bytes(&x).to_vec())
-                    };
-                    self.stdio(pool, key, work);
+                    self.stdio(pool, key, Work::Write(bytes(&x).to_vec()));
                     return Ok(None);
                 }
             }

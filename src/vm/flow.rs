@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 
 use super::host_io::HostIo;
-use gneiss_host::{Fs, Net, Stream};
+use gneiss_host::{Fs, Net, ReadBuffer, ReadStep, Stream};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SourceId(pub u32);
@@ -58,6 +58,8 @@ struct Sink {
 pub struct FlowTable {
     next_id: u32,
     sources: BTreeMap<SourceId, Source>,
+    // Open source halves only, including TCP. The byte storage starts empty.
+    pub(super) reads: BTreeMap<SourceId, ReadBuffer>,
     sinks: BTreeMap<SinkId, Sink>,
     filesystems: BTreeMap<FsId, Option<Fs>>,
     networks: BTreeMap<NetId, Option<Net>>,
@@ -75,6 +77,7 @@ impl FlowTable {
     // All kinds share one monotone ID space.
     pub(super) fn sweep_unreachable(&mut self, live: &BTreeSet<u32>) {
         self.sources.retain(|id, _| live.contains(&id.0));
+        self.reads.retain(|id, _| live.contains(&id.0));
         self.sinks.retain(|id, _| live.contains(&id.0));
         self.filesystems.retain(|id, _| live.contains(&id.0));
         self.networks.retain(|id, _| live.contains(&id.0));
@@ -87,6 +90,7 @@ impl FlowTable {
     }
     fn add_source(&mut self, kind: SourceKind) -> Result<SourceId, FlowTrap> {
         let id = SourceId(self.allocate_id()?);
+        self.reads.insert(id, ReadBuffer::default());
         self.sources.insert(
             id,
             Source {
@@ -143,6 +147,7 @@ impl FlowTable {
         let source = self.allocate_id()?;
         let sink = self.allocate_id()?;
         self.streams.insert(source, Some(stream.clone()));
+        self.reads.insert(SourceId(source), ReadBuffer::default());
         self.streams.insert(sink, Some(stream));
         Ok((SourceId(source), SinkId(sink)))
     }
@@ -161,6 +166,37 @@ impl FlowTable {
     pub fn is_net_denied(&self, id: NetId) -> bool {
         self.net(id).is_none()
     }
+    pub(super) fn begin_read(
+        &mut self,
+        id: SourceId,
+        limit: i64,
+        delimiter: Option<&[u8]>,
+    ) -> ReadStep {
+        let Some(buffer) = self.reads.get_mut(&id) else {
+            return ReadStep::Done(Err("flow closed".into()));
+        };
+        match self.sources.get_mut(&id).map(|source| &mut source.kind) {
+            Some(SourceKind::Finite { bytes, position }) => ReadStep::Done(
+                buffer
+                    .finite(bytes, position, limit, delimiter)
+                    .map(std::borrow::Cow::into_owned),
+            ),
+            _ => buffer.begin(limit, delimiter),
+        }
+    }
+    pub(super) fn drain_mock(&mut self, id: SourceId) -> Result<Vec<u8>, FlowTrap> {
+        let source = self.sources.get_mut(&id).ok_or(FlowTrap::InvalidSource)?;
+        let SourceKind::Finite { bytes, position } = &mut source.kind else {
+            return Err(FlowTrap::InvalidSource);
+        };
+        let Some(buffer) = self.reads.get_mut(&id) else {
+            return Ok(Vec::new());
+        };
+        let mut data = buffer.drain();
+        data.extend_from_slice(&bytes[*position..]);
+        *position = bytes.len();
+        Ok(data)
+    }
     pub fn read(
         &mut self,
         id: SourceId,
@@ -174,14 +210,13 @@ impl FlowTable {
         if source.closed {
             return Ok(Err("flow closed".into()));
         }
-        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
         match &mut source.kind {
-            SourceKind::Finite { bytes, position } => {
-                let end = position.saturating_add(limit).min(bytes.len());
-                let result = bytes[*position..end].to_vec();
-                *position = end;
-                Ok(Ok(result))
-            }
+            SourceKind::Finite { bytes, position } => Ok(self
+                .reads
+                .get_mut(&id)
+                .unwrap()
+                .finite(bytes, position, limit, None)
+                .map(std::borrow::Cow::into_owned)),
             SourceKind::Stdin => {
                 if !host_io.allow_live_stdin() {
                     return Ok(Err(
@@ -189,7 +224,7 @@ impl FlowTable {
                     ));
                 }
                 // A bounded buffer avoids allocating an untrusted, potentially huge limit.
-                let mut buffer = vec![0; limit.min(8192)];
+                let mut buffer = vec![0; limit.min(8192) as usize];
                 match std::io::stdin().lock().read(&mut buffer) {
                     Ok(count) => {
                         buffer.truncate(count);
@@ -225,6 +260,7 @@ impl FlowTable {
         Ok(Ok(()))
     }
     pub fn close_source(&mut self, id: SourceId) -> Result<Result<(), String>, FlowTrap> {
+        self.reads.remove(&id);
         if let Some(slot) = self.streams.get_mut(&id.0) {
             return Ok(slot.take().map_or(Ok(()), |stream| stream.close_read()));
         }

@@ -156,6 +156,7 @@ operations! {
     Close gneiss_rt_chan_close(c);
     Select gneiss_rt_select(xs);
     Read gneiss_rt_flow_read(src,n);
+    FlowReadUntil gneiss_rt_flow_read_until(f,delim,n);
     Write gneiss_rt_flow_write(out,b);
     CloseSink gneiss_rt_flow_close(out);
     CloseSource gneiss_rt_flow_close_source(src);

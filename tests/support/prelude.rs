@@ -60,6 +60,7 @@ pub fn user_values(values: &BTreeMap<String, ValueRef>) -> BTreeMap<String, Valu
         "chan-close",
         "select",
         "flow-read",
+        "flow-read-until",
         "flow-write",
         "flow-close",
         "flow-close-source",

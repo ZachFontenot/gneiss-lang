@@ -350,9 +350,9 @@ impl Vm {
             WithEnv => WorkerId(0),
             _ if router::host_op(op) => WorkerId(0),
             FiberAwait | FiberCancel | ChanClose | ChanSend | ChanRecv | ChanTrySend
-            | ChanTryRecv | FlowRead | FlowWrite | FlowClose | FlowCloseSource | ClockNowMs
-            | ClockSleepMs | MockContents | FsSubdir | FsRead | FsWrite | NetConnect
-            | NetListen | NetLocalAddr | NetAccept | NetClose => self.owner(args[0]),
+            | ChanTryRecv | FlowRead | FlowReadUntil | FlowWrite | FlowClose | FlowCloseSource
+            | ClockNowMs | ClockSleepMs | MockContents | FsSubdir | FsRead | FsWrite
+            | NetConnect | NetListen | NetLocalAddr | NetAccept | NetClose => self.owner(args[0]),
             _ => self.worker.id,
         };
         if owner != self.worker.id {

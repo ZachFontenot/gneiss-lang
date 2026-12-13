@@ -471,6 +471,7 @@ const PRIMS_CORPUS: &str = r#"(module test)
     ["chan-try-recv" [(c.DepType p.option-type-id) (c.DepType p.result-type-id) (c.DepType p.chan-error-type-id)]]
     ["select" [(c.DepType p.select-case-type-id) (c.DepType p.select-result-type-id)]]
     ["flow-read" [(c.DepType p.result-type-id)]]
+    ["flow-read-until" [(c.DepType p.result-type-id)]]
     ["flow-write" [(c.DepType p.result-type-id)]]
     ["flow-close" [(c.DepType p.result-type-id)]]
     ["flow-close-source" [(c.DepType p.result-type-id)]]

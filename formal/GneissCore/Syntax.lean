@@ -457,6 +457,7 @@ def primSignature (op : String) : Option TypeScheme :=
   | "chan-close" => signature 1 [(.chan (.var 0))] (.prim .unit)
   | "select" => signature 1 [(.vec (.adt SELECT_CASE [(.var 0)]))] (.adt SELECT_RESULT [(.var 0)])
   | "flow-read" => signature 0 [(.prim .source), (.prim .int)] (.adt RESULT [(.prim .string), (.prim .bytes)])
+  | "flow-read-until" => signature 0 [(.prim .source), (.prim .bytes), (.prim .int)] (.adt RESULT [(.prim .string), (.prim .bytes)])
   | "flow-write" => signature 0 [(.prim .sink), (.prim .bytes)] (.adt RESULT [(.prim .string), (.prim .unit)])
   | "flow-close" => signature 0 [(.prim .sink)] (.adt RESULT [(.prim .string), (.prim .unit)])
   | "flow-close-source" => signature 0 [(.prim .source)] (.adt RESULT [(.prim .string), (.prim .unit)])

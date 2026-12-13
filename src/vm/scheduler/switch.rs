@@ -202,7 +202,7 @@ impl Vm {
                 Some(Wait::Await(target)) => {
                     self.scheduler.task(target).joiners.retain(|&x| x != id)
                 }
-                Some(Wait::Host(_)) => self.scheduler.host.cancel(id),
+                Some(Wait::Host(_)) => self.cancel_host(id),
             }
             if self.scheduler.tasks[&id].proxy.is_some() {
                 self.scheduler.tasks.remove(&id);

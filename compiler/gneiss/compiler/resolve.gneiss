@@ -382,6 +382,7 @@
     (Pair "chan-close" "chan-close")
     (Pair "select" "select")
     (Pair "flow-read" "flow-read")
+    (Pair "flow-read-until" "flow-read-until")
     (Pair "flow-write" "flow-write")
     (Pair "flow-close" "flow-close")
     (Pair "flow-close-source" "flow-close-source")

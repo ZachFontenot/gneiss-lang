@@ -207,6 +207,7 @@ def evalPurePrim (op : String) (args : List RuntimeValue) : Option PrimOutcome :
   | "chan-close", _
   | "select", _
   | "flow-read", _
+  | "flow-read-until", _
   | "flow-write", _
   | "flow-close", _
   | "flow-close-source", _

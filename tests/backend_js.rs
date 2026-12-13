@@ -409,6 +409,24 @@ fn bounds_and_callback_traps() {
     );
 }
 #[test]
+fn rejects_flow_read_until_at_call_site() {
+    let call = r#"(flow-read-until src (bytes-from-str "!") 4)"#;
+    let src = format!(
+        "(module test)
+        (decl read : Source -> Result String Bytes)
+        (define (read src) {call})
+        (decl main : [String] -> Int)
+        (define (main args) (match (read (mock-source (bytes-from-str \"\"))) [(Ok _) 1] [_ 0]))"
+    );
+    let resolved = resolve::resolve_source(&src).unwrap();
+    let lir = lower_program(&infer::infer(&resolved).unwrap()).unwrap();
+    let err = js::emit(&lir, &DefId("test.main".into()), &resolved.sources).unwrap_err();
+    assert_eq!(err.message, "JS backend does not support flow-read-until");
+    let at = src.find(call).unwrap();
+    assert_eq!(err.span, gneiss::span::Span::new(0, at, at + call.len()));
+}
+
+#[test]
 fn initializer_trap() {
     Module::new(
         "(module test)

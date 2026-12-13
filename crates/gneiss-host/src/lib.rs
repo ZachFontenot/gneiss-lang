@@ -12,6 +12,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
+mod framing;
+pub use framing::{ReadBuffer, ReadStep};
 const CHUNK: usize = 16 * 1024;
 const TICK: Duration = Duration::from_millis(20);
 

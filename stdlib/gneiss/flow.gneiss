@@ -1,6 +1,15 @@
 (module gneiss.flow)
 (import gneiss.bytes as bytes)
-(export fold-chunks copy read-exact read-all read-text write-text write-line)
+(export
+  fold-chunks
+  copy
+  read-exact
+  read-until
+  read-line
+  read-all
+  read-text
+  write-text
+  write-line)
 
 (decl chunk-size : Int)
 (define chunk-size 8192)
@@ -72,6 +81,37 @@
 ; Example: (flow.read-exact 4 source)
 (decl read-exact : Int -> Source -> Result String Bytes)
 (define (read-exact count source) (read-buffer true count source))
+
+; Include the first delimiter, retaining any subsequent bytes on the source.
+; Example: (flow.read-until (bytes.from-str "\r\n") 4096 source)
+(decl read-until : Bytes -> Int -> Source -> Result String Bytes)
+(define (read-until delimiter limit source)
+  (if (int<= limit 0)
+    (Err "nonpositive read limit")
+    (if (bytes.is-empty? delimiter)
+      (Err "empty delimiter")
+      (flow-read-until source delimiter limit))))
+
+(decl lf : Bytes)
+(define lf (bytes.from-str "\n"))
+(decl crlf : Bytes)
+(define crlf (bytes.from-str "\r\n"))
+
+; Count the line ending against the byte limit, but omit it from the text.
+; Example: (flow.read-line 256 source)
+(decl read-line : Int -> Source -> Result String (Option String))
+(define (read-line limit source)
+  (match (read-until lf limit source)
+    [(Err message) (Err message)]
+    [(Ok line)
+      (if (bytes.is-empty? line)
+        (Ok None)
+        (let [ending (if (bytes.ends-with? crlf line)
+                       2
+                       (if (bytes.ends-with? lf line) 1 0))]
+          (match (bytes.to-str (bytes.slice 0 (- (bytes.len line) ending) line))
+            [(Err message) (Err message)]
+            [(Ok text) (Ok (Some text))])))]))
 
 ; Read through EOF, consuming only one extra byte if the byte limit is exceeded.
 ; Example: (flow.read-all 4096 source)

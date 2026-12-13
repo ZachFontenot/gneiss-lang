@@ -215,6 +215,7 @@
     "chan-close"
     "select"
     "flow-read"
+    "flow-read-until"
     "flow-write"
     "flow-close"
     "flow-close-source"
@@ -338,6 +339,7 @@
           [(core.TyVec (core.TyAdt select-case-type-id [a]))
             (core.TyAdt select-result-type-id [a])])]
       ["flow-read" (signature [] [source i (res bytes)])]
+      ["flow-read-until" (signature [] [source bytes i (res bytes)])]
       ["flow-write" (signature [] [sink bytes (res u)])]
       ["flow-close" (signature [] [sink (res u)])]
       ["flow-close-source" (signature [] [source (res u)])]

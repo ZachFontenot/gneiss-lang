@@ -5,7 +5,7 @@ use crate::vm::{
     host_io::StdHostIo,
     workers::{pool::Pool, router::Snapshot},
 };
-use gneiss_host::{Job as HostJob, Reply as HostReply};
+use gneiss_host::{Job as HostJob, ReadStep, Reply as HostReply};
 use std::{
     rc::Rc,
     sync::{atomic::AtomicBool, mpsc, Arc, Condvar, Mutex, OnceLock, Weak},
@@ -118,6 +118,7 @@ fn adapter() -> mpsc::Sender<Job> {
 #[derive(Clone)]
 struct Pending {
     id: TaskId,
+    source: Option<SourceId>,
     wake: Arc<HostWake>,
     cancelled: Arc<AtomicBool>,
     reply: Rc<mpsc::Receiver<Reply>>,
@@ -130,16 +131,24 @@ pub(super) struct HostRequests {
     pending: VecDeque<Pending>,
 }
 impl HostRequests {
-    pub(super) fn cancel(&mut self, id: TaskId) {
+    fn cancel(&mut self, id: TaskId) -> Option<SourceId> {
+        let mut source = None;
         self.pending.retain(|p| {
             if p.id != id {
                 return true;
             }
             p.cancelled.store(true, Ordering::Release);
+            source = p.source;
             false
         });
+        source
     }
-    fn register(&mut self, id: TaskId, capture: Option<Vec<u8>>) -> (Arc<AtomicBool>, Completion) {
+    fn register(
+        &mut self,
+        id: TaskId,
+        capture: Option<Vec<u8>>,
+        source: Option<SourceId>,
+    ) -> (Arc<AtomicBool>, Completion) {
         let (tx, rx) = mpsc::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
         let wake = self
@@ -149,6 +158,7 @@ impl HostRequests {
             .unwrap_or_default();
         self.pending.push_back(Pending {
             id,
+            source,
             wake: wake.clone(),
             cancelled: cancelled.clone(),
             reply: Rc::new(rx),
@@ -156,12 +166,12 @@ impl HostRequests {
         });
         (cancelled, Completion { tx, wake })
     }
-    fn submit(&mut self, id: TaskId, op: StreamOp, capture: bool) {
+    fn submit(&mut self, id: TaskId, op: StreamOp, capture: bool, source: Option<SourceId>) {
         let capture = match &op {
             StreamOp::Write(data) if capture => Some(data.clone()),
             _ => None,
         };
-        let (cancelled, tx) = self.register(id, capture);
+        let (cancelled, tx) = self.register(id, capture, source);
         let worker = match op {
             StreamOp::Read(_) => &mut self.stdin,
             StreamOp::Write(_) => &mut self.stdout,
@@ -175,11 +185,28 @@ impl HostRequests {
 }
 
 impl Vm {
+    pub(super) fn cancel_host(&mut self, id: TaskId) {
+        if let Some(source) = self.scheduler.host.cancel(id) {
+            if let Some(buffer) = self.scheduler.authorities.reads.get_mut(&source) {
+                buffer.cancel();
+            }
+        }
+    }
+
+    fn submit_job(
+        &mut self,
+        id: TaskId,
+        job: HostJob,
+        source: Option<SourceId>,
+    ) -> Result<(), String> {
+        let (cancel, tx) = self.scheduler.host.register(id, None, source);
+        job.submit(cancel, move |reply| tx.send(reply))
+            .inspect_err(|_| self.cancel_host(id))
+    }
+
     fn park_job(&mut self, id: TaskId, job: HostJob) -> RuntimeResult<Action> {
         let ticket = self.ticket()?;
-        let (cancel, tx) = self.scheduler.host.register(id, None);
-        if let Err(error) = job.submit(cancel, move |reply| tx.send(reply)) {
-            self.scheduler.host.cancel(id);
+        if let Err(error) = self.submit_job(id, job, None) {
             return Ok(Action::Return(self.result(Err(error))));
         }
         Ok(Action::Park(Wait::Host(ticket)))
@@ -203,9 +230,8 @@ impl Vm {
             ),
             Object::Source(e) if !e.live => {
                 let data = flows
-                    .read(SourceId(e.id), i64::MAX, &*self.host_io)
-                    .map_err(|e| self.trap(e.to_string()))?
-                    .unwrap_or_default();
+                    .drain_mock(SourceId(e.id))
+                    .map_err(|e| self.trap(e.to_string()))?;
                 Snapshot::Source(data, e.closed)
             }
             Object::Sink(e) if !e.live => Snapshot::Sink(
@@ -247,7 +273,9 @@ impl Vm {
                 if closed {
                     let _ = flows.close_source(id).map_err(error)?;
                 }
-                Object::Source(Endpoint::new(id.0, false, size))
+                let mut endpoint = Endpoint::new(id.0, false, size);
+                endpoint.closed = closed;
+                Object::Source(endpoint)
             }
             Snapshot::Sink(data, closed) => {
                 let id = flows.create_mock_sink().map_err(error)?;
@@ -306,6 +334,13 @@ impl Vm {
         }
         let mut clocks = BTreeSet::new();
         let mut flows = BTreeSet::new();
+        flows.extend(
+            self.scheduler
+                .host
+                .pending
+                .iter()
+                .filter_map(|p| p.source.map(|s| s.0)),
+        );
         for id in self.heap.live_ids() {
             match self.heap.get(id) {
                 Object::Clock(clock, _) => {
@@ -352,7 +387,7 @@ impl Vm {
                     self.stdout.push_str(&String::from_utf8_lossy(data));
                 }
             }
-            done.push((p.id, Some(result)));
+            done.push((p.id, Some((p.source, result))));
             false
         });
         done.sort_unstable_by_key(|(id, _)| match self.scheduler.tasks[id].wait {
@@ -360,7 +395,25 @@ impl Vm {
             _ => unreachable!(),
         });
         for (id, result) in done {
-            let value = result.map_or(Value::Unit, |reply| self.flow_result(reply));
+            let value = match result {
+                None => Value::Unit,
+                Some((None, reply)) => self.flow_result(reply),
+                Some((Some(source), reply)) => {
+                    let buffer = self.scheduler.authorities.reads.get_mut(&source).unwrap();
+                    let step = match reply {
+                        Ok(HostReply::Bytes(bytes)) => buffer.refill(bytes),
+                        Err(e) => {
+                            buffer.cancel();
+                            ReadStep::Done(Err(e))
+                        }
+                        _ => unreachable!(),
+                    };
+                    let Some(value) = self.drive_read(id, source, step) else {
+                        continue;
+                    };
+                    value
+                }
+            };
             self.scheduler.wake(id, value);
         }
     }
@@ -447,6 +500,76 @@ impl Vm {
         } else {
             self.host_io.authorities()
         }
+    }
+    // A refill reuses the logical wait's ticket. Only the final result wakes it.
+    fn drive_read(&mut self, id: TaskId, source: SourceId, step: ReadStep) -> Option<Value> {
+        match step {
+            ReadStep::Done(result) => Some(self.flow_result(result.map(HostReply::Bytes))),
+            ReadStep::Refill(n) => {
+                if let Some(Some(stream)) = self.scheduler.authorities.stream(source.0) {
+                    let job = HostJob::Read(stream.clone(), n as i64);
+                    if let Err(e) = self.submit_job(id, job, Some(source)) {
+                        return Some(self.result(Err(e)));
+                    }
+                } else {
+                    self.scheduler
+                        .host
+                        .submit(id, StreamOp::Read(n as i64), false, Some(source));
+                }
+                None
+            }
+        }
+    }
+
+    fn read_source(&mut self, id: TaskId, args: &[Value]) -> RuntimeResult<Action> {
+        let Ok((_, Object::Source(e))) = self.object(args[0]) else {
+            return Err(self.trap("expected flow endpoint"));
+        };
+        let source = SourceId(e.id);
+        let live = e.live;
+        let limit = self.int_value(args.last().unwrap())?;
+        if limit <= 0 {
+            return Err(self.trap("nonpositive read limit"));
+        }
+        let ticket = if live { Some(self.ticket()?) } else { None };
+        let delimiter = if args.len() == 3 {
+            let Value::Heap(delim) = args[1] else {
+                return Err(self.trap("expected Bytes"));
+            };
+            let bytes = self
+                .heap
+                .get(delim)
+                .bytes_view()
+                .ok_or_else(|| self.trap("expected Bytes"))?
+                .contents();
+            if bytes.is_empty() {
+                return Err(self.trap("empty delimiter"));
+            }
+            Some(bytes)
+        } else {
+            None
+        };
+        let flows = &self.scheduler.authorities;
+        let denied = if !flows.reads.contains_key(&source) {
+            Some("flow closed")
+        } else if flows.stream(source.0).is_some() {
+            self.grants().is_none().then_some("network denied")
+        } else if live && !self.host_io.allow_live_stdin() {
+            Some("stdin flow is unavailable in non-interactive live eval")
+        } else {
+            None
+        };
+        if let Some(message) = denied {
+            return Ok(Action::Return(self.result(Err(message.into()))));
+        }
+        let step = self
+            .scheduler
+            .authorities
+            .begin_read(source, limit, delimiter);
+        Ok(match self.drive_read(id, source, step) {
+            Some(value) => Action::Return(value),
+            None => Action::Park(Wait::Host(ticket.unwrap())),
+        })
     }
     pub(super) fn capability_op(
         &mut self,
@@ -607,35 +730,24 @@ impl Vm {
                     .map_err(|e| self.trap(e.to_string()))?;
                 self.heap.alloc(Object::bytes(bytes))
             }
-            FlowRead | FlowWrite | FlowClose | FlowCloseSource => {
+            FlowRead | FlowReadUntil => return self.read_source(id, args),
+            FlowWrite | FlowClose | FlowCloseSource => {
                 let (handle, object) = self.object(args[0])?;
                 let endpoint = match (op, object) {
-                    (FlowRead | FlowCloseSource, Object::Source(e))
+                    (FlowCloseSource, Object::Source(e))
                     | (FlowWrite | FlowClose, Object::Sink(e)) => e,
                     _ => return Err(self.trap("expected flow endpoint")),
-                };
-                let limit = if op == FlowRead {
-                    let limit = self.int_value(&args[1])?;
-                    if limit <= 0 {
-                        return Err(self.trap("nonpositive read limit"));
-                    }
-                    limit
-                } else {
-                    0
                 };
                 if let Some(slot) = self.scheduler.authorities.stream(endpoint.id) {
                     if self.grants().is_none() {
                         return Ok(Action::Return(self.result(Err("network denied".into()))));
                     }
                     match (op, slot) {
-                        (FlowRead, Some(stream)) => {
-                            return self.park_job(id, HostJob::Read(stream.clone(), limit))
-                        }
                         (FlowWrite, Some(stream)) => {
                             let bytes = self.bytes_view(&args[1])?.contents().to_vec();
                             return self.park_job(id, HostJob::Write(stream.clone(), bytes));
                         }
-                        (FlowRead | FlowWrite, None) => {
+                        (FlowWrite, None) => {
                             return Ok(Action::Return(self.result(Err("flow closed".into()))));
                         }
                         (FlowCloseSource | FlowClose, _) => {}
@@ -650,26 +762,36 @@ impl Vm {
                 if endpoint.live
                     && !endpoint.closed
                     && self.host_io.allow_live_stdin()
-                    && (limit > 0 || op == FlowWrite)
+                    && op == FlowWrite
                 {
-                    let request = if op == FlowRead {
-                        StreamOp::Read(limit)
-                    } else {
-                        StreamOp::Write(data)
-                    };
                     let ticket = self.ticket()?;
-                    self.scheduler
-                        .host
-                        .submit(id, request, self.host_io.capture_in_vm_buffer());
+                    self.scheduler.host.submit(
+                        id,
+                        StreamOp::Write(data),
+                        self.host_io.capture_in_vm_buffer(),
+                        None,
+                    );
                     return Ok(Action::Park(Wait::Host(ticket)));
+                }
+                if op == FlowCloseSource {
+                    let source = SourceId(endpoint.id);
+                    if let Some(reader) = self
+                        .scheduler
+                        .host
+                        .pending
+                        .iter()
+                        .find(|p| p.source == Some(source))
+                        .map(|p| p.id)
+                    {
+                        self.cancel_host(reader);
+                        let value = self.result(Err("flow closed".into()));
+                        self.scheduler.wake(reader, value);
+                    }
                 }
                 let table = &mut self.scheduler.authorities;
                 let result = self
                     .heap
                     .update_handle(handle, |object| match (op, object) {
-                        (FlowRead, Object::Source(e)) => table
-                            .read(SourceId(e.id), limit, &*self.host_io)
-                            .map(|r| r.map(HostReply::Bytes)),
                         (FlowWrite, Object::Sink(e)) => {
                             let result = table.write(
                                 SinkId(e.id),

@@ -8,6 +8,8 @@ use gneiss::{
 };
 #[path = "support/native.rs"]
 mod native;
+#[path = "support/temp.rs"]
+mod temp;
 use native::Binary;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -442,6 +444,101 @@ fn p12_shared_graph_fanout() {
 }
 
 #[test]
+fn framing_split_prefixes_partial_application_and_exact_overflow() {
+    compare(
+        &format!(
+            r#"(let [src (mock-source (bytes-from-str "{}aaabA!B!xy\r\n"))
+          until (flow-read-until src)
+          bang (until (bytes-from-str "!"))
+          frame (flow-read-until src (bytes-from-str "aab") 16386)
+          first (bang 2) second (bang 2)
+          overflow (until (bytes-from-str "\r\n") 3)
+          raw (flow-read src 1)
+          eof (bang 9223372036854775807)]
+        (match frame
+          [(Ok b)
+            (match (Pair first (Pair second (Pair overflow (Pair raw eof))))
+              [(Pair (Ok a) (Pair (Ok c) (Pair (Err "input too large") (Pair (Ok r) (Ok end)))))
+                (if (and (int= (bytes-len b) 16386)
+                      (and (bytes-eq a (bytes-from-str "A!"))
+                        (and (bytes-eq c (bytes-from-str "B!"))
+                          (and (bytes-eq r (bytes-from-str "\n")) (int= (bytes-len end) 0))))) 42 0)]
+              [_ 0])]
+          [_ 0]))"#,
+            "x".repeat(16382)
+        ),
+        "",
+    );
+}
+
+#[test]
+fn framing_tcp_wait_busy_cancel_resume_and_close() {
+    use gneiss::vm::{host_io::StdHostIo, vm::WorkerConfig};
+    let src = source(
+        r#"
+      (define (unwrap result) (match result [(Ok x) x] [(Err _) (panic "unwrap")]))
+      (define (busy result) (match result [(Err "source busy") ()] [_ (panic "busy")]))
+      (define (closed result) (match result [(Err "flow closed") ()] [_ (panic "closed")]))
+      (with-env (fn [env]
+        (let [net (env-net env) listener (unwrap (net-listen net "127.0.0.1:0"))
+              addr (unwrap (net-local-addr listener))
+              client (unwrap (net-connect net addr 1500))
+              server (unwrap (net-accept listener 1500))]
+          (match (Pair client server)
+            [(Pair (Pair _ out) (Pair src _))
+              (unwrap (with-switch (fn [s]
+                (define (send text) (unwrap (flow-write out (bytes-from-str text))))
+                (define (park _) (clock-sleep-ms (mock-clock 0) 1))
+                (let [read (flow-read-until src (bytes-from-str "\r\n"))
+                      first (fiber-fork s (fn [_] (read 8)))]
+                  (park ())
+                  (busy (flow-read src 1))
+                  (send "a\r")
+                  (park ())
+                  (busy (read 4))
+                  (send "\n")
+                  (if (bytes-eq (unwrap (unwrap (fiber-await first))) (bytes-from-str "a\r\n"))
+                    () (panic "split"))
+                  (send "abc")
+                  (match (read 3) [(Err "input too large") ()] [_ (panic "limit")])
+                  (let [pending (fiber-fork s (fn [_] (read 10)))]
+                    (park ())
+                    (busy (flow-read src 1))
+                    (fiber-cancel pending)
+                    (match (fiber-await pending) [(Err Cancelled) ()] [_ (panic "cancel")]))
+                  (let [raw (fiber-fork s (fn [_] (flow-read src 1)))]
+                    (park ())
+                    (busy (read 4))
+                    (busy (flow-read src 1))
+                    (send "b")
+                    (if (bytes-eq (unwrap (unwrap (fiber-await raw))) (bytes-from-str "b"))
+                      () (panic "resume")))
+                  (let [last (fiber-fork s (fn [_] (read 8)))]
+                    (park ())
+                    (busy (flow-read src 1))
+                    (unwrap (flow-close-source src))
+                    (closed (unwrap (fiber-await last)))
+                    (closed (flow-read src 1))
+                    (closed (read 8))
+                    42)))))]))))"#,
+    );
+    let bin = Binary::build(&src);
+    for n in [1, 4] {
+        let mut oracle = vm(&src);
+        oracle.set_host_io(std::rc::Rc::new(StdHostIo::default()));
+        oracle.set_worker_config(WorkerConfig::Count(n));
+        oracle.set_force_remote(n > 1);
+        let code = oracle.run(&DefId("cc.main".into()), &[]);
+        assert!(
+            matches!(code, Ok(42)),
+            "{code:?} {:?}",
+            oracle.last_fiber_trap()
+        );
+        stats(&bin.command(n).output().unwrap(), 42);
+    }
+}
+
+#[test]
 fn n1_to_n11_exact_origins() {
     for (call, reason, setup) in [
         ("(fiber-fork s f)", "switch is closed", "closed"),
@@ -451,6 +548,16 @@ fn n1_to_n11_exact_origins() {
         ("(chan-make -1)", "negative channel capacity", "Chan Int"),
         ("(select [])", "empty select", "SelectResult Int"),
         ("(flow-read src 0)", "nonpositive read limit", "cap"),
+        (
+            "(flow-read-until src (bytes-singleton 0) -1)",
+            "nonpositive read limit",
+            "cap",
+        ),
+        (
+            "(flow-read-until src (bytes-from-str \"\") 1)",
+            "empty delimiter",
+            "cap",
+        ),
         ("(clock-sleep-ms clk -1)", "negative sleep duration", "cap"),
         ("(mock-clock -1)", "negative clock start", "cap"),
         ("(mock-contents out)", "expected mock sink", "cap"),
@@ -489,6 +596,48 @@ fn n1_to_n11_exact_origins() {
                     .any(|l| l == format!("fiber_trap={reason} trap_span=0:{start}..{end}")),
                 "{err}"
             );
+        }
+    }
+}
+
+#[test]
+fn framing_stdin_multiple_refills_and_partial_eof() {
+    use std::io::Write;
+    let src = source(
+        r#"(with-env (fn [env]
+      (let [src (env-stdin env) frame (flow-read-until src (bytes-from-str "\r\n") 8193)
+            tail (flow-read-until src (bytes-from-str "!") 9223372036854775807)]
+        (match (Pair frame tail)
+          [(Pair (Ok b) (Ok rest))
+            (if (and (int= (bytes-len b) 8193) (bytes-eq rest (bytes-from-str "tail"))) 42 0)]
+          [_ 0]))))"#,
+    );
+    let bin = Binary::build(&src);
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let input = format!("{}\r\ntail", "a".repeat(8191));
+    let mut cli = Command::new(env!("CARGO_BIN_EXE_gneiss"));
+    let temp = temp::Temp::new();
+    cli.args(["run", "--frontend", "seed", "--sysroot"])
+        .arg(dir)
+        .arg(temp.write("cc.gneiss", &src))
+        .env("GNEISS_WORKERS", "4");
+    for (native, mut command) in [(false, cli), (true, bin.command(4))] {
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        if native {
+            stats(&output, 42);
+        } else {
+            assert_eq!(output.status.code(), Some(42), "{output:?}");
         }
     }
 }

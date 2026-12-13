@@ -261,10 +261,10 @@ impl Vm {
             StrMapLen => V::Int(self.str_map_ref(&a[0])?.len() as i64),
             WithSwitch | SwitchOnRelease | FiberFork | FiberForkDaemon | FiberAwait
             | FiberCancel | FiberYield | ChanMake | ChanSend | ChanRecv | ChanTrySend
-            | ChanTryRecv | ChanClose | Select | FlowRead | FlowWrite | FlowClose
-            | FlowCloseSource | ClockNowMs | ClockSleepMs | WithEnv | MockClock | MockSource
-            | MockSink | MockContents | MockEnv | FsSubdir | FsRead | FsWrite | NetConnect
-            | NetListen | NetLocalAddr | NetAccept | NetClose => {
+            | ChanTryRecv | ChanClose | Select | FlowRead | FlowReadUntil | FlowWrite
+            | FlowClose | FlowCloseSource | ClockNowMs | ClockSleepMs | WithEnv | MockClock
+            | MockSource | MockSink | MockContents | MockEnv | FsSubdir | FsRead | FsWrite
+            | NetConnect | NetListen | NetLocalAddr | NetAccept | NetClose => {
                 // CallPrim temporarily borrows the operand stack. Commit only
                 // after it has restored the suspended caller's result slot.
                 self.request = Some((op, a.to_vec()));

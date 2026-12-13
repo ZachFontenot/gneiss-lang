@@ -141,6 +141,7 @@ primitives! {
     ChanClose => ("chan-close", 1),
     Select => ("select", 1),
     FlowRead => ("flow-read", 2),
+    FlowReadUntil => ("flow-read-until", 3),
     FlowWrite => ("flow-write", 2),
     FlowClose => ("flow-close", 1),
     FlowCloseSource => ("flow-close-source", 1),
@@ -268,6 +269,7 @@ pub fn signature(op: &PrimOp) -> Option<TypeScheme> {
             ]
         }
         "flow-read" => vec![T::Prim(Source), i, res(bytes)],
+        "flow-read-until" => vec![T::Prim(Source), bytes.clone(), i, res(bytes)],
         "flow-write" => vec![T::Prim(Sink), bytes, res(u)],
         "flow-close" => vec![T::Prim(Sink), res(u)],
         "flow-close-source" => vec![T::Prim(Source), res(u)],
