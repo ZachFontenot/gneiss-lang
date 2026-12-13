@@ -304,6 +304,30 @@ fn hash_bytes(mut hash: u64, bytes: &[u8]) -> u64 {
     }
     hash
 }
+fn component_hash<'a>(
+    defs: impl IntoIterator<Item = &'a CoreDef>,
+    is_member: impl Fn(&DefId) -> bool,
+    known: &BTreeMap<DefId, RevisionId>,
+) -> u64 {
+    let mut hash = 0xcbf29ce484222325;
+    for def in defs {
+        let program = CoreProgram {
+            types: vec![],
+            defs: vec![canonical_def(def)],
+        };
+        hash = hash_bytes(hash, sexp::format_core(&program).as_bytes());
+        for dep in &program.defs[0].deps {
+            let text = match dep {
+                DepRef::Type { id } => format!("type:{};", id.0),
+                DepRef::Def { id, .. } if is_member(id) => format!("scc:{};", id.0),
+                DepRef::Def { id, .. } => format!("dep:{}:{};", id.0, known[id].0),
+            };
+            hash = hash_bytes(hash, text.as_bytes());
+        }
+    }
+    hash
+}
+
 /// Hash dependency SCCs in dependency order and distinguish each member within
 /// its component. External revision changes invalidate the dependent component.
 pub fn revision_ids(program: &CoreProgram) -> BTreeMap<DefId, RevisionId> {
@@ -329,25 +353,12 @@ pub fn revision_ids(program: &CoreProgram) -> BTreeMap<DefId, RevisionId> {
     let mut revisions = BTreeMap::<DefId, RevisionId>::new();
     for mut group in resolve::scc(&graph) {
         group.sort();
-        let members: BTreeSet<_> = group.iter().map(|i| ordered[*i].id.clone()).collect();
-        let mut hash = 0xcbf29ce484222325;
-        for i in &group {
-            let def = ordered[*i];
-            let canonical = canonical_def(def);
-            let text = sexp::format_core(&CoreProgram {
-                types: vec![],
-                defs: vec![canonical.clone()],
-            });
-            hash = hash_bytes(hash, text.as_bytes());
-            for dep in &canonical.deps {
-                let text = match dep {
-                    DepRef::Type { id } => format!("type:{};", id.0),
-                    DepRef::Def { id, .. } if members.contains(id) => format!("scc:{};", id.0),
-                    DepRef::Def { id, .. } => format!("dep:{}:{};", id.0, revisions[id].0),
-                };
-                hash = hash_bytes(hash, text.as_bytes());
-            }
-        }
+        let members: BTreeSet<_> = group.iter().map(|i| &ordered[*i].id).collect();
+        let hash = component_hash(
+            group.iter().map(|i| ordered[*i]),
+            |id| members.contains(id),
+            &revisions,
+        );
         for i in group {
             let id = ordered[i].id.clone();
             let revision = RevisionId(hash_bytes(hash, id.0.as_bytes()));
@@ -359,21 +370,7 @@ pub fn revision_ids(program: &CoreProgram) -> BTreeMap<DefId, RevisionId> {
 /// Compute the deterministic `RevisionId` for a fresh definition whose external
 /// dependencies already have revisions in `known`. Bit-exact with `revision_ids`.
 pub fn revision_id_for_def(def: &CoreDef, known: &BTreeMap<DefId, RevisionId>) -> RevisionId {
-    let mut hash = 0xcbf29ce484222325;
-    let canonical = canonical_def(def);
-    let text = sexp::format_core(&CoreProgram {
-        types: vec![],
-        defs: vec![canonical.clone()],
-    });
-    hash = hash_bytes(hash, text.as_bytes());
-    for dep in &canonical.deps {
-        let text = match dep {
-            DepRef::Type { id } => format!("type:{};", id.0),
-            DepRef::Def { id, .. } if *id == def.id => format!("scc:{};", id.0),
-            DepRef::Def { id, .. } => format!("dep:{}:{};", id.0, known[id].0),
-        };
-        hash = hash_bytes(hash, text.as_bytes());
-    }
+    let hash = component_hash([def], |id| *id == def.id, known);
     RevisionId(hash_bytes(hash, def.id.0.as_bytes()))
 }
 

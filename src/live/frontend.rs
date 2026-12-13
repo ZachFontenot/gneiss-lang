@@ -921,84 +921,40 @@ impl SelfHostedFrontend {
         service.vm.collect(&[]);
         result
     }
-    fn request_project_cached(
+    fn request_cached(
         &self,
+        handler: &str,
         sources: &BTreeMap<String, String>,
         text: &str,
     ) -> Result<String> {
         let mut service = self.service.borrow_mut();
         service.sync_live_roots();
         service.vm.fuel = Some(2_000_000_000);
-        let outcome = (|| {
-            let function = service.bind_project_cache("handle-project-cached")?;
+        let result = (|| {
+            let function = service.bind_project_cache(handler)?;
             let input = service.vm.string(text);
             let value = service
                 .vm
                 .call(function, input)
                 .map_err(|t| Diagnostic::new(t.span, t.message))?;
-            WarmService::unpack_string_option(&service.vm, value)
-        })();
-        let result = match outcome {
-            Ok((response_text, cached)) => {
-                if let Some(value) = cached {
-                    service.cached_sources = Some(CachedSources {
-                        sources: sources.clone(),
-                        value,
-                    });
-                    if service
-                        .cached_eval
-                        .as_ref()
-                        .is_some_and(|eval| eval.key.sources != *sources)
-                    {
-                        service.cached_eval = None;
-                    }
-                    service.sync_live_roots();
+            let (response_text, cached) = WarmService::unpack_string_option(&service.vm, value)?;
+            // A fallback response keeps the previous last-good cache roots.
+            if let Some(value) = cached {
+                service.cached_sources = Some(CachedSources {
+                    sources: sources.clone(),
+                    value,
+                });
+                if service
+                    .cached_eval
+                    .as_ref()
+                    .is_some_and(|eval| eval.key.sources != *sources)
+                {
+                    service.cached_eval = None;
                 }
-                Ok(response_text)
+                service.sync_live_roots();
             }
-            Err(error) => Err(error),
-        };
-        service.vm.collect(&[]);
-        result
-    }
-    fn request_scc_delta_cached(
-        &self,
-        sources: &BTreeMap<String, String>,
-        text: &str,
-    ) -> Result<String> {
-        let mut service = self.service.borrow_mut();
-        service.sync_live_roots();
-        service.vm.fuel = Some(2_000_000_000);
-        let outcome = (|| {
-            let function = service.bind_project_cache("handle-scc-delta-cached")?;
-            let input = service.vm.string(text);
-            let value = service
-                .vm
-                .call(function, input)
-                .map_err(|t| Diagnostic::new(t.span, t.message))?;
-            WarmService::unpack_string_option(&service.vm, value)
+            Ok(response_text)
         })();
-        let result = match outcome {
-            Ok((response_text, cached)) => {
-                // A fallback response keeps the previous last-good cache roots.
-                if let Some(value) = cached {
-                    service.cached_sources = Some(CachedSources {
-                        sources: sources.clone(),
-                        value,
-                    });
-                    if service
-                        .cached_eval
-                        .as_ref()
-                        .is_some_and(|eval| eval.key.sources != *sources)
-                    {
-                        service.cached_eval = None;
-                    }
-                    service.sync_live_roots();
-                }
-                Ok(response_text)
-            }
-            Err(error) => Err(error),
-        };
         service.vm.collect(&[]);
         result
     }
@@ -1743,7 +1699,8 @@ impl Frontend for SelfHostedFrontend {
         sources: &BTreeMap<String, String>,
         entry: &str,
     ) -> Result<CompiledProject> {
-        let text = self.request_project_cached(
+        let text = self.request_cached(
+            "handle-project-cached",
             sources,
             &format!(
                 "(compile-project (sources {}) (entry {}))",
@@ -1824,7 +1781,8 @@ impl Frontend for SelfHostedFrontend {
             let mut service = self.service.borrow_mut();
             service.delta_rollback = service.cached_sources.clone();
         }
-        let text = match self.request_scc_delta_cached(
+        let text = match self.request_cached(
+            "handle-scc-delta-cached",
             updated_sources,
             &format!(
                 "(compile-scc-delta (module {}) (form-source {}) (sources {}))",

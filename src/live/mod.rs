@@ -322,9 +322,8 @@ impl LiveSession {
         };
         let key = m.path.clone().unwrap_or_else(|| module.to_owned());
         let file_id = m.file_id;
-        let base_sources = self.sources.clone();
         let mut sources = self.sources.clone();
-        sources.insert(key, spliced.clone());
+        sources.insert(key, spliced);
         // An open repair candidate keeps the existing full publication path,
         // which owns the incompatible-change protocol. Terminal (committed or
         // discarded) candidates must not block the delta fast path.
@@ -335,7 +334,7 @@ impl LiveSession {
         {
             if let Some(Ok(delta)) =
                 self.frontend
-                    .compile_scc_delta(module, source, &base_sources, &sources)
+                    .compile_scc_delta(module, source, &self.sources, &sources)
             {
                 if let Some(outcome) = self.publish_delta(module, &sources, delta) {
                     self.frontend.commit_delta_cache();
@@ -373,33 +372,29 @@ impl LiveSession {
         sources: &BTreeMap<String, String>,
         delta: SccDelta,
     ) -> Option<PublishOutcome> {
-        if delta.defs.is_empty()
-            || delta
-                .defs
-                .iter()
-                .any(|def| !self.core.defs.iter().any(|existing| existing.id == def.id))
-        {
+        if delta.defs.is_empty() {
             return None;
         }
         // Every replacement definition must belong to the edited module; a
         // cross-module or malformed `DefId` is an untrusted frontend signal that
         // forces the full publication path.
         if delta.defs.iter().any(|def| {
-            def.id
-                .0
-                .rsplit_once('.')
-                .is_none_or(|(owner, _)| owner != module)
+            !self.active_gen.def_indices.contains_key(&def.id)
+                || def
+                    .id
+                    .0
+                    .rsplit_once('.')
+                    .is_none_or(|(owner, _)| owner != module)
         }) {
             return None;
         }
         verify::verify_delta(&self.core, &delta.defs).ok()?;
         let mut core = self.core.clone();
-        for def in &delta.defs {
-            let slot = core
-                .defs
-                .iter_mut()
-                .find(|existing| existing.id == def.id)?;
-            *slot = def.clone();
+        let mut delta_ids = BTreeSet::new();
+        for def in delta.defs {
+            let index = self.active_gen.def_indices[&def.id];
+            delta_ids.insert(def.id.clone());
+            core.defs[index] = def;
         }
         check_purity(&core).ok()?;
         let mut modules = self.active_gen.modules.clone();
@@ -412,14 +407,12 @@ impl LiveSession {
             modules.insert(name, refreshed);
         }
         let edited = modules.get(module)?;
-        let path = edited.path.clone()?;
-        if sources.get(&path).map(String::as_str) != Some(edited.source.as_str()) {
+        let path = edited.path.as_ref()?;
+        if sources.get(path).map(String::as_str) != Some(edited.source.as_str()) {
             return None;
         }
         let mut type_metadata = self.active_gen.type_metadata.clone();
-        for (id, metadata) in delta.type_metadata {
-            type_metadata.insert(id, metadata);
-        }
+        type_metadata.extend(delta.type_metadata);
         let count = modules
             .values()
             .map(|module| module.file_id as usize + 1)
@@ -443,15 +436,15 @@ impl LiveSession {
             }
         }
         let project = CompiledProject {
-            core: core.clone(),
+            core,
             entry: self.entry_module.clone().unwrap_or_default(),
             sources: files,
-            modules: modules.clone(),
-            type_metadata: type_metadata.clone(),
+            modules,
+            type_metadata,
         };
         validate_compiled_project(&project).ok()?;
         let outcome = self
-            .stage_delta_publication(sources.clone(), core, modules, type_metadata, &delta.defs)
+            .stage_verified(sources.clone(), project, Some(&delta_ids))
             .ok()?;
         self.last_publish_used_delta = true;
         Some(outcome)
@@ -506,6 +499,15 @@ impl LiveSession {
         sources: BTreeMap<String, String>,
         compiled: CompiledProject,
     ) -> Result<PublishOutcome> {
+        self.stage_verified(sources, compiled, None)
+    }
+
+    fn stage_verified(
+        &mut self,
+        sources: BTreeMap<String, String>,
+        compiled: CompiledProject,
+        delta_ids: Option<&BTreeSet<DefId>>,
+    ) -> Result<PublishOutcome> {
         let CompiledProject {
             core,
             modules,
@@ -515,8 +517,7 @@ impl LiveSession {
         } = compiled;
         let ids = revision_ids(&core);
         let mut table = (*self.active_gen.table).clone();
-        let current: BTreeSet<_> = core.defs.iter().map(|d| d.id.clone()).collect();
-        table.definitions.retain(|id, _| current.contains(id));
+        table.definitions.retain(|id, _| ids.contains_key(id));
         let mut global_slots = self.global_slots.clone();
         for d in &core.defs {
             let gid = *global_slots.entry(d.id.clone()).or_insert_with(|| {
@@ -538,157 +539,26 @@ impl LiveSession {
         let mut unchanged_defs = Vec::new();
         for d in &core.defs {
             let id = ids[&d.id];
-            if self.active_gen.revisions.get(&d.id) == Some(&id) {
+            let previous = self.active_gen.revisions.get(&d.id);
+            if previous == Some(&id) {
                 unchanged_defs.push(d.id.clone());
             } else {
                 updated_defs.push(d.id.clone());
             }
             if let std::collections::btree_map::Entry::Vacant(entry) = revisions.entry(id) {
-                let (entry_code, code_ids) = compile::compile_live_verified(
-                    &core,
-                    d,
-                    id,
-                    Some(d.id.clone()),
-                    &table,
-                    &mut store,
-                )?;
-
-                entry.insert(Revision {
-                    id,
-                    def_id: Some(d.id.clone()),
-                    core_def: d.clone(),
-                    scheme: d.scheme.clone(),
-                    deps: d.deps.clone(),
-                    code_ids,
-                    entry_code,
-                    is_function: matches!(d.body, CoreExpr::Lam { .. }),
-                    snapshot,
-                    span: d.span,
-                    doc: docs
-                        .get(&d.span.file_id)
-                        .and_then(|file| file.get(d.id.0.rsplit('.').next().unwrap()))
-                        .cloned(),
-                });
-            }
-            table.code[table.definitions[&d.id].0 as usize] = revisions[&id].entry_code.0 as usize;
-        }
-        let functions = core
-            .defs
-            .iter()
-            .filter(|d| matches!(d.body, CoreExpr::Lam { .. }))
-            .map(|d| d.id.clone())
-            .collect();
-        let table = Arc::new(table);
-        let mut vm = self.vm.clone();
-        vm.install_live(store, table.clone(), functions);
-        vm.set_live_roots(self.retained_values());
-        for id in &updated_defs {
-            vm.clear_global(table.definitions[id]);
-        }
-        initialize_definitions(&mut vm, &core, core.defs.iter().map(|d| &d.id))?;
-        let (type_dependents, def_dependents) = dependency_maps(&core);
-        let new_gen = GenId(self.active_gen.id.0 + 1);
-        let generation = Generation {
-            id: new_gen,
-            table,
-            modules,
-            types: core.types.iter().map(|t| (t.id, t.clone())).collect(),
-            type_metadata,
-            revisions: ids,
-            constants: vm.constants(),
-            type_dependents,
-            def_dependents,
-            def_indices: core
-                .defs
-                .iter()
-                .enumerate()
-                .map(|(i, d)| (d.id.clone(), i))
-                .collect(),
-        };
-        self.snapshots.insert(
-            snapshot,
-            SourceSnapshot {
-                id: snapshot,
-                files: compiled_sources
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, f)| (i as u32, f))
-                    .collect(),
-            },
-        );
-        self.update_entry_module(&generation.modules);
-        self.global_slots = global_slots;
-        self.next_snapshot += 1;
-        self.vm = vm;
-        self.active_snapshot = Some(snapshot);
-        self.revisions = revisions;
-        self.active_gen = Rc::new(generation);
-        self.core = core;
-        self.sources = sources;
-        let keys = self.test_keys();
-        let affected = self.test_cache.affected_count(&keys);
-        self.test_cache.note_generation(&keys, affected);
-        Ok(PublishOutcome::Published {
-            new_gen,
-            updated_defs,
-            unchanged_defs,
-        })
-    }
-    fn stage_delta_publication(
-        &mut self,
-        sources: BTreeMap<String, String>,
-        core: CoreProgram,
-        modules: BTreeMap<String, LoadedModule>,
-        type_metadata: BTreeMap<TypeId, TypeMetadata>,
-        delta_defs: &[CoreDef],
-    ) -> Result<PublishOutcome> {
-        let delta_ids: BTreeSet<DefId> = delta_defs.iter().map(|d| d.id.clone()).collect();
-        let full_ids = revision_ids(&core);
-        // Revision identity is content addressed and includes dependency
-        // revisions, so unchanged callers of an edited SCC also acquire new
-        // ids (exactly as a full publication would). Their bytecode is reused.
-        let mut ids = self.active_gen.revisions.clone();
-        for d in &core.defs {
-            let Some(revision) = full_ids.get(&d.id) else {
-                return Err(Diagnostic::new(
-                    Span::default(),
-                    "definition is missing from the revision graph",
-                ));
-            };
-            ids.insert(d.id.clone(), *revision);
-        }
-        let snapshot = SnapshotId(self.next_snapshot);
-        let mut table = (*self.active_gen.table).clone();
-        let current: BTreeSet<_> = core.defs.iter().map(|d| d.id.clone()).collect();
-        table.definitions.retain(|id, _| current.contains(id));
-        let mut global_slots = self.global_slots.clone();
-        for d in &core.defs {
-            let gid = *global_slots.entry(d.id.clone()).or_insert_with(|| {
-                let gid = GlobalId(table.names.len() as u32);
-                table.names.push(d.id.clone());
-                table.code.push(0);
-                gid
-            });
-            table.definitions.insert(d.id.clone(), gid);
-        }
-        let mut revisions = self.revisions.clone();
-        let mut store = self.vm.code_store.clone();
-        let docs: BTreeMap<_, _> = modules
-            .values()
-            .map(|module| (module.file_id, &module.docs))
-            .collect();
-        let mut updated_defs = Vec::new();
-        let mut unchanged_defs = Vec::new();
-        for d in &core.defs {
-            let id = ids[&d.id];
-            let previous = self.active_gen.revisions.get(&d.id).copied();
-            if previous != Some(id) {
-                updated_defs.push(d.id.clone());
-            } else {
-                unchanged_defs.push(d.id.clone());
-            }
-            if delta_ids.contains(&d.id) {
-                if let std::collections::btree_map::Entry::Vacant(entry) = revisions.entry(id) {
+                if delta_ids.is_some_and(|edited| !edited.contains(&d.id)) {
+                    // Only the dependency hash changed. Replay the dependent's
+                    // bytecode with its original snapshot and provenance.
+                    let prior = previous
+                        .and_then(|rev| self.revisions.get(rev))
+                        .ok_or_else(|| {
+                            Diagnostic::new(d.span, "missing active revision for delta replay")
+                        })?;
+                    entry.insert(Revision {
+                        id,
+                        ..prior.clone()
+                    });
+                } else {
                     let (entry_code, code_ids) = compile::compile_live_verified(
                         &core,
                         d,
@@ -697,6 +567,7 @@ impl LiveSession {
                         &table,
                         &mut store,
                     )?;
+
                     entry.insert(Revision {
                         id,
                         def_id: Some(d.id.clone()),
@@ -714,20 +585,8 @@ impl LiveSession {
                             .cloned(),
                     });
                 }
-            } else if previous != Some(id) {
-                // The dependent's bytecode is unchanged; only its revision
-                // identity advanced through the edited dependency.
-                if let (Some(previous), std::collections::btree_map::Entry::Vacant(entry)) =
-                    (previous, revisions.entry(id))
-                {
-                    if let Some(mut replayed) = self.revisions.get(&previous).cloned() {
-                        replayed.id = id;
-                        entry.insert(replayed);
-                    }
-                }
             }
-            table.code[table.definitions[&d.id].0 as usize] =
-                revisions[&id].entry_code.0 as usize;
+            table.code[table.definitions[&d.id].0 as usize] = revisions[&id].entry_code.0 as usize;
         }
         let functions = core
             .defs
@@ -742,11 +601,12 @@ impl LiveSession {
         for id in &updated_defs {
             vm.clear_global(table.definitions[id]);
         }
-        // Clearing `updated_defs` also clears dependent non-function constants
-        // (e.g. `(define d (+ base 1))`), so re-initialize every cleared
-        // definition — not just the edited SCC — or those constants trap with
-        // `uninitialized global` the moment they are evaluated.
-        initialize_definitions(&mut vm, &core, updated_defs.iter())?;
+        if delta_ids.is_some() {
+            // Cleared constants include dependents outside the edited SCC.
+            initialize_definitions(&mut vm, &core, updated_defs.iter())?;
+        } else {
+            initialize_definitions(&mut vm, &core, core.defs.iter().map(|d| &d.id))?;
+        }
         let (type_dependents, def_dependents) = dependency_maps(&core);
         let new_gen = GenId(self.active_gen.id.0 + 1);
         let generation = Generation {
@@ -766,7 +626,16 @@ impl LiveSession {
                 .map(|(i, d)| (d.id.clone(), i))
                 .collect(),
         };
-        let files = snapshot_files(&generation.modules, &sources);
+        let files = if delta_ids.is_some() {
+            // The delta validation vector can contain file-id padding.
+            snapshot_files(&generation.modules, &sources)
+        } else {
+            compiled_sources
+                .into_iter()
+                .enumerate()
+                .map(|(i, f)| (i as u32, f))
+                .collect()
+        };
         self.snapshots.insert(
             snapshot,
             SourceSnapshot {
