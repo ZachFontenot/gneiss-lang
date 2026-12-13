@@ -571,21 +571,24 @@ impl Vm {
                 } else {
                     0
                 };
-                if let Some(stream) = self.scheduler.authorities.stream(endpoint.id) {
+                if let Some(slot) = self.scheduler.authorities.stream(endpoint.id) {
                     if self.grants().is_none() {
                         return Ok(Action::Return(self.result(Err("network denied".into()))));
                     }
-                    let closed = match op {
-                        FlowRead => return self.park_job(id, HostJob::Read(stream.clone(), limit)),
-                        FlowWrite => {
+                    match (op, slot) {
+                        (FlowRead, Some(stream)) => {
+                            return self.park_job(id, HostJob::Read(stream.clone(), limit))
+                        }
+                        (FlowWrite, Some(stream)) => {
                             let bytes = self.bytes_view(&args[1])?.contents().to_vec();
                             return self.park_job(id, HostJob::Write(stream.clone(), bytes));
                         }
-                        FlowCloseSource => stream.close_read(),
-                        FlowClose => stream.close_write(),
+                        (FlowRead | FlowWrite, None) => {
+                            return Ok(Action::Return(self.result(Err("flow closed".into()))));
+                        }
+                        (FlowCloseSource | FlowClose, _) => {}
                         _ => unreachable!(),
-                    };
-                    return Ok(Action::Return(self.result(closed.map(|()| Value::Unit))));
+                    }
                 }
                 let data = if op == FlowWrite {
                     self.bytes_view(&args[1])?.contents().to_vec()

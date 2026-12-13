@@ -95,11 +95,11 @@ fn parked_accept_allows_sibling_progress_and_transfers_stream_halves() {
                           client (net-connect net addr 1500)]
                       (match (Pair client (fiber-await server))
                         [(Pair (Ok (Pair input output)) (Ok (Ok (Pair src sink))))
-                          (let [closed (flow-close output)
+                          (let [closed (Pair (flow-close output) (flow-write output (bytes-from-str "")))
                                 eof (flow-read src 1)
                                 sent (fiber-fork s (fn [_] (flow-write sink (bytes-from-str "x"))))]
                             (match (Pair closed (Pair eof (Pair (flow-read input 1) (fiber-await sent))))
-                              [(Pair (Ok ()) (Pair (Ok end) (Pair (Ok b) (Ok (Ok ())))))
+                              [(Pair (Pair (Ok ()) (Err "flow closed")) (Pair (Ok end) (Pair (Ok b) (Ok (Ok ())))))
                                 (and (int= 0 (bytes-len end)) (bytes-eq b (bytes-from-str "x")))]
                               [_ false]))]
                         [_ false]))))

@@ -61,7 +61,8 @@ pub struct FlowTable {
     sinks: BTreeMap<SinkId, Sink>,
     filesystems: BTreeMap<FsId, Option<Fs>>,
     networks: BTreeMap<NetId, Option<Net>>,
-    streams: BTreeMap<u32, Stream>,
+    // Keep closed TCP identities until GC, without retaining the socket.
+    streams: BTreeMap<u32, Option<Stream>>,
 }
 impl FlowTable {
     pub(super) fn count(&self) -> usize {
@@ -141,11 +142,11 @@ impl FlowTable {
     pub(super) fn add_stream(&mut self, stream: Stream) -> Result<(SourceId, SinkId), FlowTrap> {
         let source = self.allocate_id()?;
         let sink = self.allocate_id()?;
-        self.streams.insert(source, stream.clone());
-        self.streams.insert(sink, stream);
+        self.streams.insert(source, Some(stream.clone()));
+        self.streams.insert(sink, Some(stream));
         Ok((SourceId(source), SinkId(sink)))
     }
-    pub(super) fn stream(&self, id: u32) -> Option<&Stream> {
+    pub(super) fn stream(&self, id: u32) -> Option<&Option<Stream>> {
         self.streams.get(&id)
     }
     pub(super) fn fs(&self, id: FsId) -> Option<&Fs> {
@@ -224,6 +225,9 @@ impl FlowTable {
         Ok(Ok(()))
     }
     pub fn close_source(&mut self, id: SourceId) -> Result<Result<(), String>, FlowTrap> {
+        if let Some(slot) = self.streams.get_mut(&id.0) {
+            return Ok(slot.take().map_or(Ok(()), |stream| stream.close_read()));
+        }
         self.sources
             .get_mut(&id)
             .ok_or(FlowTrap::InvalidSource)?
@@ -231,6 +235,9 @@ impl FlowTable {
         Ok(Ok(()))
     }
     pub fn close_sink(&mut self, id: SinkId) -> Result<Result<(), String>, FlowTrap> {
+        if let Some(slot) = self.streams.get_mut(&id.0) {
+            return Ok(slot.take().map_or(Ok(()), |stream| stream.close_write()));
+        }
         self.sinks.get_mut(&id).ok_or(FlowTrap::InvalidSink)?.closed = true;
         Ok(Ok(()))
     }
@@ -249,6 +256,28 @@ impl FlowTable {
 mod tests {
     use super::*;
     use crate::vm::host_io::{LiveHostIo, SandboxHostIo};
+
+    #[test]
+    fn closed_tcp_handles_keep_only_tombstones_before_gc() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let reply = gneiss_host::Job::Connect(Net::live(), addr, 1500)
+            .run(&std::sync::atomic::AtomicBool::new(false))
+            .unwrap();
+        let gneiss_host::Reply::Stream(stream) = reply else {
+            panic!("expected TCP stream");
+        };
+        let mut flows = FlowTable::default();
+        let (source, sink) = flows.add_stream(stream).unwrap();
+        assert_eq!(flows.close_sink(sink), Ok(Ok(())));
+        assert!(matches!(flows.stream(sink.0), Some(None)));
+        assert!(matches!(flows.stream(source.0), Some(Some(_))));
+        assert_eq!(flows.mock_contents(sink), Err(FlowTrap::ExpectedMockSink));
+        assert_eq!(flows.close_sink(sink), Ok(Ok(())));
+        assert_eq!(flows.close_source(source), Ok(Ok(())));
+        assert!(matches!(flows.stream(source.0), Some(None)));
+        assert_eq!(flows.close_source(source), Ok(Ok(())));
+    }
 
     #[test]
     fn swept_ids_never_grant_new_authority() {
