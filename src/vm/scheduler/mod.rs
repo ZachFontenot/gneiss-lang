@@ -92,6 +92,11 @@ struct Task {
     remaining: u64,
 }
 impl Task {
+    fn guest_cancelled(&self) -> bool {
+        self.guest
+            .as_ref()
+            .is_some_and(|(_, _, flag)| flag.load(Ordering::Acquire))
+    }
     fn new(scope: ScopeId, role: Role, regs: Registers) -> Self {
         Self {
             proxy: None,
@@ -354,7 +359,10 @@ impl Vm {
         } else {
             None
         };
-        if self.scheduler.tasks[&id].cancelled {
+        // A guest's owner can cancel it during an RPC, before Scan runs.
+        let task = self.scheduler.task(id);
+        if task.cancelled || task.guest_cancelled() {
+            task.cancelled = true;
             return Ok(Action::Yield);
         }
         let owner = match op {
@@ -408,10 +416,7 @@ impl Vm {
             // Revocation can reach the owner before this guest's Scan event.
             // Complete it as Cancelled rather than failing the whole switch.
             if matches!(&action, Err(e) if e.message == "execution cancelled")
-                && self.scheduler.tasks[&id]
-                    .guest
-                    .as_ref()
-                    .is_some_and(|(_, _, flag)| flag.load(Ordering::Acquire))
+                && self.scheduler.tasks[&id].guest_cancelled()
             {
                 self.scheduler.task(id).cancelled = true;
                 return Ok(None);
@@ -457,6 +462,10 @@ impl Vm {
         self.swap_task(body);
         self.scheduler.ready.push_back(body);
         let result = self.worker_loop(Some(root), self.scheduler.tasks[&body].regs.span);
+        if self.worker.imported {
+            // Drain only reachable proxies. The result has left the task stack.
+            self.collect(result.as_ref().ok().copied().as_slice());
+        }
         let drain = self.drain_handles();
         self.stop_pool();
         result.and_then(|v| drain.map(|()| v))
@@ -496,12 +505,7 @@ impl Vm {
                     .scheduler
                     .tasks
                     .iter()
-                    .filter_map(|(&id, t)| {
-                        t.guest
-                            .as_ref()
-                            .filter(|(_, _, flag)| flag.load(Ordering::Acquire))
-                            .map(|_| id)
-                    })
+                    .filter_map(|(&id, t)| t.guest_cancelled().then_some(id))
                     .collect();
                 self.cancel_tasks(ids);
             }

@@ -704,9 +704,9 @@ fn run(ctx: &mut RtCtx, entry: Entry) -> RtVal {
         spans: ctx.spans,
         count,
     });
+    INTERRUPTED.store(false, Relaxed);
     // SAFETY: process main installs a signal-safe atomic store for the run.
     let old = unsafe { libc::signal(libc::SIGINT, interrupt as *const () as libc::sighandler_t) };
-    INTERRUPTED.store(false, Relaxed);
     pool.worker(0);
     let peers = std::mem::take(&mut pool.state.lock().unwrap().workers);
     for peer in peers {

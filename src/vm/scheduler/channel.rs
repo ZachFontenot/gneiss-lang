@@ -103,20 +103,22 @@ impl Vm {
             });
         }
     }
-    fn claim_peer(&mut self, reg: Registration) -> bool {
+    fn peer_eligible(&mut self, reg: Registration) -> bool {
         let task = &self.scheduler.tasks[&reg.2];
-        if task
-            .guest
-            .as_ref()
-            .is_some_and(|(_, _, flag)| flag.load(Ordering::Acquire))
-        {
+        if task.guest_cancelled() || task.proxy.as_ref().is_some_and(Ticket::revoked) {
             self.cancel_tasks(vec![reg.2]);
             return false;
         }
-        let Some(proxy) = &task.proxy else {
+        true
+    }
+    fn claim_peer(&mut self, reg: Registration) -> bool {
+        if !self.peer_eligible(reg) {
+            return false;
+        }
+        let Some(proxy) = &self.scheduler.tasks[&reg.2].proxy else {
             return true;
         };
-        if !proxy.revoked() && proxy.claim.win() {
+        if proxy.claim.win() {
             return true;
         }
         self.revoke_proxies();
@@ -138,6 +140,11 @@ impl Vm {
             let (front, sender) = self.channel(channel, |c| {
                 (c.buffer.front().copied(), c.sends.first().copied())
             });
+            // A losing select arm may still be linked until Wake arrives.
+            // Skip it before inspecting its payload, but claim only after export.
+            if sender.is_some_and(|reg| !self.peer_eligible(reg)) {
+                continue;
+            }
             let payload = front.or_else(|| {
                 sender.and_then(|(_, index, id)| {
                     let Some(Wait::Channel { cases, .. }) = &self.scheduler.tasks[&id].wait else {

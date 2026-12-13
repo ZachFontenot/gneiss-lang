@@ -138,6 +138,55 @@ fn remote_receive_preserves_local_switch_payload_and_backpressure() {
     }
 }
 #[test]
+fn remote_receive_skips_losing_switch_send() {
+    // The guest parks both arms before the parent resumes. Probe its
+    // channel immediately after winning, racing delivery of the Wake.
+    run(r#"(match (with-switch (fn [s]
+        (let [ready (chan-make 1) winner (chan-make 0)
+              h (fiber-fork s (fn [_] (with-switch (fn [inner]
+                (let [c (chan-make 0)
+                      payload (fn [_] (switch-on-release inner (fn [_] ())))
+                      _ (chan-send ready c)]
+                  (match (select [(Send c payload) (Recv winner)])
+                    [(Received 1 (Ok f)) (f ()) true] [_ false]))))))]
+          (match (chan-recv ready)
+            [(Ok c) (ignore (chan-send winner (fn [_] ())))
+              (match (Pair (chan-try-recv c) (fiber-await h))
+                [(Pair None (Ok (Ok true))) 1] [_ 0])]
+            [_ 0]))))
+        [(Ok n) n] [_ 0])"#);
+}
+#[test]
+fn discarded_remote_channel_does_not_repeat_caught_transfer_trap_at_drain() {
+    for pressure in ["()", "(ignore (vec-from-fn 5000 (fn [i] (int->str i))))"] {
+        let src = format!(
+            r#"(module cc)
+            (decl ignore : a -> Unit) (define (ignore _) ())
+            (decl main : [String] -> Int)
+            (define (main _)
+              (let [result (with-switch (fn [outer]
+                      (let [h (fiber-fork outer (fn [_] (with-switch (fn [inner]
+                              (let [c (chan-make 1)
+                                    _ (chan-send c (fn [_] (switch-on-release inner (fn [_] ()))))]
+                                c)))))]
+                        (match (fiber-await h)
+                          [(Ok (Ok c)) (with-switch (fn [_] (ignore (chan-recv c))))]
+                          [_ (Ok ())]))))]
+                {pressure}
+                (match result
+                  [(Ok (Err (Trapped "cannot transfer value: LocalSwitchCaptured"))) 1]
+                  [_ 0])))"#
+        );
+        let mut vm = compile_source(&src);
+        assert_eq!(vm.run(&main_id(), &[]).unwrap(), 1);
+        let trap = vm.last_fiber_trap().unwrap();
+        assert_eq!(trap.message, "cannot transfer value: LocalSwitchCaptured");
+        let call = "(chan-recv c)";
+        let start = src.find(call).unwrap();
+        assert_eq!(trap.span, Span::new(0, start, start + call.len()));
+    }
+}
+#[test]
 fn parked_owner_collects_imported_channel_leases_during_rpc_stream() {
     let flood = r#"(module cc)
         (decl flood : Chan (Chan Int) -> Int -> Int)
@@ -191,6 +240,22 @@ fn revoked_guest_cannot_commit_before_its_scan_event() {
           (ignore (chan-send handles h))
           (Pair (fiber-await h) (chan-try-recv c)))))
         [(Ok (Pair (Err Cancelled) None)) 1] [_ 0])"#);
+}
+#[test]
+fn revoked_guest_cannot_commit_local_send_before_scan() {
+    run(r#"(match (with-switch (fn [s]
+        (let [handles (chan-make 1) ready (chan-make 1)
+              h (fiber-fork s (fn [_]
+                (let [c (chan-make 1) _ (chan-send ready c)]
+                  (match (chan-recv handles)
+                    [(Ok me) (fiber-cancel me) (ignore (chan-send c 9))]
+                    [_ ()]))))]
+          (ignore (chan-send handles h))
+          (match (chan-recv ready)
+            [(Ok c) (match (Pair (fiber-await h) (chan-try-recv c))
+              [(Pair (Err Cancelled) None) 1] [_ 0])]
+            [_ 0]))))
+        [(Ok n) n] [_ 0])"#);
 }
 #[test]
 fn cc_p4_close() {
