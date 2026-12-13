@@ -31,6 +31,7 @@ Layer 1 (depends on Layer 0):
 
 Layer 2 (depends on Layer 0–1):
   gneiss.str       (option, char, vec)
+  gneiss.flow      (bytes)
   gneiss.span      (option, vec, str)
   gneiss.reader, gneiss.fmt, gneiss.fmt-cli
 
@@ -39,6 +40,34 @@ Layer 3:
 ```
 
 ---
+
+### Capability I/O: `gneiss.flow`
+
+Acquire `Env` at the application boundary with `with-env`. Pass only the
+`Source` or `Sink` a function needs. The module borrows endpoints: it never
+opens, closes, or retries them, and never looks up a default environment.
+The caller owns their lifetime. These are conventions for library code;
+the language still exposes ambient seed I/O. `Fs` and `Net` remain reserved
+as specified by the [concurrency contract](concurrency-contract.md).
+
+| Export | Contract |
+| --- | --- |
+| `fold-chunks : (a -> Bytes -> Result String a) -> a -> Source -> Result String a` | Deliver nonempty chunks in order until EOF, stopping on the first read or callback error. Chunk boundaries carry no meaning. |
+| `copy : Sink -> Source -> Result String Unit` | Stream raw bytes to the sink with bounded buffering. Finish each write before the next read. A failed write may have consumed the current chunk. |
+| `read-exact : Int -> Source -> Result String Bytes` | Read exactly N bytes without consuming the next frame. Zero succeeds without reading. Premature EOF returns `Err "unexpected EOF"`. |
+| `read-all : Int -> Source -> Result String Bytes` | Read through EOF with a byte limit. At the limit probe one more byte; if present consume only that extra byte and return `Err "input too large"`. |
+| `read-text : Int -> Source -> Result String String` | As `read-all`, then decode UTF-8 once, including scalars spanning chunks. Invalid encoding returns `Err "invalid UTF-8"`. |
+| `write-text`, `write-line : Sink -> String -> Result String Unit` | Write UTF-8 verbatim, with one additional LF for `write-line`. |
+
+Negative counts/limits return `Err "negative byte count"` without reading.
+Propagate endpoint and callback errors unchanged. No rollback of prior I/O.
+Read in bounded chunks (at most 8192 bytes); never allocate from the requested
+limit or add one to it. Accumulate buffered reads using `BytesBuilder`.
+
+Acceptance: FLOW-1 binary streaming with mocks and CLI pipes, FLOW-2 exact
+frames and limit boundaries including zero, FLOW-3 UTF-8 split across reads
+and malformed input, FLOW-4 closed handles and callback failure with no
+subsequent read, FLOW-5 a self-hosted cookbook example using explicit handles.
 
 ## 2. Core Foundations (`stdlib-core` slice)
 
