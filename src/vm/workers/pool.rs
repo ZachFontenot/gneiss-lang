@@ -99,8 +99,37 @@ pub(in crate::vm) enum Work {
 struct Inbox {
     requests: VecDeque<Request>,
     events: VecDeque<Event>,
+    scan_pending: bool,
     idle: Option<Idle>,
     prefer_job: bool,
+}
+impl Inbox {
+    fn scan(&mut self) {
+        if !self.scan_pending {
+            self.scan_pending = true;
+            self.events.push_back(Event::Scan);
+        }
+    }
+    fn pop_event(&mut self) -> Option<Event> {
+        let event = self.events.pop_front()?;
+        if matches!(event, Event::Scan) {
+            self.scan_pending = false;
+        }
+        Some(event)
+    }
+}
+#[test]
+fn cancellation_scans_coalesce_until_dequeued() {
+    let mut inbox = Inbox::default();
+    for _ in 0..1000 {
+        inbox.scan();
+    }
+    inbox.events.push_back(Event::HostReady);
+    assert!(matches!(inbox.pop_event(), Some(Event::Scan)));
+    inbox.scan();
+    assert!(matches!(inbox.pop_event(), Some(Event::HostReady)));
+    assert!(matches!(inbox.pop_event(), Some(Event::Scan)));
+    assert!(inbox.pop_event().is_none());
 }
 #[derive(Clone, Copy)]
 pub(in crate::vm) struct Idle {
@@ -152,7 +181,7 @@ impl Pool {
     }
     pub fn scan(&self) {
         for inbox in &mut self.state.lock().unwrap().inboxes {
-            inbox.events.push_back(Event::Scan);
+            inbox.scan();
         }
         self.wake.notify_all();
     }
@@ -222,12 +251,12 @@ impl Pool {
                 return Work::Stop;
             }
             if matches!(s.inboxes[i].events.front(), Some(Event::Advance(_))) {
-                return Work::Event(s.inboxes[i].events.pop_front().unwrap());
+                return Work::Event(s.inboxes[i].pop_event().unwrap());
             }
             if let Some(r) = s.inboxes[i].requests.pop_front() {
                 return Work::Service(r);
             }
-            if let Some(e) = s.inboxes[i].events.pop_front() {
+            if let Some(e) = s.inboxes[i].pop_event() {
                 return Work::Event(e);
             }
             if self.serial {

@@ -51,6 +51,26 @@ fn compare(body: &str, stdout: &str) {
 }
 
 #[test]
+fn malformed_fuel_traps_before_entry() {
+    let src = source("42");
+    let bin = Binary::build(&src);
+    // Startup configuration traps use the first entry in the span table.
+    let definition = "(define (ignore _) ())";
+    let start = src.find(definition).unwrap();
+    for fuel in ["", "oops", "-1", "18446744073709551616"] {
+        let output = bin.command(1).env("GNEISS_FUEL", fuel).output().unwrap();
+        let err = stats(&output, 1);
+        assert!(err.contains("invalid GNEISS_FUEL"), "{err}");
+        assert!(
+            err.contains(&format!(
+                "trap_span=0:{start}..{}\n",
+                start + definition.len()
+            )),
+            "{err}"
+        );
+    }
+}
+#[test]
 fn p1_repeatable_await() {
     compare(
         r#"(match (with-switch (fn [s]

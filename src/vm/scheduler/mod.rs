@@ -216,6 +216,9 @@ impl Vm {
         op: PrimId,
         args: &[Value],
     ) -> RuntimeResult<Option<Value>> {
+        if ticket.revoked() {
+            return Err(self.trap("execution cancelled"));
+        }
         if router::host_op(op) {
             return self.primitive(op, args);
         }
@@ -230,9 +233,17 @@ impl Vm {
             Action::Yield => Ok(Some(Value::Unit)),
             Action::Park(wait) => {
                 let mut proxy = Task::new(0, Role::Body, Registers::default());
+                proxy.regs.span = self.span;
+                let revoked = ticket.revoked();
                 proxy.proxy = Some(ticket);
                 proxy.wait = Some(wait);
                 self.scheduler.tasks.insert(id, proxy);
+                if revoked {
+                    // The primitive already linked its wait. Undo it before
+                    // acknowledging registration to the caller.
+                    self.cancel_tasks(vec![id]);
+                    return Err(self.trap("execution cancelled"));
+                }
                 Ok(None)
             }
         }
@@ -393,7 +404,19 @@ impl Vm {
             let Some((op, args)) = self.request.take() else {
                 return Ok(None);
             };
-            match self.request_action(id, op, &args)? {
+            let action = self.request_action(id, op, &args);
+            // Revocation can reach the owner before this guest's Scan event.
+            // Complete it as Cancelled rather than failing the whole switch.
+            if matches!(&action, Err(e) if e.message == "execution cancelled")
+                && self.scheduler.tasks[&id]
+                    .guest
+                    .as_ref()
+                    .is_some_and(|(_, _, flag)| flag.load(Ordering::Acquire))
+            {
+                self.scheduler.task(id).cancelled = true;
+                return Ok(None);
+            }
+            match action? {
                 Action::Return(v) => self.stack.push(v),
                 Action::Call(f, arg) => self.dispatch(f, arg, self.stack.len())?,
                 Action::Yield => {
@@ -522,6 +545,11 @@ impl Vm {
         // The first bytecode turn owns the existing cross-evaluation poll
         // phase. Polling before it would report a stale initializer span.
         let mut first_turn = true;
+        // Mirror Vm::collect's adaptive thresholds for RPC-only stretches.
+        const MIN_OBJECTS: usize = 1024;
+        const MIN_BYTES: usize = 2 * 1024 * 1024;
+        let mut service_objects = MIN_OBJECTS;
+        let mut service_bytes = MIN_BYTES;
         loop {
             if !first_turn
                 && abort.is_none()
@@ -571,6 +599,15 @@ impl Vm {
                 match work {
                     Work::Service(request) => {
                         self.serve_worker(request);
+                        // Only the outer loop is a safe point: reciprocal
+                        // RPCs in pump() may hold unrooted bytecode arguments.
+                        if self.heap.live() > service_objects
+                            || self.heap.live_bytes() > service_bytes
+                        {
+                            self.collect(&[]);
+                            service_objects = self.heap.live().saturating_mul(2).max(MIN_OBJECTS);
+                            service_bytes = self.heap.live_bytes().saturating_mul(2).max(MIN_BYTES);
+                        }
                         continue;
                     }
                     Work::Event(event) => {

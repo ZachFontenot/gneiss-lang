@@ -99,10 +99,16 @@ pub(in crate::vm) fn host_op(op: PrimId) -> bool {
 }
 impl Vm {
     pub(in crate::vm) fn pack(&mut self, values: &[Value]) -> RuntimeResult<TransferGraph> {
-        let graph = export_values(&self.heap, self.worker.id, &mut self.worker.leases, values)
-            .map_err(|e| self.trap(format!("cannot transfer value: {e:?}")))?;
+        let graph = self.prepare_transfer(values)?;
         self.retain_forwarded(&graph);
         Ok(graph)
+    }
+    pub(in crate::vm) fn prepare_transfer(
+        &mut self,
+        values: &[Value],
+    ) -> RuntimeResult<TransferGraph> {
+        export_values(&self.heap, self.worker.id, &mut self.worker.leases, values)
+            .map_err(|e| self.trap(format!("cannot transfer value: {e:?}")))
     }
     pub(in crate::vm) fn retain_forwarded(&self, graph: &TransferGraph) {
         // FIFO publication puts retains before any request, homecoming or
@@ -192,9 +198,18 @@ impl Vm {
                         span,
                     } => {
                         self.span = span;
-                        self.unpack(args)
-                            .and_then(|values| self.owner_op(ticket, op, &values))
-                            .and_then(|v| v.map(|x| self.pack(&[x])).transpose())
+                        self.unpack(args).and_then(|values| {
+                            if ticket.index.is_none()
+                                && matches!(op, PrimId::ChanRecv | PrimId::ChanTryRecv)
+                            {
+                                if let Some(graph) = self.remote_receive(&ticket, op, values[0])? {
+                                    return Ok(Some(graph));
+                                }
+                            }
+                            self.owner_op(ticket, op, &values)?
+                                .map(|x| self.pack(&[x]))
+                                .transpose()
+                        })
                     }
                 };
                 self.span = span;

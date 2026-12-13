@@ -1,4 +1,5 @@
 use super::*;
+use crate::vm::workers::TransferGraph;
 
 #[derive(Clone, Copy)]
 pub(super) struct Case {
@@ -7,6 +8,11 @@ pub(super) struct Case {
 }
 // One registration per alternative, ordered by arrival then case index.
 type Registration = (u64, usize, TaskId);
+enum Peer {
+    Sender(Value),
+    Receiver,
+    Rejected,
+}
 #[derive(Clone, Default, Debug)]
 pub struct Channel {
     alias: Option<Value>,
@@ -51,27 +57,6 @@ impl Channel {
             &mut self.sends
         } else {
             &mut self.receives
-        }
-    }
-    // The caller hasn't registered yet, so even a select containing both
-    // directions on this channel can never rendezvous with itself.
-    fn commit(&mut self, case: Case) -> Option<(Option<Value>, Option<Registration>)> {
-        if let Some(payload) = case.send {
-            if self.closed {
-                return Some((None, None));
-            }
-            if let Some(receiver) = self.receives.first() {
-                return Some((Some(Value::Unit), Some(*receiver)));
-            }
-            if self.buffer.len() == self.capacity {
-                return None;
-            }
-            self.buffer.push_back(payload);
-            Some((Some(Value::Unit), None))
-        } else {
-            let buffered = self.buffer.pop_front();
-            let sender = self.sends.first().copied();
-            (buffered.is_some() || sender.is_some() || self.closed).then_some((buffered, sender))
         }
     }
 }
@@ -137,7 +122,53 @@ impl Vm {
         self.revoke_proxies();
         false
     }
-    fn win(&mut self, (ticket, index, id): Registration, value: Option<Value>) -> Option<Value> {
+    // An owner can serve a remote receive without ever running bytecode.
+    // Prepare the exact reply while the FIFO head and sender are still intact.
+    pub(in crate::vm) fn remote_receive(
+        &mut self,
+        ticket: &Ticket,
+        op: PrimId,
+        channel: Value,
+    ) -> RuntimeResult<Option<TransferGraph>> {
+        let channel = self.channel_id(channel)?;
+        loop {
+            if ticket.revoked() {
+                return Err(self.trap("execution cancelled"));
+            }
+            let (front, sender) = self.channel(channel, |c| {
+                (c.buffer.front().copied(), c.sends.first().copied())
+            });
+            let payload = front.or_else(|| {
+                sender.and_then(|(_, index, id)| {
+                    let Some(Wait::Channel { cases, .. }) = &self.scheduler.tasks[&id].wait else {
+                        unreachable!()
+                    };
+                    cases[index].send
+                })
+            });
+            let Some(payload) = payload else {
+                // Closed, empty or parking: no payload to transfer.
+                return Ok(None);
+            };
+            let mut result = self.channel_result(Some(payload), None);
+            if op == PrimId::ChanTryRecv {
+                result = self.option(Some(result));
+            }
+            let graph = self.prepare_transfer(&[result])?;
+            // Cancellation may have raced a large export. Forwarded leases
+            // are not retained until the commit is certain.
+            if ticket.revoked() || sender.is_some_and(|reg| !self.claim_peer(reg)) {
+                for h in graph.acquired_leases() {
+                    self.worker.leases.release(h.lease);
+                }
+                continue;
+            }
+            self.retain_forwarded(&graph);
+            self.commit_receive(channel, sender);
+            return Ok(Some(graph));
+        }
+    }
+    fn win(&mut self, (ticket, index, id): Registration, value: Option<Value>) -> Peer {
         let Some(Wait::Channel { cases, select, .. }) = self.scheduler.task(id).wait.take() else {
             unreachable!()
         };
@@ -149,14 +180,84 @@ impl Vm {
             .and_then(|p| p.index)
             .or(select.then_some(index));
         let result = self.channel_result(value, selected.map(|i| (i, case)));
-        let task = self.scheduler.task(id);
-        task.regs.stack.push(result);
-        if task.proxy.is_some() {
-            self.scheduler.replies.push_back(id)
+        if self.scheduler.tasks[&id]
+            .proxy
+            .as_ref()
+            .is_some_and(|p| p.worker != self.worker.id)
+        {
+            let task = self.scheduler.tasks.remove(&id).unwrap();
+            let proxy = task.proxy.unwrap();
+            let mut reply = self.pack(&[result]);
+            if let Err(trap) = &mut reply {
+                trap.span = task.regs.span;
+            }
+            let delivered = reply.is_ok();
+            self.worker
+                .pool
+                .as_ref()
+                .unwrap()
+                .event(proxy.worker, Event::Wake(proxy, reply));
+            // The trap wins the receiver's select but cannot satisfy the
+            // sender. Retry the next receiver or buffer the original payload.
+            if !delivered {
+                return Peer::Rejected;
+            }
         } else {
-            self.scheduler.ready.push_back(id)
+            let task = self.scheduler.task(id);
+            task.regs.stack.push(result);
+            if task.proxy.is_some() {
+                self.scheduler.replies.push_back(id)
+            } else {
+                self.scheduler.ready.push_back(id)
+            }
         }
-        case.send
+        case.send.map_or(Peer::Receiver, Peer::Sender)
+    }
+    fn commit_receive(&mut self, channel: GcId, sender: Option<Registration>) -> Option<Value> {
+        let buffered = self.channel(channel, |c| c.buffer.pop_front());
+        if let Some(sender) = sender {
+            let Peer::Sender(payload) = self.win(sender, Some(Value::Unit)) else {
+                unreachable!()
+            };
+            if buffered.is_none() {
+                return Some(payload);
+            }
+            self.channel(channel, |c| c.buffer.push_back(payload));
+        }
+        buffered
+    }
+    // The caller hasn't registered yet, so opposite arms of one select
+    // can never rendezvous with each other.
+    fn try_case(&mut self, case: Case) -> Option<Option<Value>> {
+        loop {
+            let Object::Chan(c) = self.heap.get(case.channel) else {
+                unreachable!()
+            };
+            if let Some(payload) = case.send {
+                if c.closed {
+                    return Some(None);
+                }
+                if let Some(&receiver) = c.receives.first() {
+                    if !self.claim_peer(receiver)
+                        || matches!(self.win(receiver, Some(payload)), Peer::Rejected)
+                    {
+                        continue;
+                    }
+                } else if c.buffer.len() == c.capacity {
+                    return None;
+                } else {
+                    self.channel(case.channel, |c| c.buffer.push_back(payload));
+                }
+                return Some(Some(Value::Unit));
+            }
+            let sender = c.sends.first().copied();
+            if sender.is_none() && c.buffer.is_empty() && !c.closed {
+                return None;
+            }
+            if sender.is_none_or(|reg| self.claim_peer(reg)) {
+                return Some(self.commit_receive(case.channel, sender));
+            }
+        }
     }
     pub(super) fn register_arm(&mut self, id: TaskId, args: &[Value]) -> RuntimeResult<Action> {
         let case = Case {
@@ -279,31 +380,9 @@ impl Vm {
             return self.distributed_select(id, &cases);
         }
         for (index, &case) in cases.iter().enumerate() {
-            while let Some(peer) = self.channel(case.channel, |c| {
-                if case.send.is_none() {
-                    c.sends.first().copied()
-                } else if !c.closed {
-                    c.receives.first().copied()
-                } else {
-                    None
-                }
-            }) {
-                if self.claim_peer(peer) {
-                    break;
-                }
-            }
-            let Some((mut value, peer)) = self.channel(case.channel, |c| c.commit(case)) else {
+            let Some(value) = self.try_case(case) else {
                 continue;
             };
-            if let Some(peer) = peer {
-                if let Some(payload) = self.win(peer, Some(case.send.unwrap_or(Value::Unit))) {
-                    if value.is_some() {
-                        self.channel(case.channel, |c| c.buffer.push_back(payload));
-                    } else {
-                        value = Some(payload);
-                    }
-                }
-            }
             let result = self.channel_result(value, select.then_some((index, case)));
             return Ok(Action::Return(if try_op {
                 self.option(Some(result))

@@ -81,6 +81,118 @@ fn cc_p3_rendezvous() {
         [(Ok (Pair None (Pair (Some (Ok ())) (Ok (Ok 7))))) 1] [_ 0])"#);
 }
 #[test]
+fn remote_receive_preserves_local_switch_payload_and_backpressure() {
+    for (capacity, parked) in [(1, false), (0, false), (0, true)] {
+        // The payload pins the sender locally. Only the receiver belongs to
+        // the failing inner scope, so we can inspect the channel afterwards.
+        let delay = if parked {
+            "(clock-sleep-ms (mock-clock 0) 2)"
+        } else {
+            "()"
+        };
+        let start = if parked {
+            "()"
+        } else {
+            "(clock-sleep-ms (mock-clock 0) 1)"
+        };
+        let src = format!(
+            r#"(module cc)
+          (decl ignore : a -> Unit) (define (ignore _) ())
+          (decl main : [String] -> Int)
+          (define (main _)
+            (match (with-switch (fn [outer]
+              (let [c (chan-make {capacity}) ack (chan-make 1)
+                    payload (fn [_] (switch-on-release outer (fn [_] ())) 42)
+                    sender (fiber-fork outer (fn [_] {delay}
+                      (ignore (chan-send c payload)) (chan-send ack 1)))
+                    _ {start}
+                    failed (with-switch (fn [inner]
+                      (ignore (fiber-fork inner (fn [_] (ignore (chan-recv c)))))))
+                    early (chan-try-recv ack)
+                    item (chan-try-recv c)]
+                (chan-close c)
+                (match (Pair failed (Pair early item))
+                  [(Pair (Err (Trapped "cannot transfer value: LocalSwitchCaptured"))
+                         (Pair {expected} (Some (Ok f))))
+                    (match (fiber-await sender) [(Ok (Ok ())) (f ())] [_ 0])]
+                  [_ 0]))))
+              [(Ok 42) 1] [_ 0]))"#,
+            expected = if capacity == 0 {
+                "None"
+            } else {
+                "(Some (Ok 1))"
+            }
+        );
+        let mut vm = compile_source(&src);
+        assert_eq!(
+            vm.run(&main_id(), &[]).unwrap(),
+            1,
+            "{capacity} {parked}: {:?}",
+            vm.last_fiber_trap()
+        );
+        let trap = vm.last_fiber_trap().unwrap();
+        assert_eq!(trap.message, "cannot transfer value: LocalSwitchCaptured");
+        let call = "(chan-recv c)";
+        let start = src.find(call).unwrap();
+        assert_eq!(trap.span, Span::new(0, start, start + call.len()));
+    }
+}
+#[test]
+fn parked_owner_collects_imported_channel_leases_during_rpc_stream() {
+    let flood = r#"(module cc)
+        (decl flood : Chan (Chan Int) -> Int -> Int)
+        (define (flood c n)
+          (if (int= n 0) 42
+            (match (chan-try-send c (chan-make 0))
+              [None (flood c (- n 1))] [_ 0])))
+        (decl main : [String] -> Int)"#;
+    let mut vm = compile_source(&format!(
+        r#"{flood}
+        (define (main _)
+          (let [c (chan-make 0)]
+            (match (with-switch (fn [s]
+              (fiber-await (fiber-fork s (fn [_] (flood c 3000))))))
+              [(Ok (Ok n)) n] [_ 0])))"#,
+    ));
+    assert_eq!(vm.run(&main_id(), &[]).unwrap(), 42);
+    assert!(vm.heap.peak_live < 1100, "peak live: {}", vm.heap.peak_live);
+
+    // Reverse the traffic so worker 0 owns the 3000 distinct exported
+    // handles. Each remains a GC root until the parked peer releases it.
+    let mut vm = compile_source(&format!(
+        r#"{flood}
+        (define (main _)
+          (match (with-switch (fn [s]
+            (let [ready (chan-make 1) done (chan-make 1)
+                  _ (fiber-fork s (fn [_]
+                    (let [_ (chan-send ready (chan-make 0))] (chan-recv done))))
+                  result (match (chan-recv ready) [(Ok c) (flood c 3000)] [_ 0])
+                  _ (chan-send done ())]
+              result)))
+            [(Ok n) n] [_ 0]))"#
+    ));
+    assert_eq!(vm.run(&main_id(), &[]).unwrap(), 42);
+    assert!(
+        vm.heap.peak_live < 2200,
+        "exporter peak: {}",
+        vm.heap.peak_live
+    );
+}
+#[test]
+fn revoked_guest_cannot_commit_before_its_scan_event() {
+    // Self-cancellation goes to the handle owner. The guest is still in
+    // its current turn when it issues the next RPC, ahead of Event::Scan.
+    run(r#"(match (with-switch (fn [s]
+        (let [handles (chan-make 1) c (chan-make 1)
+              h (fiber-fork s (fn [_]
+                (match (chan-recv handles)
+                  [(Ok me) (fiber-cancel me) (ignore (chan-send c 9))]
+                  [_ ()])))]
+          (ignore (chan-send handles h))
+          (Pair (fiber-await h) (chan-try-recv c)))))
+        [(Ok (Pair (Err Cancelled) None)) 1] [_ 0])"#);
+}
+#[test]
 fn cc_p4_close() {
     run(r#"(let [c (chan-make 1)]
         (ignore (chan-send c 9))

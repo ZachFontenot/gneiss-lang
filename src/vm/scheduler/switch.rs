@@ -175,6 +175,7 @@ impl Vm {
     // Ready fibers already have a queue slot. Callers waiting for a nested
     // drain keep their edge until the last masked release has returned.
     pub(super) fn cancel_tasks(&mut self, mut pending: Vec<TaskId>) {
+        let mut scan = false;
         while let Some(id) = pending.pop() {
             let task = self.scheduler.task(id);
             if task.cancelled {
@@ -185,7 +186,7 @@ impl Vm {
                 Some(Wait::Away(flag)) => {
                     flag.store(true, Ordering::Release);
                     task.wait = Some(Wait::Away(flag));
-                    self.worker.pool.as_ref().unwrap().scan();
+                    scan = true;
                     continue;
                 }
                 Some(Wait::Routed(ticket, owners)) => self.revoke(ticket, owners),
@@ -209,6 +210,9 @@ impl Vm {
             } else {
                 self.scheduler.ready.push_back(id);
             }
+        }
+        if scan {
+            self.worker.pool.as_ref().unwrap().scan();
         }
     }
     pub(super) fn abort_blocked_cleanup(&mut self) {

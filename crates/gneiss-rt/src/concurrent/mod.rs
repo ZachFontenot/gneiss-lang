@@ -276,6 +276,36 @@ enum WorkerState {
     // Notified, but has yet to reacquire the scheduler lock.
     Waking,
 }
+// Merge the two FIFO heads by enqueue order locally. Front insertions
+// always precede either queue; thieves only ever touch the thunk tail.
+#[derive(Default)]
+struct ReadyLane {
+    pinned: VecDeque<(u64, Id)>,
+    thunks: VecDeque<(u64, Id)>,
+    sequence: u64,
+}
+impl ReadyLane {
+    fn push_back(&mut self, key: Id, stealable: bool) {
+        self.sequence += 1;
+        let queue = if stealable {
+            &mut self.thunks
+        } else {
+            &mut self.pinned
+        };
+        queue.push_back((self.sequence, key));
+    }
+    fn pop_local(&mut self) -> Option<Id> {
+        let queue = match (self.pinned.front(), self.thunks.front()) {
+            (Some((p, _)), Some((t, _))) if p < t => &mut self.pinned,
+            (_, Some(_)) => &mut self.thunks,
+            _ => &mut self.pinned,
+        };
+        queue.pop_front().map(|(_, key)| key)
+    }
+    fn is_empty(&self) -> bool {
+        self.pinned.is_empty() && self.thunks.is_empty()
+    }
+}
 struct State {
     signals: Arc<Signals>,
     worker_states: Vec<WorkerState>,
@@ -285,7 +315,7 @@ struct State {
     release: mpsc::Sender<Id>,
     tasks: BTreeMap<Id, Task>,
     // FIFO per peer. Only unstarted thunks may be stolen from the back.
-    ready: Vec<VecDeque<(Id, bool)>>,
+    ready: Vec<ReadyLane>,
     running: usize,
     scopes: BTreeMap<Id, Scope>,
     done: BTreeMap<Id, Owned>,
@@ -361,23 +391,18 @@ impl State {
         }
     }
     fn push_ready_front(&mut self, w: usize, key: Id) {
-        self.ready[w].push_front((key, false));
+        self.ready[w].pinned.push_front((0, key));
         self.signals.has_ready[w].store(true, Relaxed);
         self.notify_worker(w);
     }
     fn push_ready_back(&mut self, w: usize, key: Id, stealable: bool) {
-        self.ready[w].push_back((key, stealable));
+        self.ready[w].push_back(key, stealable);
         self.signals.has_ready[w].store(true, Relaxed);
         if stealable && self.worker_states[w] != WorkerState::Sleeping {
             self.notify_sleeper();
         } else {
             self.notify_worker(w);
         }
-    }
-    fn pop_ready(&mut self, w: usize, pos: usize) -> Id {
-        let (key, _) = self.ready[w].remove(pos).unwrap();
-        self.signals.has_ready[w].store(!self.ready[w].is_empty(), Relaxed);
-        key
     }
     fn wake(&mut self, key: Id, reply: Reply) {
         let t = self.task(key);
@@ -388,18 +413,19 @@ impl State {
         self.push_ready_back(worker, key, false);
     }
     fn next_ready(&mut self, worker: usize) -> Option<Id> {
-        if !self.ready[worker].is_empty() {
-            return Some(self.pop_ready(worker, 0));
-        }
-        for (w, lane) in self.ready.iter().enumerate() {
-            if let Some(pos) = lane.iter().rposition(|&(_, stealable)| stealable) {
-                return Some(self.pop_ready(w, pos));
-            }
-        }
-        None
+        let (w, key) = if let Some(key) = self.ready[worker].pop_local() {
+            (worker, key)
+        } else {
+            self.ready
+                .iter_mut()
+                .enumerate()
+                .find_map(|(w, lane)| lane.thunks.pop_back().map(|(_, key)| (w, key)))?
+        };
+        self.signals.has_ready[w].store(!self.ready[w].is_empty(), Relaxed);
+        Some(key)
     }
     fn idle(&self) -> bool {
-        self.running == 0 && self.ready.iter().all(VecDeque::is_empty)
+        self.running == 0 && self.ready.iter().all(ReadyLane::is_empty)
     }
     fn dispatch(&mut self, pool: &Arc<Pool>, key: Id, req: Request) {
         use Op::*;
@@ -501,7 +527,7 @@ impl Pool {
                     break;
                 };
                 s.workers.push(peer);
-                s.ready.push(VecDeque::new());
+                s.ready.push(ReadyLane::default());
                 s.worker_states.push(WorkerState::Running);
             }
         }
@@ -592,7 +618,15 @@ impl Pool {
             s.running -= 1;
             match step {
                 CoroutineResult::Yield(req) => s.dispatch(self, key, req),
-                CoroutineResult::Return(outcome) => s.finish(key, outcome),
+                CoroutineResult::Return(outcome) => {
+                    if matches!(s.tasks[&key].role, Role::Root)
+                        && matches!(outcome, Outcome::Value(_))
+                        && INTERRUPTED.swap(false, Relaxed)
+                    {
+                        s.abort("execution interrupted");
+                    }
+                    s.finish(key, outcome);
+                }
             }
         }
         debug_assert!(stacks.is_empty());
@@ -604,12 +638,23 @@ impl Pool {
 #[no_mangle]
 pub unsafe extern "C" fn gneiss_rt_run(ctx: *mut RtCtx, entry: Entry) -> RtVal {
     let ctx = context(ctx);
+    run(ctx, entry)
+}
+fn run(ctx: &mut RtCtx, entry: Entry) -> RtVal {
     let count = match std::env::var("GNEISS_WORKERS").as_deref() {
         Err(_) | Ok("auto") => thread::available_parallelism().map_or(1, usize::from),
         Ok(n) => match n.parse::<std::num::NonZeroUsize>() {
             Ok(n) => n.get(),
             Err(_) => return trap(ctx, "invalid GNEISS_WORKERS", 0),
         },
+    };
+    let fuel = match std::env::var("GNEISS_FUEL") {
+        Err(std::env::VarError::NotPresent) => None,
+        Ok(s) => match s.parse::<u64>() {
+            Ok(n) => Some(n),
+            Err(_) => return trap(ctx, "invalid GNEISS_FUEL", 0),
+        },
+        Err(_) => return trap(ctx, "invalid GNEISS_FUEL", 0),
     };
     let (release, dropped) = mpsc::channel();
     let signals = Arc::new(Signals {
@@ -627,7 +672,7 @@ pub unsafe extern "C" fn gneiss_rt_run(ctx: *mut RtCtx, entry: Entry) -> RtVal {
         release,
         dropped,
         tasks: BTreeMap::new(),
-        ready: vec![VecDeque::new()],
+        ready: vec![ReadyLane::default()],
         running: 0,
         scopes: BTreeMap::new(),
         done: BTreeMap::new(),
@@ -635,9 +680,7 @@ pub unsafe extern "C" fn gneiss_rt_run(ctx: *mut RtCtx, entry: Entry) -> RtVal {
         caps: Capabilities::default(),
         last_span: RtSpan::default(),
         abort: None,
-        fuel: std::env::var("GNEISS_FUEL")
-            .ok()
-            .and_then(|s| s.parse().ok()),
+        fuel,
         cleanup: 1_000_000,
         result: None,
         workers: vec![],
@@ -663,6 +706,7 @@ pub unsafe extern "C" fn gneiss_rt_run(ctx: *mut RtCtx, entry: Entry) -> RtVal {
     });
     // SAFETY: process main installs a signal-safe atomic store for the run.
     let old = unsafe { libc::signal(libc::SIGINT, interrupt as *const () as libc::sighandler_t) };
+    INTERRUPTED.store(false, Relaxed);
     pool.worker(0);
     let peers = std::mem::take(&mut pool.state.lock().unwrap().workers);
     for peer in peers {
@@ -693,5 +737,43 @@ pub unsafe extern "C" fn gneiss_rt_run(ctx: *mut RtCtx, entry: Entry) -> RtVal {
             0
         }
         Outcome::Cancelled => trap(ctx, "execution cancelled", 0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_fifo_survives_steals_and_front_resumes() {
+        let mut lane = ReadyLane::default();
+        for key in 1..=6 {
+            lane.push_back(key, key % 2 == 1);
+        }
+        lane.pinned.push_front((0, 7));
+        assert_eq!(lane.thunks.pop_back().unwrap().1, 5);
+        for key in [7, 1, 2, 3, 4, 6] {
+            assert_eq!(lane.pop_local(), Some(key));
+        }
+        assert!(lane.is_empty());
+    }
+
+    #[test]
+    fn interrupt_at_root_return_and_stale_flag_on_reentry() {
+        extern "C" fn interrupted(_: *mut RtCtx) -> RtVal {
+            interrupt(libc::SIGINT);
+            encode_unit()
+        }
+        extern "C" fn clean(_: *mut RtCtx) -> RtVal {
+            encode_unit()
+        }
+        let mut ctx = RtCtx::default();
+        assert_eq!(run(&mut ctx, interrupted), 0);
+        let trap = ctx.pending_trap.take().unwrap();
+        assert_eq!(trap.message, "execution interrupted");
+        assert_eq!(trap.span, RtSpan::default());
+        interrupt(libc::SIGINT);
+        assert_eq!(run(&mut ctx, clean), encode_unit());
+        assert_eq!(ctx.pending_trap, None);
     }
 }
