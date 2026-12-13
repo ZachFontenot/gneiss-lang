@@ -79,6 +79,51 @@ const PROGRAM: &str = r#"(module caps)
     (unwrap (net.close conn))
     (failure "flow closed" (flow-read source 1))))
 
+(decl serve-persistent : net.Listener -> Unit)
+(define (serve-persistent listener)
+  (let [conn (unwrap (net.accept 5000 listener))
+        source (net.connection-source conn)
+        sink (net.connection-sink conn)]
+    (define (receive method expected reuse?)
+      (match (unwrap (http.read-request-head 512 8 source))
+        [None (panic "early request EOF")]
+        [(Some head)
+          (let [(Pair data done) (unwrap (http.read-body 3 (http.request-head-body head)))
+                policy (http.request-head-persistence head)]
+            (check "method" (str= method (http.request-head-method head)))
+            (check "request payload" (bytes.eq? expected data))
+            (check "request reuse" (if (http.can-reuse? policy done) reuse? (not reuse?)))
+            (if (str= method "HEAD")
+              (unwrap (http.write-head-response sink http.Http11 200 [] policy (Some 3)))
+              (unwrap (http.write-response sink http.Http11 200 [] policy payload))))]))
+    (receive "HEAD" bytes.empty true)
+    (receive "POST" payload true)
+    (receive "GET" bytes.empty false)
+    (unwrap (net.close conn))))
+
+(decl fetch-persistent : Net -> String -> Unit)
+(define (fetch-persistent grant address)
+  (let [conn (unwrap (net.connect grant 5000 address))
+        sink (net.connection-sink conn)
+        source (net.connection-source conn)]
+    (define (exchange method data policy expected)
+      (unwrap (http.write-request sink method "localhost" "/bytes" [] policy data))
+      (let [head (unwrap (http.read-response-head method 512 8 source))
+            (Pair body done) (unwrap (http.read-body 3 (http.response-head-body head)))]
+        (check "response status" (int= 200 (http.response-head-status head)))
+        (check "length" (match (http.find-header-str "Content-Length" (http.response-head-headers head))
+          [(Some "3") true] [_ false]))
+        (check "response payload" (bytes.eq? expected body))
+        (check "response reuse"
+          (if (http.can-reuse? (http.response-head-persistence head) done)
+            (match policy [http.KeepAlive true] [_ false])
+            (match policy [http.Close true] [_ false])))))
+    (exchange "HEAD" bytes.empty http.KeepAlive bytes.empty)
+    (exchange "POST" payload http.KeepAlive payload)
+    (exchange "GET" bytes.empty http.Close payload)
+    (check "final EOF" (bytes.is-empty? (unwrap (flow-read source 1))))
+    (unwrap (net.close conn))))
+
 (decl cancel-accept : net.Listener -> Clock -> Unit)
 (define (cancel-accept idle clock)
   (match (with-switch (fn [scope]
@@ -111,8 +156,12 @@ const PROGRAM: &str = r#"(module caps)
       (failure "invalid timeout" (net.accept 0 listener))
       (failure "timed out" (net.accept 5 listener))
       (match (with-switch (fn [scope]
-               (let [server (fiber-fork scope (fn [_] (denied mock) (serve listener)))]
+               (let [server (fiber-fork scope (fn [_]
+                               (denied mock)
+                               (serve listener)
+                               (serve-persistent listener)))]
                  (fetch grant address)
+                 (fetch-persistent grant address)
                  (fiber-await server))))
         [(Ok (Ok ())) ()] [_ (panic "server failed")])
       (unwrap (net.close-listener listener))
@@ -195,19 +244,23 @@ fn directory_and_loopback_capabilities_across_runtimes() {
             true,
         );
     }
+    let core = dir.0.join("caps.core");
+    let emit = Command::new(CLI)
+        .args(["emit-core", "--frontend", "self-hosted", "--sysroot", ROOT])
+        .arg(&source)
+        .stdout(fs::File::create(&core).unwrap())
+        .output()
+        .unwrap();
+    assert!(
+        emit.status.success(),
+        "{}",
+        String::from_utf8_lossy(&emit.stderr)
+    );
     for workers in ["1", "4"] {
         exercise(
             Command::new(CLI)
-                .args([
-                    "run",
-                    "--frontend",
-                    "seed",
-                    "--sysroot",
-                    ROOT,
-                    "--workers",
-                    workers,
-                ])
-                .arg(&source),
+                .args(["run-core", "--entry", "caps.main", "--workers", workers])
+                .arg(&core),
             false,
         );
     }

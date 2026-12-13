@@ -305,7 +305,6 @@ stdlib_differentials! {
     s3_p4_stdlib_flow => "flow" => "stdlib",
     s3_p4_stdlib_fs => "fs" => "stdlib",
     s3_p4_stdlib_net => "net" => "stdlib",
-    s3_p4_stdlib_http => "http" => "stdlib",
     s3_p4_stdlib_span => "span" => "tools",
     s3_p4_stdlib_reader => "reader" => "tools",
     s3_p4_stdlib_fmt => "fmt" => "tools",
@@ -373,6 +372,8 @@ fn s3_p4_stdlib_inventory_has_differential_coverage() {
     expected.insert(PathBuf::from("stdlib/gneiss/macros.gneiss"));
     // The parser library exports let-parse; stdlib_parse owns self-hosted coverage.
     expected.insert(PathBuf::from("stdlib/gneiss/parse.gneiss"));
+    // HTTP uses do; stdlib_http and stdlib_capabilities exercise it self-hosted.
+    expected.insert(PathBuf::from("stdlib/gneiss/http.gneiss"));
     assert_eq!(
         actual, expected,
         "each library module needs differential coverage"

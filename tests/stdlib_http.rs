@@ -2,20 +2,21 @@
 mod temp;
 
 use gneiss::{
-    core::ir::DefId,
-    resolve,
-    types::infer,
-    vm::{compile, vm::Vm},
+    core::{ir::DefId, sexp::parse_core},
+    vm::{
+        bytecode::Program,
+        compile,
+        host_io::{HostError, HostIo},
+        vm::Vm,
+    },
 };
-use std::path::Path;
+use std::{cell::RefCell, process::Command, rc::Rc, sync::OnceLock};
 use temp::Temp;
 
-fn run(body: &str) {
-    let dir = Temp::new();
-    let source = format!(
-        r#"(module test)
+const HELPERS: &str = r#"(module test)
 (import gneiss.http as http)
 (import gneiss.str as str)
+(import gneiss.bytes as bytes)
 (decl unwrap : Result String a -> a)
 (define (unwrap result) (match result [(Ok x) x] [(Err message) (panic message)]))
 (decl check : String -> Bool -> Unit)
@@ -24,23 +25,73 @@ fn run(body: &str) {
 (define (failure expected result)
   (match result [(Ok _) (panic expected)] [(Err message) (check message (str= expected message))]))
 (decl read : String -> Result String http.Response)
-(define (read text) (http.read-response 1024 (mock-source (bytes-from-str text))))
-(decl main : [String] -> Int)
-(define (main args)
-  {body}
-  0)"#
-    );
-    let entry = dir.write("test.gneiss", &source);
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("stdlib");
-    let program = resolve::load_with_roots(&entry, &[root]).unwrap();
-    let core = infer::infer(&program).unwrap();
-    let mut vm = Vm::new(compile::compile(&core).unwrap());
-    assert_eq!(vm.run(&DefId("test.main".into()), &[]).unwrap(), 0);
+(define (read text) (http.read-response 1024 (mock-source (bytes.from-str text))))
+(decl request : Source -> http.RequestHead)
+(define (request source)
+  (match (unwrap (http.read-request-head 32768 16 source))
+    [None (panic "missing request")] [(Some h) h]))
+(decl response : String -> Source -> http.ResponseHead)
+(define (response method source) (unwrap (http.read-response-head method 1024 16 source)))
+(decl input : String -> Source)
+(define (input text) (mock-source (bytes.from-str text)))
+(decl reusable : http.ResponseHead -> Bool)
+(define (reusable head)
+  (http.can-reuse? (http.response-head-persistence head)
+    (unwrap (http.drain-body 0 (http.response-head-body head)))))
+"#;
+
+fn program() -> &'static Program {
+    static PROGRAM: OnceLock<Program> = OnceLock::new();
+    PROGRAM.get_or_init(|| {
+        let dir = Temp::new();
+        let mut source = HELPERS.to_owned();
+        for (name, body) in CASES {
+            source.push_str(&format!(
+                "(decl {name} : [String] -> Int)\n(define ({name} args)\n{body}\n0)\n"
+            ));
+        }
+        let entry = dir.write("test.gneiss", &source);
+        let output = Command::new(env!("CARGO_BIN_EXE_gneiss"))
+            .args([
+                "emit-core",
+                "--frontend",
+                "self-hosted",
+                "--sysroot",
+                env!("CARGO_MANIFEST_DIR"),
+                "--root",
+            ])
+            .arg(&dir.0)
+            .arg(entry)
+            .env_remove("GNEISS_HOME")
+            .env_remove("GNEISS_LIB")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let core = parse_core(0, &String::from_utf8(output.stdout).unwrap()).unwrap();
+        compile::compile(&core).unwrap()
+    })
 }
 
-#[test]
-fn get_validates_before_writing_and_borrows_sink() {
-    run(r##"
+fn run(name: &str, output: Rc<dyn HostIo>) {
+    let mut vm = Vm::new(program().clone());
+    vm.set_host_io(output);
+    assert_eq!(vm.run(&DefId(format!("test.{name}")), &[]).unwrap(), 0);
+}
+
+macro_rules! cases {
+    ($($name:ident => $body:literal),+ $(,)?) => {
+        const CASES: &[(&str, &str)] = &[("writes", WRITES), $((stringify!($name), $body)),+];
+        $(#[test]
+        fn $name() { run(stringify!($name), Rc::new(Output::default())); })+
+    };
+}
+
+cases! {
+    get_validates_before_writing_and_borrows_sink => r##"
     (let [sink (mock-sink ())
           bad-host (fn [s] (failure "invalid HTTP host" (http.write-get sink s "/")))
           bad-target (fn [s] (failure "invalid HTTP target" (http.write-get sink "host" s)))]
@@ -62,41 +113,35 @@ fn get_validates_before_writing_and_borrows_sink() {
       (bad-target "/λ")
       (bad-target "/%2g")
       (bad-target "/%")
-      (check "no partial request" (int= 0 (bytes-len (mock-contents sink))))
+      (check "no partial request" (int= 0 (bytes.len (mock-contents sink))))
       (unwrap (http.write-get sink "example.org:80" "/a%20b?q=x&n=1"))
-      (check "request" (bytes-eq (mock-contents sink)
-        (bytes-from-str "GET /a%20b?q=x&n=1 HTTP/1.0\r\nHost: example.org:80\r\nConnection: close\r\n\r\n")))
+      (check "request" (bytes.eq? (mock-contents sink)
+        (bytes.from-str "GET /a%20b?q=x&n=1 HTTP/1.0\r\nHost: example.org:80\r\nConnection: close\r\n\r\n")))
       (unwrap (http.write-get sink "[::1]:80" "/"))
       (unwrap (flow-close sink))
-      (failure "flow closed" (http.write-get sink "localhost" "/")))"##);
-}
+      (failure "flow closed" (http.write-get sink "localhost" "/")))"##,
 
-#[test]
-fn binary_body_across_chunks_and_total_wire_limit() {
-    run(r#"
-    (let [body (bytes-concat-many [(bytes-singleton 255) (bytes-singleton 0)
-                  (bytes-from-str "\r\n\r\n") (bytes-from-str (str.repeat 9000 "x"))])
-          head (bytes-from-str "HTTP/1.1 404 Missing\r\nX-Foo: a:b\r\ncOnTeNt-LeNgTh:\t09006 \t\r\n\r\n")
-          wire (bytes-concat head body)
-          size (bytes-len wire)
+    binary_body_across_chunks_and_total_wire_limit => r#"
+    (let [body (bytes.concat-all [(bytes.singleton 255) (bytes.singleton 0)
+                  (bytes.from-str "\r\n\r\n") (bytes.from-str (str.repeat 9000 "x"))])
+          head (bytes.from-str "HTTP/1.1 404 Missing\r\nX-Foo: a:b\r\ncOnTeNt-LeNgTh:\t09006 \t\r\n\r\n")
+          wire (bytes.concat head body)
+          size (bytes.len wire)
           source (mock-source wire)
           response (unwrap (http.read-response size source))]
       (check "status" (int= 404 (http.response-status response)))
-      (check "binary" (bytes-eq body (http.response-body response)))
-      (check "borrowed at EOF" (int= 0 (bytes-len (unwrap (flow-read source 1)))))
+      (check "binary" (bytes.eq? body (http.response-body response)))
+      (check "borrowed at EOF" (int= 0 (bytes.len (unwrap (flow-read source 1)))))
       (failure "input too large" (http.read-response (- size 1) (mock-source wire)))
       (failure "negative byte count" (http.read-response -1 source))
       (unwrap (flow-close-source source))
       (failure "flow closed" (http.read-response size source)))
-    (check "close delimited" (bytes-eq (bytes-from-str "abc")
+    (check "close delimited" (bytes.eq? (bytes.from-str "abc")
       (http.response-body (unwrap (read "HTTP/1.0 599 \r\n\r\nabc")))))
-    (check "no content" (int= 204 (http.response-status (unwrap (read "HTTP/1.1 204 OK\r\n\r\n")))))"#);
-}
+    (check "no content" (int= 204 (http.response-status (unwrap (read "HTTP/1.1 204 OK\r\n\r\n")))))"#,
 
-#[test]
-fn rejects_invalid_status_and_header_framing() {
-    run(r#"
-    (let [bad (fn [line] (failure "invalid HTTP status line" (read (str-concat line "\r\n\r\n"))))
+    rejects_invalid_status_and_header_framing => r#"
+    (let [bad (fn [line] (failure "invalid HTTP status line" (read (str.concat line "\r\n\r\n"))))
           header (fn [line] (failure "invalid HTTP header"
             (read (str.concat-all ["HTTP/1.0 200 OK\r\n" line "\r\n\r\n"]))))]
       (bad "")
@@ -116,12 +161,9 @@ fn rejects_invalid_status_and_header_framing() {
       (header "X(a): bad")
       (header " folded: 1")
       (header "A: x\nB: y")
-      (header "A: x\rB: y"))"#);
-}
+      (header "A: x\rB: y"))"#,
 
-#[test]
-fn rejects_ambiguous_or_inconsistent_body_lengths() {
-    run(r#"
+    rejects_ambiguous_or_inconsistent_body_lengths => r#"
     (let [bad (fn [value] (failure "invalid Content-Length"
             (read (str.concat-all ["HTTP/1.1 200 OK\r\nContent-Length: " value "\r\n\r\n"]))))]
       (bad "")
@@ -137,5 +179,222 @@ fn rejects_ambiguous_or_inconsistent_body_lengths() {
     (failure "Content-Length mismatch" (read "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nx"))
     (failure "Content-Length mismatch" (read "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\nx"))
     (failure "unexpected HTTP response body" (read "HTTP/1.1 204 Empty\r\n\r\nx"))
-    (failure "unexpected HTTP response body" (read "HTTP/1.0 304 Cached\r\nContent-Length: 1\r\n\r\nx"))"#);
+    (failure "unexpected HTTP response body" (read "HTTP/1.0 304 Cached\r\nContent-Length: 1\r\n\r\nx"))"#,
+
+    split_crlf_binary_fields_and_pipelined_frames => r#"
+    (let [start "POST /echo HTTP/1.1\r\nHost: localhost\r\nX-Pad: "
+          pad (str.repeat (- 16383 (bytes.len (bytes.from-str start))) "a")
+          wire (bytes.concat-all [
+            (bytes.from-str (str.concat-all [start pad "\r\nX-Raw: \t"]))
+            (bytes.singleton 255)
+            (bytes.from-str "\t \r\nContent-Length:\t3\r\n\r\nabcOPTIONS * HTTP/1.0\r\nConnection: other, KeEp-AlIve\r\n\r\nGET / HTTP/1.1\r\nHost: [::1]:80\r\nConnection: cLoSe\r\nConnection: keep-alive\r\n\r\n")])
+          source (mock-source wire)
+          first (request source)
+          fields (http.request-head-headers first)
+          body (http.request-head-body first)
+          (Pair data done) (unwrap (http.read-body 3 body))]
+      (check "POST" (str= "POST" (http.request-head-method first)))
+      (check "target" (str= "/echo" (http.request-head-target first)))
+      (check "raw" (match (http.find-header "x-RAW" fields)
+        [(Some b) (bytes.eq? b (bytes.singleton 255))] [_ false]))
+      (check "binary" (match (http.find-header-str "X-Raw" fields) [None true] [_ false]))
+      (check "text" (match (http.find-header-str "HOST" fields) [(Some "localhost") true] [_ false]))
+      (check "payload" (bytes.eq? data (bytes.from-str "abc")))
+      (check "fixed" (http.can-reuse? (http.request-head-persistence first) done))
+      (failure "HTTP body already consumed" (http.drain-body 3 body))
+      (let [second (request source)
+            drained (unwrap (http.drain-body 0 (http.request-head-body second)))
+            third (request source)
+            empty (unwrap (http.drain-body 0 (http.request-head-body third)))]
+        (check "star" (str= "*" (http.request-head-target second)))
+        (check "version" (match (http.request-head-version second) [http.Http10 true] [_ false]))
+        (check "explicit keep-alive" (http.can-reuse? (http.request-head-persistence second) drained))
+        (check "empty" (http.body-reusable? empty))
+        (check "close wins" (not (http.can-reuse? (http.request-head-persistence third) empty)))
+        (check "clean EOF" (match (unwrap (http.read-request-head 42 1 source)) [None true] [_ false]))))"#,
+
+    interim_budget_head_and_bodyless_statuses => r#"
+    (let [early "HTTP/1.1 103 Early\r\nLink: /a\r\n\r\n"
+          final "HTTP/1.1 200 OK\r\nContent-Length: 42\r\n\r\n"
+          prefix (str.concat (str.repeat 8 early) final)
+          size (bytes.len (bytes.from-str prefix))
+          source (input (str.concat prefix "HTTP/1.1 204 \r\n\r\nHTTP/1.1 304 \r\nContent-Length: 8\r\n\r\nHTTP/1.0 200 \r\nContent-Length: 0\r\n\r\n"))
+          head (unwrap (http.read-response-head "HEAD" size 1 source))]
+      (check "final" (int= 200 (http.response-head-status head)))
+      (check "HEAD" (reusable head))
+      (check "204" (reusable (response "GET" source)))
+      (check "304" (reusable (response "GET" source)))
+      (check "1.0 default" (not (reusable (response "GET" source))))
+      (failure "input too large" (http.read-response-head "HEAD" (- size 1) 1 (input prefix)))
+      (failure "too many interim responses"
+        (http.read-response-head "HEAD" 1024 1 (input (str.concat early prefix)))))"#,
+
+    completion_requires_full_consumption => r#"
+    (let [fixed (fn [data] (http.response-head-body (response "GET"
+            (input (str.concat "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n" data)))))
+          partial (fixed "abc")
+          large (input (str.concat "HTTP/1.1 200 OK\r\nContent-Length: 9000\r\n\r\n" (str.repeat 9000 "x")))
+          rejected (http.response-head-body (response "GET" large))
+          sink (mock-sink ())
+          done (unwrap (http.copy-body sink (fixed "abcd")))
+          eof (response "GET" (input "HTTP/1.1 200 OK\r\nConnection: keep-alive\r\n\r\nhello"))
+          (Pair data end) (unwrap (http.read-body 5 (http.response-head-body eof)))]
+      (check "copy" (and (http.body-reusable? done) (bytes.eq? (bytes.from-str "abcd") (mock-contents sink))))
+      (check "until EOF" (bytes.eq? data (bytes.from-str "hello")))
+      (check "force close" (match (http.response-head-persistence eof) [http.Close true] [_ false]))
+      (check "no reuse" (not (http.can-reuse? http.KeepAlive end)))
+      (failure "unexpected EOF" (http.read-body 4 partial))
+      (failure "HTTP body already consumed" (http.drain-body 4 partial))
+      (failure "stop" (http.fold-body (fn [_ _] (Err "stop")) () rejected))
+      (failure "HTTP body already consumed" (http.read-body 4 rejected))
+      (check "callback stops before next chunk" (not (bytes.is-empty? (unwrap (flow-read large 1)))))
+      (failure "input too large" (http.read-body 3 (fixed "abcd")))
+      (failure "input too large" (http.drain-body 3 (fixed "abcd")))
+      (failure "negative byte count" (http.read-body -1 (fixed "abcd")))
+      (failure "input too large" (http.drain-body 2
+        (http.response-head-body (response "GET" (input "HTTP/1.0 200 \r\n\r\nabc")))))
+      (unwrap (flow-close sink))
+      (failure "flow closed" (http.copy-body sink (fixed "abcd"))))"#,
+
+    valid_authorities_and_largest_length => r#"
+    (let [sink (mock-sink ())]
+      (unwrap (http.write-request sink "OPTIONS" "[::ffff:192.0.2.1]:65535" "*" [] http.KeepAlive bytes.empty))
+      (unwrap (http.write-request sink "GET" "[1:2:3:4:5:6:7:8]" "/" [] http.Close bytes.empty))
+      (let [source (mock-source (mock-contents sink))
+            first (request source)
+            done (unwrap (http.drain-body 0 (http.request-head-body first)))]
+        (check "mapped IPv6" (http.can-reuse? (http.request-head-persistence first) done))
+        (check "full IPv6" (str= "GET" (http.request-head-method (request source))))))
+    (let [head (response "GET" (input "HTTP/1.1 200 OK\r\nContent-Length: 09223372036854775807\r\n\r\n"))]
+      (failure "input too large" (http.read-body 42 (http.response-head-body head))))"#,
+
+    rejects_smuggling_and_bad_start_lines => r#"
+    (let [bad (fn [reason wire] (failure reason (http.read-request-head 512 8 (input wire))))
+          field (fn [reason line] (bad reason (str.concat-all ["GET / HTTP/1.1\r\nHost: h\r\n" line "\r\n\r\n"])))
+          invalid (field "invalid HTTP header")
+          reply (fn [reason wire] (failure reason (http.read-response-head "GET" 512 8 (input wire))))]
+      (bad "missing Host" "GET / HTTP/1.1\r\n\r\n")
+      (bad "invalid HTTP host" "GET / HTTP/1.1\r\nHost: a b\r\n\r\n")
+      (bad "invalid HTTP host" "GET / HTTP/1.1\r\nHost: [1:2]\r\n\r\n")
+      (bad "invalid HTTP host" "GET / HTTP/1.1\r\nHost: [::1::2]\r\n\r\n")
+      (bad "invalid HTTP host" "GET / HTTP/1.1\r\nHost: [::ffff:1.2.3.256]\r\n\r\n")
+      (bad "invalid HTTP host" "GET / HTTP/1.1\r\nHost: example:65536\r\n\r\n")
+      (bad "unsupported CONNECT" "CONNECT host:80 HTTP/1.1\r\n\r\n")
+      (bad "invalid HTTP method" "G(ET / HTTP/1.0\r\n\r\n")
+      (bad "invalid HTTP target" "GET * HTTP/1.0\r\n\r\n")
+      (bad "invalid HTTP target" "GET http://example/ HTTP/1.0\r\n\r\n")
+      (bad "invalid HTTP version" "GET / HTTP/2.0\r\n\r\n")
+      (bad "unexpected EOF" "GET / HTTP/1.1\r")
+      (bad "unexpected EOF" "GET / HTTP/1.1\r\nHost: h\r\n")
+      (bad "unexpected EOF" "GET / HTTP/1.1\nHost: h\n\n")
+      (field "duplicate Host" "hOsT: h")
+      (field "unsupported Expect" "Expect: 100-continue")
+      (field "unsupported Transfer-Encoding" "Transfer-Encoding: chunked")
+      (field "unsupported Transfer-Encoding" "Content-Length: 0\r\nTransfer-Encoding: identity")
+      (field "duplicate Content-Length" "Content-Length: 0\r\nContent-Length: 0")
+      (field "invalid Content-Length" "Content-Length: 9223372036854775808")
+      (field "invalid Content-Length" "Content-Length: 0, 0")
+      (field "invalid Content-Length" "Content-Length: 1 ")
+      (field "invalid Connection" "Connection: keep alive")
+      (invalid "X : hi")
+      (invalid "X: a\nY: b")
+      (invalid "X: a\rY: b")
+      (invalid "X: a\r\n folded")
+      (invalid "X: \0")
+      (invalid "X@: a")
+      (reply "unsupported HTTP upgrade" "HTTP/1.1 101 Switching\r\n\r\n")
+      (reply "unsupported Transfer-Encoding" "HTTP/1.1 200 \r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n")
+      (reply "unexpected EOF" "")
+      (failure "unsupported CONNECT" (http.read-response-head "CONNECT" 256 1 (input "")))
+      (failure "too many HTTP headers" (http.read-request-head 256 0 (input "GET / HTTP/1.1\r\nHost: x\r\n\r\n")))
+      (failure "input too large" (http.read-request-head 16 1 (input "GET / HTTP/1.0\r\n\r\n"))))"#,
+
+    writers_validate_before_first_byte => r#"
+    (let [sink (mock-sink ())
+          bad (fn [field]
+            (failure "invalid outgoing HTTP header" (http.write-request sink "GET" "h" "/" [field] http.Close bytes.empty))
+            (failure "invalid outgoing HTTP header" (http.write-response sink http.Http11 200 [field] http.Close bytes.empty))
+            (failure "invalid outgoing HTTP header" (http.write-head-response sink http.Http11 200 [field] http.Close None)))]
+      (bad (http.header "Host" "h"))
+      (bad (http.header "content-LENGTH" "0"))
+      (bad (http.header "Transfer-Encoding" "chunked"))
+      (bad (http.header "Connection" "close"))
+      (bad (http.header "Bad " "name"))
+      (bad (http.Header "X" (bytes.from-str "a\r\nY: b")))
+      (failure "invalid HTTP host" (http.write-request sink "GET" "a\n" "/" [] http.Close bytes.empty))
+      (failure "invalid HTTP host" (http.write-request sink "GET" "[1:2]" "/" [] http.Close bytes.empty))
+      (failure "invalid HTTP target" (http.write-request sink "GET" "h" "*" [] http.Close bytes.empty))
+      (failure "unsupported CONNECT" (http.write-request sink "CONNECT" "h" "/" [] http.Close bytes.empty))
+      (failure "invalid HTTP status" (http.write-response sink http.Http11 101 [] http.Close bytes.empty))
+      (failure "invalid Content-Length" (http.write-head-response sink http.Http11 200 [] http.Close (Some -1)))
+      (failure "unexpected HTTP response body" (http.write-response sink http.Http11 204 [] http.Close (bytes.singleton 1)))
+      (failure "unexpected HTTP response body" (http.write-response sink http.Http11 304 [] http.Close (bytes.singleton 1)))
+      (check "no partial writes" (bytes.is-empty? (mock-contents sink))))"#,
+}
+
+const WRITES: &str = r#"
+  (with-env (fn [env]
+    (let [sink (env-stdout env)
+          body (bytes.from-str (str.repeat 65536 "x"))]
+      (unwrap (http.write-request sink "POST" "h" "/" [(http.header-bytes "X" (bytes.singleton 255))] http.KeepAlive body))
+      (unwrap (http.write-response sink http.Http11 200 [] http.Close body))
+      (unwrap (http.write-head-response sink http.Http10 200 [] http.Close (Some 4)))
+      (unwrap (http.write-response sink http.Http11 200 [] http.Close (bytes.concat body (bytes.singleton 0)))))))"#;
+
+// Mock sinks expose only concatenated contents. Observe individual flow-write
+// calls at the stdout capability instead.
+#[derive(Default)]
+struct Output(RefCell<Vec<Vec<u8>>>);
+
+impl HostIo for Output {
+    fn write_stdout_bytes(&self, bytes: &[u8]) -> Result<(), String> {
+        self.0.borrow_mut().push(bytes.to_vec());
+        Ok(())
+    }
+    fn read_file(&self, _: &str) -> Result<String, HostError> {
+        unreachable!()
+    }
+    fn write_file(&self, _: &str, _: &str) -> Result<(), HostError> {
+        unreachable!()
+    }
+    fn read_bytes(&self, _: &str) -> Result<Vec<u8>, HostError> {
+        unreachable!()
+    }
+    fn write_bytes(&self, _: &str, _: &[u8]) -> Result<(), HostError> {
+        unreachable!()
+    }
+    fn is_file(&self, _: &str) -> Result<bool, HostError> {
+        unreachable!()
+    }
+    fn write_stdout(&self, _: &str) -> Result<(), String> {
+        unreachable!()
+    }
+    fn write_stderr(&self, _: &str) -> Result<(), String> {
+        unreachable!()
+    }
+    fn read_line(&self) -> Result<Option<String>, String> {
+        unreachable!()
+    }
+}
+
+#[test]
+fn coalesces_through_64k_and_borrows_larger_payloads() {
+    let output = Rc::new(Output::default());
+    run("writes", output.clone());
+    let writes = output.0.borrow();
+    assert_eq!(writes.len(), 5);
+    let payload = vec![b'x'; 65536];
+    let request = b"POST / HTTP/1.1\r\nHost: h\r\nX: \xff\r\nContent-Length: 65536\r\nConnection: keep-alive\r\n\r\n";
+    let reply = b"HTTP/1.1 200 \r\nContent-Length: 65536\r\nConnection: close\r\n\r\n";
+    assert!(writes[0].strip_prefix(request) == Some(payload.as_slice()));
+    assert!(writes[1].strip_prefix(reply) == Some(payload.as_slice()));
+    assert_eq!(
+        writes[2],
+        b"HTTP/1.0 200 \r\nContent-Length: 4\r\nConnection: close\r\n\r\n"
+    );
+    assert_eq!(
+        writes[3],
+        b"HTTP/1.1 200 \r\nContent-Length: 65537\r\nConnection: close\r\n\r\n"
+    );
+    assert!(writes[4].strip_suffix(&[0]) == Some(payload.as_slice()));
 }

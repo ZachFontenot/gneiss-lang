@@ -699,7 +699,6 @@ mod library_entries {
         flow => "stdlib/gneiss/flow.gneiss",
         fs => "stdlib/gneiss/fs.gneiss",
         net => "stdlib/gneiss/net.gneiss",
-        http => "stdlib/gneiss/http.gneiss",
         vec => "stdlib/gneiss/vec.gneiss",
         int_map => "stdlib/gneiss/int-map.gneiss",
         str_map => "stdlib/gneiss/str-map.gneiss",

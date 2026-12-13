@@ -237,8 +237,7 @@ fn s2_p5_reader_matches_rust_including_every_node_span() {
             fs::read_to_string(root().join(format!("tests/fixtures/positive/p{i}.gneiss"))).unwrap()
         })
         .collect();
-    // Macro exports deliberately use post-Stage-0 syntax; their self-hosted
-    // behavior is covered by box1_macros_unit and stdlib_parse. Formatting
+    // Macro exports and HTTP do-blocks use post-Stage-0 syntax. Formatting
     // still includes every source in s2_p6_all_modules_are_self_formatted.
     inputs.extend(
         modules()
@@ -246,6 +245,7 @@ fn s2_p5_reader_matches_rust_including_every_node_span() {
             .filter(|p| {
                 !p.ends_with("stdlib/gneiss/macros.gneiss")
                     && !p.ends_with("stdlib/gneiss/parse.gneiss")
+                    && !p.ends_with("stdlib/gneiss/http.gneiss")
             })
             .map(|p| fs::read_to_string(p).unwrap()),
     );

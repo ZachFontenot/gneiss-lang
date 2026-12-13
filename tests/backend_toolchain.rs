@@ -94,6 +94,7 @@ fn formatter_three_way_real_sources() {
     };
     for path in [
         "stdlib/gneiss/parse.gneiss",
+        "stdlib/gneiss/http.gneiss",
         "stdlib/gneiss/map.gneiss",
         "compiler/gneiss/compiler/ast.gneiss",
         "compiler/gneiss/compiler/derive.gneiss",
