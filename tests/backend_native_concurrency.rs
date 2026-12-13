@@ -385,7 +385,7 @@ fn p12_shared_graph_fanout() {
 }
 
 #[test]
-fn n1_to_n10_exact_origins() {
+fn n1_to_n11_exact_origins() {
     for (call, reason, setup) in [
         ("(fiber-fork s f)", "switch is closed", "closed"),
         ("(fiber-fork-daemon s f)", "switch is closed", "closed"),
@@ -397,6 +397,11 @@ fn n1_to_n10_exact_origins() {
         ("(clock-sleep-ms clk -1)", "negative sleep duration", "cap"),
         ("(mock-clock -1)", "negative clock start", "cap"),
         ("(mock-contents out)", "expected mock sink", "cap"),
+        (
+            "(clock-sleep-ms (mock-clock 9223372036854775807) 1)",
+            "Int overflow",
+            "cap",
+        ),
     ] {
         let body=match setup {
             "hook"=>format!("(let [_ (with-switch (fn [s] (switch-on-release s (fn [_] (let [_ {call}] ())))))] 0)"),

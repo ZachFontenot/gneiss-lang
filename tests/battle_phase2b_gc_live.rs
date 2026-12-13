@@ -223,7 +223,7 @@ fn deadline_overflow_reports_call_span() {
         "(module app) (define (main _) (let [clk (mock-clock 9223372036854775800) _ {call}] 0))"
     );
     let trap = vm(&source).run(&DefId("app.main".into()), &[]).unwrap_err();
-    assert!(trap.message.contains("integer overflow"), "{trap}");
+    assert_eq!(trap.message, "Int overflow");
     let start = source.find(call).unwrap();
     assert_eq!(trap.span, Span::new(0, start, start + call.len()));
 }

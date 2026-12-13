@@ -256,6 +256,26 @@ fn byte_search_and_conversions() {
     assert_eq!(o.stdout, b"7\n6\n8\nnone\n42\nnone\nnone\n");
 }
 #[test]
+fn imported_and_direct_main_read_existing_file() {
+    let module = Module::new(&main_source(
+        r#"(let [p (vec-get 0 args)]
+          (if (io-is-file? p)
+            (match (io-read-file p) [(Ok text) (io-print text) 0] [(Err _) 1])
+            2))"#,
+    ));
+    let path = module.dir.write("input", "héllo\n");
+    let direct = success(module.compare(&[path.to_str().unwrap()], None));
+    assert_eq!(direct.stdout, "héllo\n".as_bytes());
+    let probe = module.dir.write(
+        "probe.mjs",
+        r#"import { main } from "./app.mjs";
+        process.exitCode = Number(main([process.argv[2]]));"#,
+    );
+    let imported = success(bun().arg(probe).arg(path).output().unwrap());
+    assert_eq!(imported.stdout, direct.stdout);
+    assert_eq!(imported.stderr, direct.stderr);
+}
+#[test]
 fn file_error_results() {
     let module = Module::new(&main_source(
         r#"(let [p (vec-get 0 args)]

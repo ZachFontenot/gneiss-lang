@@ -283,10 +283,9 @@ impl Emitter<'_> {
 }
 
 const RUNNER: &str = r#"
-if (typeof process !== "undefined" && process.versions?.node &&
+if ($fs &&
     (import.meta.main ?? (process.argv[1] &&
       (await import("node:url")).pathToFileURL(process.argv[1]).href === import.meta.url))) {
-  $fs = await import("node:fs");
   try {
     const args = process.argv.slice(2);
     if (args[0] === "--") args.shift();
@@ -486,7 +485,8 @@ const $remove = (s,k,t) => $update(t,k);
 const $length = (s,t) => BigInt($size(t));
 const $empty = () => null;
 
-let $fs;
+const $fs = typeof process !== "undefined" && process.versions?.node
+  ? await import("node:fs") : undefined;
 function $ioError(e) {
   const errors = {
     ENOENT: "No such file or directory", EISDIR: "Is a directory",

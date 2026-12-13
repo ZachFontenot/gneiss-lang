@@ -23,7 +23,7 @@ impl std::fmt::Display for ClockError {
         f.write_str(match self {
             Self::NegativeStart => "negative clock start",
             Self::NegativeDelay => "negative sleep duration",
-            Self::Overflow => "integer overflow",
+            Self::Overflow => "Int overflow",
             Self::InvalidClock => "invalid clock handle",
         })
     }
