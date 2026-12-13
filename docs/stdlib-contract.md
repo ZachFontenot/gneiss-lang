@@ -41,7 +41,7 @@ Layer 2 (depends on Layer 0–1):
 
 Layer 3:
   gneiss.parse     (char, list, str, vec; exports a self-hosted macro)
-  gneiss.http      (flow, bytes, str, int)
+  gneiss.http      (flow, bytes, str, int, vec, clock, net)
 ```
 
 ---
@@ -106,10 +106,19 @@ and `sink : Sink` fields and a listening socket as `Listener`. Export
 `listen : Net -> String -> Result String Listener`,
 `local-addr : Listener -> Result String String`,
 `accept : Int -> Listener -> Result String Connection`,
-`close-listener : Listener -> Result String Unit`, and
-`close : Connection -> Result String Unit`. Close both directions even if
-the first fails. The listener token itself cannot initiate connections or
-create more listeners. Connection setup timeouts do not bound subsequent I/O.
+`close-listener : Listener -> Result String Unit`,
+`close : Connection -> Result String Unit`,
+`with-connection : Net -> Int -> String -> (Connection -> Result String a) -> Result String a`,
+and `with-listener : Net -> String -> (Listener -> Result String a) -> Result String a`.
+Close both directions even if the first fails. The listener token itself cannot
+initiate connections or create more listeners. Connection setup timeouts do not
+bound subsequent I/O. `with-connection` and `with-listener` run their callback
+inside a `with-switch` with a `switch-on-release` close hook: connect/listen
+errors return directly; on normal `Ok v`, an explicit idempotent close runs
+before returning (surfacing any close error); on `Err e`, close runs best-effort
+and `Err e` is preserved; on callback trap or outer fiber cancellation, the
+release hook closes the resource before propagating trap (`panic`) or
+cancellation (`fiber-yield ()`).
 
 ### HTTP over borrowed streams (`gneiss.http`)
 
@@ -157,10 +166,12 @@ length mismatch, and non-empty `204`/`304` bodies.
     takes `max-head-bytes`, `max-headers`, and `source`; returns `Ok None` on
     clean EOF before the request line. Parses `METHOD SP target SP HTTP/1.(0|1) CRLF`
     (origin-form targets, `*` only for `OPTIONS`; rejects `CONNECT`), requires
-    exactly one valid `Host` for HTTP/1.1, rejects `Transfer-Encoding` (deferred
-    to chunked slice), `TE+CL`, duplicate/invalid/overflow `Content-Length`,
-    whitespace before `:`, obs-fold, bare CR/LF, and unsupported `Expect`.
-    Requests without `Content-Length` have `BodyEmpty`.
+    exactly one valid `Host` for HTTP/1.1, rejects `TE+CL`, duplicate/invalid/overflow
+    `Content-Length`, whitespace before `:`, obs-fold, bare CR/LF, and unsupported
+    `Expect`. Accepts HTTP/1.1 `Transfer-Encoding: chunked` (case-insensitive,
+    single `chunked` coding only; rejects `Transfer-Encoding` on HTTP/1.0 and
+    unknown/duplicate/nonfinal codings). Requests without `Content-Length` or
+    `Transfer-Encoding` have `BodyEmpty`.
     Both the request reader and writer accept `Host` authorities consisting of
     a nonempty ASCII unreserved name (`[A-Za-z0-9._~-]+`), IPv4 address, or
     bracketed IPv6 literal, optionally followed by `:port` (decimal 0–65535).
@@ -168,11 +179,12 @@ length mismatch, and non-empty `204`/`304` bodies.
     takes originating `method`, `max-head-bytes`, `max-headers`, and `source`.
     Rejects `CONNECT` and `101` upgrades, skips bounded interim `1xx` responses
     (counted against `max-head-bytes`), frames `HEAD`/`204`/`304` as `BodyEmpty`,
-    fixed `Content-Length` as `BodyFixed`, and unframed responses as
-    close-delimited `BodyUntilEof` with forced `Close` persistence.
+    HTTP/1.1 `Transfer-Encoding: chunked` as streaming chunked `Body`, fixed
+    `Content-Length` as `BodyFixed`, and unframed responses as close-delimited
+    `BodyUntilEof` with forced `Close` persistence.
     Interim `Connection: close` forces `Close` on the final head. `Content-Length`
-    is forbidden even if zero on `1xx` and `204`, but permitted as metadata on
-    `304` and otherwise eligible `HEAD` responses.
+    and `Transfer-Encoding` are forbidden on `1xx` and `204` (`Content-Length`
+    remains permitted as metadata on `304` and otherwise eligible `HEAD` responses).
 - **Outgoing writers (HTTP owns framing headers, coalesced writes):**
   - `write-request : Sink -> String -> String -> String -> [Header] -> Persistence -> Bytes -> Result String Unit`
     takes `sink`, `method`, `host`, `target`, `headers`, `persistence`, `body`.
@@ -184,6 +196,53 @@ length mismatch, and non-empty `204`/`304` bodies.
     emit exact framing (`write-response` omits length for `204`/`304` and emits
     `Content-Length: 0` for `205`) and `Connection` headers,
     and coalesce head + small bodies (`<= 65536` bytes) into a single `flow-write`.
+
+#### Chunked streaming & scoped HTTP/1.1 server (`HTTP-6`..`HTTP-8`)
+- **Incoming chunked decoding (RFC 9112 §7.1):**
+  - Integrated into opaque `Body` (single-use latch; returns reusable `BodyDone`
+    only after consuming `0\r\n`, bounded validated trailers, and final `\r\n`).
+  - Streams each chunk in bounded slices (`<= 8192` bytes) without buffering whole
+    chunks in RAM; validates strict ASCII hex size (no sign/overflow), optional
+    valid chunk-extension octets (no bare CR/LF/CTL), exact chunk `\r\n` terminator,
+    bounded chunk-size line (`<= 1024` bytes), bounded trailers (`<= 8192` bytes
+    and `<= 32` trailer fields, independent of decoded body size), and rejects
+    forbidden framing/routing/auth trailers (`transfer-encoding`, `content-length`,
+    `host`, `connection`, `upgrade`, `te`, `expect`, `trailer`, `authorization`,
+    `proxy-authorization`, `cookie`, `set-cookie`, `content-encoding`,
+    `content-type`, `content-range`, `cache-control`, `max-forwards`).
+  - Legacy `read-response` continues rejecting `Transfer-Encoding` (`HTTP-2`).
+- **Outgoing chunked streaming:**
+  - `OutgoingBody`: `OutEmpty` | `(OutBytes Bytes)` | `(OutChunked ((Bytes -> Result String Unit) -> Result String Unit))`
+  - `write-request-stream : Sink -> String -> String -> String -> [Header] -> Persistence -> OutgoingBody -> Result String Unit`
+  - `write-response-stream : Sink -> Version -> Int -> [Header] -> Persistence -> OutgoingBody -> Result String Unit`
+  - `OutChunked` requires `Http11` (rejects `Http10` with `"chunked encoding requires HTTP/1.1"`),
+    is forbidden on `TRACE` and `204`/`205`/`304`, emits `Transfer-Encoding: chunked`
+    (never `Content-Length`), ignores empty emitted chunks (never emitting a
+    premature `0\r\n\r\n`), guards the emitter callback against concurrent or
+    post-return calls (`Err "chunk emitter closed"`), and writes the final
+    `0\r\n\r\n` terminator **only** when the producer returns `Ok ()`.
+- **Scoped server & connection loop:**
+  - `OutgoingResponse`: record `[status : Int] [headers : [Header]] [body : OutgoingBody] [persistence : Persistence]`
+  - `HandlerResult`: record `[response : OutgoingResponse] [body-done : Option BodyDone]`
+  - `ServerConfig`: record `[max-head-bytes : Int] [max-headers : Int] [max-connections : Int] [idle-timeout-ms : Int] [request-timeout-ms : Int] [drain-timeout-ms : Int] [accept-poll-ms : Int]` plus `default-server-config : ServerConfig` and `body-empty? : Body -> Bool`.
+  - `serve-connection : Clock -> Chan Unit -> ServerConfig -> (RequestHead -> Result String HandlerResult) -> net.Connection -> Result String Unit`
+    runs a keep-alive loop over one connection until `Close`, clean EOF, `stop`
+    signaled (`chan-try-recv stop` returns `Some _`), idle/request timeout,
+    invalid head, or handler/write error. Automatically responds bodylessly to
+    `HEAD` requests. Only reuses the connection when the request was `KeepAlive`,
+    the response was `KeepAlive`, `stop` is not signaled, AND either the request
+    had an empty body or the handler returned `Some done` with `body-reusable? done`.
+    When a nonempty request body was not completed, forces `Connection: close`
+    on the outgoing response and closes the connection.
+  - `serve : Clock -> net.Listener -> Chan Unit -> ServerConfig -> (RequestHead -> Result String HandlerResult) -> Result String Unit`
+    borrows `listener` (caller owns closing it), validates positive config limits,
+    enforces `max-connections` via a bounded semaphore channel (selectable against
+    `stop`), runs each connection inside its **own inner `with-switch`** (trap
+    isolation: one trapping handler closes that connection without terminating
+    sibling connections or the server), treats `net.accept` `"timed out"` as a
+    shutdown-poll retry, and on `stop` (value sent or channel closed) stops
+    accepting, waits up to `drain-timeout-ms` for in-flight connections to finish,
+    then cancels and joins any remaining survivors before returning `Ok ()`.
 
 Acceptance:
 - `HTTP-1`: mock exact legacy `write-get` request and injection rejection.
@@ -198,8 +257,19 @@ Acceptance:
   and `Connection: close` / HTTP/1.0 close transitions).
 - `HTTP-5`: loopback TCP keep-alive client/server exchanges verified on both VM
   and Native (`live_allocs = 0`).
-Chunked transfer encoding, trailers, scoped `serve`, TLS, and redirects remain
-in subsequent slices.
+- `HTTP-6`: chunked request/response decoding & `OutChunked` streaming (multi-chunk,
+  split chunk headers/terminators, chunk extensions, valid & forbidden trailers,
+  chunk-line/trailer bounds independent of body size, empty emitted chunk skip,
+  producer error leaving stream unterminated, post-return emitter rejection,
+  `Http10`/`204`/`205`/`304`/`TRACE` chunked rejections, keep-alive after chunked).
+- `HTTP-7`: `net.with-connection` / `net.with-listener` cleanup on `Ok`, `Err`,
+  close-error surfacing, trap, and cancellation.
+- `HTTP-8`: `http.serve` loopback tests on VM and Native (`live_allocs = 0`):
+  keep-alive + chunked streaming, auto-`HEAD`, unconsumed request body forcing
+  `Connection: close`, per-connection trap isolation (sibling survives!), idle
+  and request timeouts, `max-connections` backpressure, and graceful shutdown
+  drain + survivor cancellation.
+TLS and redirects remain in subsequent slices.
 
 ## 2. Core Foundations (`stdlib-core` slice)
 
