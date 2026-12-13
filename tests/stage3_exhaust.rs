@@ -1,5 +1,9 @@
 //! Differential matrix tests: surface clauses are independently encoded as the
 //! public Gneiss exhaust API, then compared with Rust inference's decision tree.
+#[path = "support/temp.rs"]
+mod temp;
+use temp::Temp;
+
 use gneiss::{
     core::{ir::*, sexp, verify},
     resolve,
@@ -13,16 +17,7 @@ use gneiss::{
         vm::Vm,
     },
 };
-use std::{
-    collections::BTreeMap,
-    fs,
-    path::PathBuf,
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        OnceLock,
-    },
-    time::Instant,
-};
+use std::{collections::BTreeMap, path::PathBuf, sync::OnceLock, time::Instant};
 
 struct Timing(&'static str, Instant);
 impl Drop for Timing {
@@ -30,33 +25,10 @@ impl Drop for Timing {
         eprintln!("{} total: {:?}", self.0, self.1.elapsed());
     }
 }
-struct Temp(PathBuf);
-impl Temp {
-    fn new() -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "gneiss-exhaust-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&path).unwrap();
-        Self(path)
-    }
-    fn write(&self, source: &str) -> PathBuf {
-        let path = self.0.join("test.gneiss");
-        fs::write(&path, source).unwrap();
-        path
-    }
-}
-impl Drop for Temp {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 fn inferred(source: &str) -> Result<CoreProgram, gneiss::diag::Diagnostic> {
     let temp = Temp::new();
     let resolved = resolve::load_with_roots(
-        &temp.write(source),
+        &temp.write("test.gneiss", source),
         &["compiler", "tools", "stdlib"]
             .map(|tier| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(tier)),
     )

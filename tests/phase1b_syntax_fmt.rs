@@ -1,5 +1,9 @@
 //! Phase 1b Slice 1A: `:derive`/`(derive ...)`/`do`/`:with` surface syntax and
 //! canonical formatting through the real self-hosted parser and formatter.
+#[path = "support/temp.rs"]
+mod temp;
+use temp::Temp;
+
 use gneiss::{
     core::{ir::CtorId, verify},
     resolve,
@@ -11,39 +15,7 @@ use gneiss::{
         vm::Vm,
     },
 };
-use std::{
-    collections::BTreeMap,
-    fs,
-    path::PathBuf,
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        OnceLock,
-    },
-};
-
-struct Temp(PathBuf);
-impl Temp {
-    fn new() -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "gneiss-phase1b-syntax-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&path).unwrap();
-        Self(path)
-    }
-    fn write(&self, name: &str, source: &str) -> PathBuf {
-        let path = self.0.join(name);
-        fs::write(&path, source).unwrap();
-        path
-    }
-}
-impl Drop for Temp {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+use std::{collections::BTreeMap, fs, path::PathBuf, sync::OnceLock};
 
 #[derive(Debug, PartialEq, Clone)]
 enum Node {

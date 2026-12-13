@@ -1,4 +1,8 @@
 //! Observable byte operations are exercised through Stage 0 source and verified Core.
+#[path = "support/temp.rs"]
+mod temp;
+use temp::Temp;
+
 use gneiss::{
     core::ir::DefId,
     resolve,
@@ -7,41 +11,17 @@ use gneiss::{
 };
 use std::{
     fmt::Write as _,
-    fs,
     path::{Path, PathBuf},
     rc::Rc,
-    sync::atomic::{AtomicUsize, Ordering},
 };
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new() -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "gneiss-mirrors-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir(&path).unwrap();
-        Self(path)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 fn stdlib_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("stdlib")
 }
 
 fn resolve_entry(source: &str) -> resolve::Program {
-    let dir = TempDir::new();
-    let entry = dir.0.join("test.gneiss");
-    fs::write(&entry, source).unwrap();
+    let dir = Temp::new();
+    let entry = dir.write("test.gneiss", source);
     resolve::load_with_roots(&entry, &[stdlib_root()]).unwrap()
 }
 
