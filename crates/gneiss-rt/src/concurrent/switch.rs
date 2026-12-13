@@ -46,16 +46,17 @@ impl State {
                 start: Some(start),
                 worker,
                 reply: Ok(unit()),
-                cancelled: false,
+                cancelled: Arc::new(AtomicBool::new(false)),
                 wait: None,
                 joiners: VecDeque::new(),
                 remaining: SLICE,
             },
         );
+        self.update_solo();
         if body {
-            self.ready[worker].push_front((key, false));
+            self.push_ready_front(worker, key);
         } else {
-            self.ready[worker].push_back((key, stealable));
+            self.push_ready_back(worker, key, stealable);
         }
     }
     pub(super) fn switch(
@@ -142,10 +143,10 @@ impl State {
             let Some(t) = self.tasks.get_mut(&key) else {
                 continue;
             };
-            if t.cancelled {
+            if t.cancelled.load(Relaxed) {
                 continue;
             }
-            t.cancelled = true;
+            t.cancelled.store(true, Relaxed);
             match t.wait.take() {
                 None => continue,
                 Some(Wait::Scope(scope)) => {
@@ -155,7 +156,7 @@ impl State {
                 }
                 Some(Wait::Await(target)) => self.task(target).joiners.retain(|&k| k != key),
                 Some(Wait::Channel(cases)) => self.unlink(key, &cases),
-                Some(Wait::Timer(ticket)) => self.caps.cancel_timer(ticket),
+                Some(Wait::Timer(ticket)) => self.cancel_timer(ticket),
                 Some(Wait::Io) => self.caps.cancel_io(key),
             }
             self.wake(key, Err("execution cancelled"));
@@ -163,11 +164,13 @@ impl State {
     }
     pub(super) fn finish(&mut self, key: Id, mut outcome: Outcome) {
         let task = self.tasks.remove(&key).unwrap();
-        if task.cancelled {
+        self.update_solo();
+        if task.cancelled.load(Relaxed) {
             outcome = Outcome::Cancelled;
         }
         if matches!(task.role, Role::Root) {
             self.result = Some(outcome);
+            self.notify_all();
             return;
         }
         let scope = task.scope;

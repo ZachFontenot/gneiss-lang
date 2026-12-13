@@ -23,7 +23,8 @@ unsafe extern "C" fn body(ctx: *mut RtCtx, args: *const RtVal, _: u32) -> RtVal 
         let scope = *args;
         (*ctx).slice_remaining = 0;
         assert_eq!(gneiss_rt_safepoint(ctx, 0), encode_unit());
-        assert_eq!((*ctx).slice_remaining, 1 << 20);
+        // The root is parked waiting for this switch body.
+        assert!(matches!((*ctx).slice_remaining, 1024 | 4096));
         let mut map = gneiss_rt_int_map_empty(ctx, 0);
         let value = encode_string("shared");
         for i in 0..64 {
@@ -51,6 +52,9 @@ unsafe extern "C" fn root(ctx: *mut RtCtx) -> RtVal {
         let f = gneiss_rt_alloc_pap(body as *const (), 1, std::ptr::null(), 0);
         let result = gneiss_rt_with_switch(ctx, f, 0);
         assert_eq!((*ctx).slice_remaining, 1024);
+        (*ctx).slice_remaining = 0;
+        assert_eq!(gneiss_rt_safepoint(ctx, 0), encode_unit());
+        assert_eq!((*ctx).slice_remaining, 1 << 20);
         result
     }
 }

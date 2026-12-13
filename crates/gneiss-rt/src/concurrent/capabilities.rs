@@ -72,7 +72,7 @@ fn adapter() -> mpsc::Sender<Job> {
                         .map_err(|e| e.to_string()),
                 );
                 s.wake(job.key, Ok(Owned(value)));
-                pool.wake.notify_all();
+                s.notify_poller();
             }
         }
     });
@@ -96,20 +96,6 @@ impl Capabilities {
     }
     pub(super) fn pending(&self) -> bool {
         !self.live.is_empty() || !self.virtual_time.is_empty() || !self.io.is_empty()
-    }
-    pub(super) fn cancel_timer(&mut self, timer: Timer) {
-        match timer {
-            Timer::Live(at, ticket) => {
-                self.live.remove(&(at, ticket));
-            }
-            Timer::Mock(clock, at, ticket) => {
-                let q = self.virtual_time.get_mut(&clock).unwrap();
-                q.remove(&(at, ticket));
-                if q.is_empty() {
-                    self.virtual_time.remove(&clock);
-                }
-            }
-        }
     }
     pub(super) fn cancel_io(&mut self, key: Id) {
         self.io.remove(&key).unwrap().store(true, Release);
@@ -156,6 +142,31 @@ fn env(clock: Owned, src: Owned, sink: Owned, denied: bool) -> Owned {
     ))
 }
 impl State {
+    fn notify_poller(&self) {
+        if let Some(w) = self.poller {
+            self.notify_worker(w);
+        }
+    }
+    fn publish_live_timers(&self) {
+        self.signals
+            .has_live_timers
+            .store(!self.caps.live.is_empty(), Relaxed);
+    }
+    pub(super) fn cancel_timer(&mut self, timer: Timer) {
+        match timer {
+            Timer::Live(at, ticket) => {
+                self.caps.live.remove(&(at, ticket));
+                self.publish_live_timers();
+            }
+            Timer::Mock(clock, at, ticket) => {
+                let q = self.caps.virtual_time.get_mut(&clock).unwrap();
+                q.remove(&(at, ticket));
+                if q.is_empty() {
+                    self.caps.virtual_time.remove(&clock);
+                }
+            }
+        }
+    }
     pub(super) fn timers(&mut self, idle: bool) {
         let mut ready = vec![];
         let caps = &mut self.caps;
@@ -191,6 +202,9 @@ impl State {
                 }
                 !q.is_empty()
             });
+        }
+        if !ready.is_empty() {
+            self.publish_live_timers();
         }
         ready.sort_unstable();
         for (_, key) in ready {
@@ -244,6 +258,12 @@ impl State {
                     // The parked request retains its clock until resume.
                     let ticket = self.fresh()?;
                     let timer = self.caps.schedule(key, id(c), ticket, delay)?;
+                    if let Timer::Live(at, _) = timer {
+                        self.publish_live_timers();
+                        if self.caps.live.first_key_value().unwrap().0 == &(at, ticket) {
+                            self.notify_poller();
+                        }
+                    }
                     self.task(key).wait = Some(Wait::Timer(timer));
                 }
                 return Ok(None);

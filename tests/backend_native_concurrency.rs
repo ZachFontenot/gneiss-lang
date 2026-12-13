@@ -10,6 +10,7 @@ use gneiss::{
 mod native;
 use native::Binary;
 use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 fn source(body: &str) -> String {
     format!(
@@ -179,7 +180,6 @@ fn p8_cancel_nested_waiters() {
 #[test]
 #[cfg(unix)]
 fn p8_sigint_drains_parked_root() {
-    use std::io::Read;
     let src = source(
         r#"(with-env (fn [env]
       (ignore (with-switch (fn [outer]
@@ -198,12 +198,28 @@ fn p8_sigint_drains_parked_root() {
     let start = src.find(call).unwrap();
     let bin = Binary::build(&src);
     for n in [1, 4] {
-        let mut child = bin
-            .command(n)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let o = run_bounded(&bin, n, true);
+        let err = stats(&o, 1);
+        assert!(err.contains("execution interrupted"), "{err}");
+        assert!(
+            err.contains(&format!("trap_span=0:{start}..{}\n", start + call.len())),
+            "{err}"
+        );
+        assert_eq!(o.stdout, b"innerouter");
+    }
+}
+
+// Keep stdin open and empty until exit so a live read really parks.
+fn run_bounded(bin: &Binary, n: usize, interrupt: bool) -> Output {
+    use std::io::Read;
+    let mut child = bin
+        .command(n)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    if interrupt {
         let mut ready = [0; 5];
         child
             .stdout
@@ -218,15 +234,91 @@ fn p8_sigint_drains_parked_root() {
             .status()
             .unwrap()
             .success());
-        let o = child.wait_with_output().unwrap();
+    }
+    let start = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if start.elapsed() > Duration::from_secs(2) {
+            child.kill().unwrap();
+            panic!(
+                "scheduler stalled with {n} workers: {:?}",
+                child.wait_with_output().unwrap()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+#[cfg(unix)]
+fn sigint_bounds_divergent_release() {
+    let src = source(
+        r#"(define (spin n) (if (int= n 0) () (spin n)))
+      (with-env (fn [env]
+        (ignore (with-switch (fn [s]
+          (switch-on-release s (fn [_] (spin 1)))
+          (ignore (fiber-await (fiber-fork s (fn [_] ()))))
+          (io-print "ready") (clock-sleep-ms (env-clock env) 30000))))
+        0))"#,
+    );
+    let bin = Binary::build(&src);
+    for n in [1, 4] {
+        let o = run_bounded(&bin, n, true);
         let err = stats(&o, 1);
-        assert!(err.contains("execution interrupted"), "{err}");
+        assert!(err.contains("cleanup fuel exhausted"), "{err}");
+        let call = "(spin n)";
+        let start = src.rfind(call).unwrap();
         assert!(
             err.contains(&format!("trap_span=0:{start}..{}\n", start + call.len())),
             "{err}"
         );
-        assert_eq!(o.stdout, b"innerouter");
     }
+}
+
+#[test]
+fn live_timer_cancels_cpu_spinner() {
+    let bin = Binary::build(&source(
+        r#"(define (spin n) (spin (+ n 1)))
+      (with-env (fn [env]
+        (match (with-switch (fn [s]
+          (let [ready (chan-make 0)
+                h (fiber-fork s (fn [_] (ignore (chan-send ready ())) (spin 0)))]
+            (ignore (chan-recv ready))
+            (clock-sleep-ms (env-clock env) 10)
+            (fiber-cancel h) (fiber-await h))))
+          [(Ok (Err Cancelled)) 42] [_ 0])))"#,
+    ));
+    for n in [1, 4] {
+        stats(&run_bounded(&bin, n, false), 42);
+    }
+}
+
+#[test]
+fn mock_time_advances_with_live_timer_and_blocked_input() {
+    let bin = Binary::build(&source(
+        r#"(with-env (fn [env]
+      (match (with-switch (fn [s]
+        (let [clk (mock-clock 7)
+              reader (fiber-fork s (fn [_] (flow-read (env-stdin env) 1)))
+              timer (fiber-fork s (fn [_] (clock-sleep-ms (env-clock env) 30000)))]
+          (clock-sleep-ms clk 35)
+          (fiber-cancel reader) (fiber-cancel timer)
+          (Pair (clock-now-ms clk) (Pair (fiber-await reader) (fiber-await timer))))))
+        [(Ok (Pair 42 (Pair (Err Cancelled) (Err Cancelled)))) 42] [_ 0])))"#,
+    ));
+    for n in [1, 4] {
+        stats(&run_bounded(&bin, n, false), 42);
+    }
+}
+
+#[test]
+fn root_computes_after_join() {
+    compare(
+        r#"(define (spin n) (if (int= n 0) 42 (spin (- n 1))))
+      (match (with-switch (fn [s] (fiber-await (fiber-fork s (fn [_] 10000)))))
+        [(Ok (Ok n)) (spin n)] [_ 0])"#,
+        "",
+    );
 }
 #[test]
 fn p9_cpu_rotation_and_fuel() {

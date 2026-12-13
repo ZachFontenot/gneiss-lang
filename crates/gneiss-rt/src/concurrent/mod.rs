@@ -18,7 +18,9 @@ use channel::Channel;
 use switch::{Role, Scope};
 
 const SLICE: u64 = 1024;
+const PARALLEL_SLICE: u64 = 4096;
 const SOLO_SLICE: u64 = 1 << 20;
+const MAX_LOCAL_STACKS: usize = 8;
 // Root and spawned calls can recurse equally deeply. DefaultStack reserves
 // virtual address space; only pages touched by the fiber become resident.
 const STACK_BYTES: usize = 16 << 20;
@@ -64,15 +66,31 @@ fn id(v: RtVal) -> Id {
 
 pub struct FiberPort {
     port: *const Yielder<Reply, Request>,
-    solo: *const AtomicBool,
+    signals: Arc<Signals>,
+    task_cancelled: Arc<AtomicBool>,
+    worker: usize,
     quantum: u64,
     armed: u64,
 }
 impl FiberPort {
-    fn is_solo(&self) -> bool {
-        // SAFETY: worker-local stacks are dropped before their worker releases
-        // its Arc<Pool>. The flag is shared only through atomic accesses.
-        unsafe { (*self.solo).load(Relaxed) }
+    fn refill(&self) -> Option<u64> {
+        let pool = &self.signals;
+        if self.quantum == 1
+            || pool.aborting.load(Relaxed)
+            || pool.has_live_timers.load(Relaxed)
+            || INTERRUPTED.load(Relaxed)
+            || self.task_cancelled.load(Relaxed)
+            || pool.has_ready[self.worker].load(Relaxed)
+        {
+            return None;
+        }
+        Some(if pool.solo_task.load(Relaxed) {
+            SOLO_SLICE
+        } else if pool.has_ready.len() > 1 {
+            PARALLEL_SLICE
+        } else {
+            SLICE
+        })
     }
 }
 struct Request {
@@ -89,7 +107,7 @@ fn request(ctx: *mut RtCtx, op: Op, span: u32) -> RtVal {
     let port = c.fiber.as_mut().unwrap();
     // A suspended operation may start a peer or observe an abort. Only
     // discard an extended slice: regular slices still carry unpaid work.
-    if port.armed == SOLO_SLICE && !port.is_solo() {
+    if port.armed > port.quantum {
         port.armed = port.quantum;
         c.slice_remaining = port.quantum;
     }
@@ -157,14 +175,14 @@ operations! {
 pub unsafe extern "C" fn gneiss_rt_safepoint(ctx: *mut RtCtx, span: u32) -> RtVal {
     let c = context(ctx);
     let port = c.fiber.as_mut().unwrap();
-    if port.is_solo() && !INTERRUPTED.load(Relaxed) {
-        port.armed = SOLO_SLICE;
-        c.slice_remaining = SOLO_SLICE;
+    if let Some(next) = port.refill() {
+        port.armed = next;
+        c.slice_remaining = next;
         return encode_unit();
     }
     // Generated code may have crossed zero between safe points.
     let steps = port.armed.wrapping_sub(c.slice_remaining);
-    let extended = port.armed == SOLO_SLICE;
+    let extended = port.armed > port.quantum;
     port.armed = port.quantum;
     c.slice_remaining = port.quantum;
     request(ctx, Op::Poll { steps, extended }, span)
@@ -179,44 +197,49 @@ enum Outcome {
     Failed(RtTrap),
     Cancelled,
 }
-fn stack(start: Start, pool: &Pool) -> Stack {
+fn stack(
+    start: Start,
+    pool: &Pool,
+    memory: DefaultStack,
+    worker: usize,
+    task_cancelled: Arc<AtomicBool>,
+) -> Stack {
     let spans = pool.spans;
     let quantum = pool.quantum;
-    let solo = &raw const pool.solo;
-    Coroutine::with_stack(
-        DefaultStack::new(STACK_BYTES).unwrap(),
-        move |port, first: Reply| {
-            if matches!(first, Err("execution cancelled")) {
-                return Outcome::Cancelled;
+    let signals = pool.signals.clone();
+    Coroutine::with_stack(memory, move |port, first: Reply| {
+        if matches!(first, Err("execution cancelled")) {
+            return Outcome::Cancelled;
+        }
+        let mut ctx = RtCtx {
+            fiber: Some(FiberPort {
+                port,
+                signals,
+                worker,
+                task_cancelled,
+                quantum,
+                armed: quantum,
+            }),
+            slice_remaining: quantum,
+            spans,
+            ..Default::default()
+        };
+        let result = match start {
+            Start::Root(entry, args) => {
+                ctx.args = args;
+                // SAFETY: generated C-ABI root receives this exclusive context.
+                unsafe { entry(&mut ctx) }
             }
-            let mut ctx = RtCtx {
-                fiber: Some(FiberPort {
-                    port,
-                    solo,
-                    quantum,
-                    armed: quantum,
-                }),
-                slice_remaining: quantum,
-                spans,
-                ..Default::default()
-            };
-            let result = match start {
-                Start::Root(entry, args) => {
-                    ctx.args = args;
-                    // SAFETY: generated C-ABI root receives this exclusive context.
-                    unsafe { entry(&mut ctx) }
-                }
-                Start::Call(f, arg, span) => apply(&mut ctx, f.take(), &[arg.take()], span),
-            };
-            if ctx.cancelled {
-                Outcome::Cancelled
-            } else if let Some(t) = ctx.pending_trap {
-                Outcome::Failed(t)
-            } else {
-                Outcome::Value(Owned(result))
-            }
-        },
-    )
+            Start::Call(f, arg, span) => apply(&mut ctx, f.take(), &[arg.take()], span),
+        };
+        if ctx.cancelled {
+            Outcome::Cancelled
+        } else if let Some(t) = ctx.pending_trap {
+            Outcome::Failed(t)
+        } else {
+            Outcome::Value(Owned(result))
+        }
+    })
 }
 
 enum Wait {
@@ -232,12 +255,15 @@ struct Task {
     start: Option<Start>,
     worker: usize,
     reply: Reply,
-    cancelled: bool,
+    cancelled: Arc<AtomicBool>,
     wait: Option<Wait>,
     joiners: VecDeque<Id>,
     remaining: u64,
 }
 struct State {
+    signals: Arc<Signals>,
+    sleeping: Vec<bool>,
+    poller: Option<usize>,
     next: Id,
     dropped: mpsc::Receiver<Id>,
     release: mpsc::Sender<Id>,
@@ -258,10 +284,18 @@ struct State {
     seeded: usize,
     active: BTreeSet<usize>,
 }
+// Published only under the state lock. Fibers read hints, never the
+// underlying queues, so a concurrent change can cost at most one refill.
+struct Signals {
+    aborting: AtomicBool,
+    has_live_timers: AtomicBool,
+    solo_task: AtomicBool,
+    has_ready: Vec<AtomicBool>,
+    wake: Vec<Condvar>,
+}
 struct Pool {
     state: Mutex<State>,
-    solo: AtomicBool,
-    wake: Condvar,
+    signals: Arc<Signals>,
     spans: &'static [RtSpan],
     count: usize,
     quantum: u64,
@@ -285,21 +319,60 @@ impl State {
     fn task(&mut self, key: Id) -> &mut Task {
         self.tasks.get_mut(&key).unwrap()
     }
+    fn update_solo(&self) {
+        self.signals
+            .solo_task
+            .store(self.tasks.len() == 1 && self.fuel.is_none(), Relaxed);
+    }
+    fn notify_worker(&self, w: usize) {
+        if self.sleeping[w] {
+            self.signals.wake[w].notify_one();
+        }
+    }
+    fn notify_sleeper(&self) {
+        if let Some(w) = self.sleeping.iter().position(|&asleep| asleep) {
+            self.notify_worker(w);
+        }
+    }
+    fn notify_all(&self) {
+        for w in 0..self.sleeping.len() {
+            self.notify_worker(w);
+        }
+    }
+    fn push_ready_front(&mut self, w: usize, key: Id) {
+        self.ready[w].push_front((key, false));
+        self.signals.has_ready[w].store(true, Relaxed);
+        self.notify_worker(w);
+    }
+    fn push_ready_back(&mut self, w: usize, key: Id, stealable: bool) {
+        self.ready[w].push_back((key, stealable));
+        self.signals.has_ready[w].store(true, Relaxed);
+        if stealable && !self.sleeping[w] {
+            self.notify_sleeper();
+        } else {
+            self.notify_worker(w);
+        }
+    }
+    fn pop_ready(&mut self, w: usize, pos: usize) -> Id {
+        let (key, _) = self.ready[w].remove(pos).unwrap();
+        self.signals.has_ready[w].store(!self.ready[w].is_empty(), Relaxed);
+        key
+    }
     fn wake(&mut self, key: Id, reply: Reply) {
         let t = self.task(key);
         t.wait = None;
         t.remaining = SLICE;
         t.reply = reply;
         let worker = t.worker;
-        self.ready[worker].push_back((key, false));
+        self.push_ready_back(worker, key, false);
     }
     fn next_ready(&mut self, worker: usize) -> Option<Id> {
-        if let Some((key, _)) = self.ready[worker].pop_front() {
-            return Some(key);
+        if !self.ready[worker].is_empty() {
+            return Some(self.pop_ready(worker, 0));
         }
-        for lane in &mut self.ready {
+        for (w, lane) in self.ready.iter().enumerate() {
             if let Some(pos) = lane.iter().rposition(|&(_, stealable)| stealable) {
-                return lane.remove(pos).map(|(key, _)| key);
+                return Some(self.pop_ready(w, pos));
             }
         }
         None
@@ -315,7 +388,7 @@ impl State {
             .copied()
             .unwrap_or_default();
         if INTERRUPTED.swap(false, Relaxed) {
-            self.abort(pool, "execution interrupted");
+            self.abort("execution interrupted");
         }
         let spent = if let Poll { steps, .. } = req.op {
             steps
@@ -341,10 +414,10 @@ impl State {
         } else if let Some(fuel) = &mut self.fuel {
             *fuel = fuel.saturating_sub(spent);
             if *fuel == 0 {
-                self.abort(pool, "execution fuel exhausted");
+                self.abort("execution fuel exhausted");
             }
         }
-        if self.tasks[&key].cancelled {
+        if self.tasks[&key].cancelled.load(Relaxed) {
             self.wake(key, Err("execution cancelled"));
             return;
         }
@@ -376,17 +449,18 @@ impl State {
             self.task(key).reply = reply;
             // Nonblocking primitives continue the current turn.
             let worker = self.tasks[&key].worker;
-            self.ready[worker].push_front((key, false));
+            self.push_ready_front(worker, key);
         }
     }
-    fn abort(&mut self, pool: &Pool, message: &'static str) {
+    fn abort(&mut self, message: &'static str) {
         if self.abort.is_none() {
-            pool.solo.store(false, Relaxed);
+            self.signals.aborting.store(true, Relaxed);
             self.abort = Some(RtTrap {
                 message: message.into(),
                 span: self.last_span,
             });
             self.cancel(vec![0]);
+            self.notify_all();
         }
     }
 }
@@ -399,7 +473,6 @@ impl Pool {
     fn start_peers(self: &Arc<Self>, s: &mut State) {
         // Called under the scheduler lock when committing a fork or daemon,
         // including on a single worker where no peer threads will start.
-        self.solo.store(false, Relaxed);
         if s.workers.is_empty() {
             for i in 1..self.count {
                 let pool = self.clone();
@@ -408,23 +481,25 @@ impl Pool {
                 };
                 s.workers.push(peer);
                 s.ready.push(VecDeque::new());
+                s.sleeping.push(false);
             }
         }
     }
     fn worker(self: &Arc<Self>, worker: usize) {
         let mut stacks = BTreeMap::new();
+        let mut stack_pool: Vec<DefaultStack> = Vec::new();
         let mut s = self.state.lock().unwrap();
         while s.result.is_none() {
             s.collect();
             if s.running == 0 && INTERRUPTED.swap(false, Relaxed) {
-                s.abort(self, "execution interrupted");
+                s.abort("execution interrupted");
             }
             let idle = s.idle();
             s.timers(idle);
             let Some(key) = s.next_ready(worker) else {
                 if s.idle() && !s.caps.pending() {
                     if s.abort.is_none() {
-                        s.abort(self, "scheduler deadlock");
+                        s.abort("scheduler deadlock");
                     } else {
                         let blocked = s
                             .tasks
@@ -435,17 +510,32 @@ impl Pool {
                             .collect();
                         s.cancel(blocked);
                     }
-                    self.wake.notify_all();
                     continue;
                 }
-                let delay = s.caps.delay().min(Duration::from_millis(10));
-                s = self.wake.wait_timeout(s, delay).unwrap().0;
+                s.sleeping[worker] = true;
+                let wake = &self.signals.wake[worker];
+                if s.poller.is_none() {
+                    s.poller = Some(worker);
+                    let delay = s.caps.delay().min(Duration::from_millis(10));
+                    s = wake.wait_timeout(s, delay).unwrap().0;
+                    s.poller = None;
+                } else {
+                    s = wake.wait(s).unwrap();
+                }
+                s.sleeping[worker] = false;
                 continue;
             };
+            // A timed waiter leaving to run work hands polling to a peer.
+            if s.poller.is_none() {
+                s.notify_sleeper();
+            }
             let task = s.task(key);
             task.worker = worker;
-            let start = task.start.take();
-            let reply = if task.cancelled {
+            let start = task
+                .start
+                .take()
+                .map(|start| (start, task.cancelled.clone()));
+            let reply = if task.cancelled.load(Relaxed) {
                 Err("execution cancelled")
             } else {
                 std::mem::replace(&mut task.reply, Ok(unit()))
@@ -454,20 +544,32 @@ impl Pool {
             s.active.insert(worker);
             drop(s);
             let mut fiber = match start {
-                Some(start) => stack(start, self),
+                Some((start, cancelled)) => {
+                    let memory = stack_pool
+                        .pop()
+                        .unwrap_or_else(|| DefaultStack::new(STACK_BYTES).unwrap());
+                    stack(start, self, memory, worker, cancelled)
+                }
                 None => stacks.remove(&key).unwrap(),
             };
             let step = fiber.resume(reply);
+            match step {
+                CoroutineResult::Yield(_) => {
+                    stacks.insert(key, fiber);
+                }
+                CoroutineResult::Return(_) => {
+                    let memory = fiber.into_stack();
+                    if stack_pool.len() < MAX_LOCAL_STACKS {
+                        stack_pool.push(memory);
+                    }
+                }
+            }
             s = self.state.lock().unwrap();
             s.running -= 1;
             match step {
-                CoroutineResult::Yield(req) => {
-                    stacks.insert(key, fiber);
-                    s.dispatch(self, key, req);
-                }
+                CoroutineResult::Yield(req) => s.dispatch(self, key, req),
                 CoroutineResult::Return(outcome) => s.finish(key, outcome),
             }
-            self.wake.notify_all();
         }
         debug_assert!(stacks.is_empty());
     }
@@ -486,7 +588,17 @@ pub unsafe extern "C" fn gneiss_rt_run(ctx: *mut RtCtx, entry: Entry) -> RtVal {
         },
     };
     let (release, dropped) = mpsc::channel();
+    let signals = Arc::new(Signals {
+        aborting: AtomicBool::new(false),
+        has_live_timers: AtomicBool::new(false),
+        solo_task: AtomicBool::new(false),
+        has_ready: (0..count).map(|_| AtomicBool::new(false)).collect(),
+        wake: (0..count).map(|_| Condvar::new()).collect(),
+    });
     let mut state = State {
+        signals: signals.clone(),
+        sleeping: vec![false],
+        poller: None,
         next: 0,
         release,
         dropped,
@@ -520,9 +632,8 @@ pub unsafe extern "C" fn gneiss_rt_run(ctx: *mut RtCtx, entry: Entry) -> RtVal {
     let quantum = if state.fuel.is_some() { 1 } else { SLICE };
     let pool = Arc::new(Pool {
         quantum,
-        solo: AtomicBool::new(state.fuel.is_none()),
+        signals,
         state: Mutex::new(state),
-        wake: Condvar::new(),
         spans: ctx.spans,
         count,
     });
