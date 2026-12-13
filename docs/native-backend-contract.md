@@ -28,6 +28,10 @@ gneiss build [--target native | js] [-o <output-path>]
 - **Phase 3b (Parallel Tracks — startable once Slice 1 locks `LIR`):**
   - **Track 3b-Native:** All **26 concurrency/capability primitives** (`Switch`, `Fiber`, `Chan`, `select`, `Clock`, `Flow`, `Env`, mocks) via `AtomicI32` RC + stackful coroutines (`corosensei`) + M:1/M:N scheduler (`--workers`), passing `CC-P1..P12` and `CC-N1..N10`.
   - **Track 3b-JS:** ES2022 module codegen directly from pre-Perceus `LirProgram` (host GC, checked 64-bit `BigInt` `Int` parity, tail-call trampoline).
+    In Node/Bun, imported `main` has the same host I/O as direct execution
+    (JS-P-IO: probe an existing file from both entry points). Only direct
+    execution invokes `main` automatically. Import without `process` remains
+    supported for programs that do not use host I/O.
 
 ---
 

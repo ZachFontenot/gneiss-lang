@@ -198,7 +198,8 @@ boundary conversion; no language catch is required.
 | CC-N10 | `(mock-contents out)` | live sink | `expected mock sink` |
 
 Use the same state-specific messages for either fork kind and hook
-registration. Deadline overflow uses the existing integer overflow trap.
+registration. Deadline overflow uses the existing `Int overflow` trap at
+the sleep call (CC-N11: sleep 1 ms on a mock clock starting at `i64::MAX`).
 Separately require hostile Core rejection of wrong head arities, payload
 substitutions, forged constructors and non-exact dependencies at the existing
 verifier gate.
