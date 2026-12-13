@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/gneiss-rt"]
+members = [".", "crates/gneiss-rt", "crates/gneiss-host"]
 
 [package]
 name = "gneiss"
@@ -7,6 +7,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+gneiss-host = { path = "crates/gneiss-host" }
 cranelift-codegen = "0.138"
 cranelift-frontend = "0.138"
 cranelift-module = "0.138"
