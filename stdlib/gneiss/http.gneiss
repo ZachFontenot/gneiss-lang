@@ -400,11 +400,11 @@
 
 (define (complete state) (Ok (Pair state (BodyDone Boundary))))
 
-; Scan extension names and token/quoted values by index. Spaces are
+; Scan extension names and token/quoted values by index. SP and HTAB are
 ; permitted around separators, never within a token or after the last value.
 (define (extensions? line start)
-  (define (space? b) (int= b 32))
-  (define (quoted-byte? b) (and (int>= b 32) (not (int= b 127))))
+  (define (quoted-byte? b)
+    (or (int= b 9) (and (int>= b 32) (not (int= b 127)))))
   (define (skip valid? i)
     (if (and (int< i (bytes.len line)) (valid? (bytes.get i line)))
       (skip valid? (+ i 1))
@@ -427,17 +427,17 @@
   (define (loop i)
     (if (int= i (bytes.len line))
       true
-      (let [separator (skip space? i)]
+      (let [separator (skip ows? i)]
         (match (bytes.get-opt separator line)
           [(Some 59)
-            (let [name (skip space? (+ separator 1))
+            (let [name (skip ows? (+ separator 1))
                   end (skip token? name)
-                  equals (skip space? end)]
+                  equals (skip ows? end)]
               (if (int= name end)
                 false
                 (match (bytes.get-opt equals line)
                   [(Some 61)
-                    (match (value-end (skip space? (+ equals 1)))
+                    (match (value-end (skip ows? (+ equals 1)))
                       [None false]
                       [(Some next) (loop next)])]
                   [_ (loop end)])))]
@@ -927,11 +927,16 @@
     (Ok ())
     (let [size (bytes.len data)
           line (size-line size)]
+      (define (payload start)
+        (let [end (+ start (int.min 65536 (- size start)))]
+          (do [_ (flow-write sink (bytes.slice start end data))]
+            (if (int= end size)
+              (flow-write sink crlf)
+              (payload end)))))
       (if (int<= size 65536)
         (flow-write sink (bytes.concat-all [line data crlf]))
-        (do [_ (flow-write sink line)
-             _ (flow-write sink data)]
-          (flow-write sink crlf))))))
+        (do [_ (flow-write sink line)]
+          (payload 0))))))
 
 (define (unwrap-scope result)
   (match result
@@ -947,30 +952,68 @@
   :
   Sink
   ->
+  Bytes
+  ->
   ((Bytes -> Result String Unit) -> Result String Unit)
   ->
   Result
   String
   Unit)
-(define (produce sink producer)
-  (let [busy (chan-make 1)]
+(define (produce sink head producer)
+  (let [busy (chan-make 1)
+        requests (chan-make 1)
+        replies (chan-make 1)
+        closed (Err "chunk emitter closed")]
+    ; Only this daemon borrows the sink. Carry the first error through every
+    ; reply, including the final acknowledgement (None ends the stream).
+    (define (writer result)
+      (let [_ (chan-send replies result)]
+        (match (chan-recv requests)
+          [(Ok (Some data))
+            (writer
+              (match result
+                [(Err _) result]
+                [(Ok ()) (write-chunk sink data)]))]
+          [(Ok None)
+            (chan-send
+              replies
+              (do [_ result]
+                (flow-write sink last-chunk)))]
+          [(Err _) (Err ChanClosed)])))
+    (define (reply _)
+      (match (chan-recv replies)
+        [(Ok result) result]
+        [(Err _) closed]))
+    (define (submit request)
+      (match (chan-send requests request)
+        [(Ok ()) (reply ())]
+        [(Err _) closed]))
     (define (emit data)
       (match (chan-try-send busy ())
         [(Some (Ok ()))
-          (let [result (write-chunk sink data)
+          (let [result (submit (Some data))
                 _ (chan-try-recv busy)]
             result)]
-        [_ (Err "chunk emitter closed")]))
+        [_ closed]))
     (unwrap-scope
       (with-switch
         (fn [scope]
-          (switch-on-release scope (fn [_] (chan-close busy)))
-          (let [result (producer emit)
+          (switch-on-release
+            scope
+            (fn [_]
+              (chan-close busy)
+              (chan-close requests)
+              (chan-close replies)))
+          (let [_ (fiber-fork-daemon
+                    scope
+                    (fn [_] (writer (flow-write sink head))))
+                result (do [_ (reply ())]
+                         (producer emit))
                 _ (chan-close busy)]
             (do [_ result]
               (match (chan-try-recv busy)
-                [(Some (Err ChanClosed)) (flow-write sink last-chunk)]
-                [_ (Err "chunk emitter closed")]))))))))
+                [(Some (Err ChanClosed)) (submit None)]
+                [_ closed]))))))))
 
 (define (send sink request? start fields policy length body)
   (do [_ (require
@@ -991,8 +1034,7 @@
       (match body
         [OutEmpty (flow-write sink (bytes.builder-finish head))]
         [(OutChunked producer)
-          (do [_ (flow-write sink (bytes.builder-finish head))]
-            (produce sink producer))]
+          (produce sink (bytes.builder-finish head) producer)]
         [(OutBytes data)
           (if (int<= (bytes.len data) 65536)
             (flow-write
@@ -1181,22 +1223,34 @@
 
 ; Both contenders are daemons: returning from the scope cancels and joins
 ; the loser, including any nested scopes, before the caller uses the result.
-(define (deadline clock delay action)
+(define (deadline clock delay interrupt action)
   (unwrap-scope
     (with-switch
       (fn [scope]
-        (let [winner (chan-make 0)
-              _ (fiber-fork-daemon
-                  scope
-                  (fn [_] (chan-send winner (action ()))))
+        (let [ready (chan-make 0)
+              expired (chan-make 0)
+              task (fiber-fork-daemon
+                     scope
+                     (fn [_]
+                       (let [result (action ())]
+                         (chan-close ready)
+                         result)))
               _ (fiber-fork-daemon
                   scope
                   (fn [_]
                     (clock-sleep-ms clock delay)
-                    (chan-send winner (Err "timed out"))))]
-          (match (chan-recv winner)
-            [(Ok result) result]
-            [(Err _) (panic "closed deadline")]))))))
+                    (chan-close expired)))
+              cases (match interrupt
+                      [None [(Recv ready) (Recv expired)]]
+                      [(Some (Pair stop _))
+                        [(Recv ready) (Recv expired) (Recv stop)]])]
+          (match (select cases)
+            [(Received 0 _) (unwrap-scope (fiber-await task))]
+            [(Received 1 _) (Err "timed out")]
+            [_
+              (match interrupt
+                [(Some (Pair _ value)) (Ok value)]
+                [None (panic "invalid deadline")])]))))))
 
 (define (stopped? stop)
   (match (chan-try-recv stop)
@@ -1226,27 +1280,29 @@
   String
   Persistence)
 (define (respond stop handler sink request)
-  (do [(HandlerResult response done) (handler request)]
-    (let [(OutgoingResponse status fields body requested) response
-          version (request-head-version request)
-          policy (match (Pair (request-head-persistence request) requested)
-                   [(Pair KeepAlive KeepAlive)
-                     (if (and
-                           (completed? (request-head-body request) done)
-                           (not (stopped? stop)))
-                       KeepAlive
-                       Close)]
-                   [_ Close])]
-      (do [_ (if (str= "HEAD" (request-head-method request))
-               (write-head-response
-                 sink
-                 version
-                 status
-                 fields
-                 policy
-                 (out-length body))
-               (write-response-stream sink version status fields policy body))]
-        (Ok policy)))))
+  (if (stopped? stop)
+    (Ok Close)
+    (do [(HandlerResult response done) (handler request)]
+      (let [(OutgoingResponse status fields body requested) response
+            version (request-head-version request)
+            policy (match (Pair (request-head-persistence request) requested)
+                     [(Pair KeepAlive KeepAlive)
+                       (if (and
+                             (completed? (request-head-body request) done)
+                             (not (stopped? stop)))
+                         KeepAlive
+                         Close)]
+                     [_ Close])]
+        (do [_ (if (str= "HEAD" (request-head-method request))
+                 (write-head-response
+                   sink
+                   version
+                   status
+                   fields
+                   policy
+                   (out-length body))
+                 (write-response-stream sink version status fields policy body))]
+          (Ok policy))))))
 
 (define (exchanges clock stop config handler conn)
   (let [(net.Connection source sink) conn
@@ -1257,6 +1313,7 @@
         (do [head (deadline
                     clock
                     idle
+                    (Some (Pair stop None))
                     (fn [_] (read-request-head size fields source)))]
           (match head
             [None (Ok ())]
@@ -1264,6 +1321,7 @@
               (do [policy (deadline
                             clock
                             timeout
+                            None
                             (fn [_] (respond stop handler sink request)))]
                 (match policy
                   [Close (Ok ())]
@@ -1325,35 +1383,65 @@
 (define (accept-loop scope clock listener stop config handler)
   (let [maximum (server-config-max-connections config)
         available (chan-make maximum)
+        spare (chan-make maximum)
         draining (chan-make 0)
+        _ (fiber-fork-daemon
+            scope
+            (fn [_]
+              (let [_ (chan-recv stop)]
+                (chan-close draining))))
         poll (server-config-accept-poll-ms config)]
     (define (shutdown count)
-      (chan-close draining)
       (let [_ (deadline
                 clock
                 (server-config-drain-timeout-ms config)
+                None
                 (fn [_] (collect available count)))]
         (Ok ())))
-    (define (worker conn)
+    ; One reusable safety hook per live permit, not per historical accept.
+    ; It owns the socket even if the daemon never gets its first turn.
+    (define (reserve _)
+      (match (chan-try-recv spare)
+        [(Some (Ok slot)) slot]
+        [_
+          (let [slot (chan-make 1)]
+            (switch-on-release
+              scope
+              (fn [_]
+                (match (chan-try-recv slot)
+                  [(Some (Ok pending))
+                    (let [_ (net.close pending)]
+                      ())]
+                  [_ ()])))
+            slot)]))
+    (define (release slot)
+      (let [_ (chan-send spare slot)]
+        (chan-send available ())))
+    (define (worker slot conn)
       ; A trapping exchange is local to this connection. Release its permit
       ; only after its switch has finished closing the socket.
-      (let [_ (connection-scope clock draining config handler conn)]
-        (chan-send available ())))
+      (let [_ (connection-scope clock draining config handler conn)
+            _ (chan-recv slot)]
+        (release slot)))
     (define (loop allocated)
-      (match (admit stop available allocated maximum)
+      (match (admit draining available allocated maximum)
         [None (shutdown allocated)]
         [(Some count)
-          (match (net.accept poll listener)
-            [(Err "timed out")
-              (let [_ (chan-send available ())]
-                (loop count))]
-            [(Err message) (Err message)]
-            [(Ok conn)
-              (if (stopped? stop)
-                (let [_ (net.close conn)]
-                  (shutdown (- count 1)))
-                (let [_ (fiber-fork-daemon scope (fn [_] (worker conn)))]
-                  (loop count)))])]))
+          (let [slot (reserve ())]
+            (match (net.accept poll listener)
+              [(Err "timed out")
+                (let [_ (release slot)]
+                  (loop count))]
+              [(Err message) (Err message)]
+              [(Ok conn)
+                (let [_ (chan-send slot conn)]
+                  (if (stopped? draining)
+                    (let [_ (net.close conn)]
+                      (shutdown (- count 1)))
+                    (let [_ (fiber-fork-daemon
+                              scope
+                              (fn [_] (worker slot conn)))]
+                      (loop count))))]))]))
     (loop 0)))
 
 ; Borrow the listener. On stop, allow active exchanges a bounded drain
@@ -1377,6 +1465,8 @@
   Unit)
 (define (serve clock listener stop config handler)
   (do [_ (validate-config config)]
-    (unwrap-scope
-      (with-switch
-        (fn [scope] (accept-loop scope clock listener stop config handler))))))
+    (if (stopped? stop)
+      (Ok ())
+      (unwrap-scope
+        (with-switch
+          (fn [scope] (accept-loop scope clock listener stop config handler)))))))

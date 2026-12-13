@@ -89,7 +89,7 @@ fn run(name: &str, output: Rc<dyn HostIo>) {
 
 macro_rules! cases {
     ($($name:ident => $body:literal),+ $(,)?) => {
-        const CASES: &[(&str, &str)] = &[("writes", WRITES), ("idle", IDLE), $((stringify!($name), $body)),+];
+        const CASES: &[(&str, &str)] = &[("writes", WRITES), ("failed", FAILED), ("idle", IDLE), $((stringify!($name), $body)),+];
         $(#[test]
         fn $name() { run(stringify!($name), Rc::new(Output::default())); })+
     };
@@ -139,6 +139,8 @@ cases! {
       (bad "") (bad "+1") (bad "-1") (bad "0xF") (bad "0 ") (bad "G")
       (bad "8000000000000000") (bad "0;") (bad "0;x=a\nb") (bad "0;x=\"bad\r\"")
       (bad "0;x=\"unclosed") (bad "0;x=")
+      (check "HTAB" (http.body-reusable? (unwrap
+        (drain "1;\tfoo=bar\r\nx\r\n0\t;\tkey\t=\t\"a\tb\"\r\n\r\n"))))
       (failure "input too large" (drain "7fffffffffffffff\r\n"))
       (failure "invalid chunk terminator" (drain "1\r\nabc"))
       (failure "unexpected EOF" (drain "2\r\na"))
@@ -162,10 +164,21 @@ cases! {
       (bad "Transfer-Encoding: chunked, chunked")
       (bad "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked")
       (bad "Content-Length: 0\r\nTransfer-Encoding: chunked")
+      (failure "unsupported Transfer-Encoding" (http.read-request-head 512 8
+        (input "POST / HTTP/1.0\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n")))
       (failure "unsupported Transfer-Encoding" (reply "HTTP/1.0 200 OK"))
       (failure "prohibited Transfer-Encoding" (reply "HTTP/1.1 100 Continue"))
       (failure "prohibited Transfer-Encoding" (reply "HTTP/1.1 204 Empty"))
       (failure "unsupported Transfer-Encoding" (read "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")))"#,
+
+    chunked_metadata_does_not_consume_next_response => r#"
+    (let [source (input (str.concat-all [
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+            "HTTP/1.1 304 Cached\r\nTransfer-Encoding: chunked\r\n\r\n"
+            "HTTP/1.1 204 Empty\r\n\r\n"]))]
+      (check "HEAD" (reusable (response "HEAD" source)))
+      (check "304" (reusable (response "GET" source)))
+      (check "next" (int= 204 (http.response-head-status (response "GET" source)))))"#,
 
     streaming_emitter_lifetime_and_error_boundary => r#"
     (let [sink (mock-sink ())
@@ -582,7 +595,17 @@ const WRITES: &str = r#"
       (unwrap (http.write-head-response sink http.Http10 200 [] http.Close (Some 4)))
       (unwrap (http.write-response sink http.Http11 200 [] http.Close (bytes.concat body (bytes.singleton 0))))
       (unwrap (http.write-response-stream sink http.Http11 200 [] http.Close
-        (http.OutChunked (fn [emit] (emit body))))))))"#;
+        (http.OutChunked (fn [emit]
+          (unwrap (emit body))
+          (emit (bytes.concat body (bytes.singleton 0))))))))))"#;
+
+const FAILED: &str = r#"
+  (with-env (fn [env]
+    (failure "first write" (http.write-request-stream (env-stdout env) "POST" "h" "/" [] http.Close
+      (http.OutChunked (fn [emit]
+        (failure "first write" (emit (bytes.from-str "fail")))
+        (failure "first write" (emit (bytes.from-str "retry")))
+        (Ok ())))))))"#;
 
 // Mock sinks expose only concatenated contents. Observe individual flow-write
 // calls at the stdout capability instead.
@@ -592,6 +615,9 @@ struct Output(RefCell<Vec<Vec<u8>>>);
 impl HostIo for Output {
     fn write_stdout_bytes(&self, bytes: &[u8]) -> Result<(), String> {
         self.0.borrow_mut().push(bytes.to_vec());
+        if bytes == b"4\r\nfail\r\n" {
+            return Err("first write".into());
+        }
         Ok(())
     }
     fn read_file(&self, _: &str) -> Result<String, HostError> {
@@ -621,11 +647,20 @@ impl HostIo for Output {
 }
 
 #[test]
+fn ignored_chunk_failure_latches_and_suppresses_terminator() {
+    let output = Rc::new(Output::default());
+    run("failed", output.clone());
+    let writes = output.0.borrow();
+    assert_eq!(writes.len(), 2);
+    assert_eq!(writes[1], b"4\r\nfail\r\n");
+}
+
+#[test]
 fn coalesces_through_64k_and_borrows_larger_payloads() {
     let output = Rc::new(Output::default());
     run("writes", output.clone());
     let writes = output.0.borrow();
-    assert_eq!(writes.len(), 8);
+    assert_eq!(writes.len(), 12);
     let payload = vec![b'x'; 65536];
     let request = b"POST / HTTP/1.1\r\nHost: h\r\nX: \xff\r\nContent-Length: 65536\r\nConnection: keep-alive\r\n\r\n";
     let reply = b"HTTP/1.1 200 \r\nContent-Length: 65536\r\nConnection: close\r\n\r\n";
@@ -648,5 +683,9 @@ fn coalesces_through_64k_and_borrows_larger_payloads() {
         writes[6],
         [b"10000\r\n".as_slice(), &payload, b"\r\n"].concat()
     );
-    assert_eq!(writes[7], b"0\r\n\r\n");
+    assert_eq!(writes[7], b"10001\r\n");
+    assert_eq!(writes[8], payload);
+    assert_eq!(writes[9], [0]);
+    assert_eq!(writes[10], b"\r\n");
+    assert_eq!(writes[11], b"0\r\n\r\n");
 }

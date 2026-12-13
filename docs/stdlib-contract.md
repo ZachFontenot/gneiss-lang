@@ -118,7 +118,9 @@ errors return directly; on normal `Ok v`, an explicit idempotent close runs
 before returning (surfacing any close error); on `Err e`, close runs best-effort
 and `Err e` is preserved; on callback trap or outer fiber cancellation, the
 release hook closes the resource before propagating trap (`panic`) or
-cancellation (`fiber-yield ()`).
+cancellation (`fiber-yield ()`). Acquisition runs inside the switch. Without
+an atomic acquire-and-register primitive, cancellation between connect/listen
+returning and hook registration falls back to runtime handle reclamation.
 
 ### HTTP over borrowed streams (`gneiss.http`)
 
@@ -203,7 +205,8 @@ length mismatch, and non-empty `204`/`304` bodies.
     only after consuming `0\r\n`, bounded validated trailers, and final `\r\n`).
   - Streams each chunk in bounded slices (`<= 8192` bytes) without buffering whole
     chunks in RAM; validates strict ASCII hex size (no sign/overflow), optional
-    valid chunk-extension octets (no bare CR/LF/CTL), exact chunk `\r\n` terminator,
+    valid chunk-extension octets (SP/HTAB around separators and in quoted values,
+    no bare CR/LF or other controls), exact chunk `\r\n` terminator,
     bounded chunk-size line (`<= 1024` bytes), bounded trailers (`<= 8192` bytes
     and `<= 32` trailer fields, independent of decoded body size), and rejects
     forbidden framing/routing/auth trailers (`transfer-encoding`, `content-length`,
@@ -220,7 +223,10 @@ length mismatch, and non-empty `204`/`304` bodies.
     (never `Content-Length`), ignores empty emitted chunks (never emitting a
     premature `0\r\n\r\n`), guards the emitter callback against concurrent or
     post-return calls (`Err "chunk emitter closed"`), and writes the final
-    `0\r\n\r\n` terminator **only** when the producer returns `Ok ()`.
+    `0\r\n\r\n` terminator **only** when the producer and every write succeed.
+    A scoped writer joins before return, latches the first write error for later
+    emissions, and writes large chunks as one frame with payload slices of at
+    most 65536 bytes.
 - **Scoped server & connection loop:**
   - `OutgoingResponse`: record `[status : Int] [headers : [Header]] [body : OutgoingBody] [persistence : Persistence]`
   - `HandlerResult`: record `[response : OutgoingResponse] [body-done : Option BodyDone]`
@@ -229,7 +235,8 @@ length mismatch, and non-empty `204`/`304` bodies.
     runs a keep-alive loop over one connection until `Close`, clean EOF, `stop`
     signaled (`chan-try-recv stop` returns `Some _`), idle/request timeout,
     invalid head, or handler/write error. Automatically responds bodylessly to
-    `HEAD` requests. Only reuses the connection when the request was `KeepAlive`,
+    `HEAD` requests. Stop interrupts idle head reads and is checked again before
+    handler dispatch. Only reuses the connection when the request was `KeepAlive`,
     the response was `KeepAlive`, `stop` is not signaled, AND either the request
     had an empty body or the handler returned `Some done` with `body-reusable? done`.
     When a nonempty request body was not completed, forces `Connection: close`

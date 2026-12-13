@@ -85,19 +85,17 @@
   ->
   (r -> Result String a)
   ->
-  Result
-  String
-  r
+  (Unit -> Result String r)
   ->
   Result
   String
   a)
-(define (scoped release use acquired)
-  (match acquired
-    [(Err message) (Err message)]
-    [(Ok resource)
-      (match (with-switch
-               (fn [scope]
+(define (scoped release use acquire)
+  (match (with-switch
+           (fn [scope]
+             (match (acquire ())
+               [(Err message) (Err message)]
+               [(Ok resource)
                  (switch-on-release
                    scope
                    (fn [_]
@@ -110,12 +108,12 @@
                      [(Ok _)
                        (match closed
                          [(Ok ()) result]
-                         [(Err message) (Err message)])]))))
-        [(Ok result) result]
-        [(Err (Trapped message)) (panic message)]
-        [(Err Cancelled)
-          (let [_ (fiber-yield ())]
-            (Err "cancelled"))])]))
+                         [(Err message) (Err message)])]))])))
+    [(Ok result) result]
+    [(Err (Trapped message)) (panic message)]
+    [(Err Cancelled)
+      (let [_ (fiber-yield ())]
+        (Err "cancelled"))]))
 
 ; Borrow a new connection for the duration of the callback.
 (decl
@@ -133,7 +131,7 @@
   String
   a)
 (define (with-connection network timeout address use)
-  (scoped close use (connect network timeout address)))
+  (scoped close use (fn [_] (connect network timeout address))))
 
 ; Borrow a bound listener for the duration of the callback.
 (decl
@@ -149,4 +147,4 @@
   String
   a)
 (define (with-listener network address use)
-  (scoped close-listener use (listen network address)))
+  (scoped close-listener use (fn [_] (listen network address))))

@@ -25,8 +25,9 @@ fn scoped_cleanup_reports_only_the_first_error() {
 (decl main : [String] -> Int)
 (define (main args)
   (let [release (fn [_] (Err "close"))
-        success (scoped release (fn [_] (Ok ())) (Ok ()))
-        failure (scoped release (fn [_] (Err "callback")) (Ok ()))]
+        acquire (fn [_] (Ok ()))
+        success (scoped release (fn [_] (Ok ())) acquire)
+        failure (scoped release (fn [_] (Err "callback")) acquire)]
     (match (Pair success failure)
       [(Pair (Err "close") (Err "callback")) 0]
       [_ 1])))"#
@@ -245,6 +246,44 @@ const PROGRAM: &str = r#"(module caps)
           [_ false]))
         (closed (receive handles))))))
 
+; The peer reads only through the size line until the producer has returned.
+; A chunk larger than TCP buffering keeps the external emitter in flight.
+(decl escaped-emitter : Net -> net.Listener -> Result String Unit)
+(define (escaped-emitter grant listener)
+  (define (grow data)
+    (if (int= (bytes.len data) 16777216) data (grow (bytes.concat data data))))
+  (let [peer (unwrap (net.connect grant 5000 (unwrap (net.local-addr listener))))
+        conn (unwrap (net.accept 5000 listener))
+        source (net.connection-source peer)
+        sink (net.connection-sink conn)
+        data (grow (bytes.singleton 120))
+        finished (chan-make 1)]
+    (match (with-switch (fn [outer]
+      (failure "chunk emitter closed" (http.write-response-stream sink http.Http11 200 [] http.Close
+        (http.OutChunked (fn [emit]
+          (let [_ (fiber-fork outer (fn [_] (send finished (emit data))))
+                _ (unwrap (flow.read-until (bytes.from-str "\r\n\r\n") 512 source))
+                size (unwrap (flow.read-exact 9 source))]
+            (check "in flight" (bytes.eq? size (bytes.from-str "1000000\r\n")))
+            (failure "chunk emitter closed" (emit payload))
+            (Ok ()))))))
+      ; No draining is needed to join the emitter. Only our marker may
+      ; follow the partial payload when the borrowed sink is reused.
+      (failure "chunk emitter closed" (receive finished))
+      (let [reader (fiber-fork outer (fn [_] (unwrap (flow.read-all 16777216 source))))]
+        (unwrap (flow-write sink payload))
+        (unwrap (net.close conn))
+        (match (fiber-await reader)
+          [(Ok wire)
+            (check "last write" (bytes.ends-with? payload wire))
+            (check "partial chunk" (bytes.eq? (bytes.slice 0 (- (bytes.len wire) 3) wire)
+              (bytes.slice 0 (- (bytes.len wire) 3) data)))]
+          [_ (panic "reader failed")]))
+      (net.close peer)))
+      [(Ok result) result]
+      [(Err (Trapped message)) (panic message)]
+      [_ (panic "escaped emitter cancelled")])))
+
 (decl server-loopback : Net -> Clock -> net.Listener -> Result String Unit)
 (define (server-loopback grant clock listener)
   (let [address (unwrap (net.local-addr listener))
@@ -264,6 +303,17 @@ const PROGRAM: &str = r#"(module caps)
       (let [path (http.request-head-target head)]
         (match path
           ["/trap" (panic "handler failed")]
+          ["/fixed" (Ok (http.HandlerResult
+            (http.OutgoingResponse 200 [] (http.OutBytes payload) http.KeepAlive) None))]
+          ["/late" (send entered path) (reply payload http.Close None)]
+          ["/slow" (send entered path) (receive never) (panic "unexpected wake")]
+          ["/stream" (Ok (http.HandlerResult (http.OutgoingResponse 200 []
+            (http.OutChunked (fn [emit]
+              (let [_ (with-switch (fn [scope]
+                (switch-on-release scope (fn [_] (send cleaned ())))
+                (unwrap (emit payload))
+                (receive never)))]
+                (panic "producer resumed")))) http.KeepAlive) None))]
           ["/echo"
             (let [(Pair body proof) (unwrap (http.read-body 3 (http.request-head-body head)))]
               (reply body http.KeepAlive (Some proof)))]
@@ -296,6 +346,55 @@ const PROGRAM: &str = r#"(module caps)
       (response conn))
     (failure "invalid HTTP server config" (http.serve clock listener stop
       (http.ServerConfig 1024 16 0 5000 5000 250 5) handler))
+    (match (with-switch (fn [scope]
+      (let [halt (chan-make 0)
+            server (fiber-fork scope (fn [_] (http.serve clock listener halt
+              (http.ServerConfig 1024 16 1 250 250 30000 5) handler)))
+            conn (connect ())
+            sink (net.connection-sink conn)
+            source (net.connection-source conn)]
+        (unwrap (http.write-request sink "HEAD" "h" "/fixed" [] http.KeepAlive bytes.empty))
+        (let [head (unwrap (http.read-response-head "HEAD" 512 8 source))]
+          (check "automatic HEAD" (match (http.find-header-str "Content-Length" (http.response-head-headers head))
+            [(Some "3") true] [_ false])))
+        (unwrap (http.write-request sink "POST" "h" "/fixed" [] http.KeepAlive payload))
+        (let [head (unwrap (http.read-response-head "POST" 512 8 source))
+              (Pair body _) (unwrap (http.read-body 3 (http.response-head-body head)))]
+          (check "unconsumed" (match (http.response-head-persistence head) [http.Close true] [_ false]))
+          (check "fixed" (bytes.eq? body payload)))
+        (eof conn)
+        (let [idle (connect ())] (echo idle) (eof idle))
+        (let [slow (connect ())] (request slow "/slow") (expect "/slow") (eof slow))
+        (let [stream (connect ()) source (net.connection-source stream)]
+          (request stream "/stream")
+          (check "stream status" (int= 200 (http.response-head-status
+            (unwrap (http.read-response-head "GET" 512 8 source)))))
+          (check "partial" (bytes.eq? (unwrap (flow.read-exact 8 source))
+            (bytes.concat-all [(bytes.from-str "3\r\n") payload (bytes.from-str "\r\n")])))
+          (eof stream)
+          (check "cancelled producer" (match (chan-try-recv cleaned) [(Some (Ok ())) true] [_ false])))
+        (chan-close halt)
+        (fiber-await server))))
+      [(Ok (Ok (Ok ()))) ()]
+      [(Err (Trapped message)) (panic message)]
+      [_ (panic "timeout server")])
+    ; Both deadlines exceed the watchdog. Shutdown must interrupt an idle
+    ; keep-alive read even if another request arrives during the drain.
+    (match (with-switch (fn [scope]
+      (let [halt (chan-make 0)
+            server (fiber-fork scope (fn [_] (http.serve clock listener halt
+              (http.ServerConfig 1024 16 2 30000 30000 30000 5) handler)))
+            quiet (connect ()) late (connect ())]
+        (echo quiet)
+        (echo late)
+        (send halt ())
+        (let [_ (http.write-request (net.connection-sink late) "GET" "h" "/late" [] http.Close bytes.empty)]
+          (eof quiet)
+          (unwrap (net.close late))
+          (fiber-await server)))))
+      [(Ok (Ok (Ok ()))) (check "late dispatch" (match (chan-try-recv entered) [None true] [_ false]))]
+      [(Err (Trapped message)) (panic message)]
+      [_ (panic "idle shutdown")])
     (match (with-switch (fn [scope]
              (let [server (fiber-fork scope (fn [_] (http.serve clock listener stop config handler)))
                    first (connect ())]
@@ -344,6 +443,7 @@ const PROGRAM: &str = r#"(module caps)
       (scoped-network grant "error")
       (scoped-network grant "trap")
       (scoped-network grant "cancel")
+      (unwrap (net.with-listener grant "127.0.0.1:0" (escaped-emitter grant)))
       (unwrap (net.with-listener grant "127.0.0.1:0" (server-loopback grant (env-clock env)))))
     (io-print "caps ok")
     0)))
