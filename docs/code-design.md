@@ -2,6 +2,39 @@
 
 Read this before writing Rust (`src/`), Gneiss (`compiler/`, `stdlib/`, `tools/`), or tests (`tests/`). For coverage ownership and benchmark policy, also consult [testing.md](testing.md).
 
+## The standard we are aiming for
+
+Gneiss should be a pleasure to write programs in and a pleasure to read the
+implementation of. Apply the same care to a diagnostic, a scheduler transition,
+a library call, and a proof. A reader should be able to find the rule, see why
+it holds, and understand what it costs to change.
+
+**Treat the first implementation as evidence, not a commitment.** Keep the
+examples, counterexamples, and measurements it gives us. Be willing to replace
+its abstractions. Honor published behavior; change it deliberately through the
+owning specification and a migration plan.
+
+For decisions that will be hard to reverse, ask:
+
+- **What does the programmer need?** Show a real use, a failure, and a likely
+  change in requirements. For internal work, trace the operation that motivates
+  it and name the invariant that must survive.
+- **What is the simplest design that handles all three?** Compare it with the
+  strongest alternative. Try removing a concept or a pass before adding one.
+  Give each decision one owner and keep independent checks where they establish
+  trust.
+- **What would prove us wrong?** Test the riskiest assumption first. Use a
+  counterexample for a semantic claim, a representative workload for a cost
+  claim, and a second caller for a claim of generality.
+- **Can the next contributor follow it?** Read the finished path from entry to
+  result, including failure and cleanup. Remove abandoned paths, explain the
+  tradeoff that remains, and leave a small example that makes the rule clear.
+
+Spend the most time where a mistake would spread: public semantics, data
+representations, ownership boundaries, and abstractions other code will adopt.
+Keep small, reversible experiments cheap enough that we can afford to discard
+them.
+
 ## 1. Rust Implementation Standards (`src/`)
 
 - **`#![forbid(unsafe_code)]`** everywhere in the crate.

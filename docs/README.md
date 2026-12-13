@@ -5,6 +5,7 @@ and acceptance evidence of a milestone; consult the living specifications first.
 
 ## Contributor & Agent Guides
 
+- [Building with Gneiss: application-driven roadmap, stdlib quality, and code cleanup](building-with-gneiss.md)
 - [Architecture decisions and ownership boundaries](architecture-decisions.md)
 - [Code design, VM cost model, and test standards](code-design.md)
 - [Multi-agent and swarm workflow (coordinator playbook)](workflow.md)
@@ -20,6 +21,7 @@ and acceptance evidence of a milestone; consult the living specifications first.
 
 ## Standard Library & Cookbook
 
+- [Standard library and tooling review backlog](stdlib-review.md)
 - [Standard library](stdlib-contract.md)
 - [Cookbook](cookbook.md)
 
