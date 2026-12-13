@@ -305,7 +305,9 @@ fn proxy_sweep_releases_owner_root_and_stale_returns_fail() {
     assert_eq!(owner.collect(leases.roots()), 1);
     assert!(owner.get_opt(id(chan)).is_none());
     let fresh = owner.alloc(Object::Chan(Box::default()));
-    assert_eq!(fresh, chan);
+    assert_eq!(id(fresh).slot(), id(chan).slot());
+    assert_ne!(fresh, chan);
+    assert!(owner.get_opt(id(chan)).is_none());
     assert!(leases.acquire(id(fresh), handle.kind).unwrap() > handle.lease);
     assert_eq!(
         import_value(&mut owner, HOME, &leases, stale),

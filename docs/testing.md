@@ -1,5 +1,24 @@
 # Compiler test coverage and performance
 
+## Tear model-based testing and cadence
+
+`tools/tear-models/` is a standalone workspace: Tear is not run on every edit
+and root `cargo test --workspace` does not compile `tear-host` or require its
+network dependency. Run `cargo test` in the fast loop and pin a minimal
+regression in `tests/` for every bug found by Tear.
+
+The `gneiss-live-session` model covers live publication, repair, roots and GC;
+`gneiss-vm-pmap` checks persistent map snapshots against `BTreeMap`.
+When changing `src/live/`, `src/vm/pmap.rs`, `src/vm/scheduler/`, `src/vm/workers/`, or
+`crates/gneiss-rt/`, and before the corresponding milestone, run
+`tear test tools/tear-models --runs 200 --max-steps 30`. Before releases or
+under `/goal`, run
+`tear test tools/tear-models --runs 2000 --max-steps 40 --keep-going`.
+Replay a failure using
+`tear test tools/tear-models --replay <tpbt1_...> --twice`. Install the CLI
+with `cargo install --locked --git https://github.com/anomalyco/tear tear-cli`
+or use `@anomaly/tear`. See the suite README for current model coverage.
+
 The default suite must retain semantic conformance, independent Core verification,
 and compiler differential coverage. Reducing elapsed time must not silently reduce
 the corpus, weaken assertions, or move existing acceptance cases behind `ignore`.

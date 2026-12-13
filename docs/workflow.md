@@ -75,6 +75,11 @@ Use Rex only when an interactive TUI session is needed:
 Before closing a feature milestone:
 1. **Battle-test wave:** Dispatch parallel cheap hunters (`openai/gpt-6.1-terra`) on disjoint `tests/battle_*.rs` files attacking soundness, caching/invalidation, scoping/opacity, VM cost model / `--release` scaling, and live-editing edge cases.
 2. **Hardening pass:** If hunters uncover real bugs or scaling issues, synthesize findings and run one focused strong worker (`openai/gpt-6.3-astra`) to fix and harden them.
+   For live, VM persistent map, scheduler, worker, or native runtime changes, also run
+   `tear test tools/tear-models --runs 200 --max-steps 30`; pin minimal
+   regressions in `tests/`. Before releases or under `/goal`, use
+   `tear test tools/tear-models --runs 2000 --max-steps 40 --keep-going`.
+   Tear is a standalone workspace, not part of every edit or root workspace tests.
 3. **Coordinator merge gate on `main`:** Run the full milestone checks on `main`:
    - `GNEISS_REQUIRE_FORMAL=1 cargo test`
    - `cargo clippy --all-targets -- -D warnings`
