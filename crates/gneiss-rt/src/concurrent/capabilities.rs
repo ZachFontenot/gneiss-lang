@@ -1,5 +1,7 @@
 use super::*;
-use gneiss_host::{Fs, Job as HostJob, Net, ReadBuffer, ReadStep, Reply as HostReply, Stream};
+use gneiss_host::{
+    CancelHandle, Fs, Job as HostJob, Net, ReadBuffer, ReadStep, Reply as HostReply, Stream,
+};
 use std::io::{self, Read, Write};
 use std::sync::OnceLock;
 
@@ -42,7 +44,7 @@ enum Work {
 struct Job {
     key: Id,
     work: Work,
-    cancelled: Arc<AtomicBool>,
+    cancelled: CancelHandle,
     pool: std::sync::Weak<Pool>,
 }
 impl Work {
@@ -69,14 +71,14 @@ impl Work {
 fn complete(
     pool: std::sync::Weak<Pool>,
     key: Id,
-    cancelled: &AtomicBool,
+    cancelled: &CancelHandle,
     reply: Result<HostReply, String>,
     cwd: bool,
 ) {
     let Some(pool) = pool.upgrade() else { return };
     let mut s = pool.state.lock().unwrap();
     // A closed/cancelled wait may already have been replaced on this task.
-    if !cancelled.load(Acquire) && s.caps.io.remove(&key).is_some() {
+    if !cancelled.is_cancelled() && s.caps.io.remove(&key).is_some() {
         let reply = if let Some(source) = s.caps.readers.remove(&key) {
             let buffer = s.caps.reader(source);
             let step = match reply {
@@ -106,7 +108,7 @@ fn adapter() -> mpsc::Sender<Job> {
     let (tx, rx) = mpsc::channel::<Job>();
     thread::spawn(move || {
         for job in rx {
-            if job.cancelled.load(Acquire) {
+            if job.cancelled.is_cancelled() {
                 continue;
             }
             let cwd = matches!(job.work, Work::Cwd(_));
@@ -126,7 +128,7 @@ pub(super) struct Capabilities {
     live: BTreeMap<(Instant, Id), Id>,
     virtual_time: BTreeMap<Id, BTreeMap<(i64, Id), Id>>,
     flows: BTreeMap<Id, Flow>,
-    io: BTreeMap<Id, Arc<AtomicBool>>,
+    io: BTreeMap<Id, CancelHandle>,
     readers: BTreeMap<Id, Id>,
     input: Option<mpsc::Sender<Job>>,
     output: Option<mpsc::Sender<Job>>,
@@ -151,7 +153,7 @@ impl Capabilities {
         !self.live.is_empty() || !self.virtual_time.is_empty() || !self.io.is_empty()
     }
     pub(super) fn cancel_io(&mut self, key: Id) {
-        self.io.remove(&key).unwrap().store(true, Release);
+        self.io.remove(&key).unwrap().cancel();
         if let Some(source) = self.readers.remove(&key) {
             self.reader(source).cancel();
         }
@@ -213,6 +215,28 @@ fn last_native_listener_owner_releases_bound_port() {
     std::net::TcpListener::bind(addr).expect("last native owner releases listener");
 }
 
+// Only the delivery thread may contend for pool.state on behalf of the
+// network reactor. Keep the wait identity until after acquiring that lock.
+struct Completion {
+    pool: std::sync::Weak<Pool>,
+    key: Id,
+    token: CancelHandle,
+    reply: Result<HostReply, String>,
+}
+
+fn inbox() -> &'static mpsc::Sender<Completion> {
+    static TX: OnceLock<mpsc::Sender<Completion>> = OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<Completion>();
+        thread::spawn(move || {
+            for c in rx {
+                complete(c.pool, c.key, &c.token, c.reply, false);
+            }
+        });
+        tx
+    })
+}
+
 impl State {
     fn fs(&mut self, fs: Fs) -> Reply {
         let k = self.fresh()?;
@@ -266,10 +290,16 @@ impl State {
     }
     fn submit(&mut self, pool: &Arc<Pool>, key: Id, job: HostJob) -> Option<Owned> {
         let pool = Arc::downgrade(pool);
-        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancelled = CancelHandle::default();
         let token = cancelled.clone();
+        let tx = inbox();
         let submitted = job.submit(cancelled.clone(), move |reply| {
-            complete(pool, key, &token, reply, false);
+            let _ = tx.send(Completion {
+                pool,
+                key,
+                token,
+                reply,
+            });
         });
         if let Err(e) = submitted {
             return Some(Owned(result(Err(e))));
@@ -279,7 +309,7 @@ impl State {
         None
     }
     fn stdio(&mut self, pool: &Arc<Pool>, key: Id, work: Work) {
-        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancelled = CancelHandle::default();
         self.caps.io.insert(key, cancelled.clone());
         let port = match work {
             Work::Write(_) => &mut self.caps.output,

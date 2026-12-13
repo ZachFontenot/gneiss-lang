@@ -5,10 +5,10 @@ use crate::vm::{
     host_io::StdHostIo,
     workers::{pool::Pool, router::Snapshot},
 };
-use gneiss_host::{Job as HostJob, ReadStep, Reply as HostReply};
+use gneiss_host::{CancelHandle, Job as HostJob, ReadStep, Reply as HostReply};
 use std::{
     rc::Rc,
-    sync::{atomic::AtomicBool, mpsc, Arc, Condvar, Mutex, OnceLock, Weak},
+    sync::{mpsc, Arc, Condvar, Mutex, OnceLock, Weak},
     time::Duration,
 };
 
@@ -61,6 +61,20 @@ struct Completion {
     wake: Arc<HostWake>,
 }
 impl Completion {
+    // Pool::event takes the scheduler mutex. Keep that off the reactor.
+    fn inbox() -> &'static mpsc::Sender<(Completion, Reply)> {
+        static TX: OnceLock<mpsc::Sender<(Completion, Reply)>> = OnceLock::new();
+        TX.get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<(Completion, Reply)>();
+            std::thread::spawn(move || {
+                for (completion, reply) in rx {
+                    completion.send(reply);
+                }
+            });
+            tx
+        })
+    }
+
     fn send(self, reply: Reply) {
         let Ok(()) = self.tx.send(reply) else {
             return;
@@ -82,7 +96,7 @@ enum StreamOp {
 }
 struct Job {
     op: StreamOp,
-    cancelled: Arc<AtomicBool>,
+    cancelled: CancelHandle,
     reply: Completion,
 }
 fn adapter() -> mpsc::Sender<Job> {
@@ -97,7 +111,7 @@ fn adapter() -> mpsc::Sender<Job> {
         };
         let host = StdHostIo::streaming();
         for job in rx {
-            if job.cancelled.load(Ordering::Acquire) {
+            if job.cancelled.is_cancelled() {
                 continue;
             }
             let result = match job.op {
@@ -120,7 +134,7 @@ struct Pending {
     id: TaskId,
     source: Option<SourceId>,
     wake: Arc<HostWake>,
-    cancelled: Arc<AtomicBool>,
+    cancelled: CancelHandle,
     reply: Rc<mpsc::Receiver<Reply>>,
     capture: Option<Vec<u8>>,
 }
@@ -137,7 +151,7 @@ impl HostRequests {
             if p.id != id {
                 return true;
             }
-            p.cancelled.store(true, Ordering::Release);
+            p.cancelled.cancel();
             source = p.source;
             false
         });
@@ -148,9 +162,9 @@ impl HostRequests {
         id: TaskId,
         capture: Option<Vec<u8>>,
         source: Option<SourceId>,
-    ) -> (Arc<AtomicBool>, Completion) {
+    ) -> (CancelHandle, Completion) {
         let (tx, rx) = mpsc::channel();
-        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancelled = CancelHandle::default();
         let wake = self
             .pending
             .front()
@@ -199,9 +213,14 @@ impl Vm {
         job: HostJob,
         source: Option<SourceId>,
     ) -> Result<(), String> {
-        let (cancel, tx) = self.scheduler.host.register(id, None, source);
-        job.submit(cancel, move |reply| tx.send(reply))
-            .inspect_err(|_| self.cancel_host(id))
+        let inbox = Completion::inbox();
+        let (cancel, completion) = self.scheduler.host.register(id, None, source);
+        job.submit(cancel, move |reply| {
+            let _ = inbox.send((completion, reply));
+        })
+        .inspect_err(|_| {
+            self.scheduler.host.pending.pop_back();
+        })
     }
 
     fn park_job(&mut self, id: TaskId, job: HostJob) -> RuntimeResult<Action> {
@@ -422,10 +441,9 @@ impl Vm {
         let live = clocks
             .next_live_deadline()
             .map(|d| d.saturating_duration_since(std::time::Instant::now()));
-        let virtual_delay = clocks
-            .virtual_delay_ms()
-            .map(|ms| Duration::from_millis(ms as u64));
-        if virtual_delay.is_some_and(|d| live.is_none_or(|l| d <= l)) {
+        // poll_completions already woke due live timers. Future wall-clock
+        // delays cannot compete with an instantaneous virtual advance.
+        if clocks.virtual_delay_ms().is_some() {
             for (_, id) in clocks.advance_idle_virtual() {
                 self.scheduler.wake(id, Value::Unit);
             }
@@ -509,6 +527,12 @@ impl Vm {
                 if let Some(Some(stream)) = self.scheduler.authorities.stream(source.0) {
                     let job = HostJob::Read(stream.clone(), n as i64);
                     if let Err(e) = self.submit_job(id, job, Some(source)) {
+                        self.scheduler
+                            .authorities
+                            .reads
+                            .get_mut(&source)
+                            .unwrap()
+                            .cancel();
                         return Some(self.result(Err(e)));
                     }
                 } else {

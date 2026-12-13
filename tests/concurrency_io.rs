@@ -63,6 +63,22 @@ fn check_process_workers(source: &str) {
 }
 
 #[test]
+fn idle_virtual_timer_precedes_a_shorter_future_live_timer() {
+    check_process_workers(
+        r#"(module cc)
+      (decl main : [String] -> Int)
+      (define (main _) (with-env (fn [e]
+        (match (with-switch (fn [s]
+          (let [live (fiber-fork s (fn [_] (clock-sleep-ms (env-clock e) 500)))
+                _ (fiber-yield ())]
+            (clock-sleep-ms (mock-clock 0) 5000)
+            (fiber-cancel live)
+            (fiber-await live))))
+          [(Ok (Err Cancelled)) 1] [_ 0]))))"#,
+    );
+}
+
+#[test]
 fn cancelling_parked_accept_revokes_its_wait_before_listener_close() {
     check_process_workers(
         r#"(module cc)

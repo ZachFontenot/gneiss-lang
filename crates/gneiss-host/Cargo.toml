@@ -5,4 +5,5 @@ edition = "2021"
 
 [dependencies]
 cap-std = "4.0.3"
-rustix = { version = "1", features = ["event", "fs", "net"] }
+mio = { version = "1", features = ["net", "os-poll"] }
+rustix = { version = "1", features = ["fs", "net"] }
