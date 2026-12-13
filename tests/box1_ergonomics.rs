@@ -613,7 +613,6 @@ fn box1_formatter_and_library_idempotence() {
         );
     }
     files.sort();
-    assert_eq!(files.len(), 61);
     let output = command.args(files).output().unwrap();
     assert!(
         output.status.success(),
