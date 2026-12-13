@@ -6,19 +6,11 @@ use gneiss::{
     types::infer,
     vm::{compile, vm::Vm},
 };
-use std::{
-    fs,
-    path::PathBuf,
-    process::{Command, Output, Stdio},
-    sync::atomic::{AtomicUsize, Ordering},
-};
+#[path = "support/native.rs"]
+mod native;
+use native::Binary;
+use std::process::{Command, Output, Stdio};
 
-struct Binary(PathBuf);
-impl Drop for Binary {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 fn source(body: &str) -> String {
     format!(
         r#"(module cc)
@@ -28,34 +20,7 @@ fn source(body: &str) -> String {
 }
 impl Binary {
     fn build(src: &str) -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let dir = Self(std::env::temp_dir().join(format!(
-            "native-cc-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        )));
-        fs::create_dir(&dir.0).unwrap();
-        let file = dir.0.join("cc.gneiss");
-        fs::write(&file, src).unwrap();
-        let build = Command::new(env!("CARGO_BIN_EXE_gneiss"))
-            .args(["build", "--frontend", "seed", "--no-stdlib", "-o"])
-            .arg(dir.0.join("program"))
-            .arg(file)
-            .output()
-            .unwrap();
-        assert!(
-            build.status.success(),
-            "{}\n{src}",
-            String::from_utf8_lossy(&build.stderr)
-        );
-        dir
-    }
-    fn command(&self, n: usize) -> Command {
-        let mut c = Command::new(self.0.join("program"));
-        c.env("GNEISS_WORKERS", n.to_string())
-            .env("GNEISS_RT_STATS", "1")
-            .env_remove("GNEISS_FUEL");
-        c
+        Self::compile_seed("cc.gneiss", src)
     }
 }
 fn stats(o: &Output, code: i32) -> &str {

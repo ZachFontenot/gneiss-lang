@@ -1,18 +1,8 @@
 //! Stress tests for native channel and select behavior across scheduler modes.
-use std::{
-    fs,
-    path::PathBuf,
-    process::{Command, Output},
-    sync::atomic::{AtomicUsize, Ordering},
-};
-
-struct Binary(PathBuf);
-
-impl Drop for Binary {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+#[path = "support/native.rs"]
+mod native;
+use native::Binary;
+use std::process::Output;
 
 fn source(body: &str) -> String {
     format!(
@@ -24,35 +14,11 @@ fn source(body: &str) -> String {
 
 impl Binary {
     fn build(src: &str) -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "native-channels-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir(&dir).unwrap();
-        fs::write(dir.join("program.gneiss"), src).unwrap();
-        let output = Command::new(env!("CARGO_BIN_EXE_gneiss"))
-            .args(["build", "--frontend", "seed", "--no-stdlib", "-o"])
-            .arg(dir.join("program"))
-            .arg(dir.join("program.gneiss"))
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}\n{src}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        Self(dir)
+        Self::compile_seed("program.gneiss", src)
     }
 
     fn run(&self, workers: usize) -> Output {
-        Command::new(self.0.join("program"))
-            .env("GNEISS_WORKERS", workers.to_string())
-            .env("GNEISS_RT_STATS", "1")
-            .env_remove("GNEISS_FUEL")
-            .output()
-            .unwrap()
+        self.command(workers).output().unwrap()
     }
 }
 

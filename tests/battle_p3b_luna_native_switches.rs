@@ -1,18 +1,7 @@
 //! Deep native switch, cancellation, and cleanup regressions.
-use std::{
-    fs,
-    path::PathBuf,
-    process::Command,
-    sync::atomic::{AtomicUsize, Ordering},
-};
-
-struct Binary(PathBuf);
-
-impl Drop for Binary {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+#[path = "support/native.rs"]
+mod native;
+use native::Binary;
 
 fn source(body: &str) -> String {
     format!(
@@ -24,36 +13,7 @@ fn source(body: &str) -> String {
 
 impl Binary {
     fn build(src: &str) -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "native-switch-luna-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir(&dir).unwrap();
-        let file = dir.join("test.gneiss");
-        fs::write(&file, src).unwrap();
-        let build = Command::new(env!("CARGO_BIN_EXE_gneiss"))
-            .args(["build", "--frontend", "seed", "--no-stdlib", "-o"])
-            .arg(dir.join("program"))
-            .arg(file)
-            .output()
-            .unwrap();
-        assert!(
-            build.status.success(),
-            "{}\n{src}",
-            String::from_utf8_lossy(&build.stderr)
-        );
-        Self(dir)
-    }
-
-    fn command(&self, workers: usize) -> Command {
-        let mut command = Command::new(self.0.join("program"));
-        command
-            .env("GNEISS_WORKERS", workers.to_string())
-            .env("GNEISS_RT_STATS", "1")
-            .env_remove("GNEISS_FUEL");
-        command
+        Self::compile_seed("test.gneiss", src)
     }
 
     fn check(&self, code: i32, stdout: &[u8]) {
