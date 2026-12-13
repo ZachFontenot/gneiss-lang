@@ -5,13 +5,108 @@ use gneiss::{
     resolve,
     span::Span,
     types::infer,
-    vm::{compile, vm::Vm},
+    vm::{
+        compile,
+        heap::Value,
+        host_io::{SandboxHostIo, StdHostIo},
+        vm::{Vm, WorkerConfig},
+    },
 };
 use std::{collections::BTreeMap, path::PathBuf, rc::Rc};
 
 fn compile_source(source: &str) -> Vm {
     let core = infer::infer(&resolve::resolve_source(source).unwrap()).unwrap();
     Vm::new(compile::compile(&core).unwrap())
+}
+
+#[test]
+fn authorities_require_both_a_granted_env_and_a_current_process_host() {
+    let mut vm = compile_source(
+        r#"(module cc)
+      (define (capture _) (with-env (fn [e] e)))
+      (define (mock _) (mock-env (mock-clock 0) (mock-source (bytes-from-str "")) (mock-sink ())))
+      (define (probe e)
+        (match (Pair (fs-read (env-fs e) "../bad" -1) (net-connect (env-net e) "bad" 0))
+          [(Pair (Err "filesystem denied") (Err "network denied")) 1]
+          [(Pair (Err "invalid relative path") (Err "invalid socket address")) 2]
+          [_ 0]))"#,
+    );
+    vm.initialize().unwrap();
+    let capture = vm.global(&DefId("cc.capture".into())).unwrap();
+    let mock = vm.global(&DefId("cc.mock".into())).unwrap();
+    let probe = vm.global(&DefId("cc.probe".into())).unwrap();
+    let live = vm.call(capture, Value::Unit).unwrap();
+    assert_eq!(vm.call(probe, live).unwrap(), Value::Int(1));
+    vm.set_host_io(Rc::new(StdHostIo::default()));
+    assert_eq!(vm.call(probe, live).unwrap(), Value::Int(1));
+    let denied = vm.call(mock, Value::Unit).unwrap();
+    assert_eq!(vm.call(probe, denied).unwrap(), Value::Int(1));
+    let granted = vm.call(capture, Value::Unit).unwrap();
+    assert_eq!(vm.call(probe, granted).unwrap(), Value::Int(2));
+    vm.set_host_io(Rc::new(SandboxHostIo));
+    assert_eq!(vm.call(probe, granted).unwrap(), Value::Int(1));
+    let sandbox = vm.call(capture, Value::Unit).unwrap();
+    vm.set_host_io(Rc::new(StdHostIo::default()));
+    assert_eq!(vm.call(probe, sandbox).unwrap(), Value::Int(1));
+}
+
+fn check_process_workers(source: &str) {
+    for workers in [1, 3] {
+        let mut vm = compile_source(source);
+        vm.set_host_io(Rc::new(StdHostIo::default()));
+        vm.set_worker_config(WorkerConfig::Count(workers));
+        vm.set_force_remote(workers > 1);
+        assert_eq!(vm.run(&DefId("cc.main".into()), &[]).unwrap(), 1);
+        vm.collect(&[]);
+        assert_eq!(vm.capability_count(), 0);
+    }
+}
+
+#[test]
+fn cancelling_parked_accept_revokes_its_wait_before_listener_close() {
+    check_process_workers(
+        r#"(module cc)
+      (define (main _) (with-env (fn [e]
+        (match (net-listen (env-net e) "127.0.0.1:0")
+          [(Ok listener)
+            (match (with-switch (fn [s]
+              (let [pending (fiber-fork s (fn [_] (net-accept listener 1500)))]
+                (clock-sleep-ms (env-clock e) 5)
+                (fiber-cancel pending)
+                (Pair (fiber-await pending) (net-close listener)))))
+              [(Ok (Pair (Err Cancelled) (Ok ()))) 1] [_ 0])]
+          [_ 0]))))"#,
+    );
+}
+
+#[test]
+fn parked_accept_allows_sibling_progress_and_transfers_stream_halves() {
+    check_process_workers(
+        r#"(module cc)
+      (define (main _) (with-env (fn [e]
+        (let [net (env-net e)]
+          (match (net-listen net "127.0.0.1:0")
+            [(Ok listener)
+              (match (net-local-addr listener)
+                [(Ok addr)
+                  (match (with-switch (fn [s]
+                    (let [server (fiber-fork s (fn [_] (net-accept listener 1500)))
+                          _ (fiber-yield ())
+                          client (net-connect net addr 1500)]
+                      (match (Pair client (fiber-await server))
+                        [(Pair (Ok (Pair input output)) (Ok (Ok (Pair src sink))))
+                          (let [closed (flow-close output)
+                                eof (flow-read src 1)
+                                sent (fiber-fork s (fn [_] (flow-write sink (bytes-from-str "x"))))]
+                            (match (Pair closed (Pair eof (Pair (flow-read input 1) (fiber-await sent))))
+                              [(Pair (Ok ()) (Pair (Ok end) (Pair (Ok b) (Ok (Ok ())))))
+                                (and (int= 0 (bytes-len end)) (bytes-eq b (bytes-from-str "x")))]
+                              [_ false]))]
+                        [_ false]))))
+                    [(Ok true) 1] [_ 0])]
+                [_ 0])]
+            [_ 0])))))"#,
+    );
 }
 
 #[test]

@@ -1,5 +1,7 @@
 //! Explicit capabilities for all host-facing VM primitives.
+use gneiss_host::{Fs, Net};
 use std::io::{self, Write};
+use std::sync::OnceLock;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostError {
@@ -8,6 +10,10 @@ pub enum HostError {
 }
 
 pub trait HostIo {
+    /// Separate opt-in from legacy path primitives and process streams.
+    fn authorities(&self) -> Option<&(Fs, Net)> {
+        None
+    }
     fn is_sandbox(&self) -> bool {
         false
     }
@@ -30,14 +36,18 @@ pub trait HostIo {
     fn read_line(&self) -> Result<Option<String>, String>;
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct StdHostIo {
     streaming: bool,
+    authorities: OnceLock<(Fs, Net)>,
 }
 impl StdHostIo {
     /// Use process I/O without retaining a second copy of output in the VM.
     pub fn streaming() -> Self {
-        Self { streaming: true }
+        Self {
+            streaming: true,
+            ..Self::default()
+        }
     }
 }
 #[derive(Clone, Copy, Debug, Default)]
@@ -46,6 +56,9 @@ pub struct LiveHostIo;
 pub struct SandboxHostIo;
 
 impl HostIo for StdHostIo {
+    fn authorities(&self) -> Option<&(Fs, Net)> {
+        Some(self.authorities.get_or_init(|| (Fs::cwd(), Net::live())))
+    }
     fn allow_live_stdin(&self) -> bool {
         true
     }

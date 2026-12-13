@@ -5,6 +5,7 @@ use crate::vm::{
     host_io::StdHostIo,
     workers::router::Snapshot,
 };
+use gneiss_host::{Job as HostJob, Reply as HostReply};
 use std::{
     rc::Rc,
     sync::{atomic::AtomicBool, mpsc, Arc},
@@ -35,7 +36,7 @@ impl Endpoint {
 
 // Process streams can block. The two independent FIFO adapters receive only
 // owned host bytes, never VM handles or stacks. Cancellation drops the reply.
-type Reply = Result<Option<Vec<u8>>, String>;
+type Reply = Result<HostReply, String>;
 enum StreamOp {
     Read(i64),
     Write(Vec<u8>),
@@ -61,11 +62,14 @@ fn adapter() -> mpsc::Sender<Job> {
                 continue;
             }
             let result = match job.op {
-                StreamOp::Read(limit) => table.read(source, limit, &host).unwrap().map(Some),
+                StreamOp::Read(limit) => table
+                    .read(source, limit, &host)
+                    .unwrap()
+                    .map(HostReply::Bytes),
                 StreamOp::Write(data) => table
                     .write(sink, &data, &host, &mut String::new())
                     .unwrap()
-                    .map(|_| None),
+                    .map(|_| HostReply::Unit),
             };
             let _ = job.reply.send(result);
         }
@@ -95,11 +99,11 @@ impl HostRequests {
             false
         });
     }
-    fn submit(&mut self, id: TaskId, op: StreamOp, capture: bool) {
-        let (worker, capture) = match &op {
-            StreamOp::Read(_) => (&mut self.stdin, None),
-            StreamOp::Write(data) => (&mut self.stdout, capture.then(|| data.clone())),
-        };
+    fn register(
+        &mut self,
+        id: TaskId,
+        capture: Option<Vec<u8>>,
+    ) -> (Arc<AtomicBool>, mpsc::Sender<Reply>) {
         let (tx, rx) = mpsc::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
         self.pending.push_back(Pending {
@@ -108,6 +112,18 @@ impl HostRequests {
             reply: Rc::new(rx),
             capture,
         });
+        (cancelled, tx)
+    }
+    fn submit(&mut self, id: TaskId, op: StreamOp, capture: bool) {
+        let capture = match &op {
+            StreamOp::Write(data) if capture => Some(data.clone()),
+            _ => None,
+        };
+        let (cancelled, tx) = self.register(id, capture);
+        let worker = match op {
+            StreamOp::Read(_) => &mut self.stdin,
+            StreamOp::Write(_) => &mut self.stdout,
+        };
         let _ = worker.get_or_insert_with(adapter).send(Job {
             op,
             cancelled,
@@ -117,6 +133,17 @@ impl HostRequests {
 }
 
 impl Vm {
+    fn park_job(&mut self, id: TaskId, job: HostJob) -> RuntimeResult<Action> {
+        let ticket = self.ticket()?;
+        let (cancel, tx) = self.scheduler.host.register(id, None);
+        if let Err(error) = job.submit(cancel, move |reply| {
+            let _ = tx.send(reply);
+        }) {
+            self.scheduler.host.cancel(id);
+            return Ok(Action::Return(self.result(Err(error))));
+        }
+        Ok(Action::Park(Wait::Host(ticket)))
+    }
     pub(in crate::vm) fn snapshot_handle(&mut self, id: GcId) -> RuntimeResult<Snapshot> {
         let flows = &mut self.scheduler.authorities;
         Ok(match self.heap.get(id) {
@@ -148,8 +175,8 @@ impl Vm {
                 e.closed,
             ),
             // Only mock environments are created away from worker zero.
-            Object::Fs(_) => Snapshot::Fs,
-            Object::Net(_) => Snapshot::Net,
+            Object::Fs(id) if flows.is_fs_denied(*id) => Snapshot::Fs,
+            Object::Net(id) if flows.is_net_denied(*id) => Snapshot::Net,
             _ => return Err(self.trap("cannot drain active worker handle")),
         })
     }
@@ -316,26 +343,58 @@ impl Vm {
         clock: Value,
         input: Value,
         output: Value,
-        denied: bool,
+        grants: Option<(gneiss_host::Fs, gneiss_host::Net)>,
     ) -> RuntimeResult<Value> {
+        let (fs, net) = grants.unzip();
         let fs = self
             .scheduler
             .authorities
-            .create_fs(denied)
+            .add_fs(fs)
             .map_err(|e| self.trap(e.to_string()))?;
         let net = self
             .scheduler
             .authorities
-            .create_net(denied)
+            .add_net(net)
             .map_err(|e| self.trap(e.to_string()))?;
         let fs = self.heap.alloc(Object::Fs(fs));
         let net = self.heap.alloc(Object::Net(net));
         Ok(self.adt(prims::ENV, 0, vec![clock, fs, net, input, output]))
     }
     fn flow_result(&mut self, result: Reply) -> Value {
-        let value =
-            result.map(|bytes| bytes.map_or(Value::Unit, |b| self.heap.alloc(Object::bytes(b))));
+        let value = result.and_then(|reply| {
+            let flows = &mut self.scheduler.authorities;
+            Ok(match reply {
+                HostReply::Unit => Value::Unit,
+                HostReply::Bytes(bytes) => self.heap.alloc(Object::bytes(bytes)),
+                HostReply::Fs(fs) => {
+                    let id = flows.add_fs(Some(fs)).map_err(|e| e.to_string())?;
+                    self.heap.alloc(Object::Fs(id))
+                }
+                HostReply::Net(net) => {
+                    let id = flows.add_net(Some(net)).map_err(|e| e.to_string())?;
+                    self.heap.alloc(Object::Net(id))
+                }
+                HostReply::Stream(stream) => {
+                    let (source, sink) = flows.add_stream(stream).map_err(|e| e.to_string())?;
+                    let input = self
+                        .heap
+                        .alloc(Object::Source(Endpoint::new(source.0, true, 0)));
+                    let output = self
+                        .heap
+                        .alloc(Object::Sink(Endpoint::new(sink.0, true, 0)));
+                    self.adt(prims::PAIR, 0, vec![input, output])
+                }
+            })
+        });
         self.result(value)
+    }
+    // Recheck the current host even for handles retained from earlier evaluations.
+    fn grants(&self) -> Option<&(gneiss_host::Fs, gneiss_host::Net)> {
+        if self.host_io.is_sandbox() {
+            None
+        } else {
+            self.host_io.authorities()
+        }
     }
     pub(super) fn capability_op(
         &mut self,
@@ -371,10 +430,68 @@ impl Vm {
                 let output = self
                     .heap
                     .alloc(Object::Sink(Endpoint::new(sink.0, true, 0)));
-                let env = self.env(clock, input, output, sandbox)?;
+                let env = self.env(clock, input, output, self.grants().cloned())?;
                 return Ok(Action::Call(args[0], env));
             }
-            MockEnv => self.env(args[0], args[1], args[2], true)?,
+            MockEnv => self.env(args[0], args[1], args[2], None)?,
+            FsSubdir | FsRead | FsWrite => {
+                let Object::Fs(key) = self.object(args[0])?.1 else {
+                    return Err(self.trap("expected Fs"));
+                };
+                let Some(fs) = self
+                    .scheduler
+                    .authorities
+                    .fs(*key)
+                    .filter(|_| self.grants().is_some())
+                    .cloned()
+                else {
+                    return Ok(Action::Return(self.result(Err("filesystem denied".into()))));
+                };
+                let path = self.string_value(&args[1])?;
+                let job = match op {
+                    FsSubdir => HostJob::Subdir(fs, path),
+                    FsRead => HostJob::FsRead(fs, path, self.int_value(&args[2])?),
+                    FsWrite => {
+                        HostJob::FsWrite(fs, path, self.bytes_view(&args[2])?.contents().to_vec())
+                    }
+                    _ => unreachable!(),
+                };
+                return self.park_job(id, job);
+            }
+            NetConnect | NetListen | NetLocalAddr | NetAccept | NetClose => {
+                let Object::Net(key) = self.object(args[0])?.1 else {
+                    return Err(self.trap("expected Net"));
+                };
+                let Some(net) = self
+                    .scheduler
+                    .authorities
+                    .net(*key)
+                    .filter(|_| self.grants().is_some())
+                    .cloned()
+                else {
+                    return Ok(Action::Return(self.result(Err("network denied".into()))));
+                };
+                let job = match op {
+                    NetConnect => HostJob::Connect(
+                        net,
+                        self.string_value(&args[1])?,
+                        self.int_value(&args[2])?,
+                    ),
+                    NetListen => HostJob::Listen(net, self.string_value(&args[1])?),
+                    NetAccept => HostJob::Accept(net, self.int_value(&args[1])?),
+                    NetLocalAddr => {
+                        let result = net.local_addr().map(|s| self.string(s));
+                        return Ok(Action::Return(self.result(result)));
+                    }
+                    NetClose => {
+                        return Ok(Action::Return(
+                            self.result(net.close().map(|()| Value::Unit)),
+                        ))
+                    }
+                    _ => unreachable!(),
+                };
+                return self.park_job(id, job);
+            }
             MockClock => {
                 let start = self.int_value(&args[0])?;
                 let clock = self
@@ -446,10 +563,30 @@ impl Vm {
                     _ => return Err(self.trap("expected flow endpoint")),
                 };
                 let limit = if op == FlowRead {
-                    self.int_value(&args[1])?
+                    let limit = self.int_value(&args[1])?;
+                    if limit <= 0 {
+                        return Err(self.trap("nonpositive read limit"));
+                    }
+                    limit
                 } else {
                     0
                 };
+                if let Some(stream) = self.scheduler.authorities.stream(endpoint.id) {
+                    if self.grants().is_none() {
+                        return Ok(Action::Return(self.result(Err("network denied".into()))));
+                    }
+                    let closed = match op {
+                        FlowRead => return self.park_job(id, HostJob::Read(stream.clone(), limit)),
+                        FlowWrite => {
+                            let bytes = self.bytes_view(&args[1])?.contents().to_vec();
+                            return self.park_job(id, HostJob::Write(stream.clone(), bytes));
+                        }
+                        FlowCloseSource => stream.close_read(),
+                        FlowClose => stream.close_write(),
+                        _ => unreachable!(),
+                    };
+                    return Ok(Action::Return(self.result(closed.map(|()| Value::Unit))));
+                }
                 let data = if op == FlowWrite {
                     self.bytes_view(&args[1])?.contents().to_vec()
                 } else {
@@ -477,7 +614,7 @@ impl Vm {
                     .update_handle(handle, |object| match (op, object) {
                         (FlowRead, Object::Source(e)) => table
                             .read(SourceId(e.id), limit, &*self.host_io)
-                            .map(|r| r.map(Some)),
+                            .map(|r| r.map(HostReply::Bytes)),
                         (FlowWrite, Object::Sink(e)) => {
                             let result = table.write(
                                 SinkId(e.id),
@@ -488,15 +625,19 @@ impl Vm {
                             if !e.live && result.is_ok() {
                                 e.size += data.len();
                             }
-                            Ok(result.map(|_| None))
+                            Ok(result.map(|_| HostReply::Unit))
                         }
                         (FlowCloseSource, Object::Source(e)) => {
                             e.closed = true;
-                            table.close_source(SourceId(e.id)).map(|r| r.map(|_| None))
+                            table
+                                .close_source(SourceId(e.id))
+                                .map(|r| r.map(|_| HostReply::Unit))
                         }
                         (FlowClose, Object::Sink(e)) => {
                             e.closed = true;
-                            table.close_sink(SinkId(e.id)).map(|r| r.map(|_| None))
+                            table
+                                .close_sink(SinkId(e.id))
+                                .map(|r| r.map(|_| HostReply::Unit))
                         }
                         _ => unreachable!(),
                     })

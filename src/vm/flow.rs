@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 
 use super::host_io::HostIo;
+use gneiss_host::{Fs, Net, Stream};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SourceId(pub u32);
@@ -58,19 +59,25 @@ pub struct FlowTable {
     next_id: u32,
     sources: BTreeMap<SourceId, Source>,
     sinks: BTreeMap<SinkId, Sink>,
-    filesystems: BTreeMap<FsId, bool>,
-    networks: BTreeMap<NetId, bool>,
+    filesystems: BTreeMap<FsId, Option<Fs>>,
+    networks: BTreeMap<NetId, Option<Net>>,
+    streams: BTreeMap<u32, Stream>,
 }
 impl FlowTable {
     pub(super) fn count(&self) -> usize {
-        self.sources.len() + self.sinks.len() + self.filesystems.len() + self.networks.len()
+        self.sources.len()
+            + self.sinks.len()
+            + self.filesystems.len()
+            + self.networks.len()
+            + self.streams.len()
     }
-    // All four kinds share one monotone ID space.
+    // All kinds share one monotone ID space.
     pub(super) fn sweep_unreachable(&mut self, live: &BTreeSet<u32>) {
         self.sources.retain(|id, _| live.contains(&id.0));
         self.sinks.retain(|id, _| live.contains(&id.0));
         self.filesystems.retain(|id, _| live.contains(&id.0));
         self.networks.retain(|id, _| live.contains(&id.0));
+        self.streams.retain(|id, _| live.contains(id));
     }
     fn allocate_id(&mut self) -> Result<u32, FlowTrap> {
         let id = self.next_id;
@@ -116,20 +123,42 @@ impl FlowTable {
         self.add_sink(SinkKind::Stdout)
     }
     pub fn create_fs(&mut self, sandbox: bool) -> Result<FsId, FlowTrap> {
+        self.add_fs((!sandbox).then(Fs::cwd))
+    }
+    pub(super) fn add_fs(&mut self, fs: Option<Fs>) -> Result<FsId, FlowTrap> {
         let id = FsId(self.allocate_id()?);
-        self.filesystems.insert(id, sandbox);
+        self.filesystems.insert(id, fs);
         Ok(id)
     }
     pub fn create_net(&mut self, sandbox: bool) -> Result<NetId, FlowTrap> {
+        self.add_net((!sandbox).then(Net::live))
+    }
+    pub(super) fn add_net(&mut self, net: Option<Net>) -> Result<NetId, FlowTrap> {
         let id = NetId(self.allocate_id()?);
-        self.networks.insert(id, sandbox);
+        self.networks.insert(id, net);
         Ok(id)
     }
+    pub(super) fn add_stream(&mut self, stream: Stream) -> Result<(SourceId, SinkId), FlowTrap> {
+        let source = self.allocate_id()?;
+        let sink = self.allocate_id()?;
+        self.streams.insert(source, stream.clone());
+        self.streams.insert(sink, stream);
+        Ok((SourceId(source), SinkId(sink)))
+    }
+    pub(super) fn stream(&self, id: u32) -> Option<&Stream> {
+        self.streams.get(&id)
+    }
+    pub(super) fn fs(&self, id: FsId) -> Option<&Fs> {
+        self.filesystems.get(&id)?.as_ref()
+    }
+    pub(super) fn net(&self, id: NetId) -> Option<&Net> {
+        self.networks.get(&id)?.as_ref()
+    }
     pub fn is_fs_denied(&self, id: FsId) -> bool {
-        self.filesystems.get(&id).copied().unwrap_or(true)
+        self.fs(id).is_none()
     }
     pub fn is_net_denied(&self, id: NetId) -> bool {
-        self.networks.get(&id).copied().unwrap_or(true)
+        self.net(id).is_none()
     }
     pub fn read(
         &mut self,
@@ -206,6 +235,9 @@ impl FlowTable {
         Ok(Ok(()))
     }
     pub fn mock_contents(&self, id: SinkId) -> Result<Vec<u8>, FlowTrap> {
+        if self.streams.contains_key(&id.0) {
+            return Err(FlowTrap::ExpectedMockSink);
+        }
         match &self.sinks.get(&id).ok_or(FlowTrap::InvalidSink)?.kind {
             SinkKind::Mock(bytes) => Ok(bytes.clone()),
             SinkKind::Stdout => Err(FlowTrap::ExpectedMockSink),
