@@ -1,0 +1,33 @@
+(module gneiss.fs)
+(import gneiss.bytes as bytes)
+(export subdir read-bytes read-text write-bytes write-text)
+
+; Restrict a directory capability to an existing child directory.
+; Example: (fs.subdir root "assets")
+(decl subdir : Fs -> String -> Result String Fs)
+(define (subdir directory path) (fs-subdir directory path))
+
+; Read a relative file through EOF, failing if it exceeds the byte limit.
+; Example: (fs.read-bytes root 65536 "assets/icon.png")
+(decl read-bytes : Fs -> Int -> String -> Result String Bytes)
+(define (read-bytes directory limit path) (fs-read directory path limit))
+
+; Read a relative file within a byte limit and reject invalid UTF-8.
+; Example: (fs.read-text root 4096 "notes.txt")
+(decl read-text : Fs -> Int -> String -> Result String String)
+(define (read-text directory limit path)
+  (match (read-bytes directory limit path)
+    [(Err message) (Err message)]
+    [(Ok contents) (bytes.to-str contents)]))
+
+; Create or truncate a relative file and write all bytes. Its parent must exist.
+; Example: (fs.write-bytes root "copy.bin" contents)
+(decl write-bytes : Fs -> String -> Bytes -> Result String Unit)
+(define (write-bytes directory path contents)
+  (fs-write directory path contents))
+
+; Create or truncate a relative file and write UTF-8 without adding a newline.
+; Example: (fs.write-text root "notes.txt" "hello λ")
+(decl write-text : Fs -> String -> String -> Result String Unit)
+(define (write-text directory path text)
+  (write-bytes directory path (bytes.from-str text)))

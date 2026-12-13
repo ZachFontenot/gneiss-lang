@@ -18,8 +18,9 @@ use std::{
 };
 
 const MODULES: &[&str] = &[
-    "bytes", "char", "clock", "flow", "heap", "int-map", "int-set", "int", "list", "macros", "map",
-    "option", "ord", "pair", "parse", "queue", "result", "set", "str-map", "str-set", "str", "vec",
+    "bytes", "char", "clock", "flow", "fs", "heap", "http", "int-map", "int-set", "int", "list",
+    "macros", "map", "net", "option", "ord", "pair", "parse", "queue", "result", "set", "str-map",
+    "str-set", "str", "vec",
 ];
 
 const DOC_SYMBOLS: &[(&str, &str)] = &[
@@ -29,6 +30,9 @@ const DOC_SYMBOLS: &[(&str, &str)] = &[
     ("vec", "fold-indexed"),
     ("bytes", "u32-be"),
     ("flow", "read-text"),
+    ("fs", "read-text"),
+    ("net", "connect"),
+    ("http", "write-get"),
     ("char", "to-lower"),
     ("clock", "measure"),
     ("heap", "pop"),

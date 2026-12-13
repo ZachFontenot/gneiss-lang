@@ -1,0 +1,75 @@
+(module gneiss.net)
+(export
+  Connection
+  Listener
+  connect
+  listen
+  local-addr
+  accept
+  close-listener
+  close)
+
+; A TCP connection with independently closable input and output streams.
+; Example: (flow.read-exact 4 (net.connection-source connection))
+(define-record Connection
+  [source : Source]
+  [sink : Sink])
+
+; A bound socket whose token permits accepting connections but not dialing or binding.
+; Example: (net.local-addr listener)
+(define-record Listener [token : Net])
+
+(decl
+  connection-result
+  :
+  Result
+  String
+  (Pair Source Sink)
+  ->
+  Result
+  String
+  Connection)
+(define (connection-result result)
+  (match result
+    [(Err message) (Err message)]
+    [(Ok (Pair source sink)) (Ok (Connection source sink))]))
+
+; Connect to a numeric socket address. The positive millisecond timeout covers setup only.
+; Example: (net.connect network 1000 "127.0.0.1:8080")
+(decl connect : Net -> Int -> String -> Result String Connection)
+(define (connect network timeout address)
+  (connection-result (net-connect network address timeout)))
+
+; Bind a numeric socket address. Port zero lets the system choose a free port.
+; Example: (net.listen network "127.0.0.1:0")
+(decl listen : Net -> String -> Result String Listener)
+(define (listen network address)
+  (match (net-listen network address)
+    [(Err message) (Err message)]
+    [(Ok token) (Ok (Listener token))]))
+
+; Return the listener's bound address including the assigned port.
+; Example: (net.local-addr listener)
+(decl local-addr : Listener -> Result String String)
+(define (local-addr listener) (net-local-addr (listener-token listener)))
+
+; Wait up to a positive number of milliseconds for a connection, without limiting later I/O.
+; Example: (net.accept 1000 listener)
+(decl accept : Int -> Listener -> Result String Connection)
+(define (accept timeout listener)
+  (connection-result (net-accept (listener-token listener) timeout)))
+
+; Stop accepting connections. Closing an already closed listener succeeds.
+; Example: (net.close-listener listener)
+(decl close-listener : Listener -> Result String Unit)
+(define (close-listener listener) (net-close (listener-token listener)))
+
+; Close both streams even if the first close fails, returning the first error.
+; Example: (net.close connection)
+(decl close : Connection -> Result String Unit)
+(define (close connection)
+  (let [input (flow-close-source (connection-source connection))
+        output (flow-close (connection-sink connection))]
+    (match input
+      [(Err message) (Err message)]
+      [(Ok ()) output])))
