@@ -167,6 +167,14 @@ operations! {
     Sink gneiss_rt_mock_sink(u);
     Contents gneiss_rt_mock_contents(out);
     MockEnv gneiss_rt_mock_env(c,src,out);
+    FsSubdir gneiss_rt_fs_subdir(fs,path);
+    FsRead gneiss_rt_fs_read(fs,path,n);
+    FsWrite gneiss_rt_fs_write(fs,path,b);
+    NetConnect gneiss_rt_net_connect(net,addr,ms);
+    NetListen gneiss_rt_net_listen(net,addr);
+    NetLocalAddr gneiss_rt_net_local_addr(net);
+    NetAccept gneiss_rt_net_accept(net,ms);
+    NetClose gneiss_rt_net_close(net);
 }
 
 /// # Safety

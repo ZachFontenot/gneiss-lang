@@ -1,5 +1,14 @@
 use super::*;
+use gneiss_host::{Fs, Job as HostJob, Net, Reply as HostReply, Stream};
 use std::io::{self, Read, Write};
+use std::sync::OnceLock;
+
+fn string(v: RtVal) -> String {
+    let Body::String(s) = body(&v) else {
+        unreachable!()
+    };
+    s.clone()
+}
 
 enum Clock {
     Live(Instant),
@@ -16,6 +25,7 @@ impl Clock {
 #[derive(Default)]
 struct Flow {
     data: Option<Vec<u8>>,
+    stream: Option<Stream>,
     offset: usize,
     closed: bool,
 }
@@ -24,6 +34,7 @@ pub(super) enum Timer {
     Mock(Id, i64, Id),
 }
 enum Work {
+    Cwd(Arc<OnceLock<Fs>>),
     Read(usize),
     Write(Vec<u8>),
 }
@@ -34,25 +45,37 @@ struct Job {
     pool: std::sync::Weak<Pool>,
 }
 impl Work {
-    fn run(self) -> io::Result<Option<Vec<u8>>> {
+    fn run(self) -> io::Result<HostReply> {
         match self {
+            Self::Cwd(root) => Ok(HostReply::Fs(root.get_or_init(Fs::cwd).clone())),
             Self::Read(limit) => {
                 let mut buf = vec![0; limit.min(8192)];
                 let n = io::stdin().read(&mut buf)?;
                 buf.truncate(n);
-                Ok(Some(buf))
+                Ok(HostReply::Bytes(buf))
             }
             Self::Write(bytes) => {
                 let mut out = io::stdout().lock();
                 out.write_all(&bytes)?;
                 out.flush()?;
-                Ok(None)
+                Ok(HostReply::Unit)
             }
         }
     }
 }
-// Separate ordered adapters: a blocked read must not hold up output. A
-// detached host call owns only bytes, never a stack, handle or strong pool.
+// Claim the wait before allocating native values. A detached host call
+// never owns a stack, native handle or strong pool reference.
+fn complete(pool: std::sync::Weak<Pool>, key: Id, finish: impl FnOnce(&mut State) -> Reply) {
+    let Some(pool) = pool.upgrade() else { return };
+    let mut s = pool.state.lock().unwrap();
+    if s.caps.io.remove(&key).is_some() {
+        let reply = finish(&mut s);
+        s.wake(key, reply);
+        s.notify_poller();
+    }
+}
+
+// Separate ordered adapters: a blocked read must not hold up output.
 fn adapter() -> mpsc::Sender<Job> {
     let (tx, rx) = mpsc::channel::<Job>();
     thread::spawn(move || {
@@ -60,20 +83,11 @@ fn adapter() -> mpsc::Sender<Job> {
             if job.cancelled.load(Acquire) {
                 continue;
             }
-            let reply = job.work.run();
-            let Some(pool) = job.pool.upgrade() else {
-                break;
-            };
-            let mut s = pool.state.lock().unwrap();
-            if s.caps.io.remove(&job.key).is_some() {
-                let value = result(
-                    reply
-                        .map(|b| b.map_or_else(encode_unit, encode_bytes))
-                        .map_err(|e| e.to_string()),
-                );
-                s.wake(job.key, Ok(Owned(value)));
-                s.notify_poller();
-            }
+            let reply = job.work.run().map_err(|e| e.to_string());
+            complete(job.pool, job.key, |s| match reply {
+                Ok(HostReply::Fs(fs)) => s.live_env(fs),
+                other => s.host_reply(other),
+            });
         }
     });
     tx
@@ -81,6 +95,9 @@ fn adapter() -> mpsc::Sender<Job> {
 
 #[derive(Default)]
 pub(super) struct Capabilities {
+    cwd: Arc<OnceLock<Fs>>,
+    fs: BTreeMap<Id, Fs>,
+    net: BTreeMap<Id, Net>,
     clocks: BTreeMap<Id, Clock>,
     live: BTreeMap<(Instant, Id), Id>,
     virtual_time: BTreeMap<Id, BTreeMap<(i64, Id), Id>>,
@@ -91,6 +108,8 @@ pub(super) struct Capabilities {
 }
 impl Capabilities {
     pub(super) fn remove(&mut self, key: Id) {
+        self.fs.remove(&key);
+        self.net.remove(&key);
         self.flows.remove(&key);
         self.clocks.remove(&key);
     }
@@ -134,14 +153,104 @@ impl Capabilities {
         }
     }
 }
-fn env(clock: Owned, src: Owned, sink: Owned, denied: bool) -> Owned {
-    let authority = encode_bool(denied);
-    Owned(adt(
-        0,
-        vec![clock.take(), authority, authority, src.take(), sink.take()],
-    ))
+
+#[cfg(test)]
+#[test]
+fn last_native_listener_owner_releases_bound_port() {
+    let _guard = STATS_LOCK.lock().unwrap();
+    let job = HostJob::Listen(Net::live(), "127.0.0.1:0".into());
+    let HostReply::Net(listener) = job.run(&AtomicBool::new(false)).unwrap() else {
+        panic!("expected listener");
+    };
+    let addr = listener.local_addr().unwrap();
+    let mut caps = Capabilities::default();
+    let (release, dropped) = mpsc::channel();
+    let handle = Owned(alloc(Body::Handle(Handle(1, release))));
+    caps.net.insert(id(handle.0), listener);
+    let alias = handle.clone();
+    drop(handle);
+    assert_eq!(dropped.try_recv(), Err(mpsc::TryRecvError::Empty));
+    assert_eq!(caps.net[&id(alias.0)].local_addr().unwrap(), addr);
+    drop(alias);
+    caps.remove(dropped.try_recv().unwrap());
+    std::net::TcpListener::bind(addr).expect("last native owner releases listener");
 }
+
 impl State {
+    fn fs(&mut self, fs: Fs) -> Reply {
+        let k = self.fresh()?;
+        self.caps.fs.insert(k, fs);
+        Ok(self.handle(k))
+    }
+    fn net(&mut self, net: Net) -> Reply {
+        let k = self.fresh()?;
+        self.caps.net.insert(k, net);
+        Ok(self.handle(k))
+    }
+    fn env(&mut self, clock: Owned, fs: Fs, net: Net, src: Owned, sink: Owned) -> Reply {
+        let fs = self.fs(fs)?;
+        let net = self.net(net)?;
+        Ok(Owned(adt(
+            0,
+            vec![clock.take(), fs.take(), net.take(), src.take(), sink.take()],
+        )))
+    }
+    fn live_env(&mut self, fs: Fs) -> Reply {
+        let k = self.fresh()?;
+        self.caps.clocks.insert(k, Clock::Live(Instant::now()));
+        let src = self.flow(Flow::default())?;
+        let sink = self.flow(Flow::default())?;
+        self.env(self.handle(k), fs, Net::live(), src, sink)
+    }
+    fn host_reply(&mut self, reply: Result<HostReply, String>) -> Reply {
+        let value = match reply {
+            Err(e) => return Ok(Owned(result(Err(e)))),
+            Ok(HostReply::Unit) => encode_unit(),
+            Ok(HostReply::Bytes(b)) => encode_bytes(b),
+            Ok(HostReply::Fs(fs)) => self.fs(fs)?.take(),
+            Ok(HostReply::Net(net)) => self.net(net)?.take(),
+            Ok(HostReply::Stream(stream)) => {
+                let endpoint = |s| Flow {
+                    stream: Some(s),
+                    ..Default::default()
+                };
+                let src = self.flow(endpoint(stream.clone()))?;
+                let sink = self.flow(endpoint(stream))?;
+                adt(0, vec![src.take(), sink.take()])
+            }
+        };
+        Ok(Owned(result(Ok(value))))
+    }
+    fn submit(&mut self, pool: &Arc<Pool>, key: Id, job: HostJob) -> Option<Owned> {
+        let pool = Arc::downgrade(pool);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let submitted = job.submit(cancelled.clone(), move |reply| {
+            complete(pool, key, |s| s.host_reply(reply));
+        });
+        if let Err(e) = submitted {
+            return Some(Owned(result(Err(e))));
+        }
+        self.caps.io.insert(key, cancelled);
+        self.task(key).wait = Some(Wait::Io);
+        None
+    }
+    fn stdio(&mut self, pool: &Arc<Pool>, key: Id, work: Work) {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.caps.io.insert(key, cancelled.clone());
+        let port = match work {
+            Work::Write(_) => &mut self.caps.output,
+            _ => &mut self.caps.input,
+        };
+        port.get_or_insert_with(adapter)
+            .send(Job {
+                key,
+                work,
+                cancelled,
+                pool: Arc::downgrade(pool),
+            })
+            .unwrap();
+        self.task(key).wait = Some(Wait::Io);
+    }
     fn notify_poller(&self) {
         if let Some(w) = self.poller {
             self.notify_worker(w);
@@ -211,15 +320,9 @@ impl State {
             self.wake(key, Ok(unit()));
         }
     }
-    fn flow(&mut self, data: Option<Vec<u8>>) -> Result<Owned, &'static str> {
+    fn flow(&mut self, flow: Flow) -> Reply {
         let key = self.fresh()?;
-        self.caps.flows.insert(
-            key,
-            Flow {
-                data,
-                ..Default::default()
-            },
-        );
+        self.caps.flows.insert(key, flow);
         Ok(self.handle(key))
     }
     pub(super) fn capability(
@@ -230,12 +333,54 @@ impl State {
     ) -> Result<Option<Owned>, &'static str> {
         let value = match req.op {
             Op::Env(_) => {
-                let k = self.fresh()?;
-                self.caps.clocks.insert(k, Clock::Live(Instant::now()));
-                env(self.handle(k), self.flow(None)?, self.flow(None)?, false)
+                // No stdin request is possible until the first env is ready.
+                // Concurrent first requests queue behind the same capture.
+                let Some(fs) = self.caps.cwd.get() else {
+                    self.stdio(pool, key, Work::Cwd(self.caps.cwd.clone()));
+                    return Ok(None);
+                };
+                self.live_env(fs.clone())?
             }
-            Op::MockEnv(c, src, sink) => {
-                env(Owned(dup(c)), Owned(dup(src)), Owned(dup(sink)), true)
+            Op::MockEnv(c, src, sink) => self.env(
+                Owned(dup(c)),
+                Fs::denied(),
+                Net::denied(),
+                Owned(dup(src)),
+                Owned(dup(sink)),
+            )?,
+            Op::NetLocalAddr(net) => Owned(result(
+                self.caps.net[&id(net)].local_addr().map(encode_string),
+            )),
+            Op::NetClose(net) => Owned(result(
+                self.caps.net[&id(net)].close().map(|()| encode_unit()),
+            )),
+            Op::FsSubdir(fs, path) => {
+                let job = HostJob::Subdir(self.caps.fs[&id(fs)].clone(), string(path));
+                return Ok(self.submit(pool, key, job));
+            }
+            Op::FsRead(fs, path, n) => {
+                let job = HostJob::FsRead(self.caps.fs[&id(fs)].clone(), string(path), int(n));
+                return Ok(self.submit(pool, key, job));
+            }
+            Op::FsWrite(fs, path, b) => {
+                let job = HostJob::FsWrite(
+                    self.caps.fs[&id(fs)].clone(),
+                    string(path),
+                    bytes(&b).to_vec(),
+                );
+                return Ok(self.submit(pool, key, job));
+            }
+            Op::NetListen(net, addr) => {
+                let job = HostJob::Listen(self.caps.net[&id(net)].clone(), string(addr));
+                return Ok(self.submit(pool, key, job));
+            }
+            Op::NetAccept(net, ms) => {
+                let job = HostJob::Accept(self.caps.net[&id(net)].clone(), int(ms));
+                return Ok(self.submit(pool, key, job));
+            }
+            Op::NetConnect(net, addr, ms) => {
+                let job = HostJob::Connect(self.caps.net[&id(net)].clone(), string(addr), int(ms));
+                return Ok(self.submit(pool, key, job));
             }
             Op::Clock(n) => {
                 let start = int(n);
@@ -268,10 +413,16 @@ impl State {
                 }
                 return Ok(None);
             }
-            Op::Source(b) => self.flow(Some(bytes(&b).to_vec()))?,
+            Op::Source(b) => self.flow(Flow {
+                data: Some(bytes(&b).to_vec()),
+                ..Default::default()
+            })?,
             Op::Sink(u) => {
                 debug_assert_eq!(u, encode_unit());
-                self.flow(Some(vec![]))?
+                self.flow(Flow {
+                    data: Some(vec![]),
+                    ..Default::default()
+                })?
             }
             Op::Contents(f) => Owned(encode_bytes(
                 self.caps.flows[&id(f)]
@@ -280,8 +431,14 @@ impl State {
                     .ok_or("expected mock sink")?,
             )),
             Op::CloseSource(f) | Op::CloseSink(f) => {
-                self.caps.flows.get_mut(&id(f)).unwrap().closed = true;
-                Owned(result(Ok(encode_unit())))
+                let flow = self.caps.flows.get_mut(&id(f)).unwrap();
+                flow.closed = true;
+                let closed = match flow.stream.take() {
+                    Some(s) if matches!(req.op, Op::CloseSource(_)) => s.close_read(),
+                    Some(s) => s.close_write(),
+                    None => Ok(()),
+                };
+                Owned(result(closed.map(|()| encode_unit())))
             }
             Op::Read(f, x) | Op::Write(f, x) => {
                 let read = matches!(req.op, Op::Read(..));
@@ -301,23 +458,20 @@ impl State {
                         encode_unit()
                     };
                     Owned(result(Ok(value)))
-                } else {
-                    let cancelled = Arc::new(AtomicBool::new(false));
-                    self.caps.io.insert(key, cancelled.clone());
-                    let (port, work) = if read {
-                        (&mut self.caps.input, Work::Read(int(x) as usize))
+                } else if let Some(stream) = &flow.stream {
+                    let job = if read {
+                        HostJob::Read(stream.clone(), int(x))
                     } else {
-                        (&mut self.caps.output, Work::Write(bytes(&x).to_vec()))
+                        HostJob::Write(stream.clone(), bytes(&x).to_vec())
                     };
-                    port.get_or_insert_with(adapter)
-                        .send(Job {
-                            key,
-                            work,
-                            cancelled,
-                            pool: Arc::downgrade(pool),
-                        })
-                        .unwrap();
-                    self.task(key).wait = Some(Wait::Io);
+                    return Ok(self.submit(pool, key, job));
+                } else {
+                    let work = if read {
+                        Work::Read(int(x) as usize)
+                    } else {
+                        Work::Write(bytes(&x).to_vec())
+                    };
+                    self.stdio(pool, key, work);
                     return Ok(None);
                 }
             }
