@@ -125,6 +125,9 @@ allocation across element types. Keep handles abstract and non-serializable.
   empty accumulating sinks and a denied Fs/Net Env using the supplied
   endpoints and clock. Contents snapshots even after close; live sinks trap.
   Advance idle virtual time by minimum remaining delay; ties by ticket ID.
+  A pending host operation prevents a deadlock diagnosis but does not stop
+  idle virtual time. CAP-5: a mock-clock sleeper can cancel a pending accept
+  before its real timeout on one or multiple workers.
 * 2b: scheduler exclusively owns each suspended `stack`, `locals` and
   byte/native `frames` Vec. FIFO runnable queue, one entry per ready fiber;
   yield or 1024 bytecode steps requeues at tail. Poll nonblocking completions
