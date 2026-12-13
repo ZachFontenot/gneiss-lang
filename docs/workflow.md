@@ -75,6 +75,10 @@ Use Rex only when an interactive TUI session is needed:
 Before closing a feature milestone:
 1. **Battle-test wave:** Dispatch parallel cheap hunters (`openai/gpt-6.1-terra`) on disjoint `tests/battle_*.rs` files attacking soundness, caching/invalidation, scoping/opacity, VM cost model / `--release` scaling, and live-editing edge cases.
 2. **Hardening pass:** If hunters uncover real bugs or scaling issues, synthesize findings and run one focused strong worker (`openai/gpt-6.3-astra`) to fix and harden them.
+   Before merging, move unique cases out of temporary `battle_*.rs` targets
+   into the owning suites or a behavior-named target. Compare fixtures as
+   well as test bodies: a different backend or worker configuration can
+   exercise a distinct path. See [coverage ownership](testing.md#coverage-ownership).
    For live, VM persistent map, scheduler, worker, or native runtime changes, also run
    `tear test tools/tear-models --runs 200 --max-steps 30`; pin minimal
    regressions in `tests/`. Before releases or under `/goal`, use
