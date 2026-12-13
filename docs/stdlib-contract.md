@@ -135,7 +135,8 @@ length mismatch, and non-empty `204`/`304` bodies.
     RFC 9110 field-value octets trimmed of SP/HTAB OWS only; helpers `header`,
     `header-bytes`, `find-header`, `find-header-str`).
   - `Body`: **opaque** single-use incoming body handle (empty, fixed-length on
-    borrowed `Source`, or close-delimited until EOF).
+    borrowed `Source`, or close-delimited until EOF). A runtime latch allows
+    only one consumption attempt, even across fibers or if that attempt fails.
   - `BodyDone`: **opaque** completion proof returned only when a body reaches
     its exact frame boundary (`body-reusable? : BodyDone -> Bool` is `true` for
     empty/fixed-length completions and `false` for close-delimited EOF).
@@ -147,7 +148,8 @@ length mismatch, and non-empty `204`/`304` bodies.
   - `copy-body : Sink -> Body -> Result String BodyDone`
   - `drain-body : Int -> Body -> Result String BodyDone`
   - `can-reuse? : Persistence -> BodyDone -> Bool` (true iff `KeepAlive` and `body-reusable?`).
-  - A connection may only be reused for a subsequent keep-alive exchange when
+  - Callers must pair each head's persistence with the `BodyDone` from consuming
+    that same exchange's body. A connection may only be reused when
     `can-reuse?` holds; any partial read, error, or omitted consumption requires
     closing the connection.
 - **Stream head readers (byte-level wire parsing via `flow.read-until`):**
@@ -159,20 +161,28 @@ length mismatch, and non-empty `204`/`304` bodies.
     to chunked slice), `TE+CL`, duplicate/invalid/overflow `Content-Length`,
     whitespace before `:`, obs-fold, bare CR/LF, and unsupported `Expect`.
     Requests without `Content-Length` have `BodyEmpty`.
+    Both the request reader and writer accept `Host` authorities consisting of
+    a nonempty ASCII unreserved name (`[A-Za-z0-9._~-]+`), IPv4 address, or
+    bracketed IPv6 literal, optionally followed by `:port` (decimal 0–65535).
   - `read-response-head : String -> Int -> Int -> Source -> Result String ResponseHead`
     takes originating `method`, `max-head-bytes`, `max-headers`, and `source`.
     Rejects `CONNECT` and `101` upgrades, skips bounded interim `1xx` responses
     (counted against `max-head-bytes`), frames `HEAD`/`204`/`304` as `BodyEmpty`,
     fixed `Content-Length` as `BodyFixed`, and unframed responses as
     close-delimited `BodyUntilEof` with forced `Close` persistence.
+    Interim `Connection: close` forces `Close` on the final head. `Content-Length`
+    is forbidden even if zero on `1xx` and `204`, but permitted as metadata on
+    `304` and otherwise eligible `HEAD` responses.
 - **Outgoing writers (HTTP owns framing headers, coalesced writes):**
   - `write-request : Sink -> String -> String -> String -> [Header] -> Persistence -> Bytes -> Result String Unit`
     takes `sink`, `method`, `host`, `target`, `headers`, `persistence`, `body`.
   - `write-response : Sink -> Version -> Int -> [Header] -> Persistence -> Bytes -> Result String Unit`
   - `write-head-response : Sink -> Version -> Int -> [Header] -> Persistence -> Option Int -> Result String Unit`
   - All writers validate inputs before writing, reject caller-supplied
-    `Host`/`Content-Length`/`Transfer-Encoding`/`Connection` headers, forbid
-    non-empty bodies on `204`/`304`, emit exact framing and `Connection` headers,
+    `Host`/`Content-Length`/`Transfer-Encoding`/`Connection`/`Upgrade`/`TE` headers,
+    forbid non-empty bodies on `TRACE` requests and `204`/`205`/`304` responses,
+    emit exact framing (`write-response` omits length for `204`/`304` and emits
+    `Content-Length: 0` for `205`) and `Connection` headers,
     and coalesce head + small bodies (`<= 65536` bytes) into a single `flow-write`.
 
 Acceptance:

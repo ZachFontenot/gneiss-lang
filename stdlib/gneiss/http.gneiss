@@ -193,6 +193,8 @@
         [None (name? host)]
         [(Some (Pair name port)) (and (name? name) (port? port))])]))
 
+; ASCII unreserved names [A-Za-z0-9._~-]+, IPv4 or bracketed IPv6,
+; optionally followed by :port (decimal 0 through 65535).
 (define host? (authority? ipv6?))
 
 (define (target? target)
@@ -312,10 +314,10 @@
         [None (Err "invalid Content-Length")]
         [(Some n) (Ok (Some n))])]))
 
-(define (framing-length previous field)
-  (match (str.to-lower (header-name field))
+(define (framing-length previous name value)
+  (match name
     ["transfer-encoding" (Err "unsupported Transfer-Encoding")]
-    ["content-length" (content-length previous (header-value field))]
+    ["content-length" (content-length previous value)]
     [_ (Ok previous)]))
 
 (define (no-body? status) (or (int= status 204) (int= status 304)))
@@ -337,8 +339,8 @@
     [(Some (Pair line rest))
       (if (bytes.is-empty? line)
         (response status length rest)
-        (do [field (parse-header line)
-             next (framing-length length field)]
+        (do [(Header name value) (parse-header line)
+             next (framing-length length (str.to-lower name) value)]
           (headers status next rest)))]))
 
 ; Read through EOF on a borrowed source. The limit counts headers and body together.
@@ -353,7 +355,7 @@
           [None (Err "invalid HTTP status line")]
           [(Some status) (headers status None rest)])])))
 
-; Body ownership. A one-place latch makes claiming a frame atomic even
+; Body is single-use at runtime. A one-place latch makes claiming atomic even
 ; across fibers. Never release it: an error can leave the source mid-frame.
 (define (incoming frame) (Body (IncomingFrame (chan-make 1) frame)))
 (define (claim body)
@@ -369,7 +371,7 @@
     [Boundary true]
     [EndOfStream false]))
 
-; Check the connection policy as well as body completion before reading again.
+; Pair the head's persistence with BodyDone from that same exchange's body.
 (decl can-reuse? : Persistence -> BodyDone -> Bool)
 (define (can-reuse? policy done)
   (match policy
@@ -422,12 +424,28 @@
 (define (fold-body step initial body)
   (consume step initial 9223372036854775807 body))
 
+; Keep a single chunk by reference, building only when a second arrives.
+(define-type Buffer
+  (Single Bytes)
+  (Multiple bytes.BytesBuilder))
+
 ; Buffer at most limit body bytes without reading into the next message.
 (decl read-body : Int -> Body -> Result String (Pair Bytes BodyDone))
 (define (read-body limit body)
-  (define (append builder chunk) (Ok (bytes.builder-push chunk builder)))
-  (do [(Pair builder done) (consume append bytes.builder-empty limit body)]
-    (Ok (Pair (bytes.builder-finish builder) done))))
+  (define (push builder chunk)
+    (Ok (Multiple (bytes.builder-push chunk builder))))
+  (define (append buffer chunk)
+    (match buffer
+      [(Single first)
+        (if (bytes.is-empty? first)
+          (Ok (Single chunk))
+          (push (bytes.builder-push first bytes.builder-empty) chunk))]
+      [(Multiple builder) (push builder chunk)]))
+  (do [(Pair buffer done) (consume append (Single bytes.empty) limit body)]
+    (let [data (match buffer
+                 [(Single chunk) chunk]
+                 [(Multiple builder) (bytes.builder-finish builder)])]
+      (Ok (Pair data done)))))
 
 ; Copy into a borrowed sink, completing each write before the next read.
 (decl copy-body : Sink -> Body -> Result String BodyDone)
@@ -513,16 +531,21 @@
           [_ (Ok policy)])))))
 
 (define (connection policy value)
-  (define (step [result : Result String (Option Persistence)] token)
-    (do [current result]
-      (connection-token current token)))
-  (vec.fold step (Ok policy) (bytes.split-byte 44 value)))
+  (define (loop start current)
+    (match (bytes.index-of-byte-from 44 start value)
+      [None
+        (connection-token current (bytes.slice start (bytes.len value) value))]
+      [(Some end)
+        (do [next (connection-token current (bytes.slice start end value))]
+          (loop (+ end 1) next))]))
+  (loop 0 policy))
 
 (define-type Metadata (Fields Bool (Option Persistence) (Option Int)))
 (define (interpret request? metadata field)
   (let [(Fields host-seen? policy length) metadata
-        value (header-value field)]
-    (match (str.to-lower (header-name field))
+        value (header-value field)
+        name (str.to-lower (header-name field))]
+    (match name
       ["host"
         (if request?
           (do [_ (require (not host-seen?) "duplicate Host")
@@ -537,7 +560,7 @@
         (do [next (connection policy value)]
           (Ok (Fields host-seen? next length)))]
       [_
-        (do [next (framing-length length field)]
+        (do [next (framing-length length name value)]
           (Ok (Fields host-seen? policy next)))])))
 
 (define (persistence version policy)
@@ -560,7 +583,8 @@
     (Ok (bytes.slice 0 (- (bytes.len wire) 2) wire))
     (Err "unexpected EOF")))
 
-(define-type HeadFields (HeadFieldsDone [Header] Persistence (Option Int) Int))
+(define-type HeadFields
+  (HeadFieldsDone [Header] (Option Persistence) (Option Int) Int))
 (define (read-fields request? version budget maximum source)
   (define (loop remaining count metadata builder)
     (do [wire (read-wire remaining source)
@@ -574,7 +598,7 @@
                 (Ok
                   (HeadFieldsDone
                     (vec.builder-finish builder)
-                    (persistence version policy)
+                    policy
                     length
                     left))]))
           (do [_ (require (int> count 0) "too many HTTP headers")
@@ -617,7 +641,13 @@
                       [(Some n) (fixed source n)])]
           (Ok
             (Some
-              (RequestHead method target version fields policy (incoming frame)))))))))
+              (RequestHead
+                method
+                target
+                version
+                fields
+                (persistence version policy)
+                (incoming frame)))))))))
 
 (define (response-frame method status source length policy)
   (if (or (str= method "HEAD") (no-body? status))
@@ -643,7 +673,7 @@
   String
   ResponseHead)
 (define (read-response-head method budget maximum source)
-  (define (loop remaining interim)
+  (define (loop remaining interim close?)
     (do [wire (read-wire remaining source)
          line (line-content wire)
          (Pair status version) (response-line line)
@@ -654,21 +684,34 @@
                                                         remaining
                                                         (bytes.len wire))
                                                       maximum
-                                                      source)]
+                                                      source)
+         _ (match length
+             [None (Ok ())]
+             [(Some _)
+               (require
+                 (and (int>= status 200) (not (int= status 204)))
+                 "prohibited Content-Length")])]
       (if (int< status 200)
         (if (int= interim 0)
           (Err "too many interim responses")
-          (loop left (- interim 1)))
+          (loop
+            left
+            (- interim 1)
+            (match policy
+              [(Some Close) true]
+              [_ close?])))
         (let [(Pair effective frame) (response-frame
                                        method
                                        status
                                        source
                                        length
-                                       policy)]
+                                       (if close?
+                                         Close
+                                         (persistence version policy)))]
           (Ok (ResponseHead status version fields effective (incoming frame)))))))
   (do [_ (check-method (bytes.from-str method))
        _ (require (int>= maximum 0) "negative header count")]
-    (loop budget 8)))
+    (loop budget 8 false)))
 
 ; Outgoing framing. Complete all validation before touching the sink.
 (define (caller-field? request? field)
@@ -682,6 +725,8 @@
           ["connection" false]
           ["content-length" false]
           ["transfer-encoding" false]
+          ["upgrade" false]
+          ["te" false]
           ["expect" (not request?)]
           [_ true])))))
 
@@ -736,7 +781,10 @@
   Unit)
 (define (write-request sink method host target fields policy body)
   (do [_ (check-request (bytes.from-str method) (bytes.from-str target))
-       _ (require (host? (bytes.from-str host)) "invalid HTTP host")]
+       _ (require (host? (bytes.from-str host)) "invalid HTTP host")
+       _ (require
+           (or (not (str= method "TRACE")) (bytes.is-empty? body))
+           "unexpected HTTP request body")]
     (let [start (str.concat-all
                   [method " " target " HTTP/1.1\r\nHost: " host "\r\n"])]
       (send sink true start fields policy (Some (bytes.len body)) body))))
@@ -756,7 +804,7 @@
         (if (no-body? status) None length)
         body))))
 
-; Write one final response. Neither 204 nor 304 carries payload bytes.
+; Write one final response. Empty 205 carries length zero; 204 and 304 omit it.
 (decl
   write-response
   :
@@ -776,7 +824,9 @@
   String
   Unit)
 (define (write-response sink version status fields policy body)
-  (if (and (no-body? status) (not (bytes.is-empty? body)))
+  (if (and
+        (or (no-body? status) (int= status 205))
+        (not (bytes.is-empty? body)))
     (Err "unexpected HTTP response body")
     (send-response
       sink

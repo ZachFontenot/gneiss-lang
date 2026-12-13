@@ -229,10 +229,74 @@ cases! {
       (failure "too many interim responses"
         (http.read-response-head "HEAD" 1024 1 (input (str.concat early prefix)))))"#,
 
+    interim_close_survives_until_final_head => r#"
+    (let [early "HTTP/1.1 103 Early Hints\r\nConnection: close\r\n\r\n"
+          final "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+          closed (fn [wire]
+            (let [head (response "GET" (input wire))]
+              (check "final" (int= 200 (http.response-head-status head)))
+              (check "close" (match (http.response-head-persistence head) [http.Close true] [_ false]))
+              (check "not reusable" (not (reusable head)))))]
+      (closed (str.concat early final))
+      (closed (str.concat-all [early "HTTP/1.1 100 Continue\r\n\r\n"
+        "HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nContent-Length: 0\r\n\r\n"])))"#,
+
+    prohibited_lengths_are_stream_reader_only => r#"
+    (let [bad (fn [wire] (failure "prohibited Content-Length"
+            (http.read-response-head "GET" 512 8 (input wire))))
+          legacy "HTTP/1.1 204 Empty\r\nContent-Length: 0\r\n\r\n"]
+      (bad "HTTP/1.1 100 Continue\r\nContent-Length: 0\r\n\r\n")
+      (bad "HTTP/1.1 103 Early Hints\r\nContent-Length: 1\r\n\r\n")
+      (bad legacy)
+      (bad "HTTP/1.1 204 Empty\r\nContent-Length: 1\r\n\r\n")
+      (check "legacy 204" (int= 204 (http.response-status (unwrap (read legacy))))))"#,
+
+    fixed_read_and_drain_preserve_next_head => r#"
+    (let [payload (str.concat-all [(str.repeat 8192 "a") (str.repeat 8192 "b") "c"])
+          source (input (str.concat-all ["HTTP/1.1 200 OK\r\nContent-Length: 16385\r\n\r\n" payload
+            "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nxyzHTTP/1.1 204 Empty\r\n\r\n"]))
+          first (response "GET" source)
+          (Pair data done) (unwrap (http.read-body 16385 (http.response-head-body first)))]
+      (check "chunk order" (bytes.eq? data (bytes.from-str payload)))
+      (check "read boundary" (http.can-reuse? (http.response-head-persistence first) done))
+      (let [second (response "GET" source)
+            drained (unwrap (http.drain-body 3 (http.response-head-body second)))]
+        (check "drain boundary" (http.can-reuse? (http.response-head-persistence second) drained))
+        (check "next head" (int= 204 (http.response-head-status (response "GET" source))))))"#,
+
+    zero_limit_probes_close_delimited_body => r#"
+    (let [body (fn [data] (http.response-head-body (response "GET"
+            (input (str.concat "HTTP/1.1 200 OK\r\n\r\n" data)))))
+          (Pair data done) (unwrap (http.read-body 0 (body "")))]
+      (check "empty EOF" (bytes.is-empty? data))
+      (check "EOF not reusable" (not (http.body-reusable? done)))
+      (failure "input too large" (http.read-body 0 (body "x"))))"#,
+
+    competing_consumer_rejected_during_fold => r#"
+    (let [body (http.response-head-body (response "GET"
+            (input "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx")))
+          ready (chan-make 0)
+          resume (chan-make 0)
+          step (fn [_ chunk]
+            (let [_ (chan-send ready ()) _ (chan-recv resume)]
+              (Ok chunk)))
+          result (with-switch (fn [s]
+            (let [reader (fiber-fork s (fn [_] (http.fold-body step bytes.empty body)))
+                  _ (chan-recv ready)
+                  _ (failure "HTTP body already consumed" (http.drain-body 1 body))
+                  _ (chan-send resume ())]
+              (fiber-await reader))))]
+      (check "original reader completes" (match result
+        [(Ok (Ok (Ok (Pair data done)))) (and (bytes.eq? data (bytes.from-str "x")) (http.body-reusable? done))]
+        [_ false])))"#,
+
     completion_requires_full_consumption => r#"
     (let [fixed (fn [data] (http.response-head-body (response "GET"
             (input (str.concat "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n" data)))))
           partial (fixed "abc")
+          oversized (fixed "abcd")
+          negative (fixed "abcd")
+          failed-copy (fixed "abcd")
           large (input (str.concat "HTTP/1.1 200 OK\r\nContent-Length: 9000\r\n\r\n" (str.repeat 9000 "x")))
           rejected (http.response-head-body (response "GET" large))
           sink (mock-sink ())
@@ -248,13 +312,16 @@ cases! {
       (failure "stop" (http.fold-body (fn [_ _] (Err "stop")) () rejected))
       (failure "HTTP body already consumed" (http.read-body 4 rejected))
       (check "callback stops before next chunk" (not (bytes.is-empty? (unwrap (flow-read large 1)))))
-      (failure "input too large" (http.read-body 3 (fixed "abcd")))
+      (failure "input too large" (http.read-body 3 oversized))
+      (failure "HTTP body already consumed" (http.read-body 4 oversized))
       (failure "input too large" (http.drain-body 3 (fixed "abcd")))
-      (failure "negative byte count" (http.read-body -1 (fixed "abcd")))
+      (failure "negative byte count" (http.read-body -1 negative))
+      (failure "HTTP body already consumed" (http.read-body 4 negative))
       (failure "input too large" (http.drain-body 2
         (http.response-head-body (response "GET" (input "HTTP/1.0 200 \r\n\r\nabc")))))
       (unwrap (flow-close sink))
-      (failure "flow closed" (http.copy-body sink (fixed "abcd"))))"#,
+      (failure "flow closed" (http.copy-body sink failed-copy))
+      (failure "HTTP body already consumed" (http.read-body 4 failed-copy)))"#,
 
     valid_authorities_and_largest_length => r#"
     (let [sink (mock-sink ())]
@@ -296,6 +363,7 @@ cases! {
       (field "invalid Content-Length" "Content-Length: 0, 0")
       (field "invalid Content-Length" "Content-Length: 1 ")
       (field "invalid Connection" "Connection: keep alive")
+      (field "invalid Connection" "Connection: close, , bad token, keep-alive")
       (invalid "X : hi")
       (invalid "X: a\nY: b")
       (invalid "X: a\rY: b")
@@ -309,6 +377,20 @@ cases! {
       (failure "too many HTTP headers" (http.read-request-head 256 0 (input "GET / HTTP/1.1\r\nHost: x\r\n\r\n")))
       (failure "input too large" (http.read-request-head 16 1 (input "GET / HTTP/1.0\r\n\r\n"))))"#,
 
+    bodyless_writers_emit_exact_framing => r#"
+    (let [sink (mock-sink ())]
+      (unwrap (http.write-response sink http.Http11 204 [] http.KeepAlive bytes.empty))
+      (unwrap (http.write-response sink http.Http11 304 [] http.KeepAlive bytes.empty))
+      (unwrap (http.write-response sink http.Http11 205 [] http.KeepAlive bytes.empty))
+      (unwrap (http.write-head-response sink http.Http11 200 [] http.KeepAlive None))
+      (unwrap (http.write-head-response sink http.Http11 200 [] http.Close (Some 0)))
+      (check "exact wire" (bytes.eq? (mock-contents sink) (bytes.from-str (str.concat-all [
+        "HTTP/1.1 204 \r\nConnection: keep-alive\r\n\r\n"
+        "HTTP/1.1 304 \r\nConnection: keep-alive\r\n\r\n"
+        "HTTP/1.1 205 \r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
+        "HTTP/1.1 200 \r\nConnection: keep-alive\r\n\r\n"
+        "HTTP/1.1 200 \r\nContent-Length: 0\r\nConnection: close\r\n\r\n"])))))"#,
+
     writers_validate_before_first_byte => r#"
     (let [sink (mock-sink ())
           bad (fn [field]
@@ -319,17 +401,23 @@ cases! {
       (bad (http.header "content-LENGTH" "0"))
       (bad (http.header "Transfer-Encoding" "chunked"))
       (bad (http.header "Connection" "close"))
+      (bad (http.header "UpGrAdE" "websocket"))
+      (bad (http.header "tE" "trailers"))
       (bad (http.header "Bad " "name"))
       (bad (http.Header "X" (bytes.from-str "a\r\nY: b")))
       (failure "invalid HTTP host" (http.write-request sink "GET" "a\n" "/" [] http.Close bytes.empty))
       (failure "invalid HTTP host" (http.write-request sink "GET" "[1:2]" "/" [] http.Close bytes.empty))
       (failure "invalid HTTP target" (http.write-request sink "GET" "h" "*" [] http.Close bytes.empty))
       (failure "unsupported CONNECT" (http.write-request sink "CONNECT" "h" "/" [] http.Close bytes.empty))
+      (failure "unexpected HTTP request body" (http.write-request sink "TRACE" "h" "/" [] http.Close (bytes.singleton 1)))
       (failure "invalid HTTP status" (http.write-response sink http.Http11 101 [] http.Close bytes.empty))
       (failure "invalid Content-Length" (http.write-head-response sink http.Http11 200 [] http.Close (Some -1)))
       (failure "unexpected HTTP response body" (http.write-response sink http.Http11 204 [] http.Close (bytes.singleton 1)))
+      (failure "unexpected HTTP response body" (http.write-response sink http.Http11 205 [] http.Close (bytes.singleton 1)))
       (failure "unexpected HTTP response body" (http.write-response sink http.Http11 304 [] http.Close (bytes.singleton 1)))
-      (check "no partial writes" (bytes.is-empty? (mock-contents sink))))"#,
+      (check "no partial writes" (bytes.is-empty? (mock-contents sink)))
+      (unwrap (http.write-request sink "TRACE" "h" "/" [] http.Close bytes.empty))
+      (unwrap (http.write-request sink "trace" "h" "/" [] http.Close (bytes.singleton 1))))"#,
 }
 
 const WRITES: &str = r#"
