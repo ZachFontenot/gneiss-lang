@@ -26,6 +26,16 @@ Language contracts remain authoritative.
 
 ## Coverage ownership
 
+Keep regressions with the behavior they exercise. For example, a new
+scheduler scenario belongs in `concurrency` when it uses the same VM setup;
+running it with a worker pool is distinct coverage. Name new permanent suites
+after the subsystem and observable behavior. Share fixtures in `tests/support`
+instead of copying an existing test target.
+
+For hot edits, choose inputs that distinguish old and new results. For
+concurrent delivery, check each payload exactly once and relate unselected
+messages to the winning arm. A checksum alone cannot detect all substitutions.
+
 | Evidence | Owner | Cost policy |
 | --- | --- | --- |
 | Surface behavior and runtime traps | `conformance`, `primitives`, `gc`, `cli` | Small programs with observable results and precise failures |

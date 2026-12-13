@@ -689,6 +689,7 @@ primary span.
 | **EL-N10** | `(do :with IntOrd [x (Some 1)] …)` (`:with` structure not matching `Bind`). | `":with structure does not match Bind"` (or the existing match-signature detail); the `:with` structure path `IntOrd`. |
 | **EL-N11** | `(do [x] body …)` (odd binding vector). | `"unmatched do binding"`; the trailing `x` binding element. |
 | **EL-N12** | A mutually-recursive type/functor setup whose `resolve-struct` obligation exceeds depth 16 (or cycles). | `"structure resolution depth exceeded"`; the offending type reference span. |
+| **EL-N13** | Two mutually recursive ADTs each request `:derive [Eq]` and their generated structures depend on each other. | `"cyclic module dependency"` at the second `:derive [Eq]`. Direct recursion within one derived structure still uses its local method. |
 
 ---
 
