@@ -1,0 +1,201 @@
+(module gneiss.http)
+(import gneiss.flow as flow)
+(import gneiss.bytes as bytes)
+(import gneiss.str as str)
+(import gneiss.int as int)
+(export Response write-get read-response)
+
+; Final status code and uninterpreted response bytes.
+; Example: (http.response-status (http.Response 204 bytes.empty)) => 204
+(define-record Response
+  [status : Int]
+  [body : Bytes])
+
+(define (every-byte? valid? data)
+  (define (loop i)
+    (if (int= i (bytes.len data))
+      true
+      (if (valid? (bytes.get i data))
+        (loop (+ i 1))
+        false)))
+  (loop 0))
+
+(define (between? low high b) (and (int<= low b) (int<= b high)))
+(define digit? (between? 48 57))
+(define (hex? b) (or (digit? b) (or (between? 65 70 b) (between? 97 102 b))))
+(define (alnum? b) (or (digit? b) (or (between? 65 90 b) (between? 97 122 b))))
+(define (among? chars b)
+  (match (str.index-of-byte b chars)
+    [None false]
+    [(Some _) true]))
+
+(define (decimal data)
+  (if (every-byte? digit? data)
+    (match (bytes.to-str data)
+      [(Ok text) (int.parse text)]
+      [(Err _) None])
+    None))
+
+(define (port? data)
+  (match (decimal data)
+    [(Some n) (int<= n 65535)]
+    [None false]))
+
+(define colon (bytes.singleton 58))
+(define close-bracket (bytes.singleton 93))
+(define (name? name)
+  (and
+    (not (bytes.is-empty? name))
+    (every-byte? (fn [b] (or (alnum? b) (among? "-._~" b))) name)))
+
+(define (literal? address)
+  (match (bytes.index-of-byte 58 address)
+    [None false]
+    [(Some _) (every-byte? (fn [b] (or (hex? b) (among? ":." b))) address)]))
+
+(define (optional-port? rest)
+  (or
+    (bytes.is-empty? rest)
+    (and
+      (bytes.starts-with? colon rest)
+      (port? (bytes.slice 1 (bytes.len rest) rest)))))
+
+; Check the authority's wire syntax, leaving address resolution to the caller.
+(define (host? host)
+  (match (bytes.get-opt 0 host)
+    [(Some 91)
+      (match (bytes.split-once close-bracket host)
+        [None false]
+        [(Some (Pair literal rest))
+          (and
+            (literal? (bytes.slice 1 (bytes.len literal) literal))
+            (optional-port? rest))])]
+    [_
+      (match (bytes.split-once colon host)
+        [None (name? host)]
+        [(Some (Pair name port)) (and (name? name) (port? port))])]))
+
+(define (target? target)
+  (define (loop i)
+    (if (int= i (bytes.len target))
+      true
+      (let [b (bytes.get i target)]
+        (if (int= b 37)
+          (if (and
+                (int< (+ i 2) (bytes.len target))
+                (and
+                  (hex? (bytes.get (+ i 1) target))
+                  (hex? (bytes.get (+ i 2) target))))
+            (loop (+ i 3))
+            false)
+          (if (or (alnum? b) (among? "-._~!$&'()*+,;=:@/?" b))
+            (loop (+ i 1))
+            false)))))
+  (match (bytes.get-opt 0 target)
+    [(Some 47) (loop 1)]
+    [_ false]))
+
+; Write one HTTP/1.0 request after validating both inputs. The caller owns the sink.
+; Example: (http.write-get sink "example.org:80" "/search?q=ice")
+(decl write-get : Sink -> String -> String -> Result String Unit)
+(define (write-get sink host target)
+  (if (not (host? (bytes.from-str host)))
+    (Err "invalid HTTP host")
+    (if (not (target? (bytes.from-str target)))
+      (Err "invalid HTTP target")
+      (flow.write-text
+        sink
+        (str.concat-all
+          ["GET "
+            target
+            " HTTP/1.0\r\nHost: "
+            host
+            "\r\nConnection: close\r\n\r\n"])))))
+
+(define crlf (bytes.from-str "\r\n"))
+(define http10 (bytes.from-str "HTTP/1.0 "))
+(define http11 (bytes.from-str "HTTP/1.1 "))
+
+; Field values and reason phrases allow HTAB and opaque high bytes, but no
+; other controls (including stray CR or LF).
+(define (text-byte? b)
+  (or (int= b 9) (and (int>= b 32) (not (int= b 127)))))
+
+(define (status-code line)
+  (if (and
+        (int>= (bytes.len line) 13)
+        (and
+          (or (bytes.starts-with? http10 line) (bytes.starts-with? http11 line))
+          (and
+            (int= (bytes.get 12 line) 32)
+            (every-byte? text-byte? (bytes.slice 13 (bytes.len line) line)))))
+    (match (decimal (bytes.slice 9 12 line))
+      [(Some n) (if (between? 200 599 n) (Some n) None)]
+      [None None])
+    None))
+
+(define (token? b) (or (alnum? b) (among? "!#$%&'*+-.^_`|~" b)))
+
+(define (content-length previous value)
+  (match previous
+    [(Some _) (Err "duplicate Content-Length")]
+    [None
+      (match (bytes.to-str value)
+        [(Err _) (Err "invalid Content-Length")]
+        [(Ok text)
+          (match (decimal (bytes.from-str (str.trim text)))
+            [None (Err "invalid Content-Length")]
+            [(Some n) (Ok (Some n))])])]))
+
+(define (header previous line)
+  (match (bytes.split-once colon line)
+    [None (Err "invalid HTTP header")]
+    [(Some (Pair name value))
+      (if (and
+            (not (bytes.is-empty? name))
+            (and (every-byte? token? name) (every-byte? text-byte? value)))
+        (match (bytes.to-str name)
+          [(Err _) (Err "invalid HTTP header")]
+          [(Ok text)
+            (match (str.to-lower text)
+              ["transfer-encoding" (Err "unsupported Transfer-Encoding")]
+              ["content-length" (content-length previous value)]
+              [_ (Ok previous)])])
+        (Err "invalid HTTP header"))]))
+
+(define (response status length body)
+  (if (and
+        (or (int= status 204) (int= status 304))
+        (not (bytes.is-empty? body)))
+    (Err "unexpected HTTP response body")
+    (match length
+      [(Some n)
+        (if (int= n (bytes.len body))
+          (Ok (Response status body))
+          (Err "Content-Length mismatch"))]
+      [None (Ok (Response status body))])))
+
+; Each split advances one line using shared byte views. Never scan body bytes.
+(define (headers status length data)
+  (match (bytes.split-once crlf data)
+    [None (Err "missing HTTP header terminator")]
+    [(Some (Pair line rest))
+      (if (bytes.is-empty? line)
+        (response status length rest)
+        (match (header length line)
+          [(Err message) (Err message)]
+          [(Ok next) (headers status next rest)]))]))
+
+; Read through EOF on a borrowed source. The limit counts headers and body together.
+; Example: (http.read-response 65536 source)
+(decl read-response : Int -> Source -> Result String Response)
+(define (read-response limit source)
+  (match (flow.read-all limit source)
+    [(Err message) (Err message)]
+    [(Ok wire)
+      (match (bytes.split-once crlf wire)
+        [None (Err "invalid HTTP status line")]
+        [(Some (Pair line rest))
+          (match (status-code line)
+            [None (Err "invalid HTTP status line")]
+            [(Some status) (headers status None rest)])])]))
