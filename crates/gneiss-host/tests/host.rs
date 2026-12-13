@@ -155,6 +155,25 @@ fn refused_connect_reports_socket_error() {
 }
 
 #[test]
+fn cancel_synchronous_write_in_flight() {
+    let (a, b) = pair(&listener());
+    let cancel = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let (tx, rx) = mpsc::channel();
+        let flag = &cancel;
+        scope.spawn(move || {
+            let _ = tx.send(Job::Write(a, vec![0; 32 << 20]).run(flag));
+        });
+        // The peer has received data, but cannot buffer the entire write.
+        assert!(matches!(run(Job::Read(b.clone(), 1)), Ok(Reply::Bytes(v)) if v == [0]));
+        cancel.store(true, Ordering::Release);
+        let reply = rx.recv_timeout(WAIT);
+        drop(b); // Release the writer even if cancellation regresses.
+        assert_eq!(reply.unwrap().unwrap_err(), "cancelled");
+    });
+}
+
+#[test]
 fn cancel_pending_sockets() {
     let net = listener();
     let (a, b) = pair(&net);

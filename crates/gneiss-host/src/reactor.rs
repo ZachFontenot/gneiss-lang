@@ -1,10 +1,10 @@
 //! One poller, independent FIFO lanes, and no idle socket ownership.
-use super::{message, Job, Net, Reply, Stream, CHUNK};
+use super::{get_or_start, message, Job, Net, Reply, Stream, CHUNK};
 use mio::{event::Source, net::TcpStream, Events, Interest, Poll, Registry, Token, Waker};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{self, ErrorKind, Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const WAKE: Token = Token(0);
@@ -43,7 +43,7 @@ impl CancelHandle {
     pub fn cancel(&self) {
         if !self.flag().swap(true, Ordering::AcqRel) {
             if let Some(&id) = self.0.operation.get() {
-                let _ = port().and_then(|p| p.send(Command::Cancel(id)));
+                let _ = send(Command::Cancel(id));
             }
         }
     }
@@ -55,12 +55,14 @@ impl CancelHandle {
 pub(super) struct Registered<S: Source> {
     pub socket: S,
     token: Token,
-    registry: &'static Registry,
+    registry: Arc<Registry>,
 }
 
 impl<S: Source> Registered<S> {
     pub fn new(mut socket: S, interest: Interest) -> Result<Self, String> {
-        let registry = &port()?.registry;
+        let registry = get_or_start(&mut PORT.lock().unwrap(), Port::start)?
+            .registry
+            .clone();
         let token = Token(fresh()?);
         registry
             .register(&mut socket, token, interest)
@@ -72,8 +74,15 @@ impl<S: Source> Registered<S> {
         })
     }
 
-    pub fn changed(&self) {
-        let _ = port().and_then(|p| p.send(Command::Changed(self.token)));
+    pub fn changed(&self, interest: Interest) {
+        let _ = send(Command::Changed(self.token, interest));
+    }
+
+    fn token(&self, registry: &Arc<Registry>) -> Result<Token, String> {
+        // A replacement poller cannot receive edges for an old registration.
+        Arc::ptr_eq(&self.registry, registry)
+            .then_some(self.token)
+            .ok_or_else(|| "reactor disconnected".into())
     }
 }
 
@@ -86,11 +95,15 @@ impl<S: Source> Drop for Registered<S> {
 enum Command {
     Submit(OperationId, Instant, Job, CancelHandle, Done),
     Cancel(OperationId),
-    Changed(Token),
+    Changed(Token, Interest),
 }
 
+// The slot owns the only sender. Taking it under the submission lock cuts
+// off all producers before we drain a failed reactor's queue.
+static PORT: Mutex<Option<Port>> = Mutex::new(None);
+
 struct Port {
-    registry: Registry,
+    registry: Arc<Registry>,
     wake: Waker,
     tx: mpsc::Sender<Command>,
 }
@@ -98,17 +111,17 @@ struct Port {
 impl Port {
     fn start() -> io::Result<Self> {
         let poll = Poll::new()?;
-        let registry = poll.registry().try_clone()?;
+        let registry = Arc::new(poll.registry().try_clone()?);
         let wake = Waker::new(poll.registry(), WAKE)?;
         let (tx, rx) = mpsc::channel();
+        let owner = registry.clone();
         std::thread::Builder::new()
             .name("gneiss-reactor".into())
-            .spawn(move || Reactor::default().run(poll, rx))?;
+            .spawn(move || Reactor::default().run(poll, rx, owner))?;
         Ok(Self { registry, wake, tx })
     }
 
-    fn send(&self, cmd: Command) -> Result<(), String> {
-        self.tx.send(cmd).map_err(message)?;
+    fn notify(&self) -> Result<(), String> {
         loop {
             match self.wake.wake() {
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
@@ -118,15 +131,21 @@ impl Port {
     }
 }
 
-fn port() -> Result<&'static Port, String> {
-    static PORT: OnceLock<Result<Port, String>> = OnceLock::new();
-    PORT.get_or_init(|| Port::start().map_err(message))
-        .as_ref()
-        .map_err(Clone::clone)
+fn send(cmd: Command) -> Result<(), String> {
+    let mut slot = PORT.lock().unwrap();
+    let port = match cmd {
+        Command::Submit(..) => get_or_start(&mut slot, Port::start)?,
+        _ => slot.as_ref().ok_or("reactor disconnected")?,
+    };
+    if let Err(error) = port.tx.send(cmd) {
+        *slot = None;
+        drop(slot);
+        return Err(message(error));
+    }
+    port.notify()
 }
 
 pub(super) fn submit(job: Job, cancel: CancelHandle, done: Done) -> Result<(), String> {
-    let port = port()?;
     let id = OperationId(fresh()?);
     cancel
         .0
@@ -135,7 +154,7 @@ pub(super) fn submit(job: Job, cancel: CancelHandle, done: Done) -> Result<(), S
         .map_err(|_| "cancel handle already used")?;
     // A wake failure can follow a successful enqueue. Invalidate that
     // request too, so it cannot later claim a replacement scheduler wait.
-    port.send(Command::Submit(
+    send(Command::Submit(
         id,
         Instant::now(),
         job,
@@ -178,10 +197,14 @@ fn deadline(start: Instant, ms: i64) -> Result<Option<Instant>, String> {
 }
 
 impl Action {
-    fn start(job: Job, start: Instant) -> Result<(Lane, Self, Option<Instant>), String> {
+    fn start(
+        job: Job,
+        start: Instant,
+        registry: &Arc<Registry>,
+    ) -> Result<(Lane, Self, Option<Instant>), String> {
         match job {
             Job::Accept(net, ms) => {
-                let token = net.listener(|s| s.token)?;
+                let token = net.listener(|s| s.token(registry))??;
                 Ok((Lane::Read(token), Self::Accept(net), deadline(start, ms)?))
             }
             Job::Connect(net, address, ms) => {
@@ -209,13 +232,13 @@ impl Action {
                 }
                 let size = limit.min(CHUNK as i64) as usize;
                 Ok((
-                    Lane::Read(stream.0.registration.token),
+                    Lane::Read(stream.0.registration.token(registry)?),
                     Self::Read(stream, size),
                     None,
                 ))
             }
             Job::Write(stream, bytes) => Ok((
-                Lane::Write(stream.0.registration.token),
+                Lane::Write(stream.0.registration.token(registry)?),
                 Self::Write(stream, PendingWrite { bytes, offset: 0 }),
                 None,
             )),
@@ -315,21 +338,24 @@ impl Reactor {
         }
     }
 
-    fn changed(&mut self, token: Token) {
-        // HUP/error can accompany data. Let the syscall decide EOF.
-        self.schedule(Lane::Read(token));
-        self.schedule(Lane::Write(token));
+    fn changed(&mut self, token: Token, interest: Interest) {
+        if interest.is_readable() {
+            self.schedule(Lane::Read(token));
+        }
+        if interest.is_writable() {
+            self.schedule(Lane::Write(token));
+        }
     }
 
-    fn command(&mut self, cmd: Command) {
+    fn command(&mut self, cmd: Command, registry: &Arc<Registry>) {
         match cmd {
-            Command::Changed(token) => self.changed(token),
+            Command::Changed(token, interest) => self.changed(token, interest),
             Command::Cancel(id) => self.finish(id, None),
             Command::Submit(id, start, job, cancel, done) => {
                 if cancel.is_cancelled() {
                     return;
                 }
-                let (lane, action, deadline) = match Action::start(job, start) {
+                let (lane, action, deadline) = match Action::start(job, start, registry) {
                     Ok(request) => request,
                     Err(e) => {
                         if !cancel.is_cancelled() {
@@ -411,7 +437,23 @@ impl Reactor {
         }
     }
 
-    fn run(mut self, mut poll: Poll, rx: mpsc::Receiver<Command>) {
+    fn fail(self, slot: &Mutex<Option<Port>>, rx: mpsc::Receiver<Command>, error: String) {
+        slot.lock().unwrap().take();
+        for cmd in rx {
+            if let Command::Submit(_, _, _, cancel, done) = cmd {
+                if !cancel.is_cancelled() {
+                    done(Err(error.clone()));
+                }
+            }
+        }
+        for job in self.jobs.into_values() {
+            if !job.cancel.is_cancelled() {
+                (job.done)(Err(error.clone()));
+            }
+        }
+    }
+
+    fn run(mut self, mut poll: Poll, rx: mpsc::Receiver<Command>, registry: Arc<Registry>) {
         let mut events = Events::with_capacity(512);
         let mut buf = [0; CHUNK];
         loop {
@@ -419,7 +461,7 @@ impl Reactor {
             // runnable until WouldBlock; never depend on a second edge.
             let mut commands = 0;
             for cmd in rx.try_iter().take(BATCH) {
-                self.command(cmd);
+                self.command(cmd, &registry);
                 commands += 1;
             }
             for _ in 0..BATCH {
@@ -447,18 +489,96 @@ impl Reactor {
             match poll.poll(&mut events, timeout) {
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 Err(e) => {
-                    while let Some(&id) = self.jobs.keys().next() {
-                        self.finish(id, Some(Err(message(&e))));
-                    }
-                    return;
+                    return self.fail(&PORT, rx, message(e));
                 }
                 Ok(()) => {}
             }
             for event in &events {
                 if event.token() != WAKE {
-                    self.changed(event.token());
+                    // HUP/error can accompany data. Let the syscall decide EOF.
+                    if event.is_readable() || event.is_read_closed() || event.is_error() {
+                        self.schedule(Lane::Read(event.token()));
+                    }
+                    if event.is_writable() || event.is_write_closed() || event.is_error() {
+                        self.schedule(Lane::Write(event.token()));
+                    }
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn half_close_only_schedules_its_lane() {
+        let token = Token(1);
+        for (interest, expected) in [
+            (Interest::READABLE, Lane::Read(token)),
+            (Interest::WRITABLE, Lane::Write(token)),
+        ] {
+            let mut reactor = Reactor::default();
+            reactor.lanes.entry(Lane::Read(token)).or_default();
+            reactor.lanes.entry(Lane::Write(token)).or_default();
+            reactor.changed(token, interest);
+            assert_eq!(reactor.ready.len(), 1);
+            assert!(reactor.ready[0] == expected);
+        }
+    }
+
+    #[test]
+    fn fatal_poll_disconnects_and_fails_active_and_queued_submissions() {
+        let poll = Poll::new().unwrap();
+        let registry = Arc::new(poll.registry().try_clone().unwrap());
+        let (tx, rx) = mpsc::channel();
+        let port = Port {
+            registry: registry.clone(),
+            wake: Waker::new(poll.registry(), WAKE).unwrap(),
+            tx,
+        };
+        let listener = Registered {
+            socket: mio::net::TcpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap(),
+            token: Token(1),
+            registry: registry.clone(),
+        };
+        let net = Net(crate::Authority::Listener(Arc::new(Mutex::new(Some(
+            listener,
+        )))));
+        let (done, replies) = mpsc::channel();
+        for n in 0..=BATCH {
+            let done = done.clone();
+            port.tx
+                .send(Command::Submit(
+                    OperationId(n),
+                    Instant::now(),
+                    Job::Accept(net.clone(), 1000),
+                    CancelHandle::default(),
+                    Box::new(move |reply| done.send((n, reply)).unwrap()),
+                ))
+                .unwrap();
+        }
+        let slot = Mutex::new(Some(port));
+        let mut reactor = Reactor::default();
+        for cmd in rx.try_iter().take(BATCH) {
+            reactor.command(cmd, &registry);
+        }
+        assert_eq!(reactor.jobs.len(), BATCH);
+        reactor.fail(&slot, rx, "poll failed".into());
+        assert!(slot.lock().unwrap().is_none());
+        let mut seen = BTreeSet::new();
+        for (n, reply) in replies.try_iter() {
+            assert_eq!(reply.unwrap_err(), "poll failed");
+            assert!(seen.insert(n));
+        }
+        assert_eq!(seen.len(), BATCH + 1);
+        let replacement = Arc::new(Poll::new().unwrap().registry().try_clone().unwrap());
+        assert_eq!(
+            net.listener(|s| s.token(&replacement))
+                .unwrap()
+                .unwrap_err(),
+            "reactor disconnected"
+        );
     }
 }

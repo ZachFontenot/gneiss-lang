@@ -12,7 +12,8 @@ use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr};
 use std::path::{Component, Path};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
 
 mod framing;
 mod reactor;
@@ -103,7 +104,7 @@ impl Net {
 
     pub fn close(&self) -> Result<(), String> {
         if let Some(listener) = self.slot()?.take() {
-            listener.changed();
+            listener.changed(Interest::READABLE);
         }
         Ok(())
     }
@@ -121,28 +122,39 @@ struct Connection {
 
 type Task = Box<dyn FnOnce() + Send>;
 
+fn get_or_start<T>(
+    slot: &mut Option<T>,
+    start: impl FnOnce() -> std::io::Result<T>,
+) -> Result<&T, String> {
+    match slot {
+        Some(service) => Ok(service),
+        None => Ok(slot.insert(start().map_err(message)?)),
+    }
+}
+
 fn blocking(task: Task) -> Result<(), String> {
-    static POOL: OnceLock<Result<mpsc::Sender<Task>, String>> = OnceLock::new();
-    let sender = POOL
-        .get_or_init(|| {
-            let (tx, rx) = mpsc::channel::<Task>();
-            let rx = Arc::new(Mutex::new(rx));
-            for _ in 0..4 {
-                let rx = rx.clone();
-                std::thread::Builder::new()
-                    .name("gneiss-blocking".into())
-                    .spawn(move || loop {
-                        let task = rx.lock().unwrap().recv();
-                        let Ok(task) = task else { break };
-                        task();
-                    })
-                    .map_err(message)?;
-            }
-            Ok(tx)
-        })
-        .as_ref()
-        .map_err(Clone::clone)?;
-    sender.send(task).map_err(message)
+    static POOL: Mutex<Option<mpsc::Sender<Task>>> = Mutex::new(None);
+    let mut pool = POOL.lock().unwrap();
+    let sender = get_or_start(&mut pool, || {
+        let (tx, rx) = mpsc::channel::<Task>();
+        let rx = Arc::new(Mutex::new(rx));
+        for _ in 0..4 {
+            let rx = rx.clone();
+            std::thread::Builder::new()
+                .name("gneiss-blocking".into())
+                .spawn(move || loop {
+                    let task = rx.lock().unwrap().recv();
+                    let Ok(task) = task else { break };
+                    task();
+                })?;
+        }
+        Ok(tx)
+    })?;
+    if let Err(error) = sender.send(task) {
+        *pool = None;
+        return Err(message(error));
+    }
+    Ok(())
 }
 
 impl Stream {
@@ -159,16 +171,16 @@ impl Stream {
     }
 
     pub fn close_read(&self) -> Result<(), String> {
-        self.close(&self.0.read_closed, Shutdown::Read)
+        self.close(&self.0.read_closed, Shutdown::Read, Interest::READABLE)
     }
 
     pub fn close_write(&self) -> Result<(), String> {
-        self.close(&self.0.write_closed, Shutdown::Write)
+        self.close(&self.0.write_closed, Shutdown::Write, Interest::WRITABLE)
     }
 
-    fn close(&self, closed: &AtomicBool, how: Shutdown) -> Result<(), String> {
+    fn close(&self, closed: &AtomicBool, how: Shutdown, interest: Interest) -> Result<(), String> {
         if !closed.swap(true, Ordering::AcqRel) {
-            self.0.registration.changed();
+            self.0.registration.changed(interest);
             match self.0.registration.socket.shutdown(how) {
                 Err(e) if e.kind() != ErrorKind::NotConnected => return Err(message(e)),
                 _ => {}
@@ -243,15 +255,25 @@ impl Job {
         }
     }
 
-    /// Synchronous convenience for callers with a preflight cancellation
-    /// flag. Use `submit` for waits that can be cancelled in flight.
+    /// Synchronous convenience for callers with a shared cancellation flag.
     pub fn run(self, cancel: &AtomicBool) -> Result<Reply, String> {
+        const TICK: Duration = Duration::from_millis(20);
         check(cancel)?;
         let (tx, rx) = mpsc::channel();
-        self.submit(CancelHandle::default(), move |result| {
+        let handle = CancelHandle::default();
+        self.submit(handle.clone(), move |result| {
             let _ = tx.send(result);
         })?;
-        rx.recv().map_err(message)?
+        loop {
+            if cancel.load(Ordering::Acquire) {
+                handle.cancel();
+                return Err("cancelled".into());
+            }
+            match rx.recv_timeout(TICK) {
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                result => return result.map_err(message)?,
+            }
+        }
     }
 
     fn blocking(self, cancel: &AtomicBool) -> Result<Reply, String> {
@@ -313,6 +335,14 @@ impl Job {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transient_start_failure_is_retried() {
+        let mut slot = None;
+        let error = get_or_start(&mut slot, || Err(std::io::Error::other("exhausted")));
+        assert_eq!(error.unwrap_err(), "exhausted");
+        assert_eq!(*get_or_start(&mut slot, || Ok(42)).unwrap(), 42);
+    }
 
     #[test]
     fn tcp_stream_options() {

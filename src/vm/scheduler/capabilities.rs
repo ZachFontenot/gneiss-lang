@@ -133,13 +133,13 @@ fn adapter() -> mpsc::Sender<Job> {
 struct Pending {
     id: TaskId,
     source: Option<SourceId>,
-    wake: Arc<HostWake>,
     cancelled: CancelHandle,
     reply: Rc<mpsc::Receiver<Reply>>,
     capture: Option<Vec<u8>>,
 }
 #[derive(Clone, Default)]
 pub(super) struct HostRequests {
+    wake: Arc<HostWake>,
     stdin: Option<mpsc::Sender<Job>>,
     stdout: Option<mpsc::Sender<Job>>,
     pending: VecDeque<Pending>,
@@ -165,20 +165,20 @@ impl HostRequests {
     ) -> (CancelHandle, Completion) {
         let (tx, rx) = mpsc::channel();
         let cancelled = CancelHandle::default();
-        let wake = self
-            .pending
-            .front()
-            .map(|p| p.wake.clone())
-            .unwrap_or_default();
         self.pending.push_back(Pending {
             id,
             source,
-            wake: wake.clone(),
             cancelled: cancelled.clone(),
             reply: Rc::new(rx),
             capture,
         });
-        (cancelled, Completion { tx, wake })
+        (
+            cancelled,
+            Completion {
+                tx,
+                wake: self.wake.clone(),
+            },
+        )
     }
     fn submit(&mut self, id: TaskId, op: StreamOp, capture: bool, source: Option<SourceId>) {
         let capture = match &op {
@@ -198,7 +198,48 @@ impl HostRequests {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn read_refill_keeps_pool_route_across_empty_queue() {
+    let mut host = HostRequests::default();
+    let source = Some(SourceId(1));
+    let (_, first) = host.register(1, None, source);
+    first
+        .wake
+        .pool
+        .set((Weak::new(), WorkerId(2)))
+        .ok()
+        .unwrap();
+    first.send(Ok(HostReply::Bytes(vec![1])));
+    let pending = host.pending.pop_front().unwrap();
+    assert!(matches!(
+        pending.reply.try_recv(),
+        Ok(Ok(HostReply::Bytes(_)))
+    ));
+    let (_, refill) = host.register(1, None, source);
+    assert_eq!(refill.wake.pool.get().unwrap().1, WorkerId(2));
+}
+
 impl Vm {
+    fn host_requests(&mut self) -> &mut HostRequests {
+        let host = &mut self.scheduler.host;
+        // A reused VM can start a new pool on the next schedule.
+        if host.wake.pool.get().is_some_and(|(old, _)| {
+            self.worker
+                .pool
+                .as_ref()
+                .is_none_or(|pool| old.as_ptr() != Arc::as_ptr(pool))
+        }) {
+            host.wake = Arc::default();
+        }
+        if let Some(pool) = &self.worker.pool {
+            host.wake
+                .pool
+                .get_or_init(|| (Arc::downgrade(pool), self.worker.id));
+        }
+        host
+    }
+
     pub(super) fn cancel_host(&mut self, id: TaskId) {
         if let Some(source) = self.scheduler.host.cancel(id) {
             if let Some(buffer) = self.scheduler.authorities.reads.get_mut(&source) {
@@ -214,7 +255,7 @@ impl Vm {
         source: Option<SourceId>,
     ) -> Result<(), String> {
         let inbox = Completion::inbox();
-        let (cancel, completion) = self.scheduler.host.register(id, None, source);
+        let (cancel, completion) = self.host_requests().register(id, None, source);
         job.submit(cancel, move |reply| {
             let _ = inbox.send((completion, reply));
         })
@@ -387,15 +428,12 @@ impl Vm {
                 done.push((id, None));
             }
         }
-        let pending = &mut self.scheduler.host.pending;
         // A fork can start the pool with I/O already in flight. Install the
         // route before checking replies so a racing send cannot be missed.
-        if let (Some(p), Some(pool)) = (pending.front(), &self.worker.pool) {
-            p.wake
-                .pool
-                .get_or_init(|| (Arc::downgrade(pool), self.worker.id));
+        if !self.scheduler.host.pending.is_empty() {
+            self.host_requests();
         }
-        pending.retain(|p| {
+        self.scheduler.host.pending.retain(|p| {
             let result = match p.reply.try_recv() {
                 Ok(reply) => reply,
                 Err(mpsc::TryRecvError::Empty) => return true,
@@ -454,8 +492,8 @@ impl Vm {
         }
         let bound = Duration::from_millis(2);
         let timeout = live.unwrap_or(bound).min(bound);
-        if let Some(p) = self.scheduler.host.pending.front() {
-            p.wake.wait(timeout);
+        if !self.scheduler.host.pending.is_empty() {
+            self.scheduler.host.wake.wait(timeout);
         } else {
             std::thread::park_timeout(timeout);
         }
@@ -536,8 +574,7 @@ impl Vm {
                         return Some(self.result(Err(e)));
                     }
                 } else {
-                    self.scheduler
-                        .host
+                    self.host_requests()
                         .submit(id, StreamOp::Read(n as i64), false, Some(source));
                 }
                 None
@@ -789,12 +826,9 @@ impl Vm {
                     && op == FlowWrite
                 {
                     let ticket = self.ticket()?;
-                    self.scheduler.host.submit(
-                        id,
-                        StreamOp::Write(data),
-                        self.host_io.capture_in_vm_buffer(),
-                        None,
-                    );
+                    let capture = self.host_io.capture_in_vm_buffer();
+                    self.host_requests()
+                        .submit(id, StreamOp::Write(data), capture, None);
                     return Ok(Action::Park(Wait::Host(ticket)));
                 }
                 if op == FlowCloseSource {
