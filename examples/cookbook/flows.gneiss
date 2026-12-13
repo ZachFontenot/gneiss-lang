@@ -1,0 +1,20 @@
+(module cookbook.flows)
+(import gneiss.bytes as bytes)
+(import gneiss.flow as flow)
+
+; Borrow only the endpoints needed to echo a short message.
+(decl echo-line : Source -> Sink -> Result String Unit)
+(define (echo-line source sink)
+  (match (flow.read-text 64 source)
+    [(Err message) (Err message)]
+    [(Ok text) (flow.write-line sink text)]))
+
+(decl main : [String] -> Int)
+(define (main args)
+  (with-env
+    (fn [env]
+      (let [source (mock-source (bytes.from-str "hello λ"))
+            result (echo-line source (env-stdout env))]
+        (match (Pair result (flow-close-source source))
+          [(Pair (Ok ()) (Ok ())) 0]
+          [_ 1])))))

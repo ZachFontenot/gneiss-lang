@@ -301,6 +301,7 @@ stdlib_differentials! {
     s3_p4_stdlib_vec => "vec" => "stdlib",
     s3_p4_stdlib_str => "str" => "stdlib",
     s3_p4_stdlib_bytes => "bytes" => "stdlib",
+    s3_p4_stdlib_flow => "flow" => "stdlib",
     s3_p4_stdlib_span => "span" => "tools",
     s3_p4_stdlib_reader => "reader" => "tools",
     s3_p4_stdlib_fmt => "fmt" => "tools",

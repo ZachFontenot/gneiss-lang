@@ -18,8 +18,8 @@ use std::{
 };
 
 const MODULES: &[&str] = &[
-    "bytes", "char", "heap", "int-map", "int-set", "int", "list", "macros", "map", "option", "ord",
-    "pair", "parse", "queue", "result", "set", "str-map", "str-set", "str", "vec",
+    "bytes", "char", "flow", "heap", "int-map", "int-set", "int", "list", "macros", "map",
+    "option", "ord", "pair", "parse", "queue", "result", "set", "str-map", "str-set", "str", "vec",
 ];
 
 const DOC_SYMBOLS: &[(&str, &str)] = &[
@@ -28,6 +28,7 @@ const DOC_SYMBOLS: &[(&str, &str)] = &[
     ("str", "StrBuilder"),
     ("vec", "fold-indexed"),
     ("bytes", "u32-be"),
+    ("flow", "read-text"),
     ("char", "to-lower"),
     ("heap", "pop"),
     ("map", "insert-with"),
@@ -135,6 +136,7 @@ fn cookbook_runs_and_stdlib_docs_reach_live_queries() {
         sources.insert(path.to_str().unwrap().to_owned(), source);
     }
     let expected = BTreeMap::from([
+        ("flows", "hello λ\n"),
         ("prelude_pipelines", "40\n3\n30\noutside\nall odd\nhas even\n2\n9\n13\n"),
         ("text_and_bytes", "8\n3\nλ\na:É:b\na / b / c\nhello λ\n7\n2\n0007000000024869\nSGk=\nHi\n"),
         ("containers", "2\n42\nplan,read,write\nplan:2\nblue,red\nfirst:1\n"),
@@ -198,6 +200,7 @@ fn cookbook_runs_and_stdlib_docs_reach_live_queries() {
     for (module, name) in [
         ("cookbook.text_and_bytes", "str.len"),
         ("cookbook.text_and_bytes", "bytes.u32-be"),
+        ("cookbook.flows", "flow.read-text"),
         ("cookbook.parsing", "p.parse-string"),
         ("cookbook.containers", "heap.pop"),
     ] {

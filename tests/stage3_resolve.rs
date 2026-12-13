@@ -695,6 +695,7 @@ mod library_entries {
         span => "tools/gneiss/span.gneiss",
         str => "stdlib/gneiss/str.gneiss",
         bytes => "stdlib/gneiss/bytes.gneiss",
+        flow => "stdlib/gneiss/flow.gneiss",
         vec => "stdlib/gneiss/vec.gneiss",
         int_map => "stdlib/gneiss/int-map.gneiss",
         str_map => "stdlib/gneiss/str-map.gneiss",

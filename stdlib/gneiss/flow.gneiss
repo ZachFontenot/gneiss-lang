@@ -1,0 +1,97 @@
+(module gneiss.flow)
+(import gneiss.bytes as bytes)
+(export fold-chunks copy read-exact read-all read-text write-text write-line)
+
+(decl chunk-size : Int)
+(define chunk-size 8192)
+
+; Fold nonempty chunks in order until EOF or the first error. The caller owns the source.
+; Example: (flow.fold-chunks (fn [n b] (Ok (+ n (bytes.len b)))) 0 source)
+(decl
+  fold-chunks
+  :
+  (a -> Bytes -> Result String a)
+  ->
+  a
+  ->
+  Source
+  ->
+  Result
+  String
+  a)
+(define (fold-chunks step initial source)
+  (define (loop state)
+    (match (flow-read source chunk-size)
+      [(Err message) (Err message)]
+      [(Ok chunk)
+        (if (bytes.is-empty? chunk)
+          (Ok state)
+          (match (step state chunk)
+            [(Err message) (Err message)]
+            [(Ok next) (loop next)]))]))
+  (loop initial))
+
+; Stream bytes between borrowed endpoints, completing each write before reading again.
+; Example: (flow.copy sink source)
+(decl copy : Sink -> Source -> Result String Unit)
+(define (copy sink source)
+  (fold-chunks (fn [_ chunk] (flow-write sink chunk)) () source))
+
+; Only an EOF-delimited read needs a one-byte probe at the limit.
+(decl read-buffer : Bool -> Int -> Source -> Result String Bytes)
+(define (read-buffer exact? count source)
+  (define (loop remaining builder)
+    (if (int= remaining 0)
+      (if exact?
+        (Ok (bytes.builder-finish builder))
+        (match (flow-read source 1)
+          [(Err message) (Err message)]
+          [(Ok extra)
+            (if (bytes.is-empty? extra)
+              (Ok (bytes.builder-finish builder))
+              (Err "input too large"))]))
+      (match (flow-read
+               source
+               (if (int< remaining chunk-size)
+                 remaining
+                 chunk-size))
+        [(Err message) (Err message)]
+        [(Ok chunk)
+          (if (bytes.is-empty? chunk)
+            (if exact?
+              (Err "unexpected EOF")
+              (Ok (bytes.builder-finish builder)))
+            (loop
+              (- remaining (bytes.len chunk))
+              (bytes.builder-push chunk builder)))])))
+  (if (int< count 0)
+    (Err "negative byte count")
+    (loop count bytes.builder-empty)))
+
+; Read exactly count bytes, leaving the next frame untouched. Early EOF is an error.
+; Example: (flow.read-exact 4 source)
+(decl read-exact : Int -> Source -> Result String Bytes)
+(define (read-exact count source) (read-buffer true count source))
+
+; Read through EOF, consuming only one extra byte if the byte limit is exceeded.
+; Example: (flow.read-all 4096 source)
+(decl read-all : Int -> Source -> Result String Bytes)
+(define (read-all limit source) (read-buffer false limit source))
+
+; Read through EOF within a byte limit, then decode the complete input as UTF-8.
+; Example: (flow.read-text 64 (mock-source (bytes.from-str "λ"))) => (Ok "λ")
+(decl read-text : Int -> Source -> Result String String)
+(define (read-text limit source)
+  (match (read-all limit source)
+    [(Err message) (Err message)]
+    [(Ok contents) (bytes.to-str contents)]))
+
+; Write UTF-8 verbatim to a borrowed sink.
+; Example: (flow.write-text sink "hello")
+(decl write-text : Sink -> String -> Result String Unit)
+(define (write-text sink text) (flow-write sink (bytes.from-str text)))
+
+; Write UTF-8 followed by one additional LF.
+; Example: (flow.write-line sink "hello λ")
+(decl write-line : Sink -> String -> Result String Unit)
+(define (write-line sink text) (write-text sink (str-concat text "\n")))
