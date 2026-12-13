@@ -79,6 +79,20 @@ const PROGRAM: &str = r#"(module caps)
     (unwrap (net.close conn))
     (failure "flow closed" (flow-read source 1))))
 
+(decl cancel-accept : net.Listener -> Clock -> Unit)
+(define (cancel-accept idle clock)
+  (match (with-switch (fn [scope]
+           (let [ready (chan-make 1)
+                 waiting (fiber-fork scope (fn [_]
+                   (let [_ (chan-send ready ())]
+                     (net.accept 30000 idle))))
+                 _ (chan-recv ready)]
+             ; Let the accept park. Its deadline exceeds the process watchdog.
+             (clock-sleep-ms clock 10)
+             (fiber-cancel waiting)
+             (fiber-await waiting))))
+    [(Ok (Err Cancelled)) ()] [_ (panic "cancel accept")]))
+
 (decl network : Net -> Clock -> Env -> Unit)
 (define (network grant clock mock)
   (failure "expected listener" (net-local-addr grant))
@@ -89,17 +103,8 @@ const PROGRAM: &str = r#"(module caps)
         token (net.listener-token idle)]
     (failure "network denied" (net.listen token bind))
     (failure "network denied" (net.connect token 5000 (unwrap (net.local-addr idle))))
-    (match (with-switch (fn [scope]
-             (let [ready (chan-make 1)
-                   waiting (fiber-fork scope (fn [_]
-                     (let [_ (chan-send ready ())]
-                       (net.accept 30000 idle))))
-                   _ (chan-recv ready)]
-               ; Let the accept park. Its deadline exceeds the process watchdog.
-               (clock-sleep-ms clock 10)
-               (fiber-cancel waiting)
-               (fiber-await waiting))))
-      [(Ok (Err Cancelled)) ()] [_ (panic "cancel accept")])
+    (cancel-accept idle (env-clock mock))
+    (cancel-accept idle clock)
     (unwrap (net.close-listener idle))
     (let [listener (unwrap (net.listen grant bind))
           address (unwrap (net.local-addr listener))]

@@ -258,23 +258,18 @@ impl Pool {
                     .iter()
                     .all(|b| b.idle.is_some() && b.requests.is_empty() && b.events.is_empty())
             {
-                let mut timers = s
-                    .inboxes
-                    .iter()
-                    .enumerate()
-                    .map(|(j, b)| (j, b.idle.unwrap()));
-                if !timers.clone().any(|(_, t)| t.host) {
-                    if let Some(delta) = timers.clone().filter_map(|(_, t)| t.delay).min() {
-                        for inbox in &mut s.inboxes {
-                            if inbox.idle.unwrap().delay.is_some() {
-                                inbox.events.push_back(Event::Advance(delta));
-                            }
+                let mut waits = s.inboxes.iter().map(|b| b.idle.unwrap());
+                // Virtual timers can wake tasks that cancel pending host operations.
+                if let Some(delta) = waits.clone().filter_map(|t| t.delay).min() {
+                    for inbox in &mut s.inboxes {
+                        if inbox.idle.unwrap().delay.is_some() {
+                            inbox.events.push_back(Event::Advance(delta));
                         }
-                        self.wake.notify_all();
-                    } else if !timers.any(|(_, t)| t.live) {
-                        s.inboxes[0].events.push_back(Event::Deadlock);
-                        self.wake.notify_all();
                     }
+                    self.wake.notify_all();
+                } else if !waits.any(|t| t.live || t.host) {
+                    s.inboxes[0].events.push_back(Event::Deadlock);
+                    self.wake.notify_all();
                 }
             }
             if !s.inboxes[i].events.is_empty() {
