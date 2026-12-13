@@ -6,6 +6,8 @@
   listen
   local-addr
   accept
+  with-connection
+  with-listener
   close-listener
   close)
 
@@ -73,3 +75,78 @@
     (match input
       [(Err message) (Err message)]
       [(Ok ()) output])))
+
+; The hook is a safety net for nonlocal exits. Close explicitly on normal
+; return so the first failure (callback, then cleanup) stays observable.
+(decl
+  scoped
+  :
+  (r -> Result String Unit)
+  ->
+  (r -> Result String a)
+  ->
+  Result
+  String
+  r
+  ->
+  Result
+  String
+  a)
+(define (scoped release use acquired)
+  (match acquired
+    [(Err message) (Err message)]
+    [(Ok resource)
+      (match (with-switch
+               (fn [scope]
+                 (switch-on-release
+                   scope
+                   (fn [_]
+                     (let [_ (release resource)]
+                       ())))
+                 (let [result (use resource)
+                       closed (release resource)]
+                   (match result
+                     [(Err _) result]
+                     [(Ok _)
+                       (match closed
+                         [(Ok ()) result]
+                         [(Err message) (Err message)])]))))
+        [(Ok result) result]
+        [(Err (Trapped message)) (panic message)]
+        [(Err Cancelled)
+          (let [_ (fiber-yield ())]
+            (Err "cancelled"))])]))
+
+; Borrow a new connection for the duration of the callback.
+(decl
+  with-connection
+  :
+  Net
+  ->
+  Int
+  ->
+  String
+  ->
+  (Connection -> Result String a)
+  ->
+  Result
+  String
+  a)
+(define (with-connection network timeout address use)
+  (scoped close use (connect network timeout address)))
+
+; Borrow a bound listener for the duration of the callback.
+(decl
+  with-listener
+  :
+  Net
+  ->
+  String
+  ->
+  (Listener -> Result String a)
+  ->
+  Result
+  String
+  a)
+(define (with-listener network address use)
+  (scoped close-listener use (listen network address)))

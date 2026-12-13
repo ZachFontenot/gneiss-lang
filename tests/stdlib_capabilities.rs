@@ -7,6 +7,37 @@ use process::Process;
 use std::{fs, process::Command, time::Duration};
 use temp::Temp;
 
+#[test]
+fn scoped_cleanup_reports_only_the_first_error() {
+    use gneiss::{
+        core::ir::DefId,
+        resolve,
+        types::infer,
+        vm::{compile, vm::Vm},
+    };
+
+    // Socket shutdown is idempotent, so inject a failing release directly
+    // inside the module rather than relying on platform-specific TCP errors.
+    let dir = Temp::new();
+    let source = concat!(
+        include_str!("../stdlib/gneiss/net.gneiss"),
+        r#"
+(decl main : [String] -> Int)
+(define (main args)
+  (let [release (fn [_] (Err "close"))
+        success (scoped release (fn [_] (Ok ())) (Ok ()))
+        failure (scoped release (fn [_] (Err "callback")) (Ok ()))]
+    (match (Pair success failure)
+      [(Pair (Err "close") (Err "callback")) 0]
+      [_ 1])))"#
+    );
+    let entry = dir.write("gneiss/net.gneiss", source);
+    let program = resolve::load_with_roots(&entry, std::slice::from_ref(&dir.0)).unwrap();
+    let core = infer::infer(&program).unwrap();
+    let mut vm = Vm::new(compile::compile(&core).unwrap());
+    assert_eq!(vm.run(&DefId("gneiss.net.main".into()), &[]).unwrap(), 0);
+}
+
 const PROGRAM: &str = r#"(module caps)
 (import gneiss.bytes as bytes)
 (import gneiss.fs as fs)
@@ -32,6 +63,8 @@ const PROGRAM: &str = r#"(module caps)
 
 (decl denied : Env -> Unit)
 (define (denied mock)
+  (failure "network denied" (net.with-listener (env-net mock) "bad" (fn [_] (panic "listen"))))
+  (failure "network denied" (net.with-connection (env-net mock) 1 "bad" (fn [_] (panic "connect"))))
   (failure "filesystem denied" (fs.subdir (env-fs mock) "../"))
   (failure "filesystem denied" (fs.read-bytes (env-fs mock) -1 "/invalid"))
   (failure "filesystem denied" (fs.write-text (env-fs mock) "guard" "changed"))
@@ -169,12 +202,149 @@ const PROGRAM: &str = r#"(module caps)
       (failure "listener closed" (net.local-addr listener))
       (failure "listener closed" (net.accept 100 listener)))))
 
+(decl receive : Chan a -> a)
+(define (receive ch)
+  (match (chan-recv ch) [(Ok value) value] [_ (panic "closed channel")]))
+
+(decl send : Chan a -> a -> Unit)
+(define (send ch value)
+  (match (chan-send ch value) [(Ok ()) ()] [_ (panic "closed channel")]))
+
+; Retain both resources outside the scopes so GC cannot hide missing cleanup.
+(decl scoped-network : Net -> String -> Unit)
+(define (scoped-network grant mode)
+  (let [handles (chan-make 1) parked (chan-make 0)]
+    (define (run _)
+      (net.with-listener grant "127.0.0.1:0" (fn [listener]
+        (net.with-connection grant 5000 (unwrap (net.local-addr listener)) (fn [conn]
+          (unwrap (net.close (unwrap (net.accept 5000 listener))))
+          (send handles (Pair listener conn))
+          (match mode
+            ["ok" (Ok 42)]
+            ["error" (Err "callback")]
+            ["trap" (panic "callback trap")]
+            [_ (Ok (receive parked))]))))))
+    (define (closed pair)
+      (let [(Pair listener conn) pair]
+        (failure "listener closed" (net.local-addr listener))
+        (failure "flow closed" (flow-read (net.connection-source conn) 1))
+        (failure "flow closed" (flow-write (net.connection-sink conn) payload))))
+    (if (str= mode "cancel")
+      (match (with-switch (fn [scope]
+               (let [child (fiber-fork scope run) pair (receive handles)]
+                 (fiber-cancel child)
+                 (match (fiber-await child)
+                   [(Err Cancelled) (closed pair)]
+                   [_ (panic "cancelled callback returned")]))))
+        [(Ok ()) ()] [_ (panic "cancel cleanup")])
+      (let [result (with-switch run)]
+        (check "scope outcome" (match result
+          [(Ok (Ok 42)) (str= mode "ok")]
+          [(Ok (Err "callback")) (str= mode "error")]
+          [(Err (Trapped "callback trap")) (str= mode "trap")]
+          [_ false]))
+        (closed (receive handles))))))
+
+(decl server-loopback : Net -> Clock -> net.Listener -> Result String Unit)
+(define (server-loopback grant clock listener)
+  (let [address (unwrap (net.local-addr listener))
+        ; The request timeout exceeds the watchdog: only drain cancellation
+        ; can terminate the parked handler in time.
+        config (http.ServerConfig 1024 16 2 5000 30000 250 5)
+        stop (chan-make 0)
+        entered (chan-make 3)
+        release (chan-make 0)
+        never (chan-make 0)
+        cleaned (chan-make 1)
+        finish (chan-make 0)]
+    (define (reply data policy done)
+      (Ok (http.HandlerResult (http.OutgoingResponse 200 []
+        (http.OutChunked (fn [emit] (emit data))) policy) done)))
+    (define (handler head)
+      (let [path (http.request-head-target head)]
+        (match path
+          ["/trap" (panic "handler failed")]
+          ["/echo"
+            (let [(Pair body proof) (unwrap (http.read-body 3 (http.request-head-body head)))]
+              (reply body http.KeepAlive (Some proof)))]
+          ["/hold" (send entered path) (receive release) (reply payload http.Close None)]
+          ["/stuck"
+            (let [_ (with-switch (fn [scope]
+                       (switch-on-release scope (fn [_] (send cleaned ())))
+                       (send entered path)
+                       (receive never)))]
+              (panic "unexpected wake"))]
+          ["/drain" (send entered path) (receive finish) (reply payload http.KeepAlive None)]
+          [_ (panic "bad path")])))
+    (define (connect _) (unwrap (net.connect grant 5000 address)))
+    (define (request conn path)
+      (unwrap (http.write-request (net.connection-sink conn) "GET" "h" path [] http.KeepAlive bytes.empty)))
+    (define (expect path) (check path (str= path (receive entered))))
+    (define (eof conn)
+      (check "server EOF" (bytes.is-empty? (unwrap (flow-read (net.connection-source conn) 1))))
+      (unwrap (net.close conn)))
+    (define (response conn)
+      (let [head (unwrap (http.read-response-head "GET" 512 8 (net.connection-source conn)))
+            (Pair body done) (unwrap (http.read-body 3 (http.response-head-body head)))]
+        (check "chunked" (match (http.find-header-str "Transfer-Encoding" (http.response-head-headers head))
+          [(Some "chunked") true] [_ false]))
+        (check "stream" (bytes.eq? body payload))
+        (check "boundary" (http.body-reusable? done))))
+    (define (echo conn)
+      (unwrap (http.write-request-stream (net.connection-sink conn) "POST" "h" "/echo" [] http.KeepAlive
+        (http.OutChunked (fn [emit] (emit payload)))))
+      (response conn))
+    (failure "invalid HTTP server config" (http.serve clock listener stop
+      (http.ServerConfig 1024 16 0 5000 5000 250 5) handler))
+    (match (with-switch (fn [scope]
+             (let [server (fiber-fork scope (fn [_] (http.serve clock listener stop config handler)))
+                   first (connect ())]
+               (echo first)
+               (let [bad (connect ())]
+                 (request bad "/trap")
+                 (eof bad))
+               (echo first)
+               (request first "/hold")
+               (expect "/hold")
+               (let [stuck (connect ())]
+                 (request stuck "/stuck")
+                 (expect "/stuck")
+                 (let [queued (connect ())]
+                   (request queued "/drain")
+                   (clock-sleep-ms clock 25)
+                   (check "admission bound" (match (chan-try-recv entered) [None true] [_ false]))
+                   (send release ())
+                   (response first)
+                   (eof first)
+                   (expect "/drain")
+                   ; Rendezvous with the full semaphore's stop alternative.
+                   (send stop ())
+                   (send finish ())
+                   (response queued)
+                   (eof queued)
+                   (let [result (fiber-await server)]
+                     (check "joined survivor" (match (chan-try-recv cleaned) [(Some (Ok ())) true] [_ false]))
+                     (eof stuck)
+                     result))))))
+      [(Ok (Ok (Ok ())))
+        (check "listener borrowed" (str= address (unwrap (net.local-addr listener))))
+        (chan-close stop)
+        (http.serve clock listener stop config handler)]
+      [(Err (Trapped message)) (panic message)]
+      [_ (panic "server failed to drain")])))
+
 (decl main : [String] -> Int)
 (define (main args)
   (with-env (fn [env]
     (files (env-fs env))
     (network (env-net env) (env-clock env)
       (mock-env (mock-clock 0) (mock-source payload) (mock-sink ())))
+    (let [grant (env-net env)]
+      (scoped-network grant "ok")
+      (scoped-network grant "error")
+      (scoped-network grant "trap")
+      (scoped-network grant "cancel")
+      (unwrap (net.with-listener grant "127.0.0.1:0" (server-loopback grant (env-clock env)))))
     (io-print "caps ok")
     0)))
 "#;

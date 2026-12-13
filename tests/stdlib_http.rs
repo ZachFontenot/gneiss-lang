@@ -6,7 +6,7 @@ use gneiss::{
     vm::{
         bytecode::Program,
         compile,
-        host_io::{HostError, HostIo},
+        host_io::{HostError, HostIo, StdHostIo},
         vm::Vm,
     },
 };
@@ -15,6 +15,7 @@ use temp::Temp;
 
 const HELPERS: &str = r#"(module test)
 (import gneiss.http as http)
+(import gneiss.net as net)
 (import gneiss.str as str)
 (import gneiss.bytes as bytes)
 (decl unwrap : Result String a -> a)
@@ -34,6 +35,10 @@ const HELPERS: &str = r#"(module test)
 (define (response method source) (unwrap (http.read-response-head method 1024 16 source)))
 (decl input : String -> Source)
 (define (input text) (mock-source (bytes.from-str text)))
+(decl chunked : String -> http.Body)
+(define (chunked wire)
+  (http.response-head-body (response "GET" (input
+    (str.concat "HTTP/1.1 200 OK\r\nTransfer-Encoding:\tChUnKeD \r\n\r\n" wire)))))
 (decl reusable : http.ResponseHead -> Bool)
 (define (reusable head)
   (http.can-reuse? (http.response-head-persistence head)
@@ -84,13 +89,142 @@ fn run(name: &str, output: Rc<dyn HostIo>) {
 
 macro_rules! cases {
     ($($name:ident => $body:literal),+ $(,)?) => {
-        const CASES: &[(&str, &str)] = &[("writes", WRITES), $((stringify!($name), $body)),+];
+        const CASES: &[(&str, &str)] = &[("writes", WRITES), ("idle", IDLE), $((stringify!($name), $body)),+];
         $(#[test]
         fn $name() { run(stringify!($name), Rc::new(Output::default())); })+
     };
 }
 
 cases! {
+    chunked_consumers_and_pipelining => r#"
+    (let [wire "1;foo=\"a;b\";b=c\r\na\r\n02\r\nbc\r\n0;end\r\nX-Checksum: xyz\r\n\r\n"
+          source (input (str.concat-all ["POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n"
+            wire "GET /next HTTP/1.1\r\nHost: h\r\n\r\n"]))
+          head (request source)
+          body (http.request-head-body head)
+          (Pair data proof) (unwrap (http.read-body 3 body))
+          sink (mock-sink ())]
+      (check "decoded" (bytes.eq? data (bytes.from-str "abc")))
+      (check "reuse" (http.can-reuse? (http.request-head-persistence head) proof))
+      (check "pipeline" (str= "/next" (http.request-head-target (request source))))
+      (failure "HTTP body already consumed" (http.drain-body 3 body))
+      (check "copied" (http.body-reusable? (unwrap (http.copy-body sink (chunked wire)))))
+      (check "bytes" (bytes.eq? data (mock-contents sink)))
+      (check "drained" (http.body-reusable? (unwrap (http.drain-body 3 (chunked wire)))))
+      (failure "input too large" (http.drain-body 2 (chunked wire)))
+      (failure "input too large" (http.read-body 2 (chunked wire)))
+      (check "pending" (not (http.body-empty? (chunked "0\r\n\r\n"))))
+      (check "zero" (http.body-reusable? (unwrap (http.drain-body 0 (chunked "0\r\n\r\n"))))))"#,
+
+    split_chunk_lines_and_bounded_payload_slices => r#"
+    (let [prefix "POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\nPad: "
+          payload (str.repeat 16385 "x")]
+      (define (split offset)
+        (let [pad (str.repeat (- offset (bytes.len (bytes.from-str prefix))) "p")
+              head (request (input (str.concat-all [prefix pad "\r\n\r\n4001\r\n" payload "\r\n0\r\n\r\n"])))
+              (Pair total done) (unwrap (http.fold-body (fn [n chunk]
+                (check "slice" (int<= (bytes.len chunk) 8192))
+                (Ok (+ n (bytes.len chunk)))) 0 (http.request-head-body head)))]
+          (check "all" (int= 16385 total))
+          (check "complete" (http.body-reusable? done))))
+      (split 16375)
+      (split 16372))"#,
+
+    chunk_metadata_limits_and_syntax => r#"
+    (let [drain (fn [wire] (http.drain-body 9 (chunked wire)))
+          bad (fn [line] (failure "invalid chunk size" (drain (str.concat line "\r\n\r\n"))))
+          trailers (fn [n] (drain (str.concat-all ["0\r\n" (str.repeat n "X: y\r\n") "\r\n"])))
+          pad (fn [n] (drain (str.concat-all ["0\r\nX:" (str.repeat n "a") "\r\n\r\n"])))
+          size (fn [n] (drain (str.concat-all ["0;" (str.repeat n "a") "\r\n\r\n"])))]
+      (bad "") (bad "+1") (bad "-1") (bad "0xF") (bad "0 ") (bad "G")
+      (bad "8000000000000000") (bad "0;") (bad "0;x=a\nb") (bad "0;x=\"bad\r\"")
+      (bad "0;x=\"unclosed") (bad "0;x=")
+      (failure "input too large" (drain "7fffffffffffffff\r\n"))
+      (failure "invalid chunk terminator" (drain "1\r\nabc"))
+      (failure "unexpected EOF" (drain "2\r\na"))
+      (failure "unexpected EOF" (drain "0\r\nX: a\r\n"))
+      (failure "invalid HTTP header" (drain "0\r\nX : y\r\n\r\n"))
+      (check "line" (http.body-reusable? (unwrap (size 1020)))) (failure "input too large" (size 1021))
+      (check "budget" (http.body-reusable? (unwrap (pad 8186)))) (failure "input too large" (pad 8187))
+      (check "count" (http.body-reusable? (unwrap (trailers 32)))) (failure "too many HTTP trailers" (trailers 33))
+      (let [body (chunked "0\r\nHoSt: h\r\n\r\n")]
+        (failure "forbidden HTTP trailer" (http.drain-body 0 body))
+        (failure "HTTP body already consumed" (http.read-body 0 body)))
+      (failure "forbidden HTTP trailer" (drain "0\r\nAuthorization: x\r\n\r\n"))
+      (failure "forbidden HTTP trailer" (drain "0\r\nContent-Length: 0\r\n\r\n")))"#,
+
+    transfer_encoding_policy => r#"
+    (let [bad (fn [line] (failure "unsupported Transfer-Encoding"
+            (http.read-request-head 512 8 (input (str.concat-all ["POST / HTTP/1.1\r\nHost: h\r\n" line "\r\n\r\n"])))))
+          reply (fn [start] (http.read-response-head "GET" 512 8
+            (input (str.concat start "\r\nTransfer-Encoding: chunked\r\n\r\n"))))]
+      (bad "Transfer-Encoding: chunked, gzip")
+      (bad "Transfer-Encoding: chunked, chunked")
+      (bad "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked")
+      (bad "Content-Length: 0\r\nTransfer-Encoding: chunked")
+      (failure "unsupported Transfer-Encoding" (reply "HTTP/1.0 200 OK"))
+      (failure "prohibited Transfer-Encoding" (reply "HTTP/1.1 100 Continue"))
+      (failure "prohibited Transfer-Encoding" (reply "HTTP/1.1 204 Empty"))
+      (failure "unsupported Transfer-Encoding" (read "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")))"#,
+
+    streaming_emitter_lifetime_and_error_boundary => r#"
+    (let [sink (mock-sink ())
+          saved (chan-make 1)
+          body (http.OutChunked (fn [emit]
+            (let [_ (chan-send saved emit)]
+              (unwrap (emit bytes.empty))
+              (emit (bytes.from-str "0123456789")))))
+          send (fn [version status] (http.write-response-stream sink version status [] http.Close body))]
+      (failure "chunked encoding requires HTTP/1.1" (send http.Http10 200))
+      (failure "unexpected HTTP response body" (send http.Http11 204))
+      (failure "unexpected HTTP response body" (send http.Http11 205))
+      (failure "unexpected HTTP response body" (send http.Http11 304))
+      (failure "unexpected HTTP request body" (http.write-request-stream sink "TRACE" "h" "/" [] http.Close body))
+      (check "untouched" (bytes.is-empty? (mock-contents sink)))
+      (unwrap (send http.Http11 200))
+      (match (chan-recv saved)
+        [(Ok emit) (failure "chunk emitter closed" (emit bytes.empty))]
+        [_ (panic "missing emitter")])
+      (check "wire" (bytes.eq? (mock-contents sink) (bytes.from-str
+        "HTTP/1.1 200 \r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\na\r\n0123456789\r\n0\r\n\r\n")))
+      (failure "producer" (http.write-request-stream sink "POST" "h" "/" [] http.Close
+        (http.OutChunked (fn [emit] (unwrap (emit (bytes.from-str "hi"))) (Err "producer")))))
+      (check "unterminated" (bytes.ends-with? (bytes.from-str "1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\nhi\r\n")
+        (mock-contents sink))))"#,
+
+    server_head_stop_and_unfinished_body => r#"
+    (let [wire "HEAD / HTTP/1.1\r\nHost: h\r\n\r\nPOST / HTTP/1.1\r\nHost: h\r\nContent-Length: 1\r\n\r\nxjunk"
+          stop (chan-make 1)
+          sink (mock-sink ())
+          handler (fn [_] (Ok (http.HandlerResult
+            (http.OutgoingResponse 200 [] (http.OutBytes (bytes.from-str "ok")) http.KeepAlive) None)))
+          serve (fn [out] (http.serve-connection (mock-clock 0) stop http.default-server-config handler
+            (net.Connection (input wire) out)))]
+      (unwrap (serve sink))
+      (check "forced close" (bytes.eq? (mock-contents sink) (bytes.from-str
+        "HTTP/1.1 200 \r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nHTTP/1.1 200 \r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")))
+      (failure "flow closed" (flow-write sink bytes.empty))
+      (let [_ (chan-send stop ()) out (mock-sink ())]
+        (unwrap (serve out))
+        (check "stopped" (bytes.is-empty? (mock-contents out)))))"#,
+
+    request_deadline_cancels_handler_and_producer => r#"
+    (let [config (http.ServerConfig 512 8 1 20 10 10 5)]
+      (define (slow producer?)
+        (let [clock (mock-clock 0) sink (mock-sink ())
+              conn (net.Connection (input "GET / HTTP/1.1\r\nHost: h\r\n\r\n") sink)]
+          (failure "timed out" (http.serve-connection clock (chan-make 0) config
+            (fn [_]
+              (if producer? () (clock-sleep-ms clock 99))
+              (Ok (http.HandlerResult (http.OutgoingResponse 200 []
+                (http.OutChunked (fn [_] (clock-sleep-ms clock 99) (Ok ()))) http.Close) None))) conn))
+          (check "deadline" (int= 10 (clock-now-ms clock)))
+          (check "cancelled" (if producer?
+            (bytes.ends-with? (bytes.from-str "\r\n\r\n") (mock-contents sink))
+            (bytes.is-empty? (mock-contents sink))))))
+      (slow true)
+      (slow false))"#,
+
     get_validates_before_writing_and_borrows_sink => r##"
     (let [sink (mock-sink ())
           bad-host (fn [s] (failure "invalid HTTP host" (http.write-get sink s "/")))
@@ -356,7 +490,7 @@ cases! {
       (bad "unexpected EOF" "GET / HTTP/1.1\nHost: h\n\n")
       (field "duplicate Host" "hOsT: h")
       (field "unsupported Expect" "Expect: 100-continue")
-      (field "unsupported Transfer-Encoding" "Transfer-Encoding: chunked")
+      (field "unsupported Transfer-Encoding" "Transfer-Encoding: gzip, chunked")
       (field "unsupported Transfer-Encoding" "Content-Length: 0\r\nTransfer-Encoding: identity")
       (field "duplicate Content-Length" "Content-Length: 0\r\nContent-Length: 0")
       (field "invalid Content-Length" "Content-Length: 9223372036854775808")
@@ -420,6 +554,25 @@ cases! {
       (unwrap (http.write-request sink "trace" "h" "/" [] http.Close (bytes.singleton 1))))"#,
 }
 
+// Finite mock sources cannot park. Keep the loopback peer silent while
+// the virtual clock advances to the idle deadline.
+const IDLE: &str = r#"
+  (with-env (fn [env]
+    (let [clock (mock-clock 0) grant (env-net env)
+          listener (unwrap (net.listen grant "127.0.0.1:0"))
+          peer (unwrap (net.connect grant 5000 (unwrap (net.local-addr listener))))
+          conn (unwrap (net.accept 5000 listener))]
+      (failure "timed out" (http.serve-connection clock (chan-make 0)
+        (http.ServerConfig 512 8 1 17 33 10 5) (fn [_] (panic "unexpected head")) conn))
+      (check "idle" (int= 17 (clock-now-ms clock)))
+      (unwrap (net.close peer))
+      (unwrap (net.close-listener listener)))))"#;
+
+#[test]
+fn idle_deadline_cancels_parked_read() {
+    run("idle", Rc::new(StdHostIo::default()));
+}
+
 const WRITES: &str = r#"
   (with-env (fn [env]
     (let [sink (env-stdout env)
@@ -427,7 +580,9 @@ const WRITES: &str = r#"
       (unwrap (http.write-request sink "POST" "h" "/" [(http.header-bytes "X" (bytes.singleton 255))] http.KeepAlive body))
       (unwrap (http.write-response sink http.Http11 200 [] http.Close body))
       (unwrap (http.write-head-response sink http.Http10 200 [] http.Close (Some 4)))
-      (unwrap (http.write-response sink http.Http11 200 [] http.Close (bytes.concat body (bytes.singleton 0)))))))"#;
+      (unwrap (http.write-response sink http.Http11 200 [] http.Close (bytes.concat body (bytes.singleton 0))))
+      (unwrap (http.write-response-stream sink http.Http11 200 [] http.Close
+        (http.OutChunked (fn [emit] (emit body))))))))"#;
 
 // Mock sinks expose only concatenated contents. Observe individual flow-write
 // calls at the stdout capability instead.
@@ -470,7 +625,7 @@ fn coalesces_through_64k_and_borrows_larger_payloads() {
     let output = Rc::new(Output::default());
     run("writes", output.clone());
     let writes = output.0.borrow();
-    assert_eq!(writes.len(), 5);
+    assert_eq!(writes.len(), 8);
     let payload = vec![b'x'; 65536];
     let request = b"POST / HTTP/1.1\r\nHost: h\r\nX: \xff\r\nContent-Length: 65536\r\nConnection: keep-alive\r\n\r\n";
     let reply = b"HTTP/1.1 200 \r\nContent-Length: 65536\r\nConnection: close\r\n\r\n";
@@ -485,4 +640,13 @@ fn coalesces_through_64k_and_borrows_larger_payloads() {
         b"HTTP/1.1 200 \r\nContent-Length: 65537\r\nConnection: close\r\n\r\n"
     );
     assert!(writes[4].strip_suffix(&[0]) == Some(payload.as_slice()));
+    assert_eq!(
+        writes[5],
+        b"HTTP/1.1 200 \r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+    );
+    assert_eq!(
+        writes[6],
+        [b"10000\r\n".as_slice(), &payload, b"\r\n"].concat()
+    );
+    assert_eq!(writes[7], b"0\r\n\r\n");
 }

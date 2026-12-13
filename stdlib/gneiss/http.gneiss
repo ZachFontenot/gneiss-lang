@@ -1,5 +1,6 @@
 (module gneiss.http)
 (import gneiss.flow as flow)
+(import gneiss.net as net)
 (import gneiss.bytes as bytes)
 (import gneiss.str as str)
 (import gneiss.int as int)
@@ -17,6 +18,7 @@
   find-header-str
   Body
   BodyDone
+  body-empty?
   body-reusable?
   can-reuse?
   fold-body
@@ -29,7 +31,16 @@
   read-response-head
   write-request
   write-response
-  write-head-response)
+  write-head-response
+  OutgoingBody
+  write-request-stream
+  write-response-stream
+  OutgoingResponse
+  HandlerResult
+  ServerConfig
+  default-server-config
+  serve-connection
+  serve)
 
 ; The protocol version on the start line.
 (define-type Version
@@ -48,6 +59,7 @@
 (define-type Frame
   BodyEmpty
   (BodyFixed Source Int)
+  (BodyChunked Source)
   (BodyUntilEof Source))
 (define-type Incoming (IncomingFrame (Chan Unit) Frame))
 (define-record Body [contents : Incoming])
@@ -358,6 +370,14 @@
 ; Body is single-use at runtime. A one-place latch makes claiming atomic even
 ; across fibers. Never release it: an error can leave the source mid-frame.
 (define (incoming frame) (Body (IncomingFrame (chan-make 1) frame)))
+
+; A chunked body is pending even if its first chunk will be the terminator.
+(decl body-empty? : Body -> Bool)
+(define (body-empty? body)
+  (match body
+    [(Body (IncomingFrame _ BodyEmpty)) true]
+    [_ false]))
+
 (define (claim body)
   (let [(Body (IncomingFrame latch frame)) body]
     (match (chan-try-send latch ())
@@ -380,33 +400,138 @@
 
 (define (complete state) (Ok (Pair state (BodyDone Boundary))))
 
+; Scan extension names and token/quoted values by index. Spaces are
+; permitted around separators, never within a token or after the last value.
+(define (extensions? line start)
+  (define (space? b) (int= b 32))
+  (define (quoted-byte? b) (and (int>= b 32) (not (int= b 127))))
+  (define (skip valid? i)
+    (if (and (int< i (bytes.len line)) (valid? (bytes.get i line)))
+      (skip valid? (+ i 1))
+      i))
+  (define (quoted i)
+    (match (bytes.get-opt i line)
+      [None None]
+      [(Some 34) (Some (+ i 1))]
+      [(Some 92)
+        (match (bytes.get-opt (+ i 1) line)
+          [None None]
+          [(Some b) (if (quoted-byte? b) (quoted (+ i 2)) None)])]
+      [(Some b) (if (quoted-byte? b) (quoted (+ i 1)) None)]))
+  (define (value-end i)
+    (match (bytes.get-opt i line)
+      [(Some 34) (quoted (+ i 1))]
+      [_
+        (let [end (skip token? i)]
+          (if (int> end i) (Some end) None))]))
+  (define (loop i)
+    (if (int= i (bytes.len line))
+      true
+      (let [separator (skip space? i)]
+        (match (bytes.get-opt separator line)
+          [(Some 59)
+            (let [name (skip space? (+ separator 1))
+                  end (skip token? name)
+                  equals (skip space? end)]
+              (if (int= name end)
+                false
+                (match (bytes.get-opt equals line)
+                  [(Some 61)
+                    (match (value-end (skip space? (+ equals 1)))
+                      [None false]
+                      [(Some next) (loop next)])]
+                  [_ (loop end)])))]
+          [_ false]))))
+  (loop start))
+
+(define (chunk-size line)
+  (define (loop i size)
+    (if (and (int< i (bytes.len line)) (hex? (bytes.get i line)))
+      (if (int> size 576460752303423487)
+        (Err "invalid chunk size")
+        (let [b (bytes.get i line)
+              digit (if (digit? b) (- b 48) (- (bit-or b 32) 87))]
+          (loop (+ i 1) (+ (* size 16) digit))))
+      (if (and (int> i 0) (extensions? line i))
+        (Ok size)
+        (Err "invalid chunk size"))))
+  (loop 0 0))
+
+(define (allowed-trailer? name)
+  (match (str.to-lower name)
+    ["transfer-encoding" false]
+    ["content-length" false]
+    ["host" false]
+    ["connection" false]
+    ["upgrade" false]
+    ["te" false]
+    ["expect" false]
+    ["trailer" false]
+    ["authorization" false]
+    ["proxy-authorization" false]
+    ["cookie" false]
+    ["set-cookie" false]
+    ["content-encoding" false]
+    ["content-type" false]
+    ["content-range" false]
+    ["cache-control" false]
+    ["max-forwards" false]
+    [_ true]))
+
+(define (trailers source budget count)
+  (do [wire (read-wire budget source)
+       line (line-content wire)]
+    (if (bytes.is-empty? line)
+      (Ok ())
+      (do [_ (require (int> count 0) "too many HTTP trailers")
+           field (parse-header line)
+           _ (require
+               (allowed-trailer? (header-name field))
+               "forbidden HTTP trailer")]
+        (trailers source (- budget (bytes.len wire)) (- count 1))))))
+
 ; Only EOF framing needs a one-byte probe when the budget runs out.
 (define (consume step initial limit body)
   (define (loop source fixed? remaining state)
     (if (int= remaining 0)
       (if fixed?
-        (complete state)
+        (Ok state)
         (do [probe (flow-read source 1)]
           (if (bytes.is-empty? probe)
-            (Ok (Pair state (BodyDone EndOfStream)))
+            (Ok state)
             (Err "input too large"))))
       (do [chunk (flow-read source (int.min 8192 remaining))]
         (if (bytes.is-empty? chunk)
-          (if fixed?
-            (Err "unexpected EOF")
-            (Ok (Pair state (BodyDone EndOfStream))))
+          (if fixed? (Err "unexpected EOF") (Ok state))
           (do [next (step state chunk)]
             (loop source fixed? (- remaining (bytes.len chunk)) next))))))
+  ; Reuse the bounded fixed-length reader for one payload at a time.
+  (define (chunks source budget state)
+    (do [wire (read-wire 1024 source)
+         line (line-content wire)
+         size (chunk-size line)
+         _ (require (int<= size budget) "input too large")]
+      (if (int= size 0)
+        (do [_ (trailers source 8192 32)]
+          (complete state))
+        (do [next (loop source true size state)
+             ending (flow.read-exact 2 source)
+             _ (require (bytes.eq? crlf ending) "invalid chunk terminator")]
+          (chunks source (- budget size) next)))))
   (do [frame (claim body)]
     (if (int< limit 0)
       (Err "negative byte count")
       (match frame
         [BodyEmpty (complete initial)]
+        [(BodyChunked source) (chunks source limit initial)]
         [(BodyFixed source n)
           (if (int> n limit)
             (Err "input too large")
-            (loop source true n initial))]
-        [(BodyUntilEof source) (loop source false limit initial)]))))
+            (do [state (loop source true n initial)]
+              (complete state)))]
+        [(BodyUntilEof source)
+          (do [state (loop source false limit initial)]
+            (Ok (Pair state (BodyDone EndOfStream))))]))))
 
 ; Fold nonempty chunks in wire order, stopping at the first error.
 (decl
@@ -540,8 +665,12 @@
           (loop (+ end 1) next))]))
   (loop 0 policy))
 
-(define-type Metadata (Fields Bool (Option Persistence) (Option Int)))
-(define (interpret request? metadata field)
+(define-type Framing
+  Unspecified
+  (Sized Int)
+  Chunked)
+(define-type Metadata (Fields Bool (Option Persistence) Framing))
+(define (interpret request? version metadata field)
   (let [(Fields host-seen? policy length) metadata
         value (header-value field)
         name (str.to-lower (header-name field))]
@@ -559,9 +688,26 @@
       ["connection"
         (do [next (connection policy value)]
           (Ok (Fields host-seen? next length)))]
-      [_
-        (do [next (framing-length length name value)]
-          (Ok (Fields host-seen? policy next)))])))
+      ["transfer-encoding"
+        (match (Pair version length)
+          [(Pair Http11 Unspecified)
+            (if (and (int= 7 (bytes.len value)) (every-byte? alnum? value))
+              (do [coding (bytes.to-str value)
+                   _ (require
+                       (str= "chunked" (str.to-lower coding))
+                       "unsupported Transfer-Encoding")]
+                (Ok (Fields host-seen? policy Chunked)))
+              (Err "unsupported Transfer-Encoding"))]
+          [_ (Err "unsupported Transfer-Encoding")])]
+      ["content-length"
+        (match length
+          [Chunked (Err "unsupported Transfer-Encoding")]
+          [(Sized _) (Err "duplicate Content-Length")]
+          [Unspecified
+            (match (decimal value)
+              [None (Err "invalid Content-Length")]
+              [(Some n) (Ok (Fields host-seen? policy (Sized n)))])])]
+      [_ (Ok metadata)])))
 
 (define (persistence version policy)
   (match policy
@@ -584,7 +730,7 @@
     (Err "unexpected EOF")))
 
 (define-type HeadFields
-  (HeadFieldsDone [Header] (Option Persistence) (Option Int) Int))
+  (HeadFieldsDone [Header] (Option Persistence) Framing Int))
 (define (read-fields request? version budget maximum source)
   (define (loop remaining count metadata builder)
     (do [wire (read-wire remaining source)
@@ -603,9 +749,9 @@
                     left))]))
           (do [_ (require (int> count 0) "too many HTTP headers")
                field (parse-header line)
-               next (interpret request? metadata field)]
+               next (interpret request? version metadata field)]
             (loop left (- count 1) next (vec.builder-push field builder)))))))
-  (loop budget maximum (Fields false None None) vec.builder-empty))
+  (loop budget maximum (Fields false None Unspecified) vec.builder-empty))
 
 (define (fixed source n)
   (if (int= n 0) BodyEmpty (BodyFixed source n)))
@@ -637,8 +783,9 @@
                                                      maximum
                                                      source)]
         (let [frame (match length
-                      [None BodyEmpty]
-                      [(Some n) (fixed source n)])]
+                      [Unspecified BodyEmpty]
+                      [Chunked (BodyChunked source)]
+                      [(Sized n) (fixed source n)])]
           (Ok
             (Some
               (RequestHead
@@ -653,8 +800,9 @@
   (if (or (str= method "HEAD") (no-body? status))
     (Pair policy BodyEmpty)
     (match length
-      [(Some n) (Pair policy (fixed source n))]
-      [None (Pair Close (BodyUntilEof source))])))
+      [(Sized n) (Pair policy (fixed source n))]
+      [Chunked (Pair policy (BodyChunked source))]
+      [Unspecified (Pair Close (BodyUntilEof source))])))
 
 ; Skip up to eight informational heads within the same byte budget.
 ; Supply the originating method so HEAD metadata never consumes a body.
@@ -685,12 +833,12 @@
                                                         (bytes.len wire))
                                                       maximum
                                                       source)
-         _ (match length
-             [None (Ok ())]
-             [(Some _)
-               (require
-                 (and (int>= status 200) (not (int= status 204)))
-                 "prohibited Content-Length")])]
+         _ (if (or (int< status 200) (int= status 204))
+             (match length
+               [Unspecified (Ok ())]
+               [Chunked (Err "prohibited Transfer-Encoding")]
+               [(Sized _) (Err "prohibited Content-Length")])
+             (Ok ()))]
       (if (int< status 200)
         (if (int= interim 0)
           (Err "too many interim responses")
@@ -742,21 +890,116 @@
     [(Some n)
       (append-field builder (header "Content-Length" (int.to-string n)))]))
 
+; Producers write synchronously, with one exclusive emitter per message.
+(define-type OutgoingBody
+  OutEmpty
+  (OutBytes Bytes)
+  (OutChunked ((Bytes -> Result String Unit) -> Result String Unit)))
+
+(define (out-length body)
+  (match body
+    [OutEmpty (Some 0)]
+    [(OutBytes data) (Some (bytes.len data))]
+    [(OutChunked _) None]))
+
+(define (has-payload? body)
+  (match (out-length body)
+    [(Some 0) false]
+    [_ true]))
+
+(define (size-line size)
+  (define (top-shift n shift)
+    (if (int< n 16)
+      shift
+      (top-shift (bit-ushr 4 n) (+ shift 4))))
+  (define (loop shift builder)
+    (let [digit (bit-and (bit-ushr shift size) 15)
+          next (bytes.builder-push-byte
+                 (+ digit (if (int< digit 10) 48 87))
+                 builder)]
+      (if (int= shift 0)
+        (bytes.builder-finish (bytes.builder-push crlf next))
+        (loop (- shift 4) next))))
+  (loop (top-shift size 0) bytes.builder-empty))
+
+(define (write-chunk sink data)
+  (if (bytes.is-empty? data)
+    (Ok ())
+    (let [size (bytes.len data)
+          line (size-line size)]
+      (if (int<= size 65536)
+        (flow-write sink (bytes.concat-all [line data crlf]))
+        (do [_ (flow-write sink line)
+             _ (flow-write sink data)]
+          (flow-write sink crlf))))))
+
+(define (unwrap-scope result)
+  (match result
+    [(Ok value) value]
+    [(Err (Trapped message)) (panic message)]
+    [(Err Cancelled)
+      (let [_ (fiber-yield ())]
+        (Err "cancelled"))]))
+
+(define last-chunk (bytes.from-str "0\r\n\r\n"))
+(decl
+  produce
+  :
+  Sink
+  ->
+  ((Bytes -> Result String Unit) -> Result String Unit)
+  ->
+  Result
+  String
+  Unit)
+(define (produce sink producer)
+  (let [busy (chan-make 1)]
+    (define (emit data)
+      (match (chan-try-send busy ())
+        [(Some (Ok ()))
+          (let [result (write-chunk sink data)
+                _ (chan-try-recv busy)]
+            result)]
+        [_ (Err "chunk emitter closed")]))
+    (unwrap-scope
+      (with-switch
+        (fn [scope]
+          (switch-on-release scope (fn [_] (chan-close busy)))
+          (let [result (producer emit)
+                _ (chan-close busy)]
+            (do [_ result]
+              (match (chan-try-recv busy)
+                [(Some (Err ChanClosed)) (flow-write sink last-chunk)]
+                [_ (Err "chunk emitter closed")]))))))))
+
 (define (send sink request? start fields policy length body)
   (do [_ (require
            (vec.all? (caller-field? request?) fields)
            "invalid outgoing HTTP header")]
     (let [prefix (bytes.builder-push-str start bytes.builder-empty)
           custom (vec.fold append-field prefix fields)
-          framed (append-length custom length)
+          framed (match body
+                   [(OutChunked _)
+                     (bytes.builder-push-str
+                       "Transfer-Encoding: chunked\r\n"
+                       custom)]
+                   [_ (append-length custom length)])
           ending (match policy
                    [KeepAlive "Connection: keep-alive\r\n\r\n"]
                    [Close "Connection: close\r\n\r\n"])
           head (bytes.builder-push-str ending framed)]
-      (if (int<= (bytes.len body) 65536)
-        (flow-write sink (bytes.builder-finish (bytes.builder-push body head)))
-        (do [_ (flow-write sink (bytes.builder-finish head))]
-          (flow-write sink body))))))
+      (match body
+        [OutEmpty (flow-write sink (bytes.builder-finish head))]
+        [(OutChunked producer)
+          (do [_ (flow-write sink (bytes.builder-finish head))]
+            (produce sink producer))]
+        [(OutBytes data)
+          (if (int<= (bytes.len data) 65536)
+            (flow-write
+              sink
+              (bytes.builder-finish (bytes.builder-push data head)))
+            (do [_ (flow-write sink (bytes.builder-finish head))]
+              (flow-write sink data)))]))))
 
 ; Write one HTTP/1.1 request. Host, framing and persistence are owned here.
 (decl
@@ -780,14 +1023,38 @@
   String
   Unit)
 (define (write-request sink method host target fields policy body)
+  (write-request-stream sink method host target fields policy (OutBytes body)))
+
+; Stream a request without exposing the sink to a chunk producer.
+(decl
+  write-request-stream
+  :
+  Sink
+  ->
+  String
+  ->
+  String
+  ->
+  String
+  ->
+  [Header]
+  ->
+  Persistence
+  ->
+  OutgoingBody
+  ->
+  Result
+  String
+  Unit)
+(define (write-request-stream sink method host target fields policy body)
   (do [_ (check-request (bytes.from-str method) (bytes.from-str target))
        _ (require (host? (bytes.from-str host)) "invalid HTTP host")
        _ (require
-           (or (not (str= method "TRACE")) (bytes.is-empty? body))
+           (or (not (str= method "TRACE")) (not (has-payload? body)))
            "unexpected HTTP request body")]
     (let [start (str.concat-all
                   [method " " target " HTTP/1.1\r\nHost: " host "\r\n"])]
-      (send sink true start fields policy (Some (bytes.len body)) body))))
+      (send sink true start fields policy (out-length body) body))))
 
 (define (send-response sink version status fields policy length body)
   (do [_ (require (between? 200 599 status) "invalid HTTP status")]
@@ -824,18 +1091,34 @@
   String
   Unit)
 (define (write-response sink version status fields policy body)
-  (if (and
-        (or (no-body? status) (int= status 205))
-        (not (bytes.is-empty? body)))
-    (Err "unexpected HTTP response body")
-    (send-response
-      sink
-      version
-      status
-      fields
-      policy
-      (Some (bytes.len body))
-      body)))
+  (write-response-stream sink version status fields policy (OutBytes body)))
+
+; Only HTTP/1.1 can carry a chunked response.
+(decl
+  write-response-stream
+  :
+  Sink
+  ->
+  Version
+  ->
+  Int
+  ->
+  [Header]
+  ->
+  Persistence
+  ->
+  OutgoingBody
+  ->
+  Result
+  String
+  Unit)
+(define (write-response-stream sink version status fields policy body)
+  (match (Pair version body)
+    [(Pair Http10 (OutChunked _)) (Err "chunked encoding requires HTTP/1.1")]
+    [_
+      (if (and (or (no-body? status) (int= status 205)) (has-payload? body))
+        (Err "unexpected HTTP response body")
+        (send-response sink version status fields policy (out-length body) body))]))
 
 ; Send HEAD metadata only. The optional length describes the corresponding GET.
 (decl
@@ -861,4 +1144,239 @@
   (do [_ (match length
            [None (Ok ())]
            [(Some n) (require (int>= n 0) "invalid Content-Length")])]
-    (send-response sink version status fields policy length bytes.empty)))
+    (send-response sink version status fields policy length OutEmpty)))
+
+; The handler chooses the representation and can request an earlier close.
+(define-record OutgoingResponse
+  [status : Int]
+  [headers : [Header]]
+  [body : OutgoingBody]
+  [persistence : Persistence])
+
+; Supply completion only for the body of this request.
+(define-record HandlerResult
+  [response : OutgoingResponse]
+  [body-done : Option BodyDone])
+
+; All limits and timeouts must be positive.
+(define-record ServerConfig
+  [max-head-bytes : Int]
+  [max-headers : Int]
+  [max-connections : Int]
+  [idle-timeout-ms : Int]
+  [request-timeout-ms : Int]
+  [drain-timeout-ms : Int]
+  [accept-poll-ms : Int])
+
+(decl default-server-config : ServerConfig)
+(define default-server-config (ServerConfig 32768 100 128 30000 30000 5000 100))
+
+(define (validate-config config)
+  (let [(ServerConfig size fields connections idle request drain poll) config]
+    (require
+      (vec.all?
+        (fn [n] (int> n 0))
+        [size fields connections idle request drain poll])
+      "invalid HTTP server config")))
+
+; Both contenders are daemons: returning from the scope cancels and joins
+; the loser, including any nested scopes, before the caller uses the result.
+(define (deadline clock delay action)
+  (unwrap-scope
+    (with-switch
+      (fn [scope]
+        (let [winner (chan-make 0)
+              _ (fiber-fork-daemon
+                  scope
+                  (fn [_] (chan-send winner (action ()))))
+              _ (fiber-fork-daemon
+                  scope
+                  (fn [_]
+                    (clock-sleep-ms clock delay)
+                    (chan-send winner (Err "timed out"))))]
+          (match (chan-recv winner)
+            [(Ok result) result]
+            [(Err _) (panic "closed deadline")]))))))
+
+(define (stopped? stop)
+  (match (chan-try-recv stop)
+    [None false]
+    [(Some _) true]))
+
+(define (completed? body done)
+  (or
+    (body-empty? body)
+    (match done
+      [None false]
+      [(Some proof) (body-reusable? proof)])))
+
+(decl
+  respond
+  :
+  Chan
+  Unit
+  ->
+  (RequestHead -> Result String HandlerResult)
+  ->
+  Sink
+  ->
+  RequestHead
+  ->
+  Result
+  String
+  Persistence)
+(define (respond stop handler sink request)
+  (do [(HandlerResult response done) (handler request)]
+    (let [(OutgoingResponse status fields body requested) response
+          version (request-head-version request)
+          policy (match (Pair (request-head-persistence request) requested)
+                   [(Pair KeepAlive KeepAlive)
+                     (if (and
+                           (completed? (request-head-body request) done)
+                           (not (stopped? stop)))
+                       KeepAlive
+                       Close)]
+                   [_ Close])]
+      (do [_ (if (str= "HEAD" (request-head-method request))
+               (write-head-response
+                 sink
+                 version
+                 status
+                 fields
+                 policy
+                 (out-length body))
+               (write-response-stream sink version status fields policy body))]
+        (Ok policy)))))
+
+(define (exchanges clock stop config handler conn)
+  (let [(net.Connection source sink) conn
+        (ServerConfig size fields _ idle timeout _ _) config]
+    (define (loop _)
+      (if (stopped? stop)
+        (Ok ())
+        (do [head (deadline
+                    clock
+                    idle
+                    (fn [_] (read-request-head size fields source)))]
+          (match head
+            [None (Ok ())]
+            [(Some request)
+              (do [policy (deadline
+                            clock
+                            timeout
+                            (fn [_] (respond stop handler sink request)))]
+                (match policy
+                  [Close (Ok ())]
+                  [KeepAlive (loop ())]))]))))
+    (loop ())))
+
+(define (connection-scope clock stop config handler conn)
+  (with-switch
+    (fn [scope]
+      (switch-on-release
+        scope
+        (fn [_]
+          (let [_ (net.close conn)]
+            ())))
+      (do [_ (validate-config config)]
+        (exchanges clock stop config handler conn)))))
+
+; Own the connection until the exchange loop terminates, including on traps.
+(decl
+  serve-connection
+  :
+  Clock
+  ->
+  Chan
+  Unit
+  ->
+  ServerConfig
+  ->
+  (RequestHead -> Result String HandlerResult)
+  ->
+  net.Connection
+  ->
+  Result
+  String
+  Unit)
+(define (serve-connection clock stop config handler conn)
+  (unwrap-scope (connection-scope clock stop config handler conn)))
+
+; Allocate semaphore permits lazily. The high-water mark, not the configured
+; cap, determines how many returns must be collected during shutdown.
+(define (admit stop available allocated maximum)
+  (if (stopped? stop)
+    None
+    (match (chan-try-recv available)
+      [(Some _) (Some allocated)]
+      [None
+        (if (int< allocated maximum)
+          (Some (+ allocated 1))
+          (match (select [(Recv stop) (Recv available)])
+            [(Received 1 _) (Some allocated)]
+            [_ None]))])))
+
+(define (collect available count)
+  (if (int= count 0)
+    (Ok ())
+    (let [_ (chan-recv available)]
+      (collect available (- count 1)))))
+
+(define (accept-loop scope clock listener stop config handler)
+  (let [maximum (server-config-max-connections config)
+        available (chan-make maximum)
+        draining (chan-make 0)
+        poll (server-config-accept-poll-ms config)]
+    (define (shutdown count)
+      (chan-close draining)
+      (let [_ (deadline
+                clock
+                (server-config-drain-timeout-ms config)
+                (fn [_] (collect available count)))]
+        (Ok ())))
+    (define (worker conn)
+      ; A trapping exchange is local to this connection. Release its permit
+      ; only after its switch has finished closing the socket.
+      (let [_ (connection-scope clock draining config handler conn)]
+        (chan-send available ())))
+    (define (loop allocated)
+      (match (admit stop available allocated maximum)
+        [None (shutdown allocated)]
+        [(Some count)
+          (match (net.accept poll listener)
+            [(Err "timed out")
+              (let [_ (chan-send available ())]
+                (loop count))]
+            [(Err message) (Err message)]
+            [(Ok conn)
+              (if (stopped? stop)
+                (let [_ (net.close conn)]
+                  (shutdown (- count 1)))
+                (let [_ (fiber-fork-daemon scope (fn [_] (worker conn)))]
+                  (loop count)))])]))
+    (loop 0)))
+
+; Borrow the listener. On stop, allow active exchanges a bounded drain
+; interval before scope exit cancels and joins all remaining workers.
+(decl
+  serve
+  :
+  Clock
+  ->
+  net.Listener
+  ->
+  Chan
+  Unit
+  ->
+  ServerConfig
+  ->
+  (RequestHead -> Result String HandlerResult)
+  ->
+  Result
+  String
+  Unit)
+(define (serve clock listener stop config handler)
+  (do [_ (validate-config config)]
+    (unwrap-scope
+      (with-switch
+        (fn [scope] (accept-loop scope clock listener stop config handler))))))
