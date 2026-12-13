@@ -3,6 +3,7 @@
 use gneiss_host::{Fs, Job, Net, Reply, Stream};
 use std::fs;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 fn run(job: Job) -> Result<Reply, String> {
@@ -160,4 +161,82 @@ fn cancel_pending_sockets() {
         assert_eq!(read.join().unwrap().unwrap_err(), "cancelled");
         assert_eq!(write.join().unwrap(), "cancelled");
     });
+}
+
+const WAIT: Duration = Duration::from_secs(2);
+
+#[test]
+fn submitted_writes_are_fifo_and_release_the_socket() {
+    let (a, b) = pair(&listener());
+    let (tx, rx) = mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    for byte in 0..8 {
+        let tx = tx.clone();
+        Job::Write(a.clone(), vec![byte; 65536])
+            .submit(cancel.clone(), move |result| {
+                tx.send((byte, std::thread::current().id(), result))
+                    .unwrap();
+            })
+            .unwrap();
+    }
+    drop(a);
+    let mut worker = None;
+    let mut received = Vec::new();
+    loop {
+        let (send, read) = mpsc::channel();
+        Job::Read(b.clone(), 16384)
+            .submit(cancel.clone(), move |result| send.send(result).unwrap())
+            .unwrap();
+        let Reply::Bytes(bytes) = read.recv_timeout(WAIT).unwrap().unwrap() else {
+            panic!()
+        };
+        if bytes.is_empty() {
+            break;
+        }
+        received.extend(bytes);
+    }
+    assert_eq!(received.len(), 8 * 65536);
+    for (i, chunk) in received.chunks(65536).enumerate() {
+        let (byte, id, result) = rx.recv_timeout(WAIT).unwrap();
+        assert!(matches!(result, Ok(Reply::Unit)));
+        assert_ne!(id, std::thread::current().id());
+        assert_eq!(*worker.get_or_insert(id), id);
+        assert_eq!(byte as usize, i);
+        assert!(chunk.iter().all(|&b| b == byte));
+    }
+}
+
+#[test]
+fn blocked_read_allows_writes_and_cancel_advances_fifo() {
+    let (a, b) = pair(&listener());
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (dropped, rx) = mpsc::channel::<()>();
+    Job::Read(a.clone(), 1)
+        .submit(cancel.clone(), move |_| dropped.send(()).unwrap())
+        .unwrap();
+    let (tx, replies) = mpsc::channel();
+    for i in 0..2 {
+        let tx = tx.clone();
+        Job::Read(a.clone(), 1)
+            .submit(Arc::default(), move |reply| tx.send((i, reply)).unwrap())
+            .unwrap();
+    }
+    Job::Write(a, vec![1])
+        .submit(Arc::default(), move |reply| tx.send((2, reply)).unwrap())
+        .unwrap();
+    assert!(matches!(
+        replies.recv_timeout(WAIT),
+        Ok((2, Ok(Reply::Unit)))
+    ));
+    cancel.store(true, Ordering::Release);
+    assert_eq!(
+        rx.recv_timeout(WAIT),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    );
+    run(Job::Write(b.clone(), vec![42, 43])).unwrap();
+    for i in 0..2 {
+        let (index, result) = replies.recv_timeout(WAIT).unwrap();
+        assert_eq!(index, i);
+        assert!(matches!(result, Ok(Reply::Bytes(bytes)) if bytes == [42 + i]));
+    }
 }

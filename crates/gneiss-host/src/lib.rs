@@ -9,7 +9,7 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Component, Path};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 const CHUNK: usize = 16 * 1024;
@@ -104,6 +104,53 @@ struct Connection {
     socket: TcpStream,
     read_closed: AtomicBool,
     write_closed: AtomicBool,
+    reads: Queue,
+    writes: Queue,
+}
+
+type Task = Box<dyn FnOnce() + Send>;
+
+// Pending tasks own their Stream, so only the worker owns the channel.
+#[derive(Debug, Default, Clone)]
+struct Queue(Arc<Mutex<Weak<mpsc::Sender<Task>>>>);
+
+impl Queue {
+    fn submit(self, task: Task) -> Result<(), String> {
+        let mut slot = self.0.lock().unwrap();
+        if let Some(sender) = slot.upgrade() {
+            return sender.send(task).map_err(message);
+        }
+        let (sender, receiver) = mpsc::channel::<Task>();
+        let sender = Arc::new(sender);
+        let weak = Arc::downgrade(&sender);
+        let queue = self.clone();
+        std::thread::Builder::new()
+            .spawn(move || {
+                let _sender = sender;
+                task();
+                // Once no stream or submitter remains, no queued job can
+                // remain either: each one owns a stream.
+                while Arc::strong_count(&queue.0) > 1 {
+                    let next = match receiver.recv_timeout(Duration::from_secs(1)) {
+                        Ok(next) => next,
+                        Err(_) => {
+                            // Serialize retirement with submission, checking for
+                            // arrivals between the timeout and taking the lock.
+                            let mut slot = queue.0.lock().unwrap();
+                            let Ok(next) = receiver.try_recv() else {
+                                *slot = Weak::new();
+                                return;
+                            };
+                            next
+                        }
+                    };
+                    next();
+                }
+            })
+            .map_err(message)?;
+        *slot = weak;
+        Ok(())
+    }
 }
 
 impl Stream {
@@ -113,6 +160,8 @@ impl Stream {
             socket,
             read_closed: AtomicBool::new(false),
             write_closed: AtomicBool::new(false),
+            reads: Queue::default(),
+            writes: Queue::default(),
         }))))
     }
 
@@ -263,6 +312,33 @@ fn options() -> OpenOptions {
 }
 
 impl Job {
+    /// Run off-thread, in submission order per stream direction. The callback
+    /// never runs inline and may be discarded on cancellation.
+    pub fn submit(
+        self,
+        cancel: Arc<AtomicBool>,
+        done: impl FnOnce(Result<Reply, String>) + Send + 'static,
+    ) -> Result<(), String> {
+        let queue = match &self {
+            Self::Read(stream, _) => Some(stream.0.reads.clone()),
+            Self::Write(stream, _) => Some(stream.0.writes.clone()),
+            _ => None,
+        };
+        let task = move || {
+            let result = self.run(&cancel);
+            if !cancel.load(Ordering::Acquire) {
+                done(result);
+            }
+        };
+        match queue {
+            Some(queue) => queue.submit(Box::new(task)),
+            None => std::thread::Builder::new()
+                .spawn(task)
+                .map(drop)
+                .map_err(message),
+        }
+    }
+
     pub fn run(self, cancel: &AtomicBool) -> Result<Reply, String> {
         check(cancel)?;
         match self {
