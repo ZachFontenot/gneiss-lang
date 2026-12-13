@@ -9,7 +9,7 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Component, Path};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex, Weak};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const CHUNK: usize = 16 * 1024;
@@ -110,35 +110,34 @@ struct Connection {
 
 type Task = Box<dyn FnOnce() + Send>;
 
-// Pending tasks own their Stream, so only the worker owns the channel.
+// Pending tasks own their Stream. The worker must not keep its own sender alive.
 #[derive(Debug, Default, Clone)]
-struct Queue(Arc<Mutex<Weak<mpsc::Sender<Task>>>>);
+struct Queue(Arc<Mutex<Option<mpsc::Sender<Task>>>>);
 
 impl Queue {
     fn submit(self, task: Task) -> Result<(), String> {
         let mut slot = self.0.lock().unwrap();
-        if let Some(sender) = slot.upgrade() {
+        if let Some(sender) = slot.as_ref() {
             return sender.send(task).map_err(message);
         }
         let (sender, receiver) = mpsc::channel::<Task>();
-        let sender = Arc::new(sender);
-        let weak = Arc::downgrade(&sender);
-        let queue = self.clone();
+        let queue = Arc::downgrade(&self.0);
         std::thread::Builder::new()
             .spawn(move || {
-                let _sender = sender;
                 task();
-                // Once no stream or submitter remains, no queued job can
-                // remain either: each one owns a stream.
-                while Arc::strong_count(&queue.0) > 1 {
+                loop {
                     let next = match receiver.recv_timeout(Duration::from_secs(1)) {
                         Ok(next) => next,
-                        Err(_) => {
+                        Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
                             // Serialize retirement with submission, checking for
                             // arrivals between the timeout and taking the lock.
-                            let mut slot = queue.0.lock().unwrap();
+                            let Some(queue) = queue.upgrade() else {
+                                return;
+                            };
+                            let mut slot = queue.lock().unwrap();
                             let Ok(next) = receiver.try_recv() else {
-                                *slot = Weak::new();
+                                *slot = None;
                                 return;
                             };
                             next
@@ -148,13 +147,17 @@ impl Queue {
                 }
             })
             .map_err(message)?;
-        *slot = weak;
+        *slot = Some(sender);
         Ok(())
     }
 }
 
 impl Stream {
     fn from_socket(socket: TcpStream) -> Result<Reply, String> {
+        // TcpStream::write already uses MSG_NOSIGNAL on Linux.
+        #[cfg(target_vendor = "apple")]
+        net::sockopt::set_socket_nosigpipe(&socket, true).map_err(message)?;
+        socket.set_nodelay(true).map_err(message)?;
         socket.set_nonblocking(true).map_err(message)?;
         Ok(Reply::Stream(Self(Arc::new(Connection {
             socket,
@@ -256,8 +259,6 @@ fn connect(addr: SocketAddr, timeout: Timeout, cancel: &AtomicBool) -> Result<Re
     let socket = TcpStream::from(net::socket(family, SocketType::STREAM, None).map_err(message)?);
     #[cfg(unix)]
     rustix::io::fcntl_setfd(&socket, rustix::io::FdFlags::CLOEXEC).map_err(message)?;
-    #[cfg(target_vendor = "apple")]
-    net::sockopt::set_socket_nosigpipe(&socket, true).map_err(message)?;
     socket.set_nonblocking(true).map_err(message)?;
     match net::connect(&socket, &addr) {
         Ok(()) => {}
@@ -358,10 +359,12 @@ impl Job {
                     check(cancel)?;
                     let left = limit as u64 - bytes.len() as u64;
                     let size = (left + 1).min(CHUNK as u64) as usize;
-                    let n = file.read(&mut buf[..size]).map_err(message)?;
-                    if n == 0 {
-                        return Ok(Reply::Bytes(bytes));
-                    }
+                    let n = match file.read(&mut buf[..size]) {
+                        Ok(0) => return Ok(Reply::Bytes(bytes)),
+                        Ok(n) => n,
+                        Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(message(e)),
+                    };
                     if n as u64 > left {
                         return Err("input too large".into());
                     }
@@ -438,6 +441,48 @@ impl Job {
                     left = &left[n..];
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_releases_the_sender_before_waiting_for_more_work() {
+        let queue = Queue::default();
+        let slot = Arc::downgrade(&queue.0);
+        let (started, running) = mpsc::channel();
+        let (resume, paused) = mpsc::channel();
+        queue
+            .clone()
+            .submit(Box::new(move || {
+                started.send(()).unwrap();
+                paused.recv().unwrap();
+            }))
+            .unwrap();
+        running.recv().unwrap();
+        // Hold the worker in its callback so an idle timeout can't mask a leak.
+        drop(queue);
+        assert!(slot.upgrade().is_none());
+        resume.send(()).unwrap();
+    }
+
+    #[test]
+    fn tcp_stream_options() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        for socket in [client, server] {
+            #[cfg(target_vendor = "apple")]
+            net::sockopt::set_socket_nosigpipe(&socket, false).unwrap();
+            let Reply::Stream(stream) = Stream::from_socket(socket).unwrap() else {
+                panic!()
+            };
+            assert!(stream.0.socket.nodelay().unwrap());
+            #[cfg(target_vendor = "apple")]
+            assert!(net::sockopt::socket_nosigpipe(&stream.0.socket).unwrap());
         }
     }
 }

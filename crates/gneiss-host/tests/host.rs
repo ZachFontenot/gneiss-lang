@@ -4,7 +4,7 @@ use gneiss_host::{Fs, Job, Net, Reply, Stream};
 use std::fs;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 fn run(job: Job) -> Result<Reply, String> {
     job.run(&AtomicBool::new(false))
@@ -164,6 +164,33 @@ fn cancel_pending_sockets() {
 }
 
 const WAIT: Duration = Duration::from_secs(2);
+
+#[test]
+fn writes_to_closed_peers_report_broken_pipe() {
+    let net = listener();
+    let (client, server) = pair(&net);
+    let (other_client, other_server) = pair(&net);
+    drop((client, other_server));
+    for socket in [server, other_client] {
+        assert!(matches!(
+            run(Job::Read(socket.clone(), 1)),
+            Ok(Reply::Bytes(bytes)) if bytes.is_empty()
+        ));
+        // The first write after FIN may succeed and provoke a reset. Keep
+        // writing through the reset to exercise the write that raises EPIPE.
+        let start = Instant::now();
+        let broken_pipe = std::io::Error::from(rustix::io::Errno::PIPE).to_string();
+        let reset = std::io::Error::from(rustix::io::Errno::CONNRESET).to_string();
+        loop {
+            match run(Job::Write(socket.clone(), vec![1])) {
+                Err(e) if e == broken_pipe => break,
+                Err(e) => assert_eq!(e, reset),
+                Ok(reply) => assert!(matches!(reply, Reply::Unit)),
+            }
+            assert!(start.elapsed() < WAIT, "expected broken pipe after FIN");
+        }
+    }
+}
 
 #[test]
 fn submitted_writes_are_fifo_and_release_the_socket() {
