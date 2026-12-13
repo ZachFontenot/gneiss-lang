@@ -12,7 +12,7 @@ use gneiss::{
 };
 use std::{
     fs,
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::{Command, Output},
     sync::atomic::{AtomicUsize, Ordering},
     time::Instant,
@@ -205,7 +205,7 @@ fn check(text: &str, runs: &[Run<'_>], with_js: bool, workers: &[&str]) {
                 ));
             }
             if let Some(span) = span {
-                let probe = js_trap_probe(&fixture, script, run.args);
+                let probe = js_trap_probe(&fixture, run.args);
                 let expected = format!("{}:{}:{}\n", span.file_id, span.start, span.end);
                 let expected_stdout = format!("{}{expected}", run.stdout);
                 if !probe.status.success()
@@ -277,17 +277,12 @@ fn check(text: &str, runs: &[Run<'_>], with_js: bool, workers: &[&str]) {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-fn js_trap_probe(fixture: &Fixture, script: &Path, args: &[&str]) -> Output {
-    // The generated CLI installs this I/O adapter before calling main. In
-    // import mode install the same adapter, then inspect the exported trap.
-    let mut instrumented = fs::read_to_string(script).unwrap();
-    instrumented.push_str("\n$fs = await import('node:fs');\n");
-    fs::write(fixture.dir.join("span-app.mjs"), instrumented).unwrap();
+fn js_trap_probe(fixture: &Fixture, args: &[&str]) -> Output {
     let probe = fixture.dir.join("probe.mjs");
     fs::write(
         &probe,
         r#"
-import { main, GneissTrap } from "./span-app.mjs";
+import { main, GneissTrap } from "./audit.mjs";
 try {
   main(process.argv.slice(2));
   throw Error("expected GneissTrap");
