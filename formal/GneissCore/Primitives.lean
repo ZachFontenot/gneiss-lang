@@ -217,7 +217,15 @@ def evalPurePrim (op : String) (args : List RuntimeValue) : Option PrimOutcome :
   | "mock-source", _
   | "mock-sink", _
   | "mock-contents", _
-  | "mock-env", _ =>
+  | "mock-env", _
+  | "fs-subdir", _
+  | "fs-read", _
+  | "fs-write", _
+  | "net-connect", _
+  | "net-listen", _
+  | "net-local-addr", _
+  | "net-accept", _
+  | "net-close", _ =>
     some (.trap (.panic "concurrency runtime not implemented yet"))
   | _, _ => none
 

@@ -152,6 +152,14 @@ primitives! {
     MockSink => ("mock-sink", 1),
     MockContents => ("mock-contents", 1),
     MockEnv => ("mock-env", 3),
+    FsSubdir => ("fs-subdir", 2),
+    FsRead => ("fs-read", 3),
+    FsWrite => ("fs-write", 3),
+    NetConnect => ("net-connect", 3),
+    NetListen => ("net-listen", 2),
+    NetLocalAddr => ("net-local-addr", 1),
+    NetAccept => ("net-accept", 2),
+    NetClose => ("net-close", 1),
 }
 pub fn signature(op: &PrimOp) -> Option<TypeScheme> {
     use CoreType as T;
@@ -167,6 +175,7 @@ pub fn signature(op: &PrimOp) -> Option<TypeScheme> {
     let v = T::vec(a.clone());
     let opt = |t| T::Adt(OPTION, vec![t]);
     let res = |t| T::Adt(RESULT, vec![s.clone(), t]);
+    let connection = || res(T::Adt(PAIR, vec![T::Prim(Source), T::Prim(Sink)]));
     let fiber_result = |t| T::Adt(RESULT, vec![T::Adt(FIBER_ERROR, vec![]), t]);
     let chan_result = |t| T::Adt(RESULT, vec![T::Adt(CHAN_ERROR, vec![]), t]);
     let mut n = 0;
@@ -278,6 +287,14 @@ pub fn signature(op: &PrimOp) -> Option<TypeScheme> {
             T::Prim(Sink),
             T::Adt(ENV, vec![]),
         ],
+        "fs-subdir" => vec![T::Prim(Fs), s.clone(), res(T::Prim(Fs))],
+        "fs-read" => vec![T::Prim(Fs), s.clone(), i, res(bytes)],
+        "fs-write" => vec![T::Prim(Fs), s.clone(), bytes, res(u)],
+        "net-connect" => vec![T::Prim(Net), s.clone(), i, connection()],
+        "net-listen" => vec![T::Prim(Net), s.clone(), res(T::Prim(Net))],
+        "net-local-addr" => vec![T::Prim(Net), res(s.clone())],
+        "net-accept" => vec![T::Prim(Net), i, connection()],
+        "net-close" => vec![T::Prim(Net), res(u)],
         "str-byte-at" => vec![i.clone(), s, i],
         "str-slice-bytes" => vec![i.clone(), i, s.clone(), s],
         "str->chars" => vec![s, T::vec(c)],

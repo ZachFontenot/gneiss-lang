@@ -71,6 +71,14 @@ pub fn user_values(values: &BTreeMap<String, ValueRef>) -> BTreeMap<String, Valu
         "mock-sink",
         "mock-contents",
         "mock-env",
+        "fs-subdir",
+        "fs-read",
+        "fs-write",
+        "net-connect",
+        "net-listen",
+        "net-local-addr",
+        "net-accept",
+        "net-close",
     ] {
         out.entry(name.into())
             .or_insert_with(|| ValueRef::Prim(PrimOp(name.into())));

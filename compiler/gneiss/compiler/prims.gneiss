@@ -225,7 +225,15 @@
     "mock-source"
     "mock-sink"
     "mock-contents"
-    "mock-env"])
+    "mock-env"
+    "fs-subdir"
+    "fs-read"
+    "fs-write"
+    "net-connect"
+    "net-listen"
+    "net-local-addr"
+    "net-accept"
+    "net-close"])
 
 ; The vector lists argument types followed by the result, just as the seed table.
 (define (signature vars types)
@@ -248,6 +256,8 @@
         clock (core.TyPrim core.PrimClock)
         source (core.TyPrim core.PrimSource)
         sink (core.TyPrim core.PrimSink)
+        fs (core.TyPrim core.PrimFs)
+        net (core.TyPrim core.PrimNet)
         fiber-result (fn [t]
                        (core.TyAdt
                          result-type-id
@@ -341,6 +351,16 @@
       ["mock-contents" (signature [] [sink bytes])]
       ["mock-env"
         (signature [] [clock source sink (core.TyAdt env-type-id [])])]
+      ["fs-subdir" (signature [] [fs s (res fs)])]
+      ["fs-read" (signature [] [fs s i (res bytes)])]
+      ["fs-write" (signature [] [fs s bytes (res u)])]
+      ["net-connect"
+        (signature [] [net s i (res (core.TyAdt pair-type-id [source sink]))])]
+      ["net-listen" (signature [] [net s (res net)])]
+      ["net-local-addr" (signature [] [net (res s)])]
+      ["net-accept"
+        (signature [] [net i (res (core.TyAdt pair-type-id [source sink]))])]
+      ["net-close" (signature [] [net (res u)])]
       ["str-byte-at" (signature [] [i s i])]
       ["str-slice-bytes" (signature [] [i i s s])]
       ["str->chars" (signature [] [s (core.TyVec c)])]

@@ -240,7 +240,7 @@ fn every_primitive_signature() {
             .iter()
             .filter(|n| prims::is_concurrency(n))
             .count(),
-        26
+        34
     );
     for (name, replacement) in [
         (

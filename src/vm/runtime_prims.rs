@@ -263,7 +263,8 @@ impl Vm {
             | FiberCancel | FiberYield | ChanMake | ChanSend | ChanRecv | ChanTrySend
             | ChanTryRecv | ChanClose | Select | FlowRead | FlowWrite | FlowClose
             | FlowCloseSource | ClockNowMs | ClockSleepMs | WithEnv | MockClock | MockSource
-            | MockSink | MockContents | MockEnv => {
+            | MockSink | MockContents | MockEnv | FsSubdir | FsRead | FsWrite | NetConnect
+            | NetListen | NetLocalAddr | NetAccept | NetClose => {
                 // CallPrim temporarily borrows the operand stack. Commit only
                 // after it has restored the suspended caller's result slot.
                 self.request = Some((op, a.to_vec()));

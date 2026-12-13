@@ -392,7 +392,15 @@
     (Pair "mock-source" "mock-source")
     (Pair "mock-sink" "mock-sink")
     (Pair "mock-contents" "mock-contents")
-    (Pair "mock-env" "mock-env")])
+    (Pair "mock-env" "mock-env")
+    (Pair "fs-subdir" "fs-subdir")
+    (Pair "fs-read" "fs-read")
+    (Pair "fs-write" "fs-write")
+    (Pair "net-connect" "net-connect")
+    (Pair "net-listen" "net-listen")
+    (Pair "net-local-addr" "net-local-addr")
+    (Pair "net-accept" "net-accept")
+    (Pair "net-close" "net-close")])
 (define user-prelude-values
   (vec-fold
     (fn [values entry]

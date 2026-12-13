@@ -468,6 +468,14 @@ def primSignature (op : String) : Option TypeScheme :=
   | "mock-sink" => signature 0 [(.prim .unit)] (.prim .sink)
   | "mock-contents" => signature 0 [(.prim .sink)] (.prim .bytes)
   | "mock-env" => signature 0 [(.prim .clock), (.prim .source), (.prim .sink)] (.adt ENV [])
+  | "fs-subdir" => signature 0 [.prim .fs, s] (.adt RESULT [s, .prim .fs])
+  | "fs-read" => signature 0 [.prim .fs, s, i] (.adt RESULT [s, .prim .bytes])
+  | "fs-write" => signature 0 [.prim .fs, s, .prim .bytes] (.adt RESULT [s, .prim .unit])
+  | "net-connect" => signature 0 [.prim .net, s, i] (.adt RESULT [s, .adt PAIR [.prim .source, .prim .sink]])
+  | "net-listen" => signature 0 [.prim .net, s] (.adt RESULT [s, .prim .net])
+  | "net-local-addr" => signature 0 [.prim .net] (.adt RESULT [s, s])
+  | "net-accept" => signature 0 [.prim .net, i] (.adt RESULT [s, .adt PAIR [.prim .source, .prim .sink]])
+  | "net-close" => signature 0 [.prim .net] (.adt RESULT [s, .prim .unit])
   | _ => none
 
 def preludeTypes : List CoreTypeDecl :=
