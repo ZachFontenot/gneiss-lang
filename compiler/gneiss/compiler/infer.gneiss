@@ -521,6 +521,13 @@
       (str-map-entries scope))
     (fn [types]
       (pure (vec-fold (fn [free ty] (core.free-ty-vars ty free)) initial types)))))
+(define (generalizable-vars types excluded)
+  (vec.filter-map
+    (fn [entry]
+      (let [(Pair id _) entry]
+        (if (ihas id excluded) None (Some id))))
+    (int-map-entries
+      (vec-fold (fn [free ty] (core.free-ty-vars ty free)) int-map-empty types))))
 (define (generalize types env scope)
   (then
     (each zonk types)
@@ -530,17 +537,7 @@
         (fn [environment]
           (then
             (scope-free scope environment)
-            (fn [excluded]
-              (pure
-                (vec.filter-map
-                  (fn [entry]
-                    (let [(Pair id _) entry]
-                      (if (ihas id excluded) None (Some id))))
-                  (int-map-entries
-                    (vec-fold
-                      (fn [free ty] (core.free-ty-vars ty free))
-                      int-map-empty
-                      types)))))))))))
+            (fn [excluded] (pure (generalizable-vars types excluded)))))))))
 (define (introduced outer inner)
   (vec.filter-map
     (fn [entry]
@@ -552,12 +549,14 @@
             [_ None]))))
     (str-map-entries inner)))
 (define (check-escape vars env sp message)
-  (then
-    (env-free env)
-    (fn [free]
-      (if (vec.any? (fn [id] (ihas id free)) vars)
-        (fail sp message)
-        (pure ())))))
+  (if (int= (vec-len vars) 0)
+    (pure ())
+    (then
+      (env-free env)
+      (fn [free]
+        (if (vec.any? (fn [id] (ihas id free)) vars)
+          (fail sp message)
+          (pure ()))))))
 
 (define-type AnnotationWork
   (AnnotationVisit ast.Type)
@@ -2180,20 +2179,17 @@
                         (pure ()))
                       (fn [_]
                         (then
-                          (generalize
-                            (vec-map
-                              (fn [item]
-                                (core.type-scheme-body (item-scheme item)))
-                              items)
-                            before
-                            scope)
-                          (fn [candidate-vars]
+                          (each
+                            (fn [item]
+                              (zonk (core.type-scheme-body (item-scheme item))))
+                            items)
+                          (fn [types]
                             (then
                               (resolve-group-vars
                                 items
                                 checking
                                 module-name
-                                candidate-vars)
+                                (generalizable-vars types environmental))
                               (fn [resolved]
                                 (let [(Pair vars has-weak) resolved
                                       defer-now (or defer has-weak)]
@@ -2904,6 +2900,27 @@
                   (loop (+ index 1)))])))))
     (loop 0)))
 
+; Keep inference order for publication, including the first owner of each
+; shared fragment. Validation definitions belong only in the module cache.
+(define (refresh-modules known modules)
+  (vec-fold
+    (fn [acc entry]
+      (let [(Pair output compiled) acc
+            (Pair name cached) entry
+            defs (vec-map
+                   (refresh-dependency-schemes known)
+                   (inferred-module-defs cached))]
+        (Pair
+          (vec-fold
+            (fn [out def]
+              (if (functors.validation-name? (core.core-def-id def))
+                out
+                (vec.builder-push def out)))
+            output
+            defs)
+          (str-map-insert name (inferred-module-with-defs defs cached) compiled))))
+    (Pair vec.builder-empty str-map-empty)
+    modules))
 (define (infer-with-globals-cached program globals cached)
   (let [types (vec-fold
                 (fn [types declaration]
@@ -2937,29 +2954,12 @@
                            (resolve.resolved-module-defs source)))
                        str-map-empty
                        modules)]
-    (define (loop index known output compiled state)
+    (define (loop index known ordered state)
       (if (int= index (vec-len modules))
-        (let [all-defs (vec.map
-                         (refresh-dependency-schemes known)
-                         (vec.filter
-                           (fn [definition]
-                             (not
-                               (functors.validation-name?
-                                 (core.core-def-id definition))))
-                           (vec.builder-finish output)))
-              compiled (vec-fold
-                         (fn [out entry]
-                           (let [(Pair name cached) entry]
-                             (str-map-insert
-                               name
-                               (inferred-module-with-defs
-                                 (vec-map
-                                   (refresh-dependency-schemes known)
-                                   (inferred-module-defs cached))
-                                 cached)
-                               out)))
-                         str-map-empty
-                         (str-map-entries compiled))]
+        (let [(Pair output compiled) (refresh-modules
+                                       known
+                                       (vec.builder-finish ordered))
+              all-defs (vec.builder-finish output)]
           (result.and-then
             (fn [_]
               (Ok
@@ -3033,11 +3033,7 @@
                   (loop
                     (+ index 1)
                     (remember-schemes defs known)
-                    (vec-fold
-                      (fn [out def] (vec.builder-push def out))
-                      output
-                      defs)
-                    (str-map-insert name cached compiled)
+                    (vec.builder-push (Pair name cached) ordered)
                     state)))
               ; An unchanged requester must take over a shared fragment when
               ; the earlier module that supplied it drops its last demand.
@@ -3103,7 +3099,6 @@
       0
       globals
       vec.builder-empty
-      str-map-empty
       (State
         (uf.Uf
           (initial-next-ty globals (resolve.resolved-program-types program))
