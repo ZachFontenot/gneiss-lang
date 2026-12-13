@@ -47,6 +47,7 @@ This document captures Gneiss's settled architectural boundaries, where subsyste
 | `src/vm/` | Bytecode (`bytecode.rs`), compiler (`compile.rs`), GC heap (`heap.rs`), `PersistentMap` (`pmap.rs`), primitives (`prims.rs`, `runtime_prims.rs`), VM loop (`vm.rs`), capabilities (`host_io.rs`, `flow.rs`, `clock.rs`), M:1 scheduler (`scheduler/`), and M:N workers (`workers/`) |
 | `src/backend/` | Shared `LIR` lowering/verification, Perceus RC/reuse pass, Cranelift AOT emitter/linker, and JS ES-module emitter (all 100% safe Rust) |
 | `crates/gneiss-rt/` | Native AOT C-ABI staticlib runtime (`RtHeader` RC/reuse allocator, sequential primitives, Phase 3b `corosensei` M:N fibers; Miri/ASan/TSan verified) |
+| `crates/gneiss-host/` | Shared safe Rust directory and TCP operations. VM and native schedulers own handle lifetimes, parking, cancellation and result delivery. |
 | `src/live/` | Transactional live session, `CodeStore` revision GC, closure inspection, repair protocol, SCC deltas, cached pure tests, wire protocol, and server |
 | `src/syntax/`, `src/resolve.rs`, `src/types/` | Frozen Stage 0 bootstrap/recovery seed (no new language features) |
 | `src/project.rs`, `src/main.rs`, `src/repl.rs` | Project/sysroot discovery, CLI (`check`, `run`, `build`, `emit-core`, `verify-core`, `run-core`, `fmt`, `repl`, `serve`), and interactive REPL client |
@@ -55,7 +56,7 @@ This document captures Gneiss's settled architectural boundaries, where subsyste
 | `tools/gneiss/` | Self-hosted tooling (deterministic formatter `fmt.gneiss`) |
 | `formal/GneissCore/` | Lean 4 formalizations and audited theorems |
 | `emacs/` | Emacs major mode (`gneiss-mode.el`), live REPL/repair client (`gneiss-repl.el`), and ERT tests |
-| `tests/` | End-to-end conformance, trust-boundary verifier, live/repair, concurrency, native/JS differential, formal parity, bootstrap, and adversarial `battle_*.rs` suites |
+| `tests/` | End-to-end conformance, trust-boundary verifier, live/repair, concurrency, native/JS differential, formal parity, bootstrap, and subsystem regressions |
 
 ## 3. Explicit Non-Goals / Deferred Features
 

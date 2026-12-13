@@ -45,6 +45,8 @@ messages to the winning arm. A checksum alone cannot detect all substitutions.
 | Information queries, retained provenance, revision GC and manifest recovery (`L7`, `L9`, `LN6`) | `stage6_inspect_gc` | HarnessKernel information queries, direct kernel heap/GC checks and RAII manifest directories |
 | Canonical wire framing, dispatch, stdio/TCP lifecycle and CLI startup (`L10`, `LN7`) | `stage6_server` | Real subprocess pipes and localhost sockets; parse every response; retain sessions across invalid requests and reconnects |
 | Byte strings, scans and codecs | `stdlib_bytes`, `vm::heap` | Exercise observable results and trap spans through Gneiss source. Check backing identity and retained heap bytes inside the heap. |
+| Stream framing, time and HTTP | `stdlib_flow`, `stdlib_clock`, `stdlib_http` | Mock handles for deterministic edge cases, CLI pipes for real binary input/output. |
+| Filesystem and network grants | `gneiss-host` and VM/native integration tests | Check confinement and cancellation in the host library; use temporary directories and ephemeral loopback ports for end-to-end parity. |
 | Hostile Core rejection | `core_verify` | Direct malformed IR; independent of either front end |
 | Rust/Lean Core acceptance parity | `formal_parity` | Canonical interchange for P1–P6, four representative stdlib entries, every primitive signature, and focused hostile typing/dependency/layout/depth cases; no VM execution or bootstrap duplication |
 | Formal Core verifier/runtime soundness and nominal/global live-update preservation | `formal/` | Dependency-free Lean 4 build and theorem dependency audit; differential tests supplement rather than establish the proofs |

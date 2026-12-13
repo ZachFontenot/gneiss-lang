@@ -376,3 +376,81 @@ Choose the read operation by how the sender marks the end:
 The caller owns closing. Errors stop the operation but cannot undo bytes
 already read or written. These stream capabilities run on the VM and native
 backend; the JavaScript backend does not yet support them.
+
+### Timing a read without a wall clock
+
+`gneiss.clock` works in monotonic milliseconds. For a repeatable test, import
+it as `clock` and supply a virtual clock:
+
+```gneiss
+(let [clk (mock-clock 100)]
+  (clock.measure clk (fn [_] (clock.sleep-until 125 clk) "done")))
+; => (Pair "done" 25)
+```
+
+Use `(env-clock env)` instead for elapsed time in a running application.
+Deadlines are local to the clock that produced them.
+
+### Giving a reader one directory
+
+Run this program from a directory containing `config/title.txt`. The file
+size limit is a byte count, even when reading text.
+
+```gneiss
+(module title)
+(import gneiss.fs as fs)
+(import gneiss.flow as flow)
+
+(decl print-title : Fs -> Sink -> Result String Unit)
+(define (print-title config output)
+  (match (fs.read-text config 4096 "title.txt")
+    [(Err message) (Err message)]
+    [(Ok text) (flow.write-text output text)]))
+
+(decl main : [String] -> Int)
+(define (main args)
+  (with-env
+    (fn [env]
+      (match (fs.subdir (env-fs env) "config")
+        [(Err _) 1]
+        [(Ok config)
+          (match (print-title config (env-stdout env))
+            [(Ok ()) 0]
+            [(Err _) 1])]))))
+```
+
+The directory handle restricts operations made through it. Passing it to
+`print-title` does not sandbox arbitrary Gneiss code: `with-env` and legacy
+file primitives are still available to ordinary process code. To delegate
+just one read, pass the partially applied function or the contents instead.
+
+### Sending a request over a connected stream
+
+TCP separates the numeric destination from the HTTP `Host` header.
+`net.connect` takes a connect timeout in milliseconds; `http.read-response`
+takes a limit on the entire wire response. The latter is **not** a timeout.
+
+```gneiss
+(module fetch)
+(import gneiss.net as net)
+(import gneiss.http as http)
+
+(decl fetch : Net -> Result String http.Response)
+(define (fetch network)
+  (match (net.connect network 2000 "127.0.0.1:8080")
+    [(Err message) (Err message)]
+    [(Ok conn)
+      (let [reply (match (http.write-get (net.connection-sink conn) "localhost:8080" "/")
+                     [(Err message) (Err message)]
+                     [(Ok ()) (http.read-response 65536 (net.connection-source conn))])
+            closed (net.close conn)]
+        (match (Pair reply closed)
+          [(Pair (Err message) _) (Err message)]
+          [(Pair _ (Err message)) (Err message)]
+          [(Pair (Ok response) (Ok ())) (Ok response)]))]))
+```
+
+Call `fetch` with `(env-net env)` inside `with-env`. This small HTTP/1.0
+client expects a server that closes the connection after one response.
+It returns the status and binary body, including for error statuses.
+It does not negotiate TLS or decode chunked transfers.
