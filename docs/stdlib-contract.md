@@ -1,6 +1,8 @@
 # Gneiss Standard Library Extension Contract
 
-This contract specifies the general-purpose standard library extensions under `stdlib/gneiss/` designed for real-world algorithmic problem solving (e.g. Advent of Code) without adding VM primitives or language features.
+This contract specifies the general-purpose standard library under `stdlib/gneiss/`.
+The [concurrency contract](concurrency-contract.md) owns host primitives;
+the standard library composes them in Gneiss.
 
 All modules MUST obey:
 - **Gneiss conventions:** curried, **data-last**, explicit `(export ...)`, explicit `(decl ...)` on every exported binding, formatted canonically (`gneiss.fmt-cli --check`).
@@ -15,7 +17,7 @@ All modules MUST obey:
 
 ```text
 Layer 0 (primitives only):
-  gneiss.option, gneiss.result, gneiss.list, gneiss.char, gneiss.ord, gneiss.int, gneiss.pair
+  gneiss.option, gneiss.result, gneiss.list, gneiss.char, gneiss.ord, gneiss.int, gneiss.pair, gneiss.clock
 
 Layer 1 (depends on Layer 0):
   gneiss.vec       (option, list, ord)
@@ -32,11 +34,14 @@ Layer 1 (depends on Layer 0):
 Layer 2 (depends on Layer 0–1):
   gneiss.str       (option, char, vec)
   gneiss.flow      (bytes)
+  gneiss.fs        (bytes)
+  gneiss.net       (primitive capabilities)
   gneiss.span      (option, vec, str)
   gneiss.reader, gneiss.fmt, gneiss.fmt-cli
 
 Layer 3:
   gneiss.parse     (char, list, str, vec; exports a self-hosted macro)
+  gneiss.http      (flow, bytes, str, int)
 ```
 
 ---
@@ -80,6 +85,42 @@ returning immediately if due. `measure : Clock -> (Unit -> a) -> Pair a Int`
 calls its thunk once, returning its result and elapsed milliseconds.
 CLK-1: test deadlines, nesting, exact elapsed time and boundaries on mock clocks.
 Absolute times are meaningful only on the same clock; this is not wall time.
+
+### Directories and TCP
+
+`gneiss.fs` takes an explicit directory. `subdir : Fs -> String -> Result String Fs`
+restricts it to an existing child. `read-bytes : Fs -> Int -> String -> Result String Bytes`
+and `read-text : Fs -> Int -> String -> Result String String` take a byte
+limit then a relative path. `write-bytes : Fs -> String -> Bytes -> Result String Unit`
+and `write-text : Fs -> String -> String -> Result String Unit` take the path
+then contents. Text uses strict UTF-8. See CAP-1/2 for confinement.
+
+`gneiss.net` packages a connected pair as `Connection` with `source : Source`
+and `sink : Sink` fields and a listening socket as `Listener`. Export
+`connect : Net -> Int -> String -> Result String Connection` (timeout then address),
+`listen : Net -> String -> Result String Listener`,
+`local-addr : Listener -> Result String String`,
+`accept : Int -> Listener -> Result String Connection`,
+`close-listener : Listener -> Result String Unit`, and
+`close : Connection -> Result String Unit`. Close both directions even if
+the first fails. The listener token itself cannot initiate connections or
+create more listeners. Connection setup timeouts do not bound subsequent I/O.
+
+### HTTP over borrowed streams
+
+`gneiss.http` starts with one close-delimited GET exchange over a caller's
+streams. It neither dials nor closes. `write-get : Sink -> String -> String -> Result String Unit`
+takes a Host authority and origin-form target. Send HTTP/1.0 with Host and
+`Connection: close`. Reject empty or unsafe hosts and invalid targets before
+writing, including whitespace, controls, fragments, and non-ASCII input.
+`read-response : Int -> Source -> Result String Response` uses `flow.read-all`
+with a total wire-byte limit (including headers), waits for EOF, and returns
+a `Response` record with `status : Int` and `body : Bytes`. Accept CRLF-framed
+HTTP/1.0 or 1.1 final statuses 200–599; reject malformed headers, transfer
+encoding, duplicate or invalid Content-Length, and body length mismatch.
+HTTP-1: mock exact request and injection rejection. HTTP-2: binary responses,
+non-2xx statuses, malformed framing and oversize input. This subset excludes
+TLS, redirects, chunked encoding and persistent connections.
 
 ## 2. Core Foundations (`stdlib-core` slice)
 

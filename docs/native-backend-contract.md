@@ -26,7 +26,7 @@ gneiss build [--target native | js] [-o <output-path>]
 - `--target` defaults to `native`. `-o` defaults to the entry module stem (or `<stem>.mjs` for `--target js`).
 - **Phase 3a (Sequential Native AOT):** All **84 sequential primitives** (arithmetic/overflow, bitwise/shifts, UTF-8 `String`, `Bytes` with `BytesView` retention policy, `Vec` including all 8 higher-order `vec-*` callbacks, AVL `IntMap`/`StrMap`, legacy `io-*`), two-pass eager initialization, exact `Span` traps, and compiling/running the self-hosted Gneiss compiler and formatter natively.
 - **Phase 3b (Parallel Tracks — startable once Slice 1 locks `LIR`):**
-  - **Track 3b-Native:** All **26 concurrency/capability primitives** (`Switch`, `Fiber`, `Chan`, `select`, `Clock`, `Flow`, `Env`, mocks) via `AtomicI32` RC + stackful coroutines (`corosensei`) + M:1/M:N scheduler (`--workers`), passing `CC-P1..P12` and `CC-N1..N10`.
+  - **Track 3b-Native:** All **34 concurrency/capability primitives** (`Switch`, `Fiber`, `Chan`, `select`, `Clock`, `Flow`, `Env`, `Fs`, `Net`, mocks) via `AtomicI32` RC + stackful coroutines (`corosensei`) + M:1/M:N scheduler (`--workers`), passing `CC-P1..P12`, `CC-N1..N11` and `CAP-1..4`.
   - **Track 3b-JS:** ES2022 module codegen directly from pre-Perceus `LirProgram` (host GC, checked 64-bit `BigInt` `Int` parity, tail-call trampoline).
     In Node/Bun, imported `main` has the same host I/O as direct execution
     (JS-P-IO: probe an existing file from both entry points). Only direct
@@ -169,4 +169,4 @@ Each slice has exclusive write ownership. Land shared interfaces (`docs/` + Slic
 | **3a-3 Sequential RT** | `crates/gneiss-rt/src/**`, `crates/gneiss-rt/tests/**` | All 84 sequential primitives, RC + reuse allocator, `BytesView`, AVL maps, `cargo miri test -p gneiss-rt` *(parallel with 3a-2)* |
 | **3a-4 Cranelift & CLI** | `src/backend/{cranelift,link}.rs`, `src/main.rs`, `tests/backend_native.rs` | `gneiss build`, `NB-P1..P10`, `NB-N1..N6`, native self-hosted compiler & formatter parity |
 | **3b-JS (Parallel)** | `src/backend/js.rs`, `tests/backend_js.rs` | ES2022 codegen from pre-Perceus `LIR`, `gneiss build --target js`, Node/Bun parity *(can start right after 3a-1)* |
-| **3b-Native Conc.** | `crates/gneiss-rt/src/concurrent/**`, `src/backend/cranelift.rs` (safepoints), `tests/backend_native_concurrency.rs` | `AtomicI32` RC, `corosensei` coroutines, 26 concurrency prims, `CC-P1..P12`, `CC-N1..N10`, TSan |
+| **3b-Native Conc.** | `crates/gneiss-rt/src/concurrent/**`, `src/backend/cranelift.rs` (safepoints), `tests/backend_native_concurrency.rs` | `AtomicI32` RC, `corosensei` coroutines, 34 concurrency prims, `CC-P1..P12`, `CC-N1..N11`, `CAP-1..4`, TSan |
