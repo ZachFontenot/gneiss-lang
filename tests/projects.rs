@@ -1,18 +1,22 @@
 //! External project acceptance: all fixtures live outside the repository.
+#[path = "support/process.rs"]
+mod process;
+
 use gneiss::{
     project::{self, ProjectDep, Sysroot, SysrootPkg},
     span::Span,
 };
+use process::Process;
 use std::{
     fs,
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
-    process::{Child, Command, Output, Stdio},
+    process::{Command, Output, Stdio},
     sync::{
         atomic::{AtomicUsize, Ordering},
         mpsc,
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 struct TempDir(PathBuf);
 impl TempDir {
@@ -215,13 +219,6 @@ fn prj_p5_external_formatter() {
     assert_eq!(fs::read_to_string(path).unwrap(), formatted);
     success(run(&dir.0, &["fmt", "--check", "main.gneiss"]));
 }
-struct Server(Child);
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
 #[test]
 fn prj_p6_server_loads_project_and_stdlib() {
     let dir = TempDir::new();
@@ -233,7 +230,7 @@ fn prj_p6_server_loads_project_and_stdlib() {
         "src/local.gneiss",
         "(module local) (export answer) (define answer 42)",
     );
-    let mut server = Server(
+    let mut server = Process(
         command(&dir.0)
             .args(["serve", "--stdio"])
             .stdin(Stdio::piped())
@@ -270,19 +267,10 @@ fn prj_p6_server_loads_project_and_stdlib() {
         assert!(response.starts_with(&format!("(res {} (ok ", index + 1)), "{response}");
         gneiss::syntax::lexer::read(0, &response).unwrap();
     }
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        if let Some(status) = server.0.try_wait().unwrap() {
-            assert!(status.success(), "server exited with {status}");
-            break;
-        }
-        // On timeout, Server's Drop guard kills and reaps the child.
-        assert!(
-            Instant::now() < deadline,
-            "server failed to exit after shutdown"
-        );
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    let status = server
+        .wait_for(Duration::from_secs(5))
+        .expect("server failed to exit after shutdown");
+    assert!(status.success(), "server exited with {status}");
 }
 #[test]
 fn prj_n1_n2_n3_schema_errors_have_exact_spans() {

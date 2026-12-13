@@ -1,9 +1,13 @@
 //! R1–R8 / RN1–RN4: terminal clients exercise the authoritative live wire kernel.
+#[path = "support/process.rs"]
+mod process;
+
+use process::Process;
 use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
-    process::{Child, Command, Output, Stdio},
+    process::{Command, Output, Stdio},
     sync::{
         atomic::{AtomicUsize, Ordering},
         mpsc,
@@ -35,24 +39,12 @@ impl Drop for TempDir {
     }
 }
 
-struct Process(Child);
 impl Process {
     fn finish(&mut self) {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            if let Some(status) = self.0.try_wait().unwrap() {
-                assert!(status.success(), "child failed: {status}");
-                return;
-            }
-            assert!(Instant::now() < deadline, "client/server did not exit");
-            std::thread::sleep(Duration::from_millis(1));
-        }
-    }
-}
-impl Drop for Process {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let status = self
+            .wait_for(Duration::from_secs(10))
+            .expect("client/server did not exit");
+        assert!(status.success(), "child failed: {status}");
     }
 }
 
@@ -82,14 +74,9 @@ fn repl(cwd: &Path, args: &[&str], input: &str) -> Output {
         .write_all(input.as_bytes())
         .unwrap();
     // All transcripts are small enough to fit in the OS pipe buffers.
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let status = loop {
-        if let Some(status) = child.0.try_wait().unwrap() {
-            break status;
-        }
-        assert!(Instant::now() < deadline, "REPL did not exit for {input:?}");
-        std::thread::sleep(Duration::from_millis(1));
-    };
+    let status = child
+        .wait_for(Duration::from_secs(10))
+        .unwrap_or_else(|| panic!("REPL did not exit for {input:?}"));
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
     child

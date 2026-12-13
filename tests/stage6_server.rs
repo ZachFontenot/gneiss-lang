@@ -1,15 +1,19 @@
 //! L10 and LN7: real CLI transports, canonical framing, and transactional wire behavior.
+#[path = "support/process.rs"]
+mod process;
+
 use gneiss::{
     core::ir::Literal,
     syntax::lexer::{read, Sexp, SexpKind},
     vm::heap::GcId,
 };
+use process::Process;
 use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
     net::TcpStream,
     path::PathBuf,
-    process::{Child, Command, Stdio},
+    process::{Command, Stdio},
     sync::{
         atomic::{AtomicUsize, Ordering},
         mpsc::{self, Receiver},
@@ -58,7 +62,7 @@ impl Drop for TempDir {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
-struct Process(Child);
+
 impl Process {
     fn spawn(args: &[&str]) -> Self {
         Self(
@@ -81,32 +85,18 @@ impl Process {
         Wire::new(self.0.stdout.take().unwrap(), self.0.stdin.take().unwrap())
     }
     fn finish(&mut self) {
-        let deadline = Instant::now() + Duration::from_secs(20);
-        loop {
-            if let Some(status) = self.0.try_wait().unwrap() {
-                let mut stderr = String::new();
-                self.0
-                    .stderr
-                    .take()
-                    .unwrap()
-                    .read_to_string(&mut stderr)
-                    .unwrap();
-                assert_eq!(status.code(), Some(0), "{stderr}");
-                assert!(stderr.is_empty(), "{stderr}");
-                return;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "server failed to exit after shutdown"
-            );
-            std::thread::sleep(Duration::from_millis(1));
-        }
-    }
-}
-impl Drop for Process {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let status = self
+            .wait_for(Duration::from_secs(20))
+            .expect("server failed to exit after shutdown");
+        let mut stderr = String::new();
+        self.0
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .unwrap();
+        assert_eq!(status.code(), Some(0), "{stderr}");
+        assert!(stderr.is_empty(), "{stderr}");
     }
 }
 fn lines(reader: impl Read + Send + 'static) -> Receiver<String> {
