@@ -134,9 +134,13 @@ fn fr_p4_single_scc_delta_matches_full_publication() {
     delta
         .eval(Some("app.math"), "(fn [x] (double x))", Some("retained"))
         .unwrap();
+    assert_eq!(
+        delta.eval(Some("app.math"), "(retained 5)", None).unwrap().value,
+        Value::Int(10)
+    );
     let before_gen = delta.active_gen.id;
 
-    let form = "; doubled differently\n(define (double x) (+ x (+ x 0)))";
+    let form = "; doubled plus one\n(define (double x) (+ x (+ x 1)))";
     let math = gneiss::live::splice::define_form(0, MATH, form).unwrap();
     let edited = sources(&[("app/math.gneiss", &math), ("app/main.gneiss", MAIN)]);
     let gen = published(delta.define_form("app.math", form));
@@ -150,7 +154,7 @@ fn fr_p4_single_scc_delta_matches_full_publication() {
     assert_eq!(delta.run_tests(None, true, false).unwrap().tests.len(), 0);
     assert_eq!(
         delta.eval(Some("app.math"), "(retained 5)", None).unwrap().value,
-        Value::Int(10)
+        Value::Int(11)
     );
 
     published(full.load_project(edited));
@@ -178,28 +182,32 @@ fn fr_p4_single_scc_delta_matches_full_publication() {
             .iter()
             .find(|form| form.kind == "define" && form.name.as_deref() == Some("double"))
             .map(|form| &dm.source[form.span.start as usize..form.span.end as usize]),
-        Some("(define (double x) (+ x (+ x 0)))")
+        Some("(define (double x) (+ x (+ x 1)))")
     );
-    assert_eq!(dm.docs.get("double").map(String::as_str), Some("doubled differently"));
+    assert_eq!(dm.docs.get("double").map(String::as_str), Some("doubled plus one"));
     assert_eq!(delta.active_gen.type_metadata, full.active_gen.type_metadata);
 
     // A mutual-recursion SCC edit also stays on the fast path and chains.
-    let scc_forms = "(define (even? n) (if (int= n 0) (int= n n) (odd? (- n 1))))\n\
+    assert_eq!(
+        delta.eval(Some("app.math"), "(odd? 9)", None).unwrap().value,
+        Value::Bool(true)
+    );
+    let scc_forms = "(define (even? n) (if (int= n 0) false (odd? (- n 1))))\n\
         (define (odd? n) (if (int= n 0) false (even? (- n 1))))";
     let gen = published(delta.define_form("app.math", scc_forms));
     assert!(
         delta.last_publish_used_delta(),
-        "an unchanged mutual-recursion body must stay on the fast path"
+        "a body edit within a mutual-recursion SCC must stay on the fast path"
     );
     assert_eq!(gen, GenId(before_gen.0 + 2));
     let math = gneiss::live::splice::define_form(0, &math, scc_forms).unwrap();
     let edited = sources(&[("app/math.gneiss", &math), ("app/main.gneiss", MAIN)]);
-    full.load_project(edited);
+    published(full.load_project(edited));
     assert_eq!(delta.active_gen.id, full.active_gen.id);
     assert_core_parity(&delta, &full);
     assert_eq!(
         delta.eval(Some("app.math"), "(odd? 9)", None).unwrap().value,
-        Value::Bool(true)
+        Value::Bool(false)
     );
 }
 
@@ -279,12 +287,12 @@ fn fr_p6_measured_speedup_and_subsequent_edit_chain() {
     let mut edited: BTreeMap<String, String> = files;
     let module = edited["bench/m2.gneiss"].replace(
         "(define (f5 x) (+ x 5))",
-        "(define (f5 x) (+ x (+ 5 0)))",
+        "(define (f5 x) (+ x (+ 5 1)))",
     );
     edited.insert("bench/m2.gneiss".into(), module);
 
     let delta_start = Instant::now();
-    published(delta.define_form("bench.m2", "(define (f5 x) (+ x (+ 5 0)))"));
+    published(delta.define_form("bench.m2", "(define (f5 x) (+ x (+ 5 1)))"));
     let delta_elapsed = delta_start.elapsed();
     assert!(
         delta.last_publish_used_delta(),
@@ -297,10 +305,12 @@ fn fr_p6_measured_speedup_and_subsequent_edit_chain() {
     assert!(!full.last_publish_used_delta());
     assert_eq!(delta.active_gen.id, full.active_gen.id);
     assert_core_parity(&delta, &full);
-    assert_eq!(
-        delta.eval(Some("bench.m2"), "(f5 10)", None).unwrap().value,
-        full.eval(Some("bench.m2"), "(f5 10)", None).unwrap().value
-    );
+    for session in [&mut delta, &mut full] {
+        assert_eq!(
+            session.eval(Some("bench.m2"), "(f5 10)", None).unwrap().value,
+            Value::Int(16)
+        );
+    }
     eprintln!(
         "FR-P6 warm define-form delta: {delta_elapsed:?}; full load_project: {full_elapsed:?}"
     );
@@ -310,10 +320,10 @@ fn fr_p6_measured_speedup_and_subsequent_edit_chain() {
     );
 
     // Another body edit (a different SCC) must chain from the delta cache.
-    published(delta.define_form("bench.m2", "(define (f7 x) (+ x (+ 7 0)))"));
+    published(delta.define_form("bench.m2", "(define (f7 x) (+ x (+ 7 1)))"));
     assert!(delta.last_publish_used_delta());
     assert_eq!(
         delta.eval(Some("bench.m2"), "(f7 10)", None).unwrap().value,
-        Value::Int(17)
+        Value::Int(18)
     );
 }

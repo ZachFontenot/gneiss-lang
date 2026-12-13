@@ -99,7 +99,9 @@ fn simultaneous_sibling_traps_keep_first_and_run_trapping_hooks() {
             (ignore (chan-send gate ()))
             (fiber-yield ())
             (Pair a b))))
-          [(Err (Trapped _)) 42] [_ 0])"#,
+          [(Err (Trapped "fiber-a")) 42]
+          [(Err (Trapped "fiber-b")) 42]
+          [_ 0])"#,
     );
     Binary::build(&src).check(42, b"newold");
 }

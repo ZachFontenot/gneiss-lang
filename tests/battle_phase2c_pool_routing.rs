@@ -63,14 +63,11 @@ fn competing_three_way_select_preserves_losing_messages() {
                   z (fiber-fork s (fn [_] (chan-send c 33)))
                   chosen (fiber-await h)
                   _ (fiber-await x) _ (fiber-await y) _ (fiber-await z)]
-              (match chosen
-                [(Ok (Received 0 (Ok 11))) (Pair (chan-recv b) (chan-recv c))]
-                [(Ok (Received 1 (Ok 22))) (Pair (chan-recv a) (chan-recv c))]
-                [(Ok (Received 2 (Ok 33))) (Pair (chan-recv a) (chan-recv b))]
-                [_ (panic "select")]))))
-            [(Ok (Pair (Ok 22) (Ok 33))) 1]
-            [(Ok (Pair (Ok 11) (Ok 33))) 1]
-            [(Ok (Pair (Ok 11) (Ok 22))) 1]
+              (Pair chosen (Pair (chan-try-recv a)
+                (Pair (chan-try-recv b) (chan-try-recv c)))))))
+            [(Ok (Pair (Ok (Received 0 (Ok 11))) (Pair None (Pair (Some (Ok 22)) (Some (Ok 33)))))) 1]
+            [(Ok (Pair (Ok (Received 1 (Ok 22))) (Pair (Some (Ok 11)) (Pair None (Some (Ok 33)))))) 1]
+            [(Ok (Pair (Ok (Received 2 (Ok 33))) (Pair (Some (Ok 11)) (Pair (Some (Ok 22)) None)))) 1]
             [_ 0])))"#);
     for _ in 0..8 {
         assert_eq!(run(&mut vm), 1);

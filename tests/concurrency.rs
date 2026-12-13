@@ -246,3 +246,196 @@ fn cc_n1_to_n6_origin_spans() {
         assert_eq!(trap.span, Span::new(0, start, start + call.len()));
     }
 }
+
+#[test]
+fn middle_switch_trap_isolates_outer_and_cancels_inner() {
+    assert_eq!(
+        run(r#"
+      (match (with-switch (fn [outer]
+        (let [handles (chan-make 1)
+              middle (with-switch (fn [mid]
+                (switch-on-release mid (fn [_] (io-print "A")))
+                (switch-on-release mid (fn [_] (io-print "B")))
+                (ignore (fiber-fork mid (fn [_]
+                  (with-switch (fn [inner]
+                    (switch-on-release inner (fn [_] (io-print "1")))
+                    (switch-on-release inner (fn [_] (io-print "2")))
+                    (let [[block : Chan Int] (chan-make 0)
+                          h (fiber-fork inner (fn [_] (chan-recv block)))]
+                      (ignore (chan-send handles h))
+                      (fiber-await h)))))))
+                (fiber-yield ())
+                (panic "middle")))]
+          (match (Pair middle (chan-try-recv handles))
+            [(Pair (Err (Trapped "middle")) (Some (Ok h)))
+              (match (fiber-await h)
+                [(Err Cancelled) (io-print "outer") 1] [_ 0])]
+            [_ 0]))))
+        [(Ok 1) 1] [_ 0])"#),
+        "21BAouter"
+    );
+}
+
+#[test]
+fn five_cpu_bound_fibers_share_slices_fairly() {
+    let mut vm = compile_source(
+        r#"(module cc)
+      (define (spin n) (if (int= n 0) () (spin (- n 1))))
+      (define (work label)
+        (io-print label) (spin 115) (io-print label) (spin 115) (io-print label))
+      (define (main _)
+        (match (with-switch (fn [s]
+          (let [_ (fiber-fork s (fn [_] (work "a")))
+                _ (fiber-fork s (fn [_] (work "b")))
+                _ (fiber-fork s (fn [_] (work "c")))
+                _ (fiber-fork s (fn [_] (work "d")))
+                _ (fiber-fork s (fn [_] (work "e")))] ())))
+          [(Ok ()) 1] [_ 0]))"#,
+    );
+    vm.fuel = Some(50_000);
+    assert_eq!(vm.run(&DefId("cc.main".into()), &[]).unwrap(), 1);
+    assert_eq!(vm.stdout, "abcdeabcdeabcde");
+}
+
+#[test]
+fn nested_traps_are_data_and_outer_survives() {
+    assert_eq!(run(r#"
+      (match (with-switch (fn [outer]
+        (let [middle (with-switch (fn [mid]
+          (let [inner (with-switch (fn [inside] (panic "inner")))]
+            (match inner [(Err (Trapped "inner")) (io-print "m")]
+                         [_ (panic "wrong inner")])
+            42)))]
+          (match middle [(Ok 42) (io-print "o") 1] [_ 0]))))
+        [(Ok 1) 1] [_ 0])"#), "mo");
+}
+
+#[test]
+fn release_hooks_drain_after_trap_and_preserve_first() {
+    for (body, expected) in [("1", "hook-boom"), ("(panic \"body-boom\")", "body-boom")] {
+        let source = format!(r#"(let [r (with-switch (fn [s]
+          (switch-on-release s (fn [_] (io-print "1")))
+          (switch-on-release s (fn [_] (io-print "2")))
+          (switch-on-release s (fn [_] (io-print "3") (panic "hook-boom")))
+          (switch-on-release s (fn [_] (io-print "4")))
+          {body}))]
+          (match r [(Err (Trapped "{expected}")) 1] [_ 0]))"#);
+        assert_eq!(run(&source), "4321");
+    }
+}
+
+#[test]
+fn release_hook_nested_switch_and_cancelling_rejections() {
+    for call in ["(fiber-fork s (fn [_] 1))", "(switch-on-release s (fn [_] ()))"] {
+        let source = format!(r#"(module cc) (define (main _)
+          (match (with-switch (fn [s]
+            (switch-on-release s (fn [_] (io-print "1")))
+            (switch-on-release s (fn [_] (let [_ {call}] ())))
+            (switch-on-release s (fn [_]
+              (match (with-switch (fn [inner] (io-print "3")))
+                [(Ok ()) ()] [_ (panic "nested")])))))
+            [(Err (Trapped "switch is cancelling")) 1] [_ 0]))"#);
+        let mut vm = compile_source(&source);
+        assert_eq!(vm.run(&DefId("cc.main".into()), &[]).unwrap(), 1);
+        assert_eq!(vm.stdout, "31");
+        let trap = vm.last_fiber_trap().unwrap();
+        assert!(trap.message.contains("switch is cancelling"));
+        let start = source.find(call).unwrap();
+        assert_eq!(trap.span, Span::new(0, start, start + call.len()));
+    }
+}
+
+#[test]
+fn select_self_pair_duplicates_and_closed_ties() {
+    run(r#"
+      (match (with-switch (fn [s]
+        (let [a (chan-make 0) b (chan-make 1) closed (chan-make 0)
+              h (fiber-fork s (fn [_] (select [(Send a 1) (Recv a)])))]
+          (fiber-yield ())
+          (let [none (chan-try-recv a) one (select [(Send b 1) (Recv b)])
+                dup (select [(Recv b) (Recv b)]) after (chan-try-recv b)]
+            (chan-close closed)
+            (let [tie (select [(Recv closed) (Send closed 2) (Recv a)])]
+              (ignore (fiber-await h))
+              (match (Pair none (Pair one (Pair dup (Pair after (Pair tie (fiber-await h))))))
+                [(Pair (Some (Ok 1)) (Pair (Sent 0 (Ok ())) (Pair (Received 0 (Ok 1))
+                  (Pair None (Pair (Received 0 (Err ChanClosed)) (Ok (Sent 0 (Ok ())))))))) 1]
+                [_ 0]))))))
+        [(Ok 1) 1] [_ 0])"#);
+}
+
+#[test]
+fn select_winner_revokes_other_channel_ticket() {
+    run(r#"
+      (match (with-switch (fn [s]
+        (let [a (chan-make 0) b (chan-make 0)
+              h (fiber-fork s (fn [_] (select [(Recv a) (Recv b)])))]
+          (fiber-yield ()) (ignore (chan-send a 11))
+          (match (Pair (fiber-await h) (chan-try-send b 12))
+            [(Pair (Ok (Received 0 (Ok 11))) None) 1] [_ 0]))))
+        [(Ok 1) 1] [_ 0])"#);
+}
+
+#[test]
+fn done_cancel_is_idempotent() {
+    run(r#"
+      (match (with-switch (fn [s]
+        (let [h (fiber-fork s (fn [_] 42))]
+          (ignore (fiber-await h)) (fiber-cancel h) (fiber-cancel h)
+          (fiber-await h)))) [(Ok (Ok 42)) 1] [_ 0])"#);
+}
+
+#[test]
+fn channel_many_producers_consumers() {
+    for capacity in [0, 1, 4] {
+        let source = format!(r#"(module cc)
+          (define (ignore _) ())
+          (define (producers s c n) (if (int= n 0) ()
+            (let [_ (fiber-fork s (fn [_] (ignore (chan-send c n))))]
+              (producers s c (- n 1)))))
+          (define (consumers s c results n) (if (int= n 0) ()
+            (let [_ (fiber-fork s (fn [_] (ignore (chan-send results (chan-recv c)))))]
+              (consumers s c results (- n 1)))))
+          (define (collect results n seen) (if (int= n 0) seen
+            (match (chan-recv results)
+              [(Ok (Ok x))
+                (if (and (int< 0 x) (int< x 26))
+                  (collect results (- n 1) (bit-or seen (bit-shl (- x 1) 1)))
+                  (panic "invalid id"))]
+              [_ (panic "bad receive")])))
+          (define (main _)
+            (match (with-switch (fn [s]
+              (let [c (chan-make {capacity}) results (chan-make 25)]
+                (producers s c 25) (consumers s c results 25) (collect results 25 0))))
+              [(Ok seen) (if (int= seen (- (bit-shl 25 1) 1)) 1 0)] [_ 0]))"#);
+        let mut vm = compile_source(&source);
+        vm.fuel = Some(100_000);
+        assert_eq!(vm.run(&DefId("cc.main".into()), &[]).unwrap(), 1);
+    }
+}
+
+#[test]
+fn close_wakes_five_senders_and_receivers() {
+    let source = r#"(module cc)
+      (define (ignore _) ())
+      (define (senders s c out n) (if (int= n 0) ()
+        (let [_ (fiber-fork s (fn [_] (ignore (chan-send out (chan-send c n)))))]
+          (senders s c out (- n 1)))))
+      (define (receivers s c out n) (if (int= n 0) ()
+        (let [_ (fiber-fork s (fn [_] (ignore (chan-send out (chan-recv c)))))]
+          (receivers s c out (- n 1)))))
+      (define (check-send c n) (if (int= n 0) 1
+        (match (chan-recv c) [(Ok (Err ChanClosed)) (check-send c (- n 1))] [_ 0])))
+      (define (check-recv c n) (if (int= n 0) 1
+        (match (chan-recv c) [(Ok (Err ChanClosed)) (check-recv c (- n 1))] [_ 0])))
+      (define (main _)
+        (match (with-switch (fn [s]
+          (let [a (chan-make 0) b (chan-make 0) sends (chan-make 5) recvs (chan-make 5)]
+            (senders s a sends 5) (receivers s b recvs 5) (fiber-yield ())
+            (chan-close a) (chan-close a) (chan-close b) (chan-close b)
+            (+ (check-send sends 5) (check-recv recvs 5)))))
+          [(Ok 2) 1] [_ 0]))"#;
+    let mut vm = compile_source(source);
+    vm.fuel = Some(100_000);
+    assert_eq!(vm.run(&DefId("cc.main".into()), &[]).unwrap(), 1);
+}

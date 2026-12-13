@@ -50,8 +50,9 @@ fn token_ring_conserves_boxed_payloads_on_both_channel_capacities() {
               (if (int= n 0) 0
                 (match (chan-recv c)
                   [(Ok (Pass i b))
-                    (if (bytes-eq b (bytes-from-str "ring"))
-                      (+ i (drain (- n 1) c)) 0)]
+                    (if (and (bytes-eq b (bytes-from-str "ring"))
+                             (and (int< 0 i) (int< i 41)))
+                      (bit-or (bit-shl (- i 1) 1) (drain (- n 1) c)) 0)]
                   [_ 0])))
             (decl main : [String] -> Int)
             (define (main args)
@@ -62,7 +63,7 @@ fn token_ring_conserves_boxed_payloads_on_both_channel_capacities() {
                         (chan-send c (Pass (+ i 1) (bytes-from-str "ring")))))] ()))
                       () (vec-from-fn 40 (fn [i] i)))]
                 (drain 40 c))))
-              [(Ok 820) 42] [_ 0]))"#
+              [(Ok seen) (if (int= seen (- (bit-shl 40 1) 1)) 42 0)] [_ 0]))"#
         );
         verify_both(&src, 42);
     }
