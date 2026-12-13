@@ -62,9 +62,12 @@ by the [concurrency contract](concurrency-contract.md#host-authorities).
 | `read-exact : Int -> Source -> Result String Bytes` | Read exactly N bytes without consuming the next frame. Zero succeeds without reading. Premature EOF returns `Err "unexpected EOF"`. |
 | `read-all : Int -> Source -> Result String Bytes` | Read through EOF with a byte limit. At the limit probe one more byte; if present consume only that extra byte and return `Err "input too large"`. |
 | `read-text : Int -> Source -> Result String String` | As `read-all`, then decode UTF-8 once, including scalars spanning chunks. Invalid encoding returns `Err "invalid UTF-8"`. |
+| `read-until : Bytes -> Int -> Source -> Result String Bytes` | Read bytes until delimiter (inclusive) within a positive byte limit, keeping trailing bytes buffered on `Source`. Returns empty `Bytes` on clean EOF, partial bytes on EOF before delimiter, or `Err "input too large"` at the limit without a match. Rejects nonpositive limits with `Err "nonpositive read limit"` and empty delimiters with `Err "empty delimiter"`. |
+| `read-line : Int -> Source -> Result String (Option String)` | Read one line up to `\n` within a positive byte limit, stripping a trailing `\r\n` or `\n`. Returns `Ok None` on clean EOF, `Err "input too large"` at the limit without `\n`, and `Err "invalid UTF-8"` on malformed UTF-8. |
 | `write-text`, `write-line : Sink -> String -> Result String Unit` | Write UTF-8 verbatim, with one additional LF for `write-line`. |
 
-Negative counts/limits return `Err "negative byte count"` without reading.
+Negative counts/limits return `Err "negative byte count"` without reading
+(for `read-until` and `read-line`, nonpositive limits return `Err "nonpositive read limit"`).
 Propagate endpoint and callback errors unchanged. No rollback of prior I/O.
 Read in bounded chunks (at most 8192 bytes); never allocate from the requested
 limit or add one to it. Accumulate buffered reads using `BytesBuilder`.
@@ -72,7 +75,9 @@ limit or add one to it. Accumulate buffered reads using `BytesBuilder`.
 Acceptance: FLOW-1 binary streaming with mocks and CLI pipes, FLOW-2 exact
 frames and limit boundaries including zero, FLOW-3 UTF-8 split across reads
 and malformed input, FLOW-4 closed handles and callback failure with no
-subsequent read, FLOW-5 a self-hosted cookbook example using explicit handles.
+subsequent read, FLOW-5 a self-hosted cookbook example using explicit handles,
+FLOW-6 buffered framing (`read-until` / `read-line`) with split delimiters,
+mixed framed/raw reads, exact-limit overflow precedence, and UTF-8 lines.
 
 ### Capability time: `gneiss.clock`
 

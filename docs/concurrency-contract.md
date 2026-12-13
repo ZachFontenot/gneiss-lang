@@ -43,6 +43,7 @@ chan-try-recv     : Chan a -> Option (Result ChanError a)
 chan-close        : Chan a -> Unit
 select            : [SelectCase a] -> SelectResult a
 flow-read         : Source -> Int -> Result String Bytes
+flow-read-until   : Source -> Bytes -> Int -> Result String Bytes
 flow-write        : Sink -> Bytes -> Result String Unit
 flow-close        : Sink -> Result String Unit
 flow-close-source : Source -> Result String Unit
@@ -309,3 +310,23 @@ as part of 2a.
   and does not undo committed I/O. Handles follow owner routing and GC;
   transfer never upgrades denied authority. VM and native agree; JS reports
   unsupported operations as for other concurrency primitives.
+* CAP-6: `flow-read-until : Source -> Bytes -> Int -> Result String Bytes`
+  adds lazy per-source read buffering across all source kinds (mock, stdin,
+  and TCP). Raw `flow-read` leaves the buffer unallocated until `flow-read-until`
+  is used, and drains buffered bytes before issuing host reads. Trap with
+  `"expected flow endpoint"` on wrong handle type, `"nonpositive read limit"`
+  when limit ≤ 0, and `"empty delimiter"` when the delimiter is empty. Recheck
+  closed state and host authority before returning cached bytes. Serialize
+  overlapping logical reads (`flow-read` / `flow-read-until`) on the same
+  `Source`: a concurrent read while another is parked returns
+  `Ok (Err "source busy")`. Match delimiters incrementally in linear time across
+  bounded refills (never allocate from an arbitrary `Int` limit): return
+  `Ok bytes` ending with `delim` if matched within `limit`, leaving trailing
+  bytes buffered; return `Ok (Err "input too large")` immediately once `limit`
+  bytes are examined without a match (no extra EOF probe); return empty `Bytes`
+  on clean EOF or `Ok partial` on EOF with fewer than `limit` bytes and no
+  match. Closing clears the buffer and discards parked refills; cancellation
+  clears the busy flag, discards late replies, and leaves no leaked native
+  allocations (`live_allocs = 0`). Worker migration snapshots drain buffered
+  plus remaining mock bytes completely. VM and native share framing semantics;
+  JS rejects `flow-read-until` as an unsupported concurrency primitive.
