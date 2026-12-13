@@ -7,7 +7,7 @@ the standard library composes them in Gneiss.
 All modules MUST obey:
 - **Gneiss conventions:** curried, **data-last**, explicit `(export ...)`, explicit `(decl ...)` on every exported binding, formatted canonically (`gneiss.fmt-cli --check`).
 - **VM cost model (`AGENTS.md` §2):** zero hidden $O(N^2)$ `vec-slice`/`vec-concat`/`str-slice-bytes` loops, zero per-call constant allocations, tail-recursive loops (bounded call stack), $O(\log N)$ map/set/heap operations, and $O(N \log N)$ builders/sorting.
-- **Corpus completeness:** every Stage 0-compatible `stdlib/gneiss/<mod>.gneiss` MUST be registered in `tests/stage3_compiler.rs` (`stdlib_differentials!`) and `tests/stage3_resolve.rs` (`entries!`). Macro modules (`macros`, `parse`) receive self-hosted coverage instead; formatter inventories still include them; self-hosted compilation exercises their reader path.
+- **Corpus completeness:** every Stage 0-compatible `stdlib/gneiss/<mod>.gneiss` MUST be registered in `tests/stage3_compiler.rs` (`stdlib_differentials!`) and `tests/stage3_resolve.rs` (`entries!`). Post-seed modules (`macros`, `parse`, `http`, using macros or `(do ...)`) receive self-hosted coverage instead; formatter inventories still include them; self-hosted compilation exercises their reader path.
 
 **Explicit non-goals:** No `gneiss.grid` module (left to users), no new VM primitives or typeclasses. `gneiss.parse.let-parse` uses the existing hygienic macro engine.
 
@@ -111,21 +111,85 @@ and `sink : Sink` fields and a listening socket as `Listener`. Export
 the first fails. The listener token itself cannot initiate connections or
 create more listeners. Connection setup timeouts do not bound subsequent I/O.
 
-### HTTP over borrowed streams
+### HTTP over borrowed streams (`gneiss.http`)
 
-`gneiss.http` starts with one close-delimited GET exchange over a caller's
-streams. It neither dials nor closes. `write-get : Sink -> String -> String -> Result String Unit`
-takes a Host authority and origin-form target. Send HTTP/1.0 with Host and
-`Connection: close`. Reject empty or unsafe hosts and invalid targets before
-writing, including whitespace, controls, fragments, and non-ASCII input.
+`gneiss.http` is a post-seed stdlib module (compiled via the self-hosted
+compiler, using `(do ...)`). It operates over caller-owned borrowed `Source`
+and `Sink` endpoints and neither dials nor closes connections.
+
+#### Legacy close-delimited GET helpers (preserved byte-for-byte)
+`write-get : Sink -> String -> String -> Result String Unit` takes a Host
+authority and origin-form target, sending HTTP/1.0 with `Host` and
+`Connection: close` (rejecting unsafe hosts/targets before writing).
 `read-response : Int -> Source -> Result String Response` uses `flow.read-all`
 with a total wire-byte limit (including headers), waits for EOF, and returns
-a `Response` record with `status : Int` and `body : Bytes`. Accept CRLF-framed
-HTTP/1.0 or 1.1 final statuses 200–599; reject malformed headers, transfer
-encoding, duplicate or invalid Content-Length, and body length mismatch.
-HTTP-1: mock exact request and injection rejection. HTTP-2: binary responses,
-non-2xx statuses, malformed framing and oversize input. This subset excludes
-TLS, redirects, chunked encoding and persistent connections.
+`Response { status : Int, body : Bytes }` for final statuses 200–599, rejecting
+malformed headers, transfer encoding, duplicate/invalid `Content-Length`, body
+length mismatch, and non-empty `204`/`304` bodies.
+
+#### HTTP/1.1 fixed-length framing & keep-alive (`HTTP-3`..`HTTP-5`)
+- **Types:**
+  - `Version`: `Http10` | `Http11`
+  - `Persistence`: `KeepAlive` | `Close`
+  - `Header`: record `[name : String] [value : Bytes]` (ASCII token names, raw
+    RFC 9110 field-value octets trimmed of SP/HTAB OWS only; helpers `header`,
+    `header-bytes`, `find-header`, `find-header-str`).
+  - `Body`: **opaque** single-use incoming body handle (empty, fixed-length on
+    borrowed `Source`, or close-delimited until EOF).
+  - `BodyDone`: **opaque** completion proof returned only when a body reaches
+    its exact frame boundary (`body-reusable? : BodyDone -> Bool` is `true` for
+    empty/fixed-length completions and `false` for close-delimited EOF).
+  - `RequestHead`: record `[method : String] [target : String] [version : Version] [headers : [Header]] [persistence : Persistence] [body : Body]`
+  - `ResponseHead`: record `[status : Int] [version : Version] [headers : [Header]] [persistence : Persistence] [body : Body]`
+- **Body consumption (explicit keep-alive ownership):**
+  - `fold-body : (a -> Bytes -> Result String a) -> a -> Body -> Result String (Pair a BodyDone)`
+  - `read-body : Int -> Body -> Result String (Pair Bytes BodyDone)`
+  - `copy-body : Sink -> Body -> Result String BodyDone`
+  - `drain-body : Int -> Body -> Result String BodyDone`
+  - `can-reuse? : Persistence -> BodyDone -> Bool` (true iff `KeepAlive` and `body-reusable?`).
+  - A connection may only be reused for a subsequent keep-alive exchange when
+    `can-reuse?` holds; any partial read, error, or omitted consumption requires
+    closing the connection.
+- **Stream head readers (byte-level wire parsing via `flow.read-until`):**
+  - `read-request-head : Int -> Int -> Source -> Result String (Option RequestHead)`
+    takes `max-head-bytes`, `max-headers`, and `source`; returns `Ok None` on
+    clean EOF before the request line. Parses `METHOD SP target SP HTTP/1.(0|1) CRLF`
+    (origin-form targets, `*` only for `OPTIONS`; rejects `CONNECT`), requires
+    exactly one valid `Host` for HTTP/1.1, rejects `Transfer-Encoding` (deferred
+    to chunked slice), `TE+CL`, duplicate/invalid/overflow `Content-Length`,
+    whitespace before `:`, obs-fold, bare CR/LF, and unsupported `Expect`.
+    Requests without `Content-Length` have `BodyEmpty`.
+  - `read-response-head : String -> Int -> Int -> Source -> Result String ResponseHead`
+    takes originating `method`, `max-head-bytes`, `max-headers`, and `source`.
+    Rejects `CONNECT` and `101` upgrades, skips bounded interim `1xx` responses
+    (counted against `max-head-bytes`), frames `HEAD`/`204`/`304` as `BodyEmpty`,
+    fixed `Content-Length` as `BodyFixed`, and unframed responses as
+    close-delimited `BodyUntilEof` with forced `Close` persistence.
+- **Outgoing writers (HTTP owns framing headers, coalesced writes):**
+  - `write-request : Sink -> String -> String -> String -> [Header] -> Persistence -> Bytes -> Result String Unit`
+    takes `sink`, `method`, `host`, `target`, `headers`, `persistence`, `body`.
+  - `write-response : Sink -> Version -> Int -> [Header] -> Persistence -> Bytes -> Result String Unit`
+  - `write-head-response : Sink -> Version -> Int -> [Header] -> Persistence -> Option Int -> Result String Unit`
+  - All writers validate inputs before writing, reject caller-supplied
+    `Host`/`Content-Length`/`Transfer-Encoding`/`Connection` headers, forbid
+    non-empty bodies on `204`/`304`, emit exact framing and `Connection` headers,
+    and coalesce head + small bodies (`<= 65536` bytes) into a single `flow-write`.
+
+Acceptance:
+- `HTTP-1`: mock exact legacy `write-get` request and injection rejection.
+- `HTTP-2`: legacy `read-response` binary bodies, non-2xx, malformed framing,
+  and oversize input (unchanged semantics).
+- `HTTP-3`: HTTP/1.1 pure + stream request/response parsing across split
+  delimiters, interim `1xx`, `HEAD`/`204`/`304`, non-UTF-8 header value octets,
+  and RFC 9112 smuggling rejections (`TE+CL`, duplicate `CL`, missing/duplicate
+  `Host`, bare LF, obs-fold, `101`/`CONNECT`, conflicting outgoing headers).
+- `HTTP-4`: persistent keep-alive multi-exchange sequences (including pipelined
+  requests in one refill, `BodyDone`/`can-reuse?` gating, clean EOF -> `None`,
+  and `Connection: close` / HTTP/1.0 close transitions).
+- `HTTP-5`: loopback TCP keep-alive client/server exchanges verified on both VM
+  and Native (`live_allocs = 0`).
+Chunked transfer encoding, trailers, scoped `serve`, TLS, and redirects remain
+in subsequent slices.
 
 ## 2. Core Foundations (`stdlib-core` slice)
 
