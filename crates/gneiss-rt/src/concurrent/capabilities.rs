@@ -98,7 +98,6 @@ fn complete(
             }
         };
         s.wake(key, reply);
-        s.notify_poller();
     }
 }
 
@@ -296,7 +295,7 @@ impl State {
             .unwrap();
         self.task(key).wait = Some(Wait::Io);
     }
-    fn notify_poller(&self) {
+    fn notify_poller(&mut self) {
         if let Some(w) = self.poller {
             self.notify_worker(w);
         }

@@ -269,9 +269,16 @@ struct Task {
     joiners: VecDeque<Id>,
     remaining: u64,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WorkerState {
+    Running,
+    Sleeping,
+    // Notified, but has yet to reacquire the scheduler lock.
+    Waking,
+}
 struct State {
     signals: Arc<Signals>,
-    sleeping: Vec<bool>,
+    worker_states: Vec<WorkerState>,
     poller: Option<usize>,
     next: Id,
     dropped: mpsc::Receiver<Id>,
@@ -333,18 +340,23 @@ impl State {
             .solo_task
             .store(self.tasks.len() == 1 && self.fuel.is_none(), Relaxed);
     }
-    fn notify_worker(&self, w: usize) {
-        if self.sleeping[w] {
+    fn notify_worker(&mut self, w: usize) {
+        if self.worker_states[w] == WorkerState::Sleeping {
+            self.worker_states[w] = WorkerState::Waking;
             self.signals.wake[w].notify_one();
         }
     }
-    fn notify_sleeper(&self) {
-        if let Some(w) = self.sleeping.iter().position(|&asleep| asleep) {
+    fn notify_sleeper(&mut self) {
+        if let Some(w) = self
+            .worker_states
+            .iter()
+            .position(|&s| s == WorkerState::Sleeping)
+        {
             self.notify_worker(w);
         }
     }
-    fn notify_all(&self) {
-        for w in 0..self.sleeping.len() {
+    fn notify_all(&mut self) {
+        for w in 0..self.worker_states.len() {
             self.notify_worker(w);
         }
     }
@@ -356,7 +368,7 @@ impl State {
     fn push_ready_back(&mut self, w: usize, key: Id, stealable: bool) {
         self.ready[w].push_back((key, stealable));
         self.signals.has_ready[w].store(true, Relaxed);
-        if stealable && !self.sleeping[w] {
+        if stealable && self.worker_states[w] != WorkerState::Sleeping {
             self.notify_sleeper();
         } else {
             self.notify_worker(w);
@@ -490,13 +502,14 @@ impl Pool {
                 };
                 s.workers.push(peer);
                 s.ready.push(VecDeque::new());
-                s.sleeping.push(false);
+                s.worker_states.push(WorkerState::Running);
             }
         }
     }
     fn worker(self: &Arc<Self>, worker: usize) {
         let mut stacks = BTreeMap::new();
         let mut stack_pool: Vec<DefaultStack> = Vec::new();
+        let mut was_poller = false;
         let mut s = self.state.lock().unwrap();
         while s.result.is_none() {
             s.collect();
@@ -521,9 +534,10 @@ impl Pool {
                     }
                     continue;
                 }
-                s.sleeping[worker] = true;
+                s.worker_states[worker] = WorkerState::Sleeping;
                 let wake = &self.signals.wake[worker];
-                if s.poller.is_none() {
+                was_poller = s.poller.is_none();
+                if was_poller {
                     s.poller = Some(worker);
                     let delay = s.caps.delay().min(Duration::from_millis(10));
                     s = wake.wait_timeout(s, delay).unwrap().0;
@@ -531,13 +545,14 @@ impl Pool {
                 } else {
                     s = wake.wait(s).unwrap();
                 }
-                s.sleeping[worker] = false;
+                s.worker_states[worker] = WorkerState::Running;
                 continue;
             };
             // A timed waiter leaving to run work hands polling to a peer.
-            if s.poller.is_none() {
+            if was_poller && s.poller.is_none() {
                 s.notify_sleeper();
             }
+            was_poller = false;
             let task = s.task(key);
             task.worker = worker;
             let start = task
@@ -606,7 +621,7 @@ pub unsafe extern "C" fn gneiss_rt_run(ctx: *mut RtCtx, entry: Entry) -> RtVal {
     });
     let mut state = State {
         signals: signals.clone(),
-        sleeping: vec![false],
+        worker_states: vec![WorkerState::Running],
         poller: None,
         next: 0,
         release,

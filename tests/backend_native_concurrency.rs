@@ -296,6 +296,58 @@ fn live_timer_cancels_cpu_spinner() {
 }
 
 #[test]
+fn earlier_live_timers_and_host_writes_drain_across_steal_bursts() {
+    // Mock time cannot advance until the long live timer has parked.
+    let bin = Binary::build(&source(
+        r#"(with-env (fn [env]
+      (match (with-switch (fn [s]
+        (let [clk (env-clock env)
+              long (fiber-fork s (fn [_] (clock-sleep-ms clk 30000)))]
+          (clock-sleep-ms (mock-clock 0) 1)
+          (let [jobs (vec-from-fn 48 (fn [_] (fiber-fork s (fn [_]
+                  (clock-sleep-ms clk 1)
+                  (flow-write (env-stdout env) (bytes-from-str "x"))))))
+                count (vec-fold (fn [n h] (match (fiber-await h)
+                  [(Ok (Ok ())) (+ n 1)] [_ n])) 0 jobs)]
+            (fiber-cancel long)
+            (Pair count (fiber-await long))))))
+        [(Ok (Pair 48 (Err Cancelled))) 42] [_ 0])))"#,
+    ));
+    for n in [1, 4, 8] {
+        let o = run_bounded(&bin, n, false);
+        stats(&o, 42);
+        assert_eq!(o.stdout, [b'x'; 48]);
+    }
+}
+
+#[test]
+fn last_host_completion_followed_by_deadlock() {
+    let src = source(
+        r#"(with-env (fn [env]
+      (ignore (with-switch (fn [s]
+        (let [[c : Chan Int] (chan-make 0)
+              _ (fiber-fork s (fn [_] (chan-recv c)))]
+          (clock-sleep-ms (mock-clock 0) 1)
+          (ignore (flow-write (env-stdout env) (bytes-from-str "done")))
+          (chan-recv c)))))
+      0))"#,
+    );
+    let call = "(chan-recv c)";
+    let start = src.rfind(call).unwrap();
+    let bin = Binary::build(&src);
+    for n in [1, 4] {
+        let o = run_bounded(&bin, n, false);
+        let err = stats(&o, 1);
+        assert_eq!(o.stdout, b"done");
+        assert!(err.contains("scheduler deadlock"), "{err}");
+        assert!(
+            err.contains(&format!("trap_span=0:{start}..{}\n", start + call.len())),
+            "{err}"
+        );
+    }
+}
+
+#[test]
 fn mock_time_advances_with_live_timer_and_blocked_input() {
     let bin = Binary::build(&source(
         r#"(with-env (fn [env]
