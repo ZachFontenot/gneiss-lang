@@ -683,6 +683,7 @@ mod library_entries {
     }
     entries! {
         char => "stdlib/gneiss/char.gneiss",
+        clock => "stdlib/gneiss/clock.gneiss",
         fmt => "tools/gneiss/fmt.gneiss",
         fmt_cli => "tools/gneiss/fmt-cli.gneiss",
         list => "stdlib/gneiss/list.gneiss",

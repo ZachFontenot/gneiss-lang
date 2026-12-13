@@ -287,6 +287,7 @@ stdlib_differentials! {
     s3_p4_stdlib_result => "result" => "stdlib",
     s3_p4_stdlib_list => "list" => "stdlib",
     s3_p4_stdlib_char => "char" => "stdlib",
+    s3_p4_stdlib_clock => "clock" => "stdlib",
     s3_p4_stdlib_int => "int" => "stdlib",
     s3_p4_stdlib_pair => "pair" => "stdlib",
     s3_p4_stdlib_ord => "ord" => "stdlib",

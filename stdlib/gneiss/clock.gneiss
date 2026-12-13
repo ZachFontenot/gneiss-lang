@@ -1,0 +1,35 @@
+(module gneiss.clock)
+(export after-ms remaining-ms sleep-until measure)
+
+; Compute a monotonic deadline for use only with this clock.
+; Example: (clock.after-ms 5 (mock-clock 10)) => (Ok 15)
+(decl after-ms : Int -> Clock -> Result String Int)
+(define (after-ms delay clk)
+  (if (int< delay 0)
+    (Err "negative delay")
+    (let [now (clock-now-ms clk)]
+      (if (int> delay (- 9223372036854775807 now))
+        (Err "Int overflow")
+        (Ok (+ now delay))))))
+
+; Return the milliseconds until a deadline, or zero if it is due.
+; Example: (clock.remaining-ms 15 (mock-clock 10)) => 5
+(decl remaining-ms : Int -> Clock -> Int)
+(define (remaining-ms deadline clk)
+  (let [now (clock-now-ms clk)]
+    (if (int> deadline now) (- deadline now) 0)))
+
+; Sleep for the remaining interval, returning immediately if already due.
+; Example: (clock.sleep-until 15 (mock-clock 10)) => ()
+(decl sleep-until : Int -> Clock -> Unit)
+(define (sleep-until deadline clk)
+  (let [delay (remaining-ms deadline clk)]
+    (if (int> delay 0) (clock-sleep-ms clk delay) ())))
+
+; Call the thunk once and pair its result with elapsed milliseconds.
+; Example: (clock.measure (mock-clock 10) (fn [_] "done")) => (Pair "done" 0)
+(decl measure : Clock -> (Unit -> a) -> Pair a Int)
+(define (measure clk thunk)
+  (let [start (clock-now-ms clk)
+        value (thunk ())]
+    (Pair value (- (clock-now-ms clk) start))))
